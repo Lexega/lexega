@@ -333,6 +333,38 @@ impl OpaqueReason {
     }
 }
 
+/// Analysis options threaded from the CLI / LSP down to the analyzer.
+///
+/// Carries the IR-relevant fields only; other options (dialect, catalog,
+/// rule filters) are passed alongside this.
+#[derive(Debug, Clone, Default)]
+pub struct AnalysisOptions {
+    pub strict: StrictMode,
+    /// Optional explicit source-span override for diagnostics emitted from
+    /// the IR pipeline when the span cannot be inferred.
+    pub default_span: Option<Span>,
+}
+
+impl AnalysisOptions {
+    pub fn permissive() -> Self {
+        Self::default()
+    }
+
+    pub fn strict() -> Self {
+        Self {
+            strict: StrictMode::Strict,
+            default_span: None,
+        }
+    }
+
+    pub fn pedantic() -> Self {
+        Self {
+            strict: StrictMode::Pedantic,
+            default_span: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod lost_analysis_tests {
     use super::{CatalogLookupKind, OpaqueReason};
@@ -369,37 +401,5 @@ mod lost_analysis_tests {
         assert!(OpaqueReason::ExpressionTooDeep { depth: 500 }.indicates_lost_analysis());
         assert!(OpaqueReason::ExpressionTooLarge { nodes: 65_537 }.indicates_lost_analysis());
         assert!(OpaqueReason::NestingTooDeep { depth: 200 }.indicates_lost_analysis());
-    }
-}
-
-/// Analysis options threaded from the CLI / LSP down to the analyzer.
-///
-/// Carries the IR-relevant fields only; other options (dialect, catalog,
-/// rule filters) are passed alongside this.
-#[derive(Debug, Clone, Default)]
-pub struct AnalysisOptions {
-    pub strict: StrictMode,
-    /// Optional explicit source-span override for diagnostics emitted from
-    /// the IR pipeline when the span cannot be inferred.
-    pub default_span: Option<Span>,
-}
-
-impl AnalysisOptions {
-    pub fn permissive() -> Self {
-        Self::default()
-    }
-
-    pub fn strict() -> Self {
-        Self {
-            strict: StrictMode::Strict,
-            default_span: None,
-        }
-    }
-
-    pub fn pedantic() -> Self {
-        Self {
-            strict: StrictMode::Pedantic,
-            default_span: None,
-        }
     }
 }

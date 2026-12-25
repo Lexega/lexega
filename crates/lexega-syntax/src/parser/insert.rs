@@ -272,27 +272,7 @@ impl<'a> Parser<'a> {
             // Parse expression (could be DEFAULT, NULL, or any expression)
             let expr = if let Some(tok) = self.peek() {
                 match &tok.kind {
-                    TokenKind::Keyword(Keyword::Default) => {
-                        let default_tok = match self.advance() {
-                            Some(t) => t,
-                            None => return Ok(None),
-                        };
-                        // `DEFAULT` where a value goes: the column's default.
-                        AstExpr::Ident {
-                            node_id: self.id_gen.next(),
-                            column_ref: crate::ast::AstColumnRef {
-                                node_id: self.id_gen.next(),
-                                qualifier: None,
-                                name: AstIdentifier {
-                                    node_id: self.id_gen.next(),
-                                    span: default_tok.span,
-                                    kind: crate::ast::AstIdentifierKind::Default,
-                                    templated: None,
-                                },
-                                outer_join_marker: None,
-                            },
-                        }
-                    }
+                    TokenKind::Keyword(Keyword::Default) => self.default_value(),
                     TokenKind::Keyword(Keyword::Null) => {
                         let null_tok = match self.advance() {
                             Some(t) => t,

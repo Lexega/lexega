@@ -1,15 +1,18 @@
 // Copyright (c) 2025-2026 Lexega LLC
 // SPDX-License-Identifier: BUSL-1.1
 
-//! BigQuery `GRANT` typed parser.
+//! BigQuery `GRANT` and `REVOKE` typed parser.
 //!
-//! Parses `AstStmt::Grant` into typed [`AstGrant`] for the BigQuery IAM-role
-//! grammar:
+//! Parses `AstStmt::Grant` into typed [`AstGrant`], and `AstStmt::Revoke`
+//! into typed [`AstRevoke`], for the BigQuery IAM-role grammar:
 //!
 //! ```text
 //! GRANT `<role>` [, `<role>` ...]
 //!   ON <resource_type> <resource_name>
 //!   TO "<principal>" [, "<principal>" ...]
+//! REVOKE `<role>` [, `<role>` ...]
+//!   ON <resource_type> <resource_name>
+//!   FROM "<principal>" [, "<principal>" ...]
 //! ```
 //!
 //! `<role>` is a backtick-quoted IAM role (`\`roles/bigquery.dataViewer\``)
@@ -31,7 +34,8 @@
 
 use crate::ast::{
     AstGrant, AstGrantObject, AstGrantShape, AstGrantee, AstObjectKind, AstPrivilege,
-    AstPrivilegeGrantBody, AstPrivilegeKind, AstPrivilegeList, AstStmt,
+    AstPrivilegeGrantBody, AstPrivilegeKind, AstPrivilegeList, AstPrivilegeRevokeBody, AstRevoke,
+    AstRevokeShape, AstStmt,
 };
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult};
 use crate::lexer::token::{Span, TokenKind};
@@ -82,11 +86,86 @@ pub(crate) fn parse_grant_bq(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     })))
 }
 
+/// Parse a BigQuery `REVOKE ...` statement. Always succeeds: typed-parse
+/// failure degrades the body to `AstRevokeShape::Unparsed`.
+pub(crate) fn parse_revoke_bq(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
+    let _depth = p.track_depth("bq_revoke")?;
+
+    let revoke_kw = expect_keyword(p, Keyword::Revoke, "REVOKE")?;
+    let stmt_start = revoke_kw.span.start;
+    let keyword_span = revoke_kw.span;
+    let body_start_idx = p.idx;
+    let body_start_pos = body_start_pos_after(revoke_kw);
+
+    let shape = match parse_bq_body(p, Keyword::From, "FROM") {
+        Ok(body) => AstRevokeShape::Privilege(AstPrivilegeRevokeBody {
+            privileges: body.privileges,
+            objects: vec![body.object],
+            implied_securable: None,
+            grantees: body.grantees,
+            grantor: None,
+            for_operations: None,
+        }),
+        Err(_) => {
+            p.idx = body_start_idx;
+            let body_end = p
+                .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                .end;
+            AstRevokeShape::Unparsed {
+                body: crate::ast::UnreadText {
+                    span: Span {
+                        start: body_start_pos,
+                        end: body_end,
+                    },
+                },
+            }
+        }
+    };
+
+    let span_end = current_position(p);
+
+    Ok(AstStmt::Revoke(Box::new(AstRevoke {
+        node_id: p.id_gen.next(),
+        span: Span {
+            start: stmt_start,
+            end: span_end,
+        },
+        keyword_span,
+        option_for: None,
+        shape,
+        cascade_mode: None,
+        semicolon_token: None,
+    })))
+}
+
 fn try_parse_privilege_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeGrantBody> {
+    let body = parse_bq_body(p, Keyword::To, "TO")?;
+    Ok(AstPrivilegeGrantBody {
+        privileges: body.privileges,
+        objects: vec![body.object],
+        implied_securable: None,
+        grantees: body.grantees,
+        // BigQuery IAM has no WITH GRANT OPTION equivalent.
+        with_grant_option: None,
+        grantor: None,
+        for_operations: None,
+    })
+}
+
+/// The roles, resource and principals of a `GRANT` or `REVOKE`.
+struct BqBody {
+    privileges: AstPrivilegeList,
+    object: AstGrantObject,
+    grantees: Vec<AstGrantee>,
+}
+
+/// `<roles> ON <resource> <keyword> <principals>`: `TO` for a `GRANT`,
+/// `FROM` for a `REVOKE`.
+fn parse_bq_body(p: &mut Parser<'_>, keyword: Keyword, written: &str) -> ParseResult<BqBody> {
     let privileges = parse_bq_role_list(p)?;
     expect_keyword(p, Keyword::On, "ON")?;
     let object = parse_bq_grant_object(p)?;
-    expect_keyword(p, Keyword::To, "TO")?;
+    expect_keyword(p, keyword, written)?;
 
     let mut grantees: Vec<AstGrantee> = Vec::new();
     grantees.push(parse_bq_grantee(p)?);
@@ -94,16 +173,10 @@ fn try_parse_privilege_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeGrant
         let _ = p.advance();
         grantees.push(parse_bq_grantee(p)?);
     }
-
-    Ok(AstPrivilegeGrantBody {
+    Ok(BqBody {
         privileges,
-        objects: vec![object],
-        implied_securable: None,
+        object,
         grantees,
-        // BigQuery IAM has no WITH GRANT OPTION equivalent.
-        with_grant_option: None,
-        grantor: None,
-        for_operations: None,
     })
 }
 

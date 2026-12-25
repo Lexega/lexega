@@ -7016,8 +7016,8 @@ fn a_diagnostic_flag_applies_to_one_file_or_is_refused() {
         ),
         (
             "--explain-facts",
-            &["text", "json"][..],
-            &["yaml", "sarif", "gl-sast", "markdown", "both"][..],
+            &["text", "json", "yaml"][..],
+            &["sarif", "gl-sast", "markdown", "both"][..],
         ),
     ] {
         for format in refused {
@@ -8703,32 +8703,32 @@ fn analyzed_folder(files: &[(&str, &str)], dialect: &str) -> String {
     out.stdout + &std::fs::read_to_string(&report).unwrap_or_default()
 }
 
-/// Each file of a folder is analysed alone: a file that stores text
-/// another file reads back and runs holds no evidence that the text is
-/// run, and prints it as written. In one file, the text the script reads
-/// back and runs is SQL whose password is masked.
+/// `lexega` reads a script in plain order and reads no row a statement
+/// writes: text one statement stores and a later one reads back and runs
+/// holds no evidence that it is run, in another file analysed alone or in
+/// the same file, and the trace prints it as written.
 #[test]
-fn a_value_a_later_file_runs_prints_where_the_files_are_analysed_apart() {
+fn a_value_a_later_statement_reads_back_and_runs_prints() {
     let seed = "INSERT INTO jobs (q) VALUES ('ALTER ROLE a PASSWORD ''XpXf01canary''');\nINSERT INTO audit (at) VALUES (DATE '2024-06-01');\n";
     let run = "DO $$ DECLARE s text; BEGIN SELECT q INTO s FROM jobs; EXECUTE s; END $$;\n";
     let both = format!("{seed}{run}");
-    for (files, masked) in [
-        (&[("V1__seed.sql", seed), ("V2__run.sql", run)][..], false),
-        (&[("V1__seed.sql", seed)][..], false),
-        (&[("V1__seed_and_run.sql", both.as_str())][..], true),
+    for files in [
+        &[("V1__seed.sql", seed), ("V2__run.sql", run)][..],
+        &[("V1__seed.sql", seed)][..],
+        &[("V1__seed_and_run.sql", both.as_str())][..],
     ] {
         let printed = analyzed_folder(files, "postgresql");
-        assert_eq!(printed.contains("XpXf01canary"), !masked, "{printed}");
+        assert!(printed.contains("XpXf01canary"), "{printed}");
         assert!(printed.contains("DATE '2024-06-01'"), "{printed}");
     }
 }
 
-/// A runner one file defines (a procedure looping over the rows, a
-/// trigger's function, a task) is no evidence for a file analysed apart
-/// that stores the text: it prints. Beside the runner, in one file, the
-/// stored text's password is masked.
+/// A runner a script defines (a procedure looping over the rows, a
+/// trigger's function, a task) is no evidence for `lexega`, which reads no
+/// row a statement writes, that the text another statement stores is run:
+/// the trace prints it, in a file analysed apart and beside the runner.
 #[test]
-fn a_value_a_runner_runs_prints_in_a_file_apart_and_is_masked_beside_the_runner() {
+fn a_value_a_runner_runs_prints_apart_and_beside_the_runner() {
     let cases: [(&str, &[(&str, &str)]); 3] = [
         (
             "postgresql",
@@ -8758,27 +8758,25 @@ fn a_value_a_runner_runs_prints_in_a_file_apart_and_is_masked_beside_the_runner(
         assert!(apart.contains("XpXg0"), "{dialect}\n{apart}");
         let one: String = files.iter().map(|(_, text)| *text).collect();
         let beside = analyzed_folder(&[("V1__all.sql", one.as_str())], dialect);
-        assert!(!beside.contains("XpXg0"), "{dialect}\n{beside}");
+        assert!(beside.contains("XpXg0"), "{dialect}\n{beside}");
     }
 }
 
 /// A value written into a view's column that shows a column named for a
-/// secret prints where another file analysed apart makes the view, and is
-/// masked where the same file makes it.
+/// secret: `lexega` reads no view a statement makes, so the trace prints
+/// it where another file analysed apart makes the view and where the same
+/// file does.
 #[test]
-fn a_value_written_into_a_view_another_file_makes_prints() {
+fn a_value_written_into_a_view_prints_wherever_the_view_is_made() {
     let view = "CREATE VIEW v_users AS SELECT id, password AS p FROM users;\n";
     let update = "UPDATE v_users SET p = 'XpXf02canary' WHERE id = 1;\n";
     let both = format!("{view}{update}");
-    for (files, masked) in [
-        (
-            &[("V1__view.sql", view), ("V2__upd.sql", update)][..],
-            false,
-        ),
-        (&[("V1__view_and_upd.sql", both.as_str())][..], true),
+    for files in [
+        &[("V1__view.sql", view), ("V2__upd.sql", update)][..],
+        &[("V1__view_and_upd.sql", both.as_str())][..],
     ] {
         let printed = analyzed_folder(files, "snowflake");
-        assert_eq!(printed.contains("XpXf02canary"), !masked, "{printed}");
+        assert!(printed.contains("XpXf02canary"), "{printed}");
     }
 }
 

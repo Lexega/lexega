@@ -77,7 +77,7 @@ fn records(sql: &str, dialect: DialectRef) -> Vec<StatementFacts> {
     let mut records: Vec<StatementFacts> = report
         .statement_traces
         .into_iter()
-        .filter_map(|trace| trace.facts)
+        .filter_map(|trace| trace.facts.map(|facts| *facts))
         .collect();
     records.sort_by_key(|f| f.source_span.map(|s| (s.start, s.end)));
     records
@@ -1317,14 +1317,30 @@ fn a_position_over_a_table_the_script_makes_is_the_column_declared_there() {
             .flat_map(|query| &query.references_column)
             .map(|event| event.column.name.raw.to_ascii_lowercase())
             .collect();
-        assert!(
-            referenced.contains(&"password".to_string()),
-            "{sql}: {referenced:?}"
-        );
-        assert!(
-            !referenced.iter().any(|name| name.starts_with('$')),
-            "{sql}: {referenced:?}"
-        );
+        match lexega_core::api::reads_paths() {
+            true => {
+                assert!(
+                    referenced.contains(&"password".to_string()),
+                    "{sql}: {referenced:?}"
+                );
+                assert!(
+                    !referenced.iter().any(|name| name.starts_with('$')),
+                    "{sql}: {referenced:?}"
+                );
+            }
+            // Read in plain order, the table's columns are not known: the
+            // second column stays a position.
+            false => {
+                assert!(
+                    referenced.contains(&"$2".to_string()),
+                    "{sql}: {referenced:?}"
+                );
+                assert!(
+                    referenced.iter().all(|name| name.starts_with('$')),
+                    "{sql}: {referenced:?}"
+                );
+            }
+        }
     }
 }
 
@@ -1425,6 +1441,12 @@ fn a_position_over_a_table_the_script_alters_follows_each_placement() {
             .flat_map(|query| &query.references_column)
             .map(|event| event.column.name.raw.to_ascii_lowercase())
             .collect();
+        // Read in plain order, neither the table's columns nor where the
+        // `ALTER` places one are known: the position stays as written.
+        let expected = match lexega_core::api::reads_paths() {
+            true => expected,
+            false => "$2",
+        };
         assert_eq!(referenced, [expected], "{sql}");
     }
 }
@@ -1526,7 +1548,7 @@ fn record_with(sql: &str, catalog: &lexega_core::CatalogIndex) -> StatementFacts
     let mut records: Vec<StatementFacts> = report
         .statement_traces
         .into_iter()
-        .filter_map(|trace| trace.facts)
+        .filter_map(|trace| trace.facts.map(|facts| *facts))
         .collect();
     assert_eq!(records.len(), 1, "{sql}");
     records.remove(0)

@@ -10,7 +10,6 @@ pub(crate) mod hooks;
 pub(crate) mod prepare;
 pub(crate) mod report;
 
-use crate::context_fold::ScriptContextFold;
 use crate::dynamic_bodies::{DynamicBodies, Keep};
 use crate::families::evaluate::{SinkTotals, StatementFactsSink};
 use crate::families::query::{ReadLast, ReadsLast, ReadsLastStatement};
@@ -19,16 +18,16 @@ use crate::flatten::flat_stmts_for_rules;
 use crate::pipeline::comparison::{KeptAnalysis, KeptFindings, RaisedOn, ScriptAnalysis};
 use crate::pipeline::hooks::{commented_statements, hook_analysis, HookAnalysis};
 use crate::pipeline::report::{
-    build_catalog_info, floor_char_boundary, fold_findings, innermost_holding, quoted_comments,
-    reported_position, rule_finding_to_report_finding, unparsed_construct, AnalyzedText, Placing,
-    QuotedSource, QuotedText,
+    build_catalog_info, fold_findings, innermost_holding, quoted_comments, reported_position,
+    rule_finding_to_report_finding, unparsed_construct, AnalyzedText, Placing, QuotedSource,
+    QuotedText,
 };
 use crate::run_scripts::CarriedRelations;
+use crate::script_reader::{reader_for, RunsFold, ScriptRequest};
 use crate::script_state::{
-    FoldStart, FunctionCatalogs, RelationInputs, RunColumns, RunsReading, ScriptReasoningInputs,
-    ScriptState,
+    FoldStart, FunctionCatalogs, RelationInputs, RunColumns, ScriptReasoningInputs, ScriptWalk,
 };
-use crate::secrets::bound_secret_values;
+use crate::secrets::{bound_secret_values, command_password_places, secrets_held_at};
 use crate::statement_coverage::{
     coverage_class, unparsed_spans, unread_sqlcmd_lines, CoverageClass,
 };
@@ -40,8 +39,8 @@ use crate::{
 /// Internal core risk analysis - single implementation used by all public APIs.
 /// This prevents duplication and ensures consistent behavior.
 ///
-/// `render.sql` must be the exact text `script` was parsed from — redaction
-/// spans, the line index, and the script-context fold all index it.
+/// `render.sql` must be the exact text `script` was parsed from: the script's
+/// spans index it as it reads ([`ast::AstScript::text`]).
 pub(crate) fn analyze_risk_core(
     render: &template::RenderArtifacts,
     script: &ast::AstScript,
@@ -72,13 +71,18 @@ pub(crate) fn analyze_risk_core(
 
 /// A parameter of a routine a script creates that the routine writes, or
 /// passes, where a secret's value goes: an argument bound to it is a
-/// secret ([`Engine::secret_parameters`](crate::Engine::secret_parameters)).
+/// secret; or that it runs as an operating-system command, whose text may
+/// write one ([`Engine::secret_parameters`](crate::Engine::secret_parameters)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretParameter {
     /// The span of the statement creating the routine.
     pub routine: lexer::token::Span,
     /// The parameter's key ([`ir::dynamic_sql::variable_key`]).
     pub name: IdentKey,
+    /// How what takes the secret names one; `Plain` where nothing does.
+    pub naming: lexega_syntax::secrets::Naming,
+    /// Whether it is run, whole, as an operating-system command.
+    pub command: bool,
 }
 
 /// [`analyze_risk_core`]'s reading of `script`, giving the parameters of
@@ -105,11 +109,7 @@ pub(crate) fn secret_parameters_of(
         false,
         None,
     )?;
-    Ok(quoted
-        .secret_parameters
-        .into_iter()
-        .map(|(routine, name)| SecretParameter { routine, name })
-        .collect())
+    Ok(quoted.secret_parameters)
 }
 
 /// [`analyze_risk_core`], `read_last` reading the script's last statement
@@ -210,6 +210,7 @@ pub(crate) fn analyze_for_comparison(
     Ok(ScriptAnalysis {
         report,
         render: render.clone(),
+        as_read: script.as_read.clone(),
         statement_facts,
         masked_sql: facts::secrets::masked_fixed(
             &render.sql,
@@ -232,10 +233,10 @@ pub(crate) fn analyze_for_comparison(
 /// and the findings before they are folded into the report. Last, the text
 /// analysed as the report quotes it ([`QuotedText`]).
 #[allow(clippy::too_many_arguments)] // the analysis inputs, and what was read with the script
-pub(crate) fn analyze_with_run_bodies(
+pub fn analyze_with_run_bodies(
     render: &template::RenderArtifacts,
     script: &ast::AstScript,
-    read: Option<(&ScriptContextFold, &DynamicBodies)>,
+    read: Option<(&dyn RunsFold, &DynamicBodies)>,
     policy_config: &analyzer::AnalysisConfig,
     catalog_index: Option<&crate::catalog::CatalogIndex>,
     catalog_path: Option<&str>,
@@ -249,7 +250,10 @@ pub(crate) fn analyze_with_run_bodies(
     let _jinja = crate::ir::normalize::read_jinja_as(render.jinja_delimiters);
     // Everything below folds names as the script's dialect does.
     let _dialect = adopt_dialect(policy_config.dialect.as_deref(), reasoning);
-    let src = render.sql.as_str();
+    // The text as the analysis reads it, and what a report quotes of it.
+    let read_render = render.read_as(script);
+    let src = read_render.sql.as_str();
+    let written = render.sql.as_str();
     // The relations the texts run before leave, where the config gives
     // them and the caller carries none: carried as a caller's are, and
     // what this text leaves goes on the report.
@@ -266,17 +270,62 @@ pub(crate) fn analyze_with_run_bodies(
     // Fold USE ROLE transitions into the script-level session context,
     // overlaid onto each statement's facts before rule evaluation. The
     // session starts in the database and schema the run is given.
+    let session_start = ir::SessionContext {
+        db: policy_config.session_db.clone(),
+        schema: policy_config.session_schema.clone(),
+        search_path: Vec::new(),
+        unknown: policy_config.session_unknown.clone(),
+        making: None,
+    };
+    // What the scripts run before leave: the principals and routines the
+    // fold starts knowing, and the relations read beside the catalog.
+    let (principals, routines, carried_relations) = match carried.as_deref_mut() {
+        Some(CarriedRelations {
+            relations,
+            principals,
+            routines,
+        }) => (Some(&*principals), Some(&*routines), Some(relations)),
+        None => (None, None, None),
+    };
+    // The relations the script's statements make, which the catalog is
+    // asked beside, and the SQL text it runs, read with them where it was
+    // not read with the text that runs the script; the columns whose values
+    // the script, or another script of the run, reads back and runs as SQL
+    // text written in.
+    let request = ScriptRequest {
+        script,
+        src,
+        elsewhere: reasoning,
+        start: FoldStart::Under {
+            session: &session_start,
+            parameters: &policy_config.parameters,
+            principals,
+            routines,
+        },
+        functions: FunctionCatalogs::Shared(
+            &policy_config.function_catalogs,
+            ir::CatalogDialect::from_dialect_name(parse_dialect.name()),
+        ),
+        relations: RelationInputs {
+            placeholders: &read_render.placeholder_spans,
+            holes: read_render.holes(),
+            dialect: parse_dialect.as_ref(),
+            catalog: catalog_index,
+            models: model_catalog,
+            reasoning,
+            session_sql: &render.session_sql,
+            run_columns: RunColumns::Written,
+        },
+        carried: carried_relations,
+    };
     // The SQL text the script runs is read by the script's fold, statement
     // by statement, unless the text that runs the script read it.
-    let runs = match read {
-        Some((fold, bodies)) => RunsReading::Recorded {
-            fold,
-            bodies,
-            elsewhere: reasoning,
-        },
-        None => RunsReading::Here {
-            elsewhere: reasoning,
-            reading: DynamicBodies::reading(
+    let reader = reader_for(reasoning);
+    let of_run_text = read.is_some();
+    let state: Box<dyn ScriptWalk + '_> = match read {
+        Some((fold, bodies)) => fold.script_state(bodies, request),
+        None => reader.script_state(
+            DynamicBodies::reading(
                 &parse_dialect,
                 &render.withheld,
                 Keep {
@@ -284,49 +333,11 @@ pub(crate) fn analyze_with_run_bodies(
                     held: true,
                     analysis: true,
                 },
+                reader,
             ),
-        },
+            request,
+        ),
     };
-    let session_start = ir::SessionContext {
-        db: policy_config.session_db.clone(),
-        schema: policy_config.session_schema.clone(),
-        search_path: Vec::new(),
-        unknown: policy_config.session_unknown.clone(),
-    };
-    let state = ScriptState::read(
-        script,
-        src,
-        runs,
-        FoldStart::Under {
-            session: &session_start,
-            parameters: &policy_config.parameters,
-            principals: carried.as_deref().map(|carried| &carried.principals),
-            routines: carried.as_deref().map(|carried| &carried.routines),
-        },
-    );
-    // The relations the script's statements make, which the catalog is
-    // asked beside, and the SQL text it runs, read with them where it was
-    // not read with the text that runs the script; the columns whose values
-    // the script, or another script of the run, reads back and runs as SQL
-    // text written in.
-    let state = state
-        .with_functions(FunctionCatalogs::Shared(
-            &policy_config.function_catalogs,
-            ir::CatalogDialect::from_dialect_name(parse_dialect.name()),
-        ))
-        .related_carrying(
-            RelationInputs {
-                placeholders: &render.placeholder_spans,
-                holes: render.holes(),
-                dialect: parse_dialect.as_ref(),
-                catalog: catalog_index,
-                models: model_catalog,
-                reasoning,
-                session_sql: &render.session_sql,
-                run_columns: RunColumns::Written,
-            },
-            carried.as_deref_mut().map(|carried| &mut carried.relations),
-        );
     let (script_fold, functions, relations) = (state.fold(), state.functions(), state.relations());
     // The secrets a report masks: the credential values the script and the
     // SQL text it runs write.
@@ -342,7 +353,12 @@ pub(crate) fn analyze_with_run_bodies(
     let secrets = state.secrets(parse_dialect.as_ref(), &render.withheld);
 
     // Build line index ONCE for O(log n) lookups (replaces thousands of O(n) scans)
-    let line_index = analyzer::LineIndex::new(src);
+    let line_index = analyzer::LineIndex::new(written);
+    let read_index = script
+        .as_read
+        .as_ref()
+        .map(|read| analyzer::LineIndex::new(read.text()));
+    let read_lines = read_index.as_ref().unwrap_or(&line_index);
 
     let mut report = analyzer::AnalysisReport::new();
     report.assumed_role = script_fold.last_role().map(|r| r.raw.clone());
@@ -396,14 +412,19 @@ pub(crate) fn analyze_with_run_bodies(
         &mut metrics,
         &body_regions,
         &defined_regions,
-        policy_config.trace_mode,
+        policy_config.traces_facts(),
     );
     if keep {
         facts_sink = facts_sink.keeping_facts();
     }
-    let mut explanations_buf: Vec<analyzer::StatementExplanation> = Vec::new();
+    let mut rule_trace =
+        policy_config
+            .traces_rules()
+            .map(|rejected| crate::families::evaluate::RuleTrace {
+                explanations: Vec::new(),
+                rejected,
+            });
 
-    let mut rule_findings: Vec<(lexer::token::Span, rules::Finding)> = Vec::new();
     let read_last = read_last
         .zip(script.stmts.last())
         .map(|(read, stmt)| ReadLast {
@@ -420,19 +441,30 @@ pub(crate) fn analyze_with_run_bodies(
     // The SQL the script runs, analysed before any statement is read: the
     // secrets a body holds join the text's before any quote is made, a
     // statement's facts included. Its findings are placed below.
-    let mut body_outcome = state.run_bodies(policy_config, script_reasoning.as_ref());
+    let mut body_outcome = state.run_bodies(
+        policy_config,
+        script_reasoning.as_ref(),
+        catalog_index,
+        model_catalog,
+    );
     secrets.add(&body_outcome.secrets);
     for reference in &body_outcome.secret_references {
-        secrets.add(&script_fold.literals_held_at(src, parse_dialect.as_ref(), *reference));
+        secrets.add(&secrets_held_at(
+            script_fold,
+            src,
+            parse_dialect.as_ref(),
+            *reference,
+        ));
     }
     // Each place a variable is written where a secret's value goes: the
     // parser's, the SQL text the script runs, a value bound to it, and each
     // statement's walk.
-    let mut secret_places: Vec<lexer::token::Span> = script
+    let mut secret_places: Vec<lexega_syntax::secrets::SecretPlace> = script
         .secret_places
         .iter()
         .chain(&body_outcome.secret_references)
         .copied()
+        .chain(command_password_places(script_fold))
         .chain(bound_secret_values(
             script,
             src,
@@ -440,67 +472,71 @@ pub(crate) fn analyze_with_run_bodies(
             script_fold,
         ))
         .collect();
-    if !corpus.is_empty() {
-        rule_findings = evaluate_script_families(
-            ScriptRead {
-                script,
-                render,
-                fold: script_fold,
-                dialect: parse_dialect.as_ref(),
-                functions,
-                relations,
-                catalog: catalog_index,
-                model_catalog,
-                last: read_last
-                    .as_ref()
-                    .map(|read| read as &dyn ReadsLastStatement),
-            },
-            corpus,
-            reasoning,
-            script_reasoning.as_mut(),
-            &mut facts_sink,
-            if policy_config.trace_mode {
-                Some(&mut explanations_buf)
-            } else {
-                None
-            },
-            &secrets,
-            &mut secret_places,
-        );
-        if policy_config.trace_mode {
-            report.statement_explanations.extend(explanations_buf);
-        }
+    let rule_findings = evaluate_script_families(
+        ScriptRead {
+            script,
+            render: &read_render,
+            fold: script_fold,
+            dialect: parse_dialect.as_ref(),
+            functions,
+            relations,
+            catalog: catalog_index,
+            model_catalog,
+            last: read_last
+                .as_ref()
+                .map(|read| read as &dyn ReadsLastStatement),
+        },
+        corpus,
+        reasoning,
+        script_reasoning.as_mut(),
+        &mut facts_sink,
+        rule_trace.as_mut(),
+        &secrets,
+        &mut secret_places,
+    );
+    if let Some(trace) = rule_trace {
+        report.statement_explanations.extend(trace.explanations);
     }
     let secret_parameters = script_fold.secret_parameters(src, &secret_places);
-    let changed_here = relations.relations.changed_here();
-    if let Some(carried) = carried {
-        // The routines in force where the script ends, one list both the
-        // next script's paths and its relations read.
-        let routines = script_fold.routines_left();
-        carried.relations = relations.relations.left(source_file, &routines.places());
-        carried.routines = routines;
+    let changed_here = relations.changed_here;
+    // The routines in force where the script ends, one list both the next
+    // script's paths and its relations read. What SQL text leaves, the
+    // reading of the script that runs it says.
+    if let Some(carried) = carried.filter(|_| !of_run_text) {
+        state.leave_for_next(carried);
+        // What it leaves removed, as the paths to its end left it.
+        if let Some(removed) = script_reasoning.removals_left(source_file) {
+            carried.relations.earlier = removed;
+        }
     }
     // Redacted view of the source for OUTPUT surfaces only (finding previews /
-    // evidence / SARIF). Analysis runs on the original `src` so value-pattern
+    // evidence / SARIF). Analysis runs on the unmasked `src` so value-pattern
     // detectors (e.g. hardcoded-AWS-key rules) still see the real credential;
     // only the quoted-back preview is masked. Offset-preserving, so the finding
     // source spans index it identically.
-    let redacted_src = secrets.quote(src);
+    let redacted_src = secrets.quote(written);
     let masked_runs = secrets.masked_runs();
     // The comments a preview leaves out: the script's, and those of the SQL
     // text it runs.
-    let comments = quoted_comments(&script.comment_spans, &dynamic_bodies.comment_spans);
+    let mut comments = quoted_comments(&script.comment_spans, &dynamic_bodies.comment_spans);
+    if let Some(read) = &script.as_read {
+        for comment in &mut comments {
+            *comment = read.written(*comment);
+        }
+    }
     let quoted = QuotedSource {
         text: &redacted_src,
         comments: &comments,
         masked: &masked_runs,
         stand_ins: &render.stand_ins,
+        as_read: script.as_read.as_ref(),
     };
     let placing = Placing {
-        text: src,
+        text: written,
         lines: &line_index,
         source_map: render.source_map.as_ref(),
         source_file,
+        as_read: script.as_read.as_ref(),
     };
     // With `keep`, each statement's facts, and each rule finding raised on
     // its statement.
@@ -850,14 +886,18 @@ pub(crate) fn analyze_with_run_bodies(
     // per-statement fact carriers so an explain-facts surface can
     // render them. Plan types are intentionally not exposed — the
     // public schema is facts-only.
-    if policy_config.trace_mode {
-        for fact in retained_facts.as_deref().unwrap_or(&[]) {
+    if policy_config.traces_facts() {
+        for fact in retained_facts.unwrap_or_default() {
             let span = fact
                 .source_span
                 .unwrap_or(lexer::token::Span { start: 0, end: 0 });
-            let safe_start = floor_char_boundary(src, (span.start as usize).min(src.len()));
-            let line_number = src[..safe_start].matches('\n').count() + 1;
+            let line_number = read_lines.get_line_number(span);
             let statement_preview = quoted.prefix(span, 80);
+            let text = policy_config
+                .traces_text()
+                .then(|| quoted.text(span.start as usize, span.end as usize))
+                .flatten()
+                .map(std::borrow::Cow::into_owned);
             report.statement_traces.push(analyzer::StatementTrace {
                 line_number,
                 statement_preview,
@@ -867,9 +907,18 @@ pub(crate) fn analyze_with_run_bodies(
                 almost_matched: Vec::new(),
                 rejected_summary: None,
                 resolution_warnings: Vec::new(),
-                facts: Some(fact.clone()),
+                facts: Some(fact),
+                in_sql_text: false,
+                text,
             });
         }
+        report
+            .statement_traces
+            .append(&mut std::mem::take(&mut body_outcome.traces));
+        // The statements of a text follow the statement that runs it.
+        report
+            .statement_traces
+            .sort_by_key(|trace| (trace.line_number, trace.in_sql_text));
     }
 
     // PROCEDURE/FUNCTION BODY ANALYSIS: per-(procedure|function) body
@@ -1008,10 +1057,16 @@ pub(crate) fn analyze_with_run_bodies(
 
     report.summary.analysis_confidence = analysis_confidence;
 
+    // A rule reads less than it would at full depth where it reads a fact
+    // analysis gives, or, in a build that reads no script along its paths,
+    // a fact such a build gives.
     if !reasoning.provides_analysis() {
         let rules_limited = corpus
             .iter()
-            .filter(|rule| rule.triggers.reads_reasoning())
+            .filter(|rule| match reasoning.fold_reader().is_some() {
+                true => rule.triggers.reads_analysis(),
+                false => rule.triggers.reads_reasoning(),
+            })
             .count();
         if rules_limited > 0 {
             report.summary.analysis_depth = Some(analyzer::AnalysisDepth {
@@ -1258,10 +1313,12 @@ pub(crate) fn analyze_with_run_bodies(
     // literal's position in source. Appended before dedup/sort so inner
     // findings are ordered and de-duplicated alongside the rest.
     // A body's previews are quoted from the body's analysis.
-    // What a statement runs goes under it.
+    // What a statement runs goes under it, once whatever contexts run it.
     for (runner, ran) in std::mem::take(&mut body_outcome.subjects) {
         if let Some(subject) = report.subjects.iter_mut().find(|s| s.span == runner) {
-            subject.runs.push(ran);
+            if !subject.runs.contains(&ran) {
+                subject.runs.push(ran);
+            }
         }
     }
     // A body's finding comes with its rendered line and column, and its
@@ -1271,7 +1328,7 @@ pub(crate) fn analyze_with_run_bodies(
         let analyzer::RuleMatch::Analysis(finding) = finding;
         finding.origin = analyzer::FindingOrigin::Body;
         if let Some(line) = finding.statement_line_number {
-            finding.statement_line_number = line_index
+            finding.statement_line_number = read_lines
                 .offset_at(src, line, 1)
                 .map(|offset| placing.written(offset).1.line);
         }
@@ -1288,7 +1345,7 @@ pub(crate) fn analyze_with_run_bodies(
             else {
                 continue;
             };
-            let Some(offset) = line_index.offset_at(src, *line, *column) else {
+            let Some(offset) = read_lines.offset_at(src, *line, *column) else {
                 continue;
             };
             placing.place(evidence, offset);
@@ -1308,7 +1365,7 @@ pub(crate) fn analyze_with_run_bodies(
         let mut raised_on = vec![*runs];
         raised_on.extend(
             reported_position(finding)
-                .and_then(|(line, column)| line_index.offset_at(src, line, column))
+                .and_then(|(line, column)| read_lines.offset_at(src, line, column))
                 .and_then(|offset| innermost_holding(&statements, offset))
                 .filter(|holding| holding != runs),
         );
@@ -1394,7 +1451,7 @@ pub(crate) fn analyze_with_run_bodies(
         catalog_path,
         &catalog_subjects,
         script_fold,
-        &relations.relations,
+        relations,
     );
 
     // Validate invariants in debug builds

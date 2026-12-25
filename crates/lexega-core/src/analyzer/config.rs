@@ -3,6 +3,22 @@
 
 //! Per-run analysis configuration.
 
+/// What a trace ([`AnalysisConfig::trace_mode`]) keeps of each statement. A
+/// rejected rule's explanation is large and there is one for each rule, so a
+/// caller that reads one part of a trace asks for that part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TraceKeeps {
+    /// Its facts, the rules that matched it, and why each other did not.
+    #[default]
+    Everything,
+    /// Its facts.
+    Facts,
+    /// Its facts, and its whole text as the report quotes it.
+    FactsAndText,
+    /// The rules that matched it.
+    MatchedRules,
+}
+
 /// Configuration for analyzer behavior and custom rules
 #[derive(Debug, Clone, Default)]
 pub struct AnalysisConfig {
@@ -17,6 +33,9 @@ pub struct AnalysisConfig {
 
     /// Full trace mode - no truncation of evaluated rules (default: false)
     pub trace_mode: bool,
+
+    /// What the trace keeps, with [`Self::trace_mode`].
+    pub trace_keeps: TraceKeeps,
 
     /// Verbose mode - show rules that almost matched
     pub verbose_mode: bool,
@@ -66,4 +85,41 @@ pub struct BoundParameter {
     /// The SQL type the value is bound as (`STRING`, `INT`, `BOOLEAN`,
     /// `DATE`, …); `None` binds it as a string.
     pub type_name: Option<String>,
+}
+
+impl AnalysisConfig {
+    /// Whether the report holds each statement's facts.
+    pub(crate) fn traces_facts(&self) -> bool {
+        self.trace_mode
+            && match self.trace_keeps {
+                TraceKeeps::Everything | TraceKeeps::Facts | TraceKeeps::FactsAndText => true,
+                TraceKeeps::MatchedRules => false,
+            }
+    }
+
+    /// Whether each statement's trace holds its whole text.
+    pub(crate) fn traces_text(&self) -> bool {
+        self.trace_mode
+            && match self.trace_keeps {
+                TraceKeeps::FactsAndText => true,
+                TraceKeeps::Everything | TraceKeeps::Facts | TraceKeeps::MatchedRules => false,
+            }
+    }
+
+    /// Whether each statement's rule evaluation the report holds includes the
+    /// rules that did not match; `None` where the report holds none.
+    pub(crate) fn traces_rules(&self) -> Option<bool> {
+        match (self.trace_mode, self.trace_keeps) {
+            (true, TraceKeeps::Everything) => Some(true),
+            (true, TraceKeeps::MatchedRules) => Some(false),
+            (true, TraceKeeps::Facts | TraceKeeps::FactsAndText)
+            | (
+                false,
+                TraceKeeps::Everything
+                | TraceKeeps::Facts
+                | TraceKeeps::FactsAndText
+                | TraceKeeps::MatchedRules,
+            ) => None,
+        }
+    }
 }

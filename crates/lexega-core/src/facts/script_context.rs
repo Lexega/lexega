@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use schemars::JsonSchema;
 
 use super::ddl::{DdlAction, SettingFacts};
-use super::identity::{IdentName, ObjectRef};
+use super::identity::{IdentName, ObjectRef, TableRef};
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -33,7 +33,9 @@ pub struct ScriptContext {
     /// trigger, event, task or rule whose body it is in, and the blocks,
     /// handlers and control-flow bodies around it. Empty for a statement
     /// no body holds. A statement in a procedure's `IF` lists the
-    /// procedure, then its block, then the `IF`.
+    /// procedure, then its block, then the `IF`. A statement of SQL text
+    /// the script runs lists the bodies that hold the statement running
+    /// the text, then those of the text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enclosing: Vec<EnclosingKind>,
 
@@ -82,6 +84,11 @@ pub struct ScriptContext {
 pub struct RoutineCallFacts {
     /// The routine's own name, the last part of the name the call writes.
     pub name: IdentName,
+    /// The routine, by every part of its name, those the call leaves out as
+    /// the session gives them, as its definition names it. Where the call
+    /// names a synonym an earlier statement made, what it stands for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine: Option<TableRef>,
     /// Where the run found the definition the call runs.
     pub definition: RoutineDefinition,
     /// How the run read the call, once for each way some path reached it.
@@ -155,7 +162,7 @@ pub struct SessionContextFacts {
 
 /// A body that holds a statement ([`ScriptContext::enclosing`]). Each
 /// routine-like body carries the name its statement gives it, as written.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EnclosingKind {

@@ -216,15 +216,17 @@ fn walk_source_nodes(plan: &RelPlan, out: &mut BodySources) {
         RelPlan::Merge { source, .. } => walk_source_nodes(source, out),
         RelPlan::MultiInsert { source, .. } => walk_source_nodes(source, out),
         RelPlan::Explain { body, .. } => walk_source_nodes(body, out),
+        RelPlan::CreateTableForm { template, .. } => {
+            if let Some(t) = template {
+                walk_source_nodes(t, out);
+            }
+        }
         RelPlan::CreateAsQuery { body, .. } => {
             if let Some(b) = body {
                 walk_source_nodes(b, out);
             }
         }
-        RelPlan::InvalidInput { .. }
-        | RelPlan::ParseRecovery { .. }
-        | RelPlan::CreateTableForm { .. }
-        | RelPlan::Opaque { .. } => {}
+        RelPlan::InvalidInput { .. } | RelPlan::ParseRecovery { .. } | RelPlan::Opaque { .. } => {}
     }
 }
 
@@ -290,6 +292,11 @@ fn walk_for_cte_bodies<'a>(
         RelPlan::Merge { source, .. } => walk_for_cte_bodies(source, out),
         RelPlan::MultiInsert { source, .. } => walk_for_cte_bodies(source, out),
         RelPlan::Explain { body, .. } => walk_for_cte_bodies(body, out),
+        RelPlan::CreateTableForm { template, .. } => {
+            if let Some(t) = template {
+                walk_for_cte_bodies(t, out);
+            }
+        }
         RelPlan::CreateAsQuery { body, .. } => {
             if let Some(b) = body {
                 walk_for_cte_bodies(b, out);
@@ -302,7 +309,6 @@ fn walk_for_cte_bodies<'a>(
         | RelPlan::TableFunction { .. }
         | RelPlan::InvalidInput { .. }
         | RelPlan::ParseRecovery { .. }
-        | RelPlan::CreateTableForm { .. }
         | RelPlan::Opaque { .. } => {}
     }
 }
@@ -372,6 +378,9 @@ fn compute_correlation(
                 // A column of no source is produced by no node: it is
                 // outer where an outer reference to it leaves the body.
                 Some(super::column::ColumnOrigin::Unattributed { .. }) => stated.outer.contains(c),
+                // One value for the whole statement: no row's, so no outer
+                // row's.
+                Some(super::column::ColumnOrigin::Variable { .. }) => false,
                 Some(
                     super::column::ColumnOrigin::Computed { .. }
                     | super::column::ColumnOrigin::Merged { .. }
@@ -413,7 +422,7 @@ pub(crate) fn produced_columns_except(plan: &RelPlan, skipped: &RelPlan) -> Hash
 
 /// Every column `plan` reads, in its expressions and its nested
 /// subqueries'.
-pub(crate) fn plan_referenced_columns(plan: &RelPlan) -> HashSet<ColumnId> {
+pub fn plan_referenced_columns(plan: &RelPlan) -> HashSet<ColumnId> {
     let mut out = HashSet::new();
     ReferencedColumns { out: &mut out }.visit_rel_plan(plan);
     out
@@ -527,15 +536,17 @@ fn collect_local_source_nodes(
         RelPlan::Explain { body, .. } => {
             collect_local_source_nodes(body, cte_sources, followed, out)
         }
+        RelPlan::CreateTableForm { template, .. } => {
+            if let Some(t) = template {
+                collect_local_source_nodes(t, cte_sources, followed, out);
+            }
+        }
         RelPlan::CreateAsQuery { body, .. } => {
             if let Some(b) = body {
                 collect_local_source_nodes(b, cte_sources, followed, out);
             }
         }
-        RelPlan::InvalidInput { .. }
-        | RelPlan::ParseRecovery { .. }
-        | RelPlan::CreateTableForm { .. }
-        | RelPlan::Opaque { .. } => {}
+        RelPlan::InvalidInput { .. } | RelPlan::ParseRecovery { .. } | RelPlan::Opaque { .. } => {}
     }
 }
 

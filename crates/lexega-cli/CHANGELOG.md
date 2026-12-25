@@ -1,5 +1,47 @@
 # Changelog
 
+## 3.5.0
+
+### Added
+
+- `--explain-facts` takes `--format yaml`: the same document `--format json` prints.
+- `--explain-facts` lists each statement inside SQL text the script runs, with `in_sql_text: true`.
+- SQL text written as a string, as in `EXECUTE IMMEDIATE 'SELECT email FROM customers'`, is checked against the catalog.
+- `catalog pull` for Databricks records each table's format from Unity Catalog (`"format": "delta"`, or the format's name for another).
+- `analyze`, `review` and `ci` take `--exclude <PATH>`, once for each folder or file you don't want checked. Lexega still reads those files, so your other files can use what they define. Each report says how many files were left out.
+- `catalog inspect` counts a snapshot's definitions by kind, and says how many have no SQL and why. It also checks the `.defs` file beside the snapshot, and stops with an error if any SQL in the file is missing or was changed.
+- `catalog pull --provider postgresql` and `catalog pull --provider mysql` have an extractor of their own: `lexega-pg-catalog` and `lexega-mysql-catalog`. They take the same connection flags as SQL Server: `--server`, `--port`, `--user`, `--password-env`, `--encrypt` and `--trust-server-cert`. The MySQL snapshot says which kinds of object the user may not list, such as procedures without `SHOW_ROUTINE`.
+- `catalog pull` saves the SQL of your views, procedures and other objects. It saves the SQL of views, materialized views, dynamic and streaming tables, procedures, functions, triggers, tasks, alerts, pipes, MySQL events and SQL Server Agent jobs. It also lists streams, stages, sequences, synonyms and external tables. It writes the SQL to `<out>.defs`. If your login can see an object but not its SQL, the snapshot says why. `--definitions none` saves no SQL, and `--definitions view,procedure` saves only the SQL of views and procedures.
+- `catalog pull --provider mssql` signs in with a Windows account when you pass `--auth kerberos` after the `--`. It takes the account's password, a file with `--keytab`, or the ticket from `kinit`. `--kdc` names a domain controller, and `--spn` gives the server's service name.
+- `catalog pull` takes `--include-schema shop.mart_*` and `--exclude-schema *.dbo`.
+- `catalog pull --update catalog.json` keeps the SQL of objects that haven't changed since that snapshot.
+- `catalog diff` lists the definitions that were added, removed or changed. It names the table of each trigger, since PostgreSQL lets two tables have a trigger of the same name.
+- `definition_store::ZipStore` reads the `.defs` file.
+- `cmd_ci::reviewed_range` says which commit range a `ci` command line reviews. `io::read_as_the_base_has_it` reads any file as the base of a range has it.
+- `Session::place_note` adds a few words beside a finding's place in a Markdown report. The open build adds none.
+- `io::HttpClient::trusting_only` makes a client that trusts one certificate, which it knows by its SHA-256 digest, and no other. `io::OneCertificateError` says why there is none.
+- `cmd_ci::split_paths_and_options`, `cmd_ci::repository_top`, `cmd_ci::asks_for_help`, `git::repository_root_of`, `io::StagedUpload`, `io::is_web_uri`, `cmd_catalog::resolve_default_catalog_sidecar` and `cmd_catalog::catalog_sidecar_is_runnable` are public.
+
+### Changed
+
+- `extension::SessionOptions` has a new field, `trace_keeps`: which part of each statement's trace the run prints. `--explain-facts` and `--explain-findings` keep only their own part, unless `--report-out` writes the whole.
+- `extension::ConnectedSet` has a new field, `read_after`, a list of `ReadAfter`: each file read after a later file that creates a table or view it uses.
+- `extension::FormatRenderOptions` has a new field, `dialect`: the dialect of the rendered text.
+- `lexega` reads a script's statements in the order they are written. A `USE` or `SET` still applies to the statements after it: after `USE DATABASE alpha`, `CREATE TABLE t (a INT)` creates `alpha.t`. After a block, a branch or a loop that may change the database, schema or role, and after a call to a procedure the script defines, `lexega` treats them as unknown and says so in coverage.
+- `lexega` no longer uses the tables and views a script creates when it checks later statements. With a catalog, a later read of such a table lists it as missing and fires `CAT-TBL-UNKNOWN`. `TBL-DROP` and `TBL-TRUNCATE` fire on a table the script created as temporary, as on a permanent table. The report counts these rules among those checked without every fact they read.
+- `lexega` no longer fills `script_context.routine_calls`. A custom rule on that fact, such as one for `definition: not_found`, doesn't fire.
+- `lexega` checks the SQL text of `EXEC @p N'DELETE FROM dbo.orders'` where `@p` is set to `sp_executesql` before it, as it checks `EXEC sp_executesql N'…'`. It used to list the run in coverage as not read.
+- `lexega` doesn't read SQL text passed to a procedure the script defines. `CALL run_sql('DELETE FROM orders')` is listed in coverage as not read.
+- `lexega --trace` no longer masks a password whose secret status comes from a table, view or procedure the same script creates, such as `UPDATE v_users SET p = 'x'` after `CREATE VIEW v_users AS SELECT id, password AS p FROM users`. No report format prints these values.
+- `recognition::FULL_BUILD_COMMANDS` lists `serve`.
+
+### Fixed
+
+- `--explain-facts` on an input with no statements prints a document listing none (`total_statements: 0`), or "The input holds no statements." in text, where it printed an error about trace mode.
+- `--policy`, `--custom-rules`, `--exceptions` and `--catalog` read an `az://` file with the current Azure CLI. The read failed with "Target stream handle must be seekable".
+- `--explain-facts` with `--no-builtin` and no custom rules lists the statements and their facts. It printed an error about trace mode.
+- `catalog pull` for Databricks gave a shallow clone and a metric view the kind `Unknown`. A shallow clone is now a `Table`, or an `ExternalTable` where its files are outside Databricks, and a metric view is a `View`.
+
 ## 3.4.0
 
 ### Changed

@@ -18,7 +18,7 @@ use super::scalar::{QuantifiedRhs, ScalarExpr};
 /// catalog are not flagged as non-deterministic by default.
 ///
 /// The single leaf check shared by this fold and the aggregate / window
-/// witness determinism in `src/facts/extract.rs`.
+/// witness determinism in `src/facts/extract/walker.rs`.
 pub fn resolved_func_is_volatile(func: &ResolvedFunc, catalog: &FunctionCatalog) -> bool {
     match func {
         ResolvedFunc::Resolved { id, .. } => catalog

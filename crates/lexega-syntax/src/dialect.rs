@@ -2208,6 +2208,16 @@ pub enum TemporaryTables {
     NotStated,
 }
 
+impl TemporaryTables {
+    /// The name a statement may write for the session's own schema of them.
+    pub fn session_schema(self) -> Option<&'static str> {
+        match self {
+            TemporaryTables::SessionSchema { name } => name,
+            TemporaryTables::InSchema | TemporaryTables::NotStated => None,
+        }
+    }
+}
+
 /// The name of the column a `PIVOT` makes for a value of its `IN` list and
 /// an aggregate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2229,6 +2239,26 @@ pub enum PivotColumnNames {
     /// Not stated: the value's alias, else the value, a string value as a
     /// quoted name; `_` and the aggregate's alias appended.
     NotStated,
+}
+
+/// The name of a column of a `VALUES` list that no alias names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValuesColumnNames {
+    /// `prefix` and the column's number, the first column's being `first`:
+    /// `column1`, `column2`.
+    Numbered { prefix: &'static str, first: usize },
+    /// Not stated: the column has no name.
+    NotStated,
+}
+
+impl ValuesColumnNames {
+    /// The name of the column at `position`, from 0.
+    pub fn at(self, position: usize) -> Option<String> {
+        match self {
+            Self::Numbered { prefix, first } => Some(format!("{prefix}{}", first + position)),
+            Self::NotStated => None,
+        }
+    }
 }
 
 /// What an `UPDATE` or `DELETE` target writes where a CTE in scope has its
@@ -2286,17 +2316,47 @@ pub enum RoutineBodyNamespace {
     /// schema for table references in the DO clause").
     RoutineDatabase,
     /// In the database and schema a procedure is in where it runs with its
-    /// owner's rights, as one with no `EXECUTE AS` does: Snowflake. A
-    /// procedure with its caller's rights looks in the caller's session.
+    /// owner's rights, as one with no `EXECUTE AS` does, and a function
+    /// always: Snowflake ("The SEARCH_PATH is not used inside views or
+    /// UDFs. All unqualified objects in a view or UDF definition will be
+    /// resolved in the view's or UDF's schema only"). A procedure with its
+    /// caller's rights looks in the caller's session.
     OwnersRightsProcedure,
-    /// In the database the routine is in, with the schema of the session
-    /// it runs in: SQL Server runs a module in its own database (from
-    /// another, `EXEC a.dbo.p` runs `p` where `DB_NAME()` is `a` and an
-    /// unqualified `EXEC q` runs `a`'s `q`; the caller's database is back
-    /// after it, checked on SQL Server 2022).
-    RoutineDatabaseOnly,
+    /// In the database the routine is in; a query's and a write's names in
+    /// the routine's own schema, then in this one, never the caller's; any
+    /// other statement's (`EXEC`, `CREATE TABLE`, `DROP`, the table `SELECT
+    /// … INTO` makes) in the schema of the session it runs in: SQL Server
+    /// runs a module in its own database (from another, `EXEC a.dbo.p` runs
+    /// `p` where `DB_NAME()` is `a`; the caller's database is back after
+    /// it). Checked on SQL Server 2022, a module's schema, the caller's and
+    /// `dbo` each holding the name.
+    RoutineSchemaThen(&'static str),
+    /// In the session the routine is created in, whatever schema it is in, a
+    /// procedure that runs with its definer's rights and a function always;
+    /// a procedure with its caller's rights in the caller's session:
+    /// Databricks. Checked on a SQL warehouse with a routine made from one
+    /// schema, in a second, and called from a third: its queries, the SQL
+    /// text it runs, the tables it makes and the procedures it calls.
+    CreationSession,
     /// Not stated: read in the session the routine is created in.
     NotStated,
+}
+
+/// Where a view's query, or a dynamic table's, looks for a name written
+/// without a database or schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewQueryNamespace {
+    /// In the session the view is created in.
+    Session,
+    /// In the view's own database and schema: Snowflake ("Unqualified
+    /// references to tables and other database objects are resolved in the
+    /// view's schema, not in the session's current schema"). A dynamic
+    /// table's does the same, checked on Snowflake: a table of the name in
+    /// the session's schema alone is not found.
+    ViewSchema,
+    /// In the view's own database and schema, then in this schema: SQL
+    /// Server's, as a module's query ([`RoutineBodyNamespace::RoutineSchemaThen`]).
+    ViewSchemaThen(&'static str),
 }
 
 /// Where the object a `RENAME TO` names is, where the new name is written
@@ -2356,9 +2416,13 @@ pub struct SyntaxMeaning {
     pub schema_after_catalog_change: SchemaAfterCatalogChange,
     /// The names of the columns a `PIVOT` makes.
     pub pivot_column_names: PivotColumnNames,
+    /// The names of the columns of a `VALUES` list that no alias names.
+    pub values_column_names: ValuesColumnNames,
     /// Where a routine's body looks for a name written without a database
     /// or schema.
     pub routine_body_namespace: RoutineBodyNamespace,
+    /// Where a view's query looks for a name written without one.
+    pub view_query_namespace: ViewQueryNamespace,
     /// Where the object a `RENAME TO` names without a schema is.
     pub renamed_object_schema: RenamedObjectSchema,
     /// What a `DROP TABLE` does to the objects that depend on the table.
@@ -2367,6 +2431,23 @@ pub struct SyntaxMeaning {
     pub implied_not_null: ImpliedNotNull,
     /// What a `CLONE` written with neither `SHALLOW` nor `DEEP` copies.
     pub bare_clone: BareClone,
+    /// What a bare name in a SQL statement reads where a variable or
+    /// parameter of the name is declared around the statement.
+    pub bare_variable: BareVariable,
+}
+
+/// What a bare name in a SQL statement reads where a script variable or
+/// routine parameter of the name is declared around the statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BareVariable {
+    /// Never a script's variable or a procedure's parameter, which a statement
+    /// reads marked (Snowflake: "To use a variable in a SQL statement, prefix
+    /// the variable name with a colon"). A function's parameter is read bare.
+    Marked,
+    /// The variable or parameter, before a column of the name (MySQL).
+    BeforeColumn,
+    /// Not stated: a column a source is known to hold, else the variable.
+    NotStated,
 }
 
 /// What a `CREATE TABLE … CLONE` written with neither `SHALLOW` nor `DEEP`
@@ -2435,11 +2516,14 @@ impl SyntaxMeaning {
         default_search_path: DefaultSearchPath::NotStated,
         schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
         pivot_column_names: PivotColumnNames::NotStated,
+        values_column_names: ValuesColumnNames::NotStated,
         routine_body_namespace: RoutineBodyNamespace::NotStated,
+        view_query_namespace: ViewQueryNamespace::Session,
         renamed_object_schema: RenamedObjectSchema::NotStated,
         drop_table_dependents: DropTableDependents::NotStated,
         implied_not_null: ImpliedNotNull::NotStated,
         bare_clone: BareClone::NotStated,
+        bare_variable: BareVariable::NotStated,
     };
 }
 
@@ -2465,7 +2549,7 @@ pub enum ExceptionBlockChanges {
 /// When the query a `FOR` loop iterates runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopQueryRuns {
-    /// Once, before the first pass: BigQuery.
+    /// Once, before the first pass: BigQuery, PostgreSQL.
     OnceAtStart,
     /// Once where it reads Delta tables; where it reads another source, as
     /// that source decides: Databricks.
@@ -2645,6 +2729,19 @@ pub enum ScheduledSession {
     OwnSession,
     /// Not stated: read as the script's.
     NotStated,
+}
+
+/// The function a call naming no schema runs where a routine the script
+/// defines has the name of a function the dialect builds in
+/// ([`Dialect::builtin_namesake`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinNamesake {
+    /// The routine.
+    Routine,
+    /// Either, by the types of the arguments: the dialect's function hides
+    /// a routine of the same argument types, and competes with one of
+    /// others.
+    ByArgumentTypes,
 }
 
 /// Whether a statement may change the database a session is in.
@@ -2994,10 +3091,27 @@ pub enum OwnersRightsSession {
     /// view, set, or unset the caller's session variables"; "Any stored
     /// procedure called directly or indirectly from an owner's rights stored
     /// procedure" behaves as one (Snowflake's "Understanding caller's rights
-    /// and owner's rights stored procedures"). Its objects stay.
+    /// and owner's rights stored procedures"). Its objects stay. Databricks
+    /// refuses a `USE` in a `SQL SECURITY DEFINER` procedure
+    /// (`USE_CATALOG_SCHEMA_IN_DEFINER_STORED_PROCEDURE_NOT_SUPPORTED`), which
+    /// finds none of its caller's session variables; checked on a SQL
+    /// warehouse, as is that an `INVOKER` one it calls runs in its session.
     Unchanged,
     /// Not stated: read as changing it as a caller's rights one does, or
     /// not.
+    NotStated,
+}
+
+/// Whose rights a procedure runs with where its `CREATE` names none
+/// ([`ScriptFlow::unstated_rights`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnstatedRights {
+    /// Its owner's: Snowflake ("If `EXECUTE AS ...` isn't specified, the
+    /// procedure runs as an owner's rights stored procedure").
+    Owners,
+    /// Not stated. Databricks creates no such procedure
+    /// (`MISSING_CLAUSES_FOR_OPERATION`: "Missing required clause(s) SQL
+    /// SECURITY"): what a call of its name runs is not known.
     NotStated,
 }
 
@@ -3070,6 +3184,8 @@ pub struct ScriptFlow {
     pub run_session: RunSession,
     /// What an owner's rights procedure may change of its caller's session.
     pub owners_rights_session: OwnersRightsSession,
+    /// Whose rights a procedure runs with where its `CREATE` names none.
+    pub unstated_rights: UnstatedRights,
 }
 
 impl ScriptFlow {
@@ -3101,6 +3217,7 @@ impl ScriptFlow {
         // Read as the caller's own changes are.
         run_session: RunSession::LASTS,
         owners_rights_session: OwnersRightsSession::NotStated,
+        unstated_rights: UnstatedRights::NotStated,
     };
 }
 
@@ -3462,6 +3579,19 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         self.scripting_requires_begin()
     }
 
+    /// Whether `CREATE <class> <name> ( … )` makes an instance of a class,
+    /// and `DROP <class> <name>` drops one.
+    fn has_class_instances(&self) -> bool {
+        false
+    }
+
+    /// Whether a `DECLARE` inside a block's body opens the declarations of a
+    /// block nested there (`DECLARE a INT; b INT; BEGIN … END`), as at the
+    /// start of a body, and is no statement of its own.
+    fn declare_in_body_starts_block(&self) -> bool {
+        false
+    }
+
     /// Whether `DECLARE [OR REPLACE]` may be followed by the keyword
     /// `VARIABLE` (or `VAR`) before the variable's name (Databricks: `DECLARE
     /// VARIABLE x INT`). Where false, `VARIABLE` after `DECLARE` is a name.
@@ -3579,6 +3709,15 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         &[]
     }
 
+    /// Whether the relation `name` of `schema` and `database`, where the
+    /// reference or its session gives them, is the system's own, which a list
+    /// of a database's tables does not hold (`INFORMATION_SCHEMA.TABLES`,
+    /// `sys.objects`, `pg_class`).
+    fn is_system_relation(&self, database: Option<&str>, schema: Option<&str>, name: &str) -> bool {
+        let _ = (database, name);
+        is_one_of(schema, &["INFORMATION_SCHEMA"])
+    }
+
     /// Whether a type's parentheses may hold simple constants and names as
     /// its modifiers, as many as written (PostgreSQL `geometry(Point,
     /// 4326)`), where they are no precision and scale.
@@ -3597,6 +3736,13 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// `STRING COLLATE UTF8_BINARY`), in upper case.
     fn collated_types(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// Whether `GLOBAL TEMPORARY` makes a view every session sees
+    /// (Databricks' `global_temp` schema); elsewhere `GLOBAL` is accepted
+    /// and changes nothing (PostgreSQL, Snowflake).
+    fn global_temporary_is_shared(&self) -> bool {
+        false
     }
 
     /// Whether `ANY`, `SOME` and `ALL` after a comparison operator take an
@@ -3724,6 +3870,23 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether a FROM item's name, used as a value where no column has that
+    /// name, is the item's whole row: `to_jsonb(c)` over `customers c`.
+    fn relation_name_is_its_row(&self) -> bool {
+        false
+    }
+
+    /// Whether a variable a query of no row would assign (`SELECT @v = c FROM
+    /// t`, `SELECT c INTO @v FROM t`) keeps the value it held.
+    fn no_row_keeps_variable(&self) -> bool {
+        false
+    }
+
+    /// Whether a variable may hold the rows of the query assigned to it.
+    fn variable_holds_rows(&self) -> bool {
+        false
+    }
+
     /// What `&&` is: array overlap unless the dialect says otherwise.
     fn double_ampersand(&self) -> DoubleAmpersand {
         DoubleAmpersand::ArrayOverlap
@@ -3822,6 +3985,13 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     // permissive parser cannot disambiguate from tokens alone. They describe
     // the SQL construct, not the dialect — dialect names appear only in docs.
     // ========================================================================
+
+    /// Whether a variable a block declares ends with the block, hiding one
+    /// of its name declared around it. `false` where every variable lives to
+    /// the end of its batch or routine, wherever it is declared (T-SQL).
+    fn variables_end_with_their_block(&self) -> bool {
+        true
+    }
 
     /// Whether `GO` is a batch separator statement (MSSQL/T-SQL).
     fn supports_go_batch_separator(&self) -> bool {
@@ -4061,6 +4231,32 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         &[]
     }
 
+    /// Whether writing each `'` of a text twice is all it takes to hold it
+    /// in a `'…'` string: the string reads no other escape, and none is the
+    /// body of a routine. `false` where a backslash escapes a quote in one or
+    /// may (whether it does is not established), and where a body can be
+    /// quoted (`DO '…'`, `AS '…'`): run as code, its text is no text.
+    fn quote_doubling_escapes_strings(&self) -> bool {
+        false
+    }
+
+    /// The variables the dialect's scripting language sets itself, named
+    /// without a mark: the status of the statement or the trigger run.
+    fn status_variables(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Whether the engine, not a script, sets the variable written `written`:
+    /// one of [`Self::status_variables`], or a system variable (`@@name`).
+    fn engine_sets_variable(&self, written: &str) -> bool {
+        let name = written.strip_prefix(':').unwrap_or(written);
+        name.starts_with("@@")
+            || self
+                .status_variables()
+                .iter()
+                .any(|status| status.eq_ignore_ascii_case(name))
+    }
+
     /// The routines the dialect defines whose arguments the engine reads,
     /// with what each does with them: which it runs as SQL text, here or on
     /// another server, which it takes a password, a command or a connection
@@ -4098,6 +4294,67 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// (PostgreSQL `int4`, `integer`). Recognition only.
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         &[]
+    }
+
+    /// The types whose every value is a number, by each name, in lower case
+    /// one space apart, without a precision: the text of one holds no quote
+    /// and no word but a number's, however it is written into another text.
+    /// Recognition only.
+    fn numeric_types(&self) -> &'static [&'static str] {
+        &[
+            "int",
+            "integer",
+            "bigint",
+            "smallint",
+            "tinyint",
+            "decimal",
+            "dec",
+            "numeric",
+            "float",
+            "real",
+            "double",
+            "double precision",
+        ]
+    }
+
+    /// Whether a value converted to a character type written with no length
+    /// is cut to a length the type implies: here, it is kept whole.
+    fn conversion_cuts_text_of_no_length(&self) -> bool {
+        false
+    }
+
+    /// The functions of its own whose every value is a number, a date, a time
+    /// or an id, whatever they are given: its text holds no quote.
+    fn plain_value_functions(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The system variables whose every value is a number.
+    fn plain_system_variables(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Whether `a - b` always gives a number, a date or an interval: not where
+    /// it also takes a key from a JSON value.
+    fn minus_gives_a_plain_value(&self) -> bool {
+        true
+    }
+
+    /// Whether a text assigned to a variable whose type is too short for it is
+    /// cut to that length, with no error.
+    fn assignment_cuts_text(&self) -> bool {
+        false
+    }
+
+    /// Whether `LEN` leaves out the blanks at a text's end.
+    fn len_leaves_out_end_blanks(&self) -> bool {
+        false
+    }
+
+    /// Whether `SUBSTRING(text, 0, n)` counts the place before the first
+    /// character among the `n`, and so gives one character less.
+    fn substring_counts_before_the_first(&self) -> bool {
+        false
     }
 
     /// The routines of its own the dialect's documentation gives other
@@ -4245,10 +4502,65 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         SessionDatabase::NotStated
     }
 
+    /// The word a call may write before a function's name, with a dot, that
+    /// says how it fails and names no schema (BigQuery `SAFE.SUBSTR(…)`).
+    fn call_prefix(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The schema every built-in function of the dialect is in, where a
     /// call may name it (PostgreSQL's `pg_catalog`).
     fn builtin_function_schema(&self) -> Option<&'static str> {
         None
+    }
+
+    /// The function a call naming no schema runs where a routine the script
+    /// defines has the name of one the dialect builds in.
+    fn builtin_namesake(&self) -> BuiltinNamesake {
+        BuiltinNamesake::Routine
+    }
+
+    /// The schema the dialect's own types are in, where a type's name may
+    /// write it (T-SQL `sys.int`, PostgreSQL `pg_catalog.int4`).
+    fn builtin_type_schema(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Whether a part of a type's name written in quotes as `name` names what
+    /// `name` written bare does (T-SQL `[int]`): here, a quoted name is
+    /// another type's.
+    fn quoted_type_reads_bare(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// The types whose values the server makes from a counter of the
+    /// database's changes and that hold no date, whatever they are named
+    /// (T-SQL `timestamp`), in lower case.
+    fn row_version_types(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The database and schema a temporary table named with the dialect's
+    /// temporary prefix is kept in, whatever database or schema is in force
+    /// or written on its name: SQL Server's `tempdb.dbo` for `#t` and `##t`.
+    fn temporary_tables_namespace(&self) -> Option<(&'static str, &'static str)> {
+        None
+    }
+
+    /// Whether the table `name` of `schema` and `database` is a temporary one
+    /// kept apart from the schemas of a database: in the namespace
+    /// [`Self::temporary_tables_namespace`] gives, or in the session's own
+    /// schema of them ([`TemporaryTables::SessionSchema`]).
+    fn keeps_apart(&self, database: Option<&str>, schema: Option<&str>, name: &str) -> bool {
+        let in_namespace = self
+            .temporary_tables_namespace()
+            .is_some_and(|(own, _)| is_one_of(database, &[own]));
+        in_namespace && starts_with_one_of(name, &["#"])
+            || self
+                .syntax_meaning()
+                .temporary_tables
+                .session_schema()
+                .is_some_and(|own| is_one_of(schema, &[own]))
     }
 
     /// Whether `COPY table FROM/TO 'file'` performs server-side bulk transfer
@@ -4493,6 +4805,12 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         TriggerOrder::NotStated
     }
 
+    /// Whether a write a trigger's own body makes into the table it is on
+    /// runs that trigger again.
+    fn trigger_runs_at_its_own_writes(&self) -> bool {
+        true
+    }
+
     /// Whether a procedure created without `EXECUTE AS` runs with its
     /// owner's rights (Snowflake).
     fn procedure_runs_as_owner_by_default(&self) -> bool {
@@ -4665,6 +4983,12 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         TableDropName::NoColumn
     }
 
+    /// Whether an `ALTER TABLE … ADD [COLUMN]` with no parentheses adds one
+    /// column: a comma after it starts another action, never another column.
+    fn adds_one_column(&self) -> bool {
+        false
+    }
+
     /// `LOW_PRIORITY` / `IGNORE` (UPDATE) and `LOW_PRIORITY` / `QUICK` /
     /// `IGNORE` (DELETE) modifiers after the statement keyword (MySQL).
     /// All lex as identifiers, so target capture must stop at them only
@@ -4722,6 +5046,43 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
 pub struct SnowflakeDialect;
 
 impl Dialect for SnowflakeDialect {
+    // "SNOWFLAKE Database": the account's own usage, shared by Snowflake.
+    fn is_system_relation(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        _name: &str,
+    ) -> bool {
+        is_one_of(database, &["SNOWFLAKE"]) || is_one_of(schema, &["INFORMATION_SCHEMA"])
+    }
+
+    // A Snowflake Scripting block may open with a `DECLARE` section, a block
+    // nested in another's body too.
+    fn status_variables(&self) -> &'static [&'static str] {
+        // Snowflake Scripting Developer Guide: "Determining the number of
+        // rows affected by DML commands", "Getting the query ID of the last
+        // query", "Handling exceptions".
+        &[
+            "SQLROWCOUNT",
+            "SQLFOUND",
+            "SQLNOTFOUND",
+            "SQLID",
+            "SQLCODE",
+            "SQLERRM",
+            "SQLSTATE",
+        ]
+    }
+    /// "A RESULTSET is a SQL data type that points to the result set of a
+    /// query."
+    fn variable_holds_rows(&self) -> bool {
+        true
+    }
+    fn has_class_instances(&self) -> bool {
+        true
+    }
+    fn declare_in_body_starts_block(&self) -> bool {
+        true
+    }
     // `ERROR_TABLE( <base_table_name> )`, `DYNAMIC_TABLE_REFRESH_BOUNDARY(
     // <object_name> )`, `DIRECTORY( @<stage_name> )`.
     fn names_read_relation(&self, function: &str, position: usize) -> bool {
@@ -4783,6 +5144,26 @@ impl Dialect for SnowflakeDialect {
 
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         SNOWFLAKE_TYPE_SYNONYMS
+    }
+    fn numeric_types(&self) -> &'static [&'static str] {
+        &[
+            "number",
+            "decimal",
+            "dec",
+            "numeric",
+            "int",
+            "integer",
+            "bigint",
+            "smallint",
+            "tinyint",
+            "byteint",
+            "float",
+            "float4",
+            "float8",
+            "double",
+            "double precision",
+            "real",
+        ]
     }
     fn drop_schema_drops_contents(&self) -> bool {
         true
@@ -4846,11 +5227,17 @@ impl Dialect for SnowflakeDialect {
             default_search_path: DefaultSearchPath::SessionSchema,
             schema_after_catalog_change: SchemaAfterCatalogChange::CatalogDefault,
             pivot_column_names: PivotColumnNames::QuotedValue,
+            values_column_names: ValuesColumnNames::Numbered {
+                prefix: "column",
+                first: 1,
+            },
             routine_body_namespace: RoutineBodyNamespace::OwnersRightsProcedure,
+            view_query_namespace: ViewQueryNamespace::ViewSchema,
             renamed_object_schema: RenamedObjectSchema::NotStated,
             drop_table_dependents: DropTableDependents::DroppedUnlessRestrict,
             implied_not_null: ImpliedNotNull::Key,
             bare_clone: BareClone::Standard,
+            bare_variable: BareVariable::Marked,
         }
     }
 
@@ -4886,6 +5273,7 @@ impl Dialect for SnowflakeDialect {
             text_use: TextUse::Runs,
             run_session: RunSession::LASTS,
             owners_rights_session: OwnersRightsSession::Unchanged,
+            unstated_rights: UnstatedRights::Owners,
         }
     }
 
@@ -5283,8 +5671,11 @@ pub enum QuotedHandling {
 pub struct NormalizationConfig {
     /// How to fold unquoted identifiers
     pub fold: CaseFold,
-    /// Whether a quoted relation or principal name preserves case or is folded
+    /// Whether a quoted relation or object name preserves case or is folded
     pub quoted: QuotedHandling,
+    /// Whether a quoted principal name (a user, role or group) preserves
+    /// case or is folded
+    pub quoted_principals: QuotedHandling,
     /// Whether a quoted column name preserves case or is folded
     pub quoted_columns: QuotedHandling,
     /// Whether a quoted name a query gives a relation preserves case or is
@@ -5328,6 +5719,7 @@ impl Default for NormalizationConfig {
         Self {
             fold: CaseFold::Upper,
             quoted: QuotedHandling::CaseSensitive,
+            quoted_principals: QuotedHandling::CaseSensitive,
             quoted_columns: QuotedHandling::CaseSensitive,
             quoted_aliases: QuotedHandling::CaseSensitive,
             relation_names_keep_case: false,
@@ -5350,6 +5742,7 @@ impl NormalizationConfig {
             "postgresql" | "postgres" | "pg" => Self {
                 fold: CaseFold::Lower,
                 quoted: QuotedHandling::CaseSensitive,
+                quoted_principals: QuotedHandling::CaseSensitive,
                 quoted_columns: QuotedHandling::CaseSensitive,
                 quoted_aliases: QuotedHandling::CaseSensitive,
                 relation_names_keep_case: false,
@@ -5362,18 +5755,23 @@ impl NormalizationConfig {
                 bracket_is_identifier: false,
                 string_is_identifier: false,
             },
-            // Redshift is forked from PostgreSQL: unquoted identifiers fold to
-            // lowercase, quoted identifiers preserve case, `"..."` is a quote.
+            // Redshift folds a name to lower case, quoted or not, while
+            // `enable_case_sensitive_identifier` is off (the default): "ASCII
+            // letters in delimited identifiers are case-insensitive and are
+            // folded to lowercase". `"..."` is a quote.
+            // Ref: https://docs.aws.amazon.com/redshift/latest/dg/r_names.html
             "redshift" | "rs" => Self {
                 fold: CaseFold::Lower,
-                quoted: QuotedHandling::CaseSensitive,
-                quoted_columns: QuotedHandling::CaseSensitive,
-                quoted_aliases: QuotedHandling::CaseSensitive,
+                quoted: QuotedHandling::CaseInsensitive,
+                // A quoted user name keeps its case whatever the setting: "The
+                // case of a username enclosed in double quotation marks is always
+                // preserved".
+                // Ref: https://docs.aws.amazon.com/redshift/latest/dg/r_enable_case_sensitive_identifier.html
+                quoted_principals: QuotedHandling::CaseSensitive,
+                quoted_columns: QuotedHandling::CaseInsensitive,
+                quoted_aliases: QuotedHandling::CaseInsensitive,
                 relation_names_keep_case: false,
                 table_aliases_keep_case: false,
-                // A quoted name folds to lower case, as a bare one does,
-                // while `enable_case_sensitive_identifier` is off (the
-                // default); a routine's name follows that.
                 quoted_routines: QuotedHandling::CaseInsensitive,
                 quoted_name_is_path: false,
                 routine_names_keep_case: false,
@@ -5389,6 +5787,7 @@ impl NormalizationConfig {
                 // is the safer default (preserves case for backtick-quoted names).
                 // Column names are case-insensitive whatever their quoting.
                 quoted: QuotedHandling::CaseSensitive,
+                quoted_principals: QuotedHandling::CaseSensitive,
                 quoted_columns: QuotedHandling::CaseInsensitive,
                 quoted_aliases: QuotedHandling::CaseSensitive,
                 relation_names_keep_case: true,
@@ -5412,6 +5811,7 @@ impl NormalizationConfig {
                 // for catalog matching, which is the safer default.
                 // Ref: https://cloud.google.com/bigquery/docs/reference/standard-sql/lexical#case_sensitivity
                 quoted: QuotedHandling::CaseSensitive,
+                quoted_principals: QuotedHandling::CaseSensitive,
                 quoted_columns: QuotedHandling::CaseInsensitive,
                 quoted_aliases: QuotedHandling::CaseInsensitive,
                 relation_names_keep_case: true,
@@ -5436,6 +5836,7 @@ impl NormalizationConfig {
                 // Unity Catalog stores all object names as lowercase.
                 // Ref: https://docs.databricks.com/en/sql/language-manual/sql-ref-identifiers.html
                 quoted: QuotedHandling::CaseInsensitive,
+                quoted_principals: QuotedHandling::CaseInsensitive,
                 quoted_columns: QuotedHandling::CaseInsensitive,
                 quoted_aliases: QuotedHandling::CaseInsensitive,
                 relation_names_keep_case: false,
@@ -5454,6 +5855,7 @@ impl NormalizationConfig {
                 // [brackets] and "double quotes" are for reserved words, not case control.
                 // Every name compares as the default, case-insensitive collation does.
                 quoted: QuotedHandling::CaseInsensitive,
+                quoted_principals: QuotedHandling::CaseInsensitive,
                 quoted_columns: QuotedHandling::CaseInsensitive,
                 quoted_aliases: QuotedHandling::CaseInsensitive,
                 relation_names_keep_case: false,
@@ -5477,6 +5879,7 @@ impl NormalizationConfig {
             match raw.trim().to_ascii_lowercase().as_str() {
                 "ignore_quoted" | "quoted_ignore_case" | "ignore-quoted" => {
                     self.quoted = QuotedHandling::CaseInsensitive;
+                    self.quoted_principals = QuotedHandling::CaseInsensitive;
                     self.quoted_columns = QuotedHandling::CaseInsensitive;
                     self.quoted_aliases = QuotedHandling::CaseInsensitive;
                     self.quoted_routines = QuotedHandling::CaseInsensitive;
@@ -5491,10 +5894,35 @@ impl NormalizationConfig {
     /// stripped, folded unless quoted and case-sensitive for its kind.
     fn normalize(&self, name: &str, kind: NameKind) -> String {
         match (self.quoted_inner(name), self.keeps_case(kind)) {
-            (Some(inner), _) => self.fold_quoted(inner, kind),
+            (Some(inner), _) => self.fold_quoted(&inner, kind),
             (None, true) => name.to_string(),
             (None, false) => self.fold_unquoted(name),
         }
+    }
+
+    /// The marks the dialect's identifier quoters write a name between:
+    /// brackets in T-SQL.
+    pub fn identifier_marks(&self) -> (char, char) {
+        if self.bracket_is_identifier {
+            ('[', ']')
+        } else if self.double_quote_is_identifier {
+            ('"', '"')
+        } else {
+            ('`', '`')
+        }
+    }
+
+    /// `name` written as a quoted identifier, each closing mark in it doubled.
+    pub fn quoted(&self, name: &str) -> String {
+        let (open, close) = self.identifier_marks();
+        let doubled = name.replace(close, &format!("{close}{close}"));
+        format!("{open}{doubled}{close}")
+    }
+
+    /// Whether `name`, a name of `kind`, is compared alike written bare and
+    /// in quotes.
+    pub fn reads_bare_as_quoted(&self, name: &str, kind: NameKind) -> bool {
+        self.normalize(name, kind) == self.fold_quoted(name, kind)
     }
 
     /// Whether a name of `kind` written bare is compared as written.
@@ -5507,15 +5935,12 @@ impl NormalizationConfig {
     }
 
     /// The text inside `name`'s identifier quotes, where it is quoted.
-    fn quoted_inner<'a>(&self, name: &'a str) -> Option<&'a str> {
-        let is_double_quoted =
-            self.double_quote_is_identifier && name.starts_with('"') && name.ends_with('"');
-        let is_backtick_quoted =
-            self.backtick_is_identifier && name.starts_with('`') && name.ends_with('`');
-        let is_bracket_quoted =
-            self.bracket_is_identifier && name.starts_with('[') && name.ends_with(']');
-        (name.len() >= 2 && (is_double_quoted || is_backtick_quoted || is_bracket_quoted))
-            .then(|| &name[1..name.len() - 1])
+    fn quoted_inner<'a>(&self, name: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+        quoted_name_text(name).filter(|_| match name.as_bytes().first() {
+            Some(b'"') => self.double_quote_is_identifier,
+            Some(b'`') => self.backtick_is_identifier,
+            Some(_) | None => self.bracket_is_identifier,
+        })
     }
 
     /// The parts the written parts `written` of a routine's name name
@@ -5545,13 +5970,13 @@ impl NormalizationConfig {
                     false => NameKind::Relation,
                 };
                 let quoted = match in_path {
-                    true => Some(piece),
+                    true => Some(std::borrow::Cow::Borrowed(piece)),
                     false => self.quoted_inner(piece),
                 };
                 let as_written = routine || self.keeps_case(kind);
                 match (quoted, as_written) {
-                    (Some(inner), true) => inner.to_string(),
-                    (Some(inner), false) => self.fold_quoted(inner, kind),
+                    (Some(inner), true) => inner.into_owned(),
+                    (Some(inner), false) => self.fold_quoted(&inner, kind),
                     (None, true) => piece.to_string(),
                     (None, false) => self.fold_unquoted(piece),
                 }
@@ -5631,7 +6056,8 @@ impl NormalizationConfig {
     fn fold_quoted(&self, inner: &str, kind: NameKind) -> String {
         let handling = match kind {
             NameKind::Column => self.quoted_columns,
-            NameKind::Relation | NameKind::Principal | NameKind::Object => self.quoted,
+            NameKind::Relation | NameKind::Object => self.quoted,
+            NameKind::Principal => self.quoted_principals,
             NameKind::TableAlias => self.quoted_aliases,
             NameKind::Routine => self.quoted_routines,
         };
@@ -5777,9 +6203,26 @@ pub fn normalize_qualified_name(written: &[&str], own: NameKind) -> Vec<String> 
     read_normalization_config().qualified_parts(written, own)
 }
 
+/// The text of `name`, written in double quotes, backticks or brackets: a
+/// closing quote written twice is one of the name's (`"a""b"` is `a"b`).
+/// `None` where it is written in none.
+pub fn quoted_name_text(name: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let (close, twice) = match name.as_bytes() {
+        [b'"', .., b'"'] => ("\"", "\"\""),
+        [b'`', .., b'`'] => ("`", "``"),
+        [b'[', .., b']'] => ("]", "]]"),
+        _ => return None,
+    };
+    let inner = &name[1..name.len() - 1];
+    Some(match inner.contains(twice) {
+        true => std::borrow::Cow::Owned(inner.replace(twice, close)),
+        false => std::borrow::Cow::Borrowed(inner),
+    })
+}
+
 /// The text inside `name`'s identifier quotes, where the thread's dialect
 /// reads `name` as a quoted identifier (`"x"`, `` `x` ``, `[x]`).
-pub fn identifier_quoted_inner(name: &str) -> Option<&str> {
+pub fn identifier_quoted_inner(name: &str) -> Option<std::borrow::Cow<'_, str>> {
     read_normalization_config().quoted_inner(name)
 }
 
@@ -5803,6 +6246,27 @@ pub(crate) fn normalize_routine_name_in(dialect: &dyn Dialect, written: &[&str])
     NormalizationConfig::from_dialect(dialect.name())
         .with_env_overrides()
         .routine_parts(written)
+}
+
+/// Whether `written` is one of `names`, in any case.
+fn is_one_of(written: Option<&str>, names: &[&str]) -> bool {
+    written.is_some_and(|written| names.iter().any(|name| name.eq_ignore_ascii_case(written)))
+}
+
+/// Whether `name` starts with one of `prefixes`, in any case.
+fn starts_with_one_of(name: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| {
+        name.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    })
+}
+
+/// Whether `name` is letters, digits and `_` alone, no digit first: a name
+/// that needs no quotes.
+fn is_plain_word(name: &str) -> bool {
+    !name.starts_with(|c: char| c.is_ascii_digit())
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
 /// Whether `written`, a part of a routine's qualifier as `dialect` compares
@@ -5840,286 +6304,6 @@ pub fn normalize_name_as_dialect(dialect_name: &str, name: &str, kind: NameKind)
         .normalize(name, kind)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_snowflake_reserved_keywords() {
-        let dialect = SnowflakeDialect;
-
-        assert!(dialect.is_reserved_keyword("SELECT"));
-        assert!(dialect.is_reserved_keyword("select"));
-        assert!(dialect.is_reserved_keyword("FROM"));
-        assert!(dialect.is_reserved_keyword("QUALIFY"));
-        assert!(dialect.is_reserved_keyword("WINDOW"));
-        // Reserved by ANSI in Snowflake's list.
-        assert!(dialect.is_reserved_keyword("ROWS"));
-        assert!(!dialect.is_reserved_keyword("my_column"));
-
-        // Unreserved keywords should NOT be reserved
-        assert!(!dialect.is_reserved_keyword("OVER"));
-        assert!(!dialect.is_reserved_keyword("PARTITION"));
-        assert!(!dialect.is_reserved_keyword("FIRST"));
-        assert!(!dialect.is_reserved_keyword("LAST"));
-        assert!(!dialect.is_reserved_keyword("ASC"));
-        assert!(!dialect.is_reserved_keyword("DESC"));
-        assert!(!dialect.is_reserved_keyword("LATERAL"));
-
-        // But they SHOULD be keywords
-        assert!(dialect.is_keyword("OVER"));
-        assert!(dialect.is_keyword("PARTITION"));
-        assert!(dialect.is_keyword("ROWS"));
-        assert!(dialect.is_keyword("FIRST"));
-        assert!(dialect.is_keyword("LAST"));
-        assert!(dialect.is_keyword("ASC"));
-        assert!(dialect.is_keyword("DESC"));
-        assert!(dialect.is_keyword("LATERAL"));
-        assert!(dialect.is_keyword("WINDOW"));
-        assert!(dialect.is_keyword("QUALIFY"));
-        assert!(dialect.is_keyword("FLATTEN"));
-        assert!(dialect.is_keyword("PIVOT"));
-        assert!(dialect.is_keyword("UNPIVOT"));
-
-        // Case-insensitive
-        assert!(dialect.is_keyword("over"));
-        assert!(dialect.is_keyword("Partition"));
-
-        // Still not a keyword
-        assert!(!dialect.is_keyword("my_column"));
-        assert!(!dialect.is_keyword("users"));
-    }
-
-    #[test]
-    fn a_word_that_cannot_be_a_keyword_matches_none() {
-        let d = SnowflakeDialect;
-        // 65 bytes with a two-byte character across the buffer's end.
-        let straddling = format!("{}é", "a".repeat(63));
-        assert_eq!(straddling.len(), 65);
-        assert!(!d.is_keyword(&straddling));
-        assert!(!d.is_reserved_keyword(&straddling));
-        // A keyword followed by enough text to overflow the buffer.
-        let long = format!("SELECT{}", "x".repeat(64));
-        assert!(!d.is_keyword(&long));
-        assert!(!d.is_keyword("sélect"));
-        assert!(d.is_keyword("select"));
-    }
-
-    #[test]
-    fn test_snowflake_identifier_rules() {
-        let dialect = SnowflakeDialect;
-
-        assert_eq!(dialect.identifier_quote_char(), '"');
-        assert_eq!(dialect.max_identifier_length(), Some(255));
-        assert!(!dialect.unquoted_identifiers_case_sensitive());
-    }
-
-    #[test]
-    fn test_snowflake_features() {
-        let dialect = SnowflakeDialect;
-
-        assert!(dialect.supports_cte());
-        assert!(dialect.supports_qualify());
-        assert!(dialect.supports_window_functions());
-        assert!(dialect.pipe_pipe_is_concat());
-        assert!(dialect.supports_named_args_operator());
-        assert!(!dialect.supports_json_operators());
-        assert!(dialect.supports_type_cast_operator());
-    }
-
-    #[test]
-    fn test_dialect_ref() {
-        let dialect = snowflake();
-
-        assert_eq!(dialect.name(), "snowflake");
-        assert!(dialect.is_reserved_keyword("SELECT"));
-    }
-
-    #[test]
-    fn test_postgres_dialect() {
-        let dialect = postgres();
-
-        assert_eq!(dialect.name(), "postgresql");
-        assert!(dialect.supports_lateral());
-        assert!(dialect.supports_window_functions());
-        assert!(dialect.pipe_pipe_is_concat());
-        assert!(dialect.supports_json_operators());
-        assert!(!dialect.supports_qualify());
-        assert!(!dialect.supports_time_travel());
-        assert!(!dialect.supports_flatten());
-        assert!(dialect.supports_type_cast_operator());
-    }
-
-    #[test]
-    fn test_databricks_dialect() {
-        let dialect = databricks();
-
-        assert_eq!(dialect.name(), "databricks");
-
-        // Identifier quoting: backticks (like BigQuery/MySQL)
-        assert_eq!(dialect.identifier_quote_char(), '`');
-
-        // Double-quoted text is a string literal, as in BigQuery
-        assert!(dialect.supports_double_quoted_strings());
-
-        // Backslash escapes active in single-quoted strings
-        assert!(dialect.backslash_escapes_in_single_quoted_strings());
-
-        // # is NOT a comment (unlike BigQuery/MySQL)
-        assert!(!dialect.hash_is_line_comment());
-
-        // No @ parameter syntax
-        assert!(!dialect.supports_at_sign_identifiers());
-
-        // :: type cast operator IS supported (like Snowflake/PostgreSQL)
-        assert!(dialect.supports_type_cast_operator());
-
-        // Databricks supports EXCEPT as star modifier
-        assert!(dialect.except_is_star_modifier());
-
-        // Time travel supported (VERSION AS OF / TIMESTAMP AS OF)
-        assert!(dialect.supports_time_travel());
-
-        // Core statement support
-        assert!(dialect.supports_merge());
-        assert!(dialect.supports_cte());
-        assert!(dialect.supports_lateral());
-        assert!(dialect.supports_qualify());
-        assert!(dialect.supports_pivot());
-        assert!(dialect.supports_unpivot());
-        assert!(dialect.supports_window_functions());
-        assert!(dialect.supports_sample());
-
-        // No FLATTEN (uses explode/posexplode instead)
-        assert!(!dialect.supports_flatten());
-
-        // || is concat
-        assert!(dialect.pipe_pipe_is_concat());
-
-        // Named args supported
-        assert!(dialect.supports_named_args_operator());
-
-        // Table-valued functions
-        assert!(dialect.is_table_valued_function("explode"));
-        assert!(dialect.is_table_valued_function("POSEXPLODE"));
-        assert!(!dialect.is_table_valued_function("UNNEST")); // That's BigQuery
-
-        // Alias-restricted words (Databricks reserved-words doc): identifiers,
-        // never a table alias.
-        assert!(!dialect.is_reserved_keyword("ANTI"));
-        assert!(!dialect.is_reserved_keyword("JOIN"));
-        assert!(!dialect.keyword_can_be_unquoted_alias("JOIN"));
-        assert!(!dialect.is_reserved_keyword("QUALIFY"));
-
-        // Identifier and alias eligibility differ by design.
-        assert!(dialect.keyword_can_be_unquoted_identifier("QUALIFY"));
-        assert!(dialect.keyword_can_be_unquoted_identifier("WINDOW"));
-        assert!(!dialect.keyword_can_be_unquoted_alias("ANTI"));
-        assert!(dialect.keyword_can_be_unquoted_alias("QUALIFY"));
-
-        // Non-reserved keywords
-        assert!(dialect.is_keyword("OPTIMIZE"));
-        assert!(dialect.is_keyword("VACUUM"));
-        assert!(dialect.is_keyword("CLONE"));
-        assert!(dialect.is_keyword("CATALOG"));
-        assert!(dialect.is_keyword("VOLUME"));
-        assert!(dialect.is_keyword("VERSION"));
-        assert!(dialect.is_keyword("ZORDER"));
-    }
-
-    #[test]
-    fn test_databricks_dialect_from_name() {
-        // All aliases should resolve to Databricks
-        assert_eq!(
-            dialect_from_name("databricks").unwrap().name(),
-            "databricks"
-        );
-        assert_eq!(dialect_from_name("dbx").unwrap().name(), "databricks");
-        assert_eq!(dialect_from_name("spark").unwrap().name(), "databricks");
-        assert_eq!(dialect_from_name("sparksql").unwrap().name(), "databricks");
-        assert_eq!(
-            dialect_from_name("Databricks").unwrap().name(),
-            "databricks"
-        );
-    }
-
-    #[test]
-    fn test_redshift_dialect_from_name() {
-        assert_eq!(dialect_from_name("redshift").unwrap().name(), "redshift");
-        assert_eq!(dialect_from_name("rs").unwrap().name(), "redshift");
-        assert_eq!(dialect_from_name("Redshift").unwrap().name(), "redshift");
-    }
-
-    #[test]
-    fn test_redshift_identifier_and_string_rules() {
-        let dialect = redshift();
-
-        // PostgreSQL-derived identifier handling, but Redshift's 127-byte limit.
-        assert_eq!(dialect.identifier_quote_char(), '"');
-        assert_eq!(dialect.max_identifier_length(), Some(127));
-        assert!(!dialect.unquoted_identifiers_case_sensitive());
-        assert!(dialect.extra_identifier_chars().contains(&'$'));
-        assert!(!dialect.extra_identifier_chars().contains(&'#'));
-
-        // "..." is an identifier, not a string literal.
-        assert!(!dialect.supports_double_quoted_strings());
-        // '...' uses '' doubling, not backslash escapes.
-        assert!(!dialect.backslash_escapes_in_single_quoted_strings());
-        // No E'...' escape strings, but $$...$$ procedure bodies are supported.
-        assert!(!dialect.supports_escape_string_literals());
-        assert!(dialect.supports_dollar_quoted_strings());
-    }
-
-    #[test]
-    fn test_redshift_reserved_keywords() {
-        let dialect = redshift();
-
-        // Core SQL keywords.
-        assert!(dialect.is_reserved_keyword("SELECT"));
-        assert!(dialect.is_reserved_keyword("from"));
-
-        // Redshift-specific reserved words (encoding / COPY / load vocabulary).
-        assert!(dialect.is_reserved_keyword("ENCODE"));
-        assert!(dialect.is_reserved_keyword("IDENTITY"));
-        assert!(dialect.is_reserved_keyword("CREDENTIALS"));
-        assert!(dialect.is_reserved_keyword("ALLOWOVERWRITE"));
-        assert!(dialect.is_reserved_keyword("AES256"));
-        assert!(dialect.is_reserved_keyword("ANALYZE"));
-
-        // These reserved-in-Redshift words are NOT reserved → cannot be a bare alias.
-        assert!(!dialect.keyword_can_be_unquoted_identifier("ENCODE"));
-
-        // Ordinary identifiers are not reserved.
-        assert!(!dialect.is_reserved_keyword("my_column"));
-    }
-
-    #[test]
-    fn test_redshift_feature_flags() {
-        let dialect = redshift();
-
-        // Supported.
-        assert!(dialect.supports_cte());
-        assert!(dialect.supports_window_functions());
-        assert!(dialect.supports_merge());
-        assert!(dialect.supports_pivot());
-        assert!(dialect.supports_unpivot());
-        assert!(dialect.pipe_pipe_is_concat());
-        assert!(dialect.supports_type_cast_operator());
-        assert!(dialect.scripting_requires_begin());
-
-        // Not supported in Redshift (diverges from PostgreSQL).
-        assert!(!dialect.supports_lateral());
-        assert!(!dialect.supports_distinct_on());
-        assert!(!dialect.supports_returning());
-        assert!(!dialect.supports_qualify());
-        assert!(!dialect.supports_sample());
-        assert!(!dialect.supports_time_travel());
-        assert!(!dialect.supports_for_update());
-        assert!(!dialect.supports_json_operators());
-        assert!(!dialect.supports_named_args_operator());
-    }
-}
-
 // ============================================================================
 // PostgreSQL Dialect
 // ============================================================================
@@ -6129,6 +6313,58 @@ mod tests {
 pub struct PostgresDialect;
 
 impl Dialect for PostgresDialect {
+    // jsonb - text → jsonb.
+    fn minus_gives_a_plain_value(&self) -> bool {
+        false
+    }
+
+    // "System Catalogs": in `pg_catalog`, searched before the path's schemas;
+    // "their names begin with pg_".
+    fn is_system_relation(
+        &self,
+        _database: Option<&str>,
+        schema: Option<&str>,
+        name: &str,
+    ) -> bool {
+        is_one_of(schema, &["pg_catalog", "information_schema", "pg_toast"])
+            || starts_with_one_of(name, &["pg_"])
+    }
+
+    // PL/pgSQL has no `DECLARE` statement: it opens a block, a subblock too.
+    fn status_variables(&self) -> &'static [&'static str] {
+        // PostgreSQL documentation, PL/pgSQL: "Obtaining the Result Status",
+        // "Obtaining Information about an Error", "Trigger Functions".
+        &[
+            "FOUND",
+            "SQLSTATE",
+            "SQLERRM",
+            "TG_NAME",
+            "TG_WHEN",
+            "TG_LEVEL",
+            "TG_OP",
+            "TG_RELID",
+            "TG_RELNAME",
+            "TG_TABLE_NAME",
+            "TG_TABLE_SCHEMA",
+            "TG_NARGS",
+            "TG_ARGV",
+            "TG_EVENT",
+            "TG_TAG",
+        ]
+    }
+    fn declare_in_body_starts_block(&self) -> bool {
+        true
+    }
+    /// "pg_catalog is always effectively part of the search path. If it is
+    /// not named explicitly in the path then it is implicitly searched
+    /// before searching the path's schemas"; "If the search path finds
+    /// multiple functions of identical argument types, only the one
+    /// appearing earliest in the path is considered. Functions of different
+    /// argument types are considered on an equal footing regardless of
+    /// search path position."
+    fn builtin_namesake(&self) -> BuiltinNamesake {
+        BuiltinNamesake::ByArgumentTypes
+    }
     fn declare_starts_block(&self) -> bool {
         false // a top-level DECLARE is the SQL cursor command
     }
@@ -6140,6 +6376,11 @@ impl Dialect for PostgresDialect {
     // "PostgreSQL allows user-defined types to take one or more simple
     // constants or identifiers as modifiers."
     fn type_modifiers_take_names(&self) -> bool {
+        true
+    }
+    // "ADD [ COLUMN ] [ IF NOT EXISTS ] column_name data_type …", in "action
+    // [, ... ]".
+    fn adds_one_column(&self) -> bool {
         true
     }
     // "DROP [ COLUMN ] [ IF EXISTS ] column_name [ RESTRICT | CASCADE ]".
@@ -6164,6 +6405,33 @@ impl Dialect for PostgresDialect {
     }
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         POSTGRES_TYPE_SYNONYMS
+    }
+    fn builtin_type_schema(&self) -> Option<&'static str> {
+        Some("pg_catalog")
+    }
+    // "Quoting an identifier also makes it case-sensitive, whereas unquoted
+    // names are always folded to lower case"; "The type "char" (note the
+    // quotes) is different from char(1)" (Lexical Structure, Character Types).
+    fn quoted_type_reads_bare(&self, name: &str) -> bool {
+        is_plain_word(name) && !name.contains(|c: char| c.is_ascii_uppercase()) && name != "char"
+    }
+    fn numeric_types(&self) -> &'static [&'static str] {
+        &[
+            "smallint",
+            "int2",
+            "integer",
+            "int",
+            "int4",
+            "bigint",
+            "int8",
+            "numeric",
+            "decimal",
+            "real",
+            "float4",
+            "float",
+            "double precision",
+            "float8",
+        ]
     }
     fn routine_synonyms(&self) -> &'static [RoutineSynonyms] {
         POSTGRES_ROUTINE_SYNONYMS
@@ -6194,18 +6462,27 @@ impl Dialect for PostgresDialect {
             default_search_path: DefaultSearchPath::Schemas(&["public"]),
             schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
             pivot_column_names: PivotColumnNames::NotStated,
+            values_column_names: ValuesColumnNames::Numbered {
+                prefix: "column",
+                first: 1,
+            },
             routine_body_namespace: RoutineBodyNamespace::NotStated,
+            view_query_namespace: ViewQueryNamespace::Session,
             renamed_object_schema: RenamedObjectSchema::OwnSchema,
             drop_table_dependents: DropTableDependents::RestrictedUnlessCascade,
             implied_not_null: ImpliedNotNull::KeyAndIdentity,
             bare_clone: BareClone::NotStated,
+            bare_variable: BareVariable::NotStated,
         }
     }
 
     fn script_flow(&self) -> ScriptFlow {
         ScriptFlow {
             exception_block: ExceptionBlockChanges::RolledBack,
-            loop_query: LoopQueryRuns::NotStated,
+            // A `FOR … IN query LOOP` runs its query once (checked on
+            // PostgreSQL 16: a loop inserting into the table it reads passes
+            // once per row the query found, and one dropping it fails).
+            loop_query: LoopQueryRuns::OnceAtStart,
             definition_in_transaction: InTransaction::PartOfIt,
             truncate_in_transaction: InTransaction::PartOfIt,
             access_in_transaction: InTransaction::PartOfIt,
@@ -6228,6 +6505,7 @@ impl Dialect for PostgresDialect {
             text_use: TextUse::Runs,
             run_session: RunSession::LASTS,
             owners_rights_session: OwnersRightsSession::NotStated,
+            unstated_rights: UnstatedRights::NotStated,
         }
     }
 
@@ -6627,6 +6905,12 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    // "Composite Types", "Using Composite Types in Queries": a table's
+    // name or alias is a value of its row type where no column has the name.
+    fn relation_name_is_its_row(&self) -> bool {
+        true
+    }
+
     // "Lexical Structure": `$` opens a positional parameter or a
     // dollar-quoted string; a session setting is read with
     // `current_setting(name)`, not `$name`.
@@ -6676,11 +6960,61 @@ pub fn postgres() -> DialectRef {
 pub struct MySqlDialect;
 
 impl Dialect for MySqlDialect {
+    // "The mysql System Schema", "INFORMATION_SCHEMA Tables", "MySQL
+    // Performance Schema", "MySQL sys Schema".
+    fn is_system_relation(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        _name: &str,
+    ) -> bool {
+        const OWN: &[&str] = &["information_schema", "mysql", "performance_schema", "sys"];
+        is_one_of(schema, OWN) || is_one_of(database, OWN)
+    }
+
+    // "If the query returns no rows, a warning with error code 1329 occurs
+    // (No data), and the variable values remain unchanged."
+    fn no_row_keeps_variable(&self) -> bool {
+        true
+    }
     fn reads_optimizer_hints(&self) -> bool {
         true
     }
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         MYSQL_TYPE_SYNONYMS
+    }
+    fn numeric_types(&self) -> &'static [&'static str] {
+        &[
+            "tinyint",
+            "smallint",
+            "mediumint",
+            "int",
+            "integer",
+            "bigint",
+            "decimal",
+            "dec",
+            "numeric",
+            "fixed",
+            "float",
+            "double",
+            "double precision",
+            "real",
+            "tinyint unsigned",
+            "smallint unsigned",
+            "mediumint unsigned",
+            "int unsigned",
+            "integer unsigned",
+            "bigint unsigned",
+            "signed",
+            "signed integer",
+            "unsigned",
+            "unsigned integer",
+        ]
+    }
+    // "ADD [COLUMN] col_name column_definition [FIRST | AFTER col_name]", in
+    // "alter_option [, alter_option] ...".
+    fn adds_one_column(&self) -> bool {
+        true
     }
     // "DROP [COLUMN] col_name".
     fn table_drop_name(&self) -> TableDropName {
@@ -6760,11 +7094,17 @@ impl Dialect for MySqlDialect {
             default_search_path: DefaultSearchPath::SessionSchema,
             schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
             pivot_column_names: PivotColumnNames::NotStated,
+            values_column_names: ValuesColumnNames::Numbered {
+                prefix: "column_",
+                first: 0,
+            },
             routine_body_namespace: RoutineBodyNamespace::RoutineDatabase,
+            view_query_namespace: ViewQueryNamespace::Session,
             renamed_object_schema: RenamedObjectSchema::NotStated,
             drop_table_dependents: DropTableDependents::KeywordsIgnored,
             implied_not_null: ImpliedNotNull::KeyAndIdentity,
             bare_clone: BareClone::NotStated,
+            bare_variable: BareVariable::BeforeColumn,
         }
     }
 
@@ -6800,6 +7140,7 @@ impl Dialect for MySqlDialect {
             text_use: TextUse::Refused,
             run_session: RunSession::LASTS,
             owners_rights_session: OwnersRightsSession::NotStated,
+            unstated_rights: UnstatedRights::NotStated,
         }
     }
 
@@ -7222,6 +7563,26 @@ pub fn mysql() -> DialectRef {
 pub struct BigQueryDialect;
 
 impl Dialect for BigQueryDialect {
+    // `INFORMATION_SCHEMA` views, and a dataset's `__TABLES__`.
+    fn is_system_relation(
+        &self,
+        _database: Option<&str>,
+        schema: Option<&str>,
+        name: &str,
+    ) -> bool {
+        is_one_of(schema, &["INFORMATION_SCHEMA"])
+            || starts_with_one_of(name, &["__TABLES", "INFORMATION_SCHEMA."])
+    }
+
+    // "SAFE. prefix".
+    fn call_prefix(&self) -> Option<&'static str> {
+        Some("SAFE")
+    }
+
+    // "ADD COLUMN [IF NOT EXISTS] column [, ADD COLUMN …]".
+    fn adds_one_column(&self) -> bool {
+        true
+    }
     fn principal_as_string(&self) -> bool {
         true // GRANT … TO 'user:a@example.com'
     }
@@ -7253,6 +7614,22 @@ impl Dialect for BigQueryDialect {
     }
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         BIGQUERY_TYPE_SYNONYMS
+    }
+    fn numeric_types(&self) -> &'static [&'static str] {
+        &[
+            "int64",
+            "int",
+            "smallint",
+            "integer",
+            "bigint",
+            "tinyint",
+            "byteint",
+            "numeric",
+            "decimal",
+            "bignumeric",
+            "bigdecimal",
+            "float64",
+        ]
     }
     // Data types: "ARRAY<T>", "STRUCT<T>", "RANGE<T>", "GRAPH_ELEMENT<T>",
     // "GRAPH_PATH<NODE_TYPE, EDGE_TYPE>".
@@ -7293,11 +7670,14 @@ impl Dialect for BigQueryDialect {
             default_search_path: DefaultSearchPath::SessionSchema,
             schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
             pivot_column_names: PivotColumnNames::AggregateThenValue,
+            values_column_names: ValuesColumnNames::NotStated,
             routine_body_namespace: RoutineBodyNamespace::NotStated,
+            view_query_namespace: ViewQueryNamespace::Session,
             renamed_object_schema: RenamedObjectSchema::OwnSchema,
             drop_table_dependents: DropTableDependents::AsWritten,
             implied_not_null: ImpliedNotNull::NoColumn,
             bare_clone: BareClone::Standard,
+            bare_variable: BareVariable::NotStated,
         }
     }
 
@@ -7327,6 +7707,7 @@ impl Dialect for BigQueryDialect {
             text_use: TextUse::Runs,
             run_session: RunSession::LASTS,
             owners_rights_session: OwnersRightsSession::NotStated,
+            unstated_rights: UnstatedRights::NotStated,
         }
     }
 
@@ -7577,6 +7958,12 @@ impl Dialect for BigQueryDialect {
         false // BigQuery doesn't support $$...$$ dollar-quoted strings
     }
 
+    // "Query syntax", "Range variables": a table's alias is a value of its
+    // rows (`TO_JSON_STRING(t)`).
+    fn relation_name_is_its_row(&self) -> bool {
+        true
+    }
+
     // "Procedural language": a script variable is named bare after
     // `DECLARE`, a query parameter is `@name`, a system variable `@@name`.
     fn dollar_name_is_session_variable(&self) -> bool {
@@ -7621,6 +8008,16 @@ pub fn bigquery() -> DialectRef {
 pub struct DatabricksDialect;
 
 impl Dialect for DatabricksDialect {
+    // The `system` catalog, and each catalog's `information_schema`.
+    fn is_system_relation(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        _name: &str,
+    ) -> bool {
+        is_one_of(database, &["system"]) || is_one_of(schema, &["information_schema"])
+    }
+
     fn reads_optimizer_hints(&self) -> bool {
         true
     }
@@ -7668,6 +8065,11 @@ impl Dialect for DatabricksDialect {
     // STRING COLLATE EN);"; a cast to "STRING COLLATE UTF8_BINARY".
     fn collated_types(&self) -> &'static [&'static str] {
         &["STRING"]
+    }
+    // "GLOBAL TEMPORARY views are tied to a system preserved temporary
+    // schema global_temp."
+    fn global_temporary_is_shared(&self) -> bool {
+        true
     }
     // "DROP [COLUMN | COLUMNS] [ IF EXISTS ] ( { {column_identifier |
     // field_name} [, ...] )".
@@ -7732,6 +8134,12 @@ impl Dialect for DatabricksDialect {
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         DATABRICKS_TYPE_SYNONYMS
     }
+    fn numeric_types(&self) -> &'static [&'static str] {
+        &[
+            "tinyint", "byte", "smallint", "short", "int", "integer", "bigint", "long", "float",
+            "real", "double", "decimal", "dec", "numeric",
+        ]
+    }
     // Data types: "ARRAY < elementType >", "MAP < keyType,valueType >",
     // "STRUCT < [fieldName : fieldType [NOT NULL][COMMENT str][, …]] >".
     fn angle_bracket_types(&self) -> &'static [&'static str] {
@@ -7779,11 +8187,17 @@ impl Dialect for DatabricksDialect {
             default_search_path: DefaultSearchPath::Schemas(&["default"]),
             schema_after_catalog_change: SchemaAfterCatalogChange::Named("default"),
             pivot_column_names: PivotColumnNames::ValueThenAggregates,
-            routine_body_namespace: RoutineBodyNamespace::NotStated,
+            values_column_names: ValuesColumnNames::Numbered {
+                prefix: "col",
+                first: 1,
+            },
+            routine_body_namespace: RoutineBodyNamespace::CreationSession,
+            view_query_namespace: ViewQueryNamespace::Session,
             renamed_object_schema: RenamedObjectSchema::CurrentExceptVolumes,
             drop_table_dependents: DropTableDependents::DroppedUnlessRestrict,
             implied_not_null: ImpliedNotNull::Key,
             bare_clone: BareClone::Deep,
+            bare_variable: BareVariable::NotStated,
         }
     }
 
@@ -7812,7 +8226,8 @@ impl Dialect for DatabricksDialect {
             missing_savepoint: MissingSavepoint::NotStated,
             text_use: TextUse::Runs,
             run_session: RunSession::LASTS,
-            owners_rights_session: OwnersRightsSession::NotStated,
+            owners_rights_session: OwnersRightsSession::Unchanged,
+            unstated_rights: UnstatedRights::NotStated,
         }
     }
 
@@ -10192,6 +10607,42 @@ const MSSQL_SHOWN_SETTINGS: &[ShownSetting] = &[
 ];
 
 impl Dialect for MsSqlDialect {
+    // "System Catalog Views" and "System Dynamic Management Views" are in
+    // `sys`; "System Databases" lists the four.
+    fn is_system_relation(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        _name: &str,
+    ) -> bool {
+        is_one_of(schema, &["sys", "INFORMATION_SCHEMA"])
+            || is_one_of(database, &["master", "msdb", "model", "tempdb"])
+    }
+    // `VECTOR(1536, float16)`: the type of its elements after their number.
+    fn type_modifiers_take_names(&self) -> bool {
+        true
+    }
+
+    // CREATE TRIGGER, "Recursive triggers": an `AFTER` trigger does not run
+    // itself again unless the database sets RECURSIVE_TRIGGERS, off by
+    // default, and an `INSTEAD OF` trigger never does. Checked on SQL Server
+    // 2022: each body's insert into its own table ran once, and two triggers
+    // that write each other's tables ran each other.
+    fn trigger_runs_at_its_own_writes(&self) -> bool {
+        false
+    }
+
+    /// "If the SELECT statement returns no rows, the variable retains its
+    /// present value."
+    fn no_row_keeps_variable(&self) -> bool {
+        true
+    }
+    /// "Local temporary tables ... are stored in tempdb"; a database or
+    /// schema written on the name is ignored ("Database name 'master'
+    /// ignored, referencing object in tempdb"), and the table is in `dbo`.
+    fn temporary_tables_namespace(&self) -> Option<(&'static str, &'static str)> {
+        Some(("tempdb", "dbo"))
+    }
     // "Specifies whether to include all groups in the results, regardless
     // of whether they meet the search criteria in the WHERE clause."
     fn group_by_all_keeps_every_group(&self) -> bool {
@@ -10223,6 +10674,121 @@ impl Dialect for MsSqlDialect {
     }
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         MSSQL_TYPE_SYNONYMS
+    }
+    fn builtin_type_schema(&self) -> Option<&'static str> {
+        Some("sys")
+    }
+    // A quoted name is compared as a bare one, by the database's collation.
+    fn quoted_type_reads_bare(&self, name: &str) -> bool {
+        is_plain_word(name)
+    }
+    // "rowversion": "a data type that exposes automatically generated, unique
+    // binary numbers within a database"; "timestamp is the synonym".
+    fn row_version_types(&self) -> &'static [&'static str] {
+        &["timestamp", "rowversion"]
+    }
+    fn numeric_types(&self) -> &'static [&'static str] {
+        &[
+            "bit",
+            "tinyint",
+            "smallint",
+            "int",
+            "integer",
+            "bigint",
+            "decimal",
+            "dec",
+            "numeric",
+            "money",
+            "smallmoney",
+            "float",
+            "real",
+            "double precision",
+        ]
+    }
+    fn conversion_cuts_text_of_no_length(&self) -> bool {
+        true // CAST and CONVERT: 30 where no length is written
+    }
+    fn plain_value_functions(&self) -> &'static [&'static str] {
+        &[
+            "BINARY_CHECKSUM",
+            "CHARINDEX",
+            "CHECKSUM",
+            "COLUMNPROPERTY",
+            "COUNT_BIG",
+            "DATALENGTH",
+            "DATABASEPROPERTY",
+            "DATEDIFF_BIG",
+            "DATEFROMPARTS",
+            "DATETIME2FROMPARTS",
+            "DATETIMEFROMPARTS",
+            "DB_ID",
+            "EOMONTH",
+            "ERROR_LINE",
+            "ERROR_NUMBER",
+            "ERROR_SEVERITY",
+            "ERROR_STATE",
+            "GETUTCDATE",
+            "INDEXPROPERTY",
+            "ISDATE",
+            "ISNUMERIC",
+            "NEWID",
+            "NEWSEQUENTIALID",
+            "OBJECTPROPERTY",
+            "OBJECT_ID",
+            "PATINDEX",
+            "ROWCOUNT_BIG",
+            "SCHEMA_ID",
+            "SCOPE_IDENTITY",
+            "SQUARE",
+            "SYSDATETIME",
+            "SYSDATETIMEOFFSET",
+            "SYSUTCDATETIME",
+            "TYPE_ID",
+            "UNICODE",
+            "USER_ID",
+            "XACT_STATE",
+        ]
+    }
+    fn plain_system_variables(&self) -> &'static [&'static str] {
+        &[
+            "@@CONNECTIONS",
+            "@@CPU_BUSY",
+            "@@CURSOR_ROWS",
+            "@@DATEFIRST",
+            "@@ERROR",
+            "@@FETCH_STATUS",
+            "@@IDENTITY",
+            "@@IDLE",
+            "@@IO_BUSY",
+            "@@LOCK_TIMEOUT",
+            "@@MAX_CONNECTIONS",
+            "@@MAX_PRECISION",
+            "@@NESTLEVEL",
+            "@@OPTIONS",
+            "@@PROCID",
+            "@@ROWCOUNT",
+            "@@SPID",
+            "@@TEXTSIZE",
+            "@@TIMETICKS",
+            "@@TRANCOUNT",
+        ]
+    }
+    // "SET ANSI_WARNINGS … isn't honored when passing parameters in a
+    // stored procedure, user-defined function, or when declaring and setting
+    // variables in a batch statement … the data is truncated to the defined
+    // size".
+    fn assignment_cuts_text(&self) -> bool {
+        true
+    }
+    /// "Returns the number of characters of the specified string expression,
+    /// excluding trailing spaces."
+    fn len_leaves_out_end_blanks(&self) -> bool {
+        true
+    }
+    /// "If start is less than 1 … the number of characters that are returned
+    /// is the largest value of either the sum of start + length - 1 or 0."
+    fn substring_counts_before_the_first(&self) -> bool {
+        true
     }
     fn routine_synonyms(&self) -> &'static [RoutineSynonyms] {
         MSSQL_ROUTINE_SYNONYMS
@@ -10301,11 +10867,14 @@ impl Dialect for MsSqlDialect {
             default_search_path: DefaultSearchPath::Schemas(&["dbo"]),
             schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
             pivot_column_names: PivotColumnNames::ValueThenAggregates,
-            routine_body_namespace: RoutineBodyNamespace::RoutineDatabaseOnly,
+            values_column_names: ValuesColumnNames::NotStated,
+            routine_body_namespace: RoutineBodyNamespace::RoutineSchemaThen("dbo"),
+            view_query_namespace: ViewQueryNamespace::ViewSchemaThen("dbo"),
             renamed_object_schema: RenamedObjectSchema::NotStated,
             drop_table_dependents: DropTableDependents::AsWritten,
             implied_not_null: ImpliedNotNull::KeyAndIdentity,
             bare_clone: BareClone::NotStated,
+            bare_variable: BareVariable::NotStated,
         }
     }
 
@@ -10339,12 +10908,16 @@ impl Dialect for MsSqlDialect {
                 routine_body: SessionChangesKept::End,
             },
             owners_rights_session: OwnersRightsSession::NotStated,
+            unstated_rights: UnstatedRights::NotStated,
         }
     }
 
     // ---- Statement grammar shape (see trait docs) ----
     fn dynamic_sql_identifier_quoting_functions(&self) -> &'static [&'static str] {
         &["quotename"] // QUOTENAME(@id) — bracket/quote-escapes an identifier
+    }
+    fn variables_end_with_their_block(&self) -> bool {
+        false
     }
     fn supports_go_batch_separator(&self) -> bool {
         true
@@ -10532,6 +11105,10 @@ impl Dialect for MsSqlDialect {
 
     fn backslash_escapes_in_single_quoted_strings(&self) -> bool {
         false // MSSQL: backslash has no special meaning in strings
+    }
+
+    fn quote_doubling_escapes_strings(&self) -> bool {
+        true // '' is the one escape of a '…' string
     }
 
     // ========================================================================
@@ -10823,6 +11400,49 @@ pub fn mssql() -> DialectRef {
 pub struct RedshiftDialect;
 
 impl Dialect for RedshiftDialect {
+    // PostgreSQL's operators.
+    fn minus_gives_a_plain_value(&self) -> bool {
+        false
+    }
+
+    // PostgreSQL's, and "System tables and views": each family has a prefix of
+    // its own.
+    fn is_system_relation(
+        &self,
+        _database: Option<&str>,
+        schema: Option<&str>,
+        name: &str,
+    ) -> bool {
+        is_one_of(schema, &["pg_catalog", "information_schema", "pg_internal"])
+            || starts_with_one_of(
+                name,
+                &[
+                    "pg_",
+                    "stl_",
+                    "stv_",
+                    "svl_",
+                    "svv_",
+                    "svcs_",
+                    "sys_query_",
+                    "sys_load_",
+                    "sys_unload_",
+                    "sys_external_",
+                    "sys_serverless_",
+                    "sys_connection_",
+                    "sys_session_",
+                ],
+            )
+    }
+
+    // PL/pgSQL has no `DECLARE` statement: it opens a block, a subblock too.
+    fn status_variables(&self) -> &'static [&'static str] {
+        // Amazon Redshift Database Developer Guide: "Supported PL/pgSQL
+        // statements" (`FOUND`), "Trapping errors".
+        &["FOUND", "SQLSTATE", "SQLERRM"]
+    }
+    fn declare_in_body_starts_block(&self) -> bool {
+        true
+    }
     fn declare_starts_block(&self) -> bool {
         false // a top-level DECLARE is the SQL cursor command
     }
@@ -10833,6 +11453,10 @@ impl Dialect for RedshiftDialect {
     }
     // "[ table1.column1 = table2.column1(+) ]".
     fn supports_outer_join_marker(&self) -> bool {
+        true
+    }
+    // "ADD [ COLUMN ] column_name column_type …".
+    fn adds_one_column(&self) -> bool {
         true
     }
     // "DROP [ COLUMN ] column_name [ RESTRICT | CASCADE ]".
@@ -10850,6 +11474,33 @@ impl Dialect for RedshiftDialect {
     }
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         REDSHIFT_TYPE_SYNONYMS
+    }
+    fn builtin_type_schema(&self) -> Option<&'static str> {
+        Some("pg_catalog")
+    }
+    // "Quoting an identifier also makes it case-sensitive, whereas unquoted
+    // names are always folded to lower case"; "The type "char" (note the
+    // quotes) is different from char(1)" (Lexical Structure, Character Types).
+    fn quoted_type_reads_bare(&self, name: &str) -> bool {
+        is_plain_word(name) && !name.contains(|c: char| c.is_ascii_uppercase()) && name != "char"
+    }
+    fn numeric_types(&self) -> &'static [&'static str] {
+        &[
+            "smallint",
+            "int2",
+            "integer",
+            "int",
+            "int4",
+            "bigint",
+            "int8",
+            "decimal",
+            "numeric",
+            "real",
+            "float4",
+            "double precision",
+            "float8",
+            "float",
+        ]
     }
     fn routine_synonyms(&self) -> &'static [RoutineSynonyms] {
         REDSHIFT_ROUTINE_SYNONYMS
@@ -10872,11 +11523,14 @@ impl Dialect for RedshiftDialect {
             default_search_path: DefaultSearchPath::Schemas(&["public"]),
             schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
             pivot_column_names: PivotColumnNames::AliasedValueThenAggregate,
+            values_column_names: ValuesColumnNames::NotStated,
             routine_body_namespace: RoutineBodyNamespace::NotStated,
+            view_query_namespace: ViewQueryNamespace::Session,
             renamed_object_schema: RenamedObjectSchema::NotStated,
             drop_table_dependents: DropTableDependents::RestrictedUnlessCascade,
             implied_not_null: ImpliedNotNull::KeyAndIdentity,
             bare_clone: BareClone::NotStated,
+            bare_variable: BareVariable::NotStated,
         }
     }
 
@@ -10906,6 +11560,7 @@ impl Dialect for RedshiftDialect {
             text_use: TextUse::Runs,
             run_session: RunSession::LASTS,
             owners_rights_session: OwnersRightsSession::NotStated,
+            unstated_rights: UnstatedRights::NotStated,
         }
     }
 
@@ -11244,4 +11899,284 @@ impl Dialect for RedshiftDialect {
 /// Create an Amazon Redshift dialect instance
 pub fn redshift() -> DialectRef {
     Arc::new(RedshiftDialect)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_snowflake_reserved_keywords() {
+        let dialect = SnowflakeDialect;
+
+        assert!(dialect.is_reserved_keyword("SELECT"));
+        assert!(dialect.is_reserved_keyword("select"));
+        assert!(dialect.is_reserved_keyword("FROM"));
+        assert!(dialect.is_reserved_keyword("QUALIFY"));
+        assert!(dialect.is_reserved_keyword("WINDOW"));
+        // Reserved by ANSI in Snowflake's list.
+        assert!(dialect.is_reserved_keyword("ROWS"));
+        assert!(!dialect.is_reserved_keyword("my_column"));
+
+        // Unreserved keywords should NOT be reserved
+        assert!(!dialect.is_reserved_keyword("OVER"));
+        assert!(!dialect.is_reserved_keyword("PARTITION"));
+        assert!(!dialect.is_reserved_keyword("FIRST"));
+        assert!(!dialect.is_reserved_keyword("LAST"));
+        assert!(!dialect.is_reserved_keyword("ASC"));
+        assert!(!dialect.is_reserved_keyword("DESC"));
+        assert!(!dialect.is_reserved_keyword("LATERAL"));
+
+        // But they SHOULD be keywords
+        assert!(dialect.is_keyword("OVER"));
+        assert!(dialect.is_keyword("PARTITION"));
+        assert!(dialect.is_keyword("ROWS"));
+        assert!(dialect.is_keyword("FIRST"));
+        assert!(dialect.is_keyword("LAST"));
+        assert!(dialect.is_keyword("ASC"));
+        assert!(dialect.is_keyword("DESC"));
+        assert!(dialect.is_keyword("LATERAL"));
+        assert!(dialect.is_keyword("WINDOW"));
+        assert!(dialect.is_keyword("QUALIFY"));
+        assert!(dialect.is_keyword("FLATTEN"));
+        assert!(dialect.is_keyword("PIVOT"));
+        assert!(dialect.is_keyword("UNPIVOT"));
+
+        // Case-insensitive
+        assert!(dialect.is_keyword("over"));
+        assert!(dialect.is_keyword("Partition"));
+
+        // Still not a keyword
+        assert!(!dialect.is_keyword("my_column"));
+        assert!(!dialect.is_keyword("users"));
+    }
+
+    #[test]
+    fn a_word_that_cannot_be_a_keyword_matches_none() {
+        let d = SnowflakeDialect;
+        // 65 bytes with a two-byte character across the buffer's end.
+        let straddling = format!("{}é", "a".repeat(63));
+        assert_eq!(straddling.len(), 65);
+        assert!(!d.is_keyword(&straddling));
+        assert!(!d.is_reserved_keyword(&straddling));
+        // A keyword followed by enough text to overflow the buffer.
+        let long = format!("SELECT{}", "x".repeat(64));
+        assert!(!d.is_keyword(&long));
+        assert!(!d.is_keyword("sélect"));
+        assert!(d.is_keyword("select"));
+    }
+
+    #[test]
+    fn test_snowflake_identifier_rules() {
+        let dialect = SnowflakeDialect;
+
+        assert_eq!(dialect.identifier_quote_char(), '"');
+        assert_eq!(dialect.max_identifier_length(), Some(255));
+        assert!(!dialect.unquoted_identifiers_case_sensitive());
+    }
+
+    #[test]
+    fn test_snowflake_features() {
+        let dialect = SnowflakeDialect;
+
+        assert!(dialect.supports_cte());
+        assert!(dialect.supports_qualify());
+        assert!(dialect.supports_window_functions());
+        assert!(dialect.pipe_pipe_is_concat());
+        assert!(dialect.supports_named_args_operator());
+        assert!(!dialect.supports_json_operators());
+        assert!(dialect.supports_type_cast_operator());
+    }
+
+    #[test]
+    fn test_dialect_ref() {
+        let dialect = snowflake();
+
+        assert_eq!(dialect.name(), "snowflake");
+        assert!(dialect.is_reserved_keyword("SELECT"));
+    }
+
+    #[test]
+    fn test_postgres_dialect() {
+        let dialect = postgres();
+
+        assert_eq!(dialect.name(), "postgresql");
+        assert!(dialect.supports_lateral());
+        assert!(dialect.supports_window_functions());
+        assert!(dialect.pipe_pipe_is_concat());
+        assert!(dialect.supports_json_operators());
+        assert!(!dialect.supports_qualify());
+        assert!(!dialect.supports_time_travel());
+        assert!(!dialect.supports_flatten());
+        assert!(dialect.supports_type_cast_operator());
+    }
+
+    #[test]
+    fn test_databricks_dialect() {
+        let dialect = databricks();
+
+        assert_eq!(dialect.name(), "databricks");
+
+        // Identifier quoting: backticks (like BigQuery/MySQL)
+        assert_eq!(dialect.identifier_quote_char(), '`');
+
+        // Double-quoted text is a string literal, as in BigQuery
+        assert!(dialect.supports_double_quoted_strings());
+
+        // Backslash escapes active in single-quoted strings
+        assert!(dialect.backslash_escapes_in_single_quoted_strings());
+
+        // # is NOT a comment (unlike BigQuery/MySQL)
+        assert!(!dialect.hash_is_line_comment());
+
+        // No @ parameter syntax
+        assert!(!dialect.supports_at_sign_identifiers());
+
+        // :: type cast operator IS supported (like Snowflake/PostgreSQL)
+        assert!(dialect.supports_type_cast_operator());
+
+        // Databricks supports EXCEPT as star modifier
+        assert!(dialect.except_is_star_modifier());
+
+        // Time travel supported (VERSION AS OF / TIMESTAMP AS OF)
+        assert!(dialect.supports_time_travel());
+
+        // Core statement support
+        assert!(dialect.supports_merge());
+        assert!(dialect.supports_cte());
+        assert!(dialect.supports_lateral());
+        assert!(dialect.supports_qualify());
+        assert!(dialect.supports_pivot());
+        assert!(dialect.supports_unpivot());
+        assert!(dialect.supports_window_functions());
+        assert!(dialect.supports_sample());
+
+        // No FLATTEN (uses explode/posexplode instead)
+        assert!(!dialect.supports_flatten());
+
+        // || is concat
+        assert!(dialect.pipe_pipe_is_concat());
+
+        // Named args supported
+        assert!(dialect.supports_named_args_operator());
+
+        // Table-valued functions
+        assert!(dialect.is_table_valued_function("explode"));
+        assert!(dialect.is_table_valued_function("POSEXPLODE"));
+        assert!(!dialect.is_table_valued_function("UNNEST")); // That's BigQuery
+
+        // Alias-restricted words (Databricks reserved-words doc): identifiers,
+        // never a table alias.
+        assert!(!dialect.is_reserved_keyword("ANTI"));
+        assert!(!dialect.is_reserved_keyword("JOIN"));
+        assert!(!dialect.keyword_can_be_unquoted_alias("JOIN"));
+        assert!(!dialect.is_reserved_keyword("QUALIFY"));
+
+        // Identifier and alias eligibility differ by design.
+        assert!(dialect.keyword_can_be_unquoted_identifier("QUALIFY"));
+        assert!(dialect.keyword_can_be_unquoted_identifier("WINDOW"));
+        assert!(!dialect.keyword_can_be_unquoted_alias("ANTI"));
+        assert!(dialect.keyword_can_be_unquoted_alias("QUALIFY"));
+
+        // Non-reserved keywords
+        assert!(dialect.is_keyword("OPTIMIZE"));
+        assert!(dialect.is_keyword("VACUUM"));
+        assert!(dialect.is_keyword("CLONE"));
+        assert!(dialect.is_keyword("CATALOG"));
+        assert!(dialect.is_keyword("VOLUME"));
+        assert!(dialect.is_keyword("VERSION"));
+        assert!(dialect.is_keyword("ZORDER"));
+    }
+
+    #[test]
+    fn test_databricks_dialect_from_name() {
+        // All aliases should resolve to Databricks
+        assert_eq!(
+            dialect_from_name("databricks").unwrap().name(),
+            "databricks"
+        );
+        assert_eq!(dialect_from_name("dbx").unwrap().name(), "databricks");
+        assert_eq!(dialect_from_name("spark").unwrap().name(), "databricks");
+        assert_eq!(dialect_from_name("sparksql").unwrap().name(), "databricks");
+        assert_eq!(
+            dialect_from_name("Databricks").unwrap().name(),
+            "databricks"
+        );
+    }
+
+    #[test]
+    fn test_redshift_dialect_from_name() {
+        assert_eq!(dialect_from_name("redshift").unwrap().name(), "redshift");
+        assert_eq!(dialect_from_name("rs").unwrap().name(), "redshift");
+        assert_eq!(dialect_from_name("Redshift").unwrap().name(), "redshift");
+    }
+
+    #[test]
+    fn test_redshift_identifier_and_string_rules() {
+        let dialect = redshift();
+
+        // PostgreSQL-derived identifier handling, but Redshift's 127-byte limit.
+        assert_eq!(dialect.identifier_quote_char(), '"');
+        assert_eq!(dialect.max_identifier_length(), Some(127));
+        assert!(!dialect.unquoted_identifiers_case_sensitive());
+        assert!(dialect.extra_identifier_chars().contains(&'$'));
+        assert!(!dialect.extra_identifier_chars().contains(&'#'));
+
+        // "..." is an identifier, not a string literal.
+        assert!(!dialect.supports_double_quoted_strings());
+        // '...' uses '' doubling, not backslash escapes.
+        assert!(!dialect.backslash_escapes_in_single_quoted_strings());
+        // No E'...' escape strings, but $$...$$ procedure bodies are supported.
+        assert!(!dialect.supports_escape_string_literals());
+        assert!(dialect.supports_dollar_quoted_strings());
+    }
+
+    #[test]
+    fn test_redshift_reserved_keywords() {
+        let dialect = redshift();
+
+        // Core SQL keywords.
+        assert!(dialect.is_reserved_keyword("SELECT"));
+        assert!(dialect.is_reserved_keyword("from"));
+
+        // Redshift-specific reserved words (encoding / COPY / load vocabulary).
+        assert!(dialect.is_reserved_keyword("ENCODE"));
+        assert!(dialect.is_reserved_keyword("IDENTITY"));
+        assert!(dialect.is_reserved_keyword("CREDENTIALS"));
+        assert!(dialect.is_reserved_keyword("ALLOWOVERWRITE"));
+        assert!(dialect.is_reserved_keyword("AES256"));
+        assert!(dialect.is_reserved_keyword("ANALYZE"));
+
+        // These reserved-in-Redshift words are NOT reserved → cannot be a bare alias.
+        assert!(!dialect.keyword_can_be_unquoted_identifier("ENCODE"));
+
+        // Ordinary identifiers are not reserved.
+        assert!(!dialect.is_reserved_keyword("my_column"));
+    }
+
+    #[test]
+    fn test_redshift_feature_flags() {
+        let dialect = redshift();
+
+        // Supported.
+        assert!(dialect.supports_cte());
+        assert!(dialect.supports_window_functions());
+        assert!(dialect.supports_merge());
+        assert!(dialect.supports_pivot());
+        assert!(dialect.supports_unpivot());
+        assert!(dialect.pipe_pipe_is_concat());
+        assert!(dialect.supports_type_cast_operator());
+        assert!(dialect.scripting_requires_begin());
+
+        // Not supported in Redshift (diverges from PostgreSQL).
+        assert!(!dialect.supports_lateral());
+        assert!(!dialect.supports_distinct_on());
+        assert!(!dialect.supports_returning());
+        assert!(!dialect.supports_qualify());
+        assert!(!dialect.supports_sample());
+        assert!(!dialect.supports_time_travel());
+        assert!(!dialect.supports_for_update());
+        assert!(!dialect.supports_json_operators());
+        assert!(!dialect.supports_named_args_operator());
+    }
 }

@@ -41,6 +41,12 @@ use crate::formatter::config::{FormatterConfig, IndentStyle, KeywordCase, LineBr
 use crate::formatter::span_tracker::SpanTracker;
 use crate::lexer::{Span, TriviaKind};
 
+/// The tokens of `tokens`, in source order, lying within `span`.
+fn tokens_within(tokens: &[crate::lexer::Token], span: Span) -> &[crate::lexer::Token] {
+    let from = &tokens[tokens.partition_point(|t| t.span.start < span.start)..];
+    &from[..from.partition_point(|t| t.span.end <= span.end)]
+}
+
 /// Output builder with automatic span tracking and CST-based trivia preservation
 pub struct Printer<'a> {
     /// Formatter configuration
@@ -896,12 +902,12 @@ impl<'a> Printer<'a> {
             .map(|arena| arena.get_drop_pg_policy_stmt(id))
     }
 
-    pub fn get_drop_pg_trigger_stmt(
+    pub fn get_drop_trigger_stmt(
         &self,
-        id: crate::syntax::SyntaxDropPgTriggerStmtId,
-    ) -> Option<&'a crate::syntax::SyntaxDropPgTriggerStmt> {
+        id: crate::syntax::SyntaxDropTriggerStmtId,
+    ) -> Option<&'a crate::syntax::SyntaxDropTriggerStmt> {
         self.syntax_arena
-            .map(|arena| arena.get_drop_pg_trigger_stmt(id))
+            .map(|arena| arena.get_drop_trigger_stmt(id))
     }
 
     pub fn get_drop_projection_policy(
@@ -1535,27 +1541,19 @@ impl<'a> Printer<'a> {
     /// The span from the first to the last token lying within
     /// `start..end`; `None` where none does or no CST is attached.
     pub(crate) fn tokens_span_within(&self, start: u32, end: u32) -> Option<Span> {
-        let mut within = self
-            .cst?
-            .tokens
-            .iter()
-            .filter(|t| t.span.start >= start && t.span.end <= end);
-        let first = within.next()?.span;
-        let last = within.next_back().map_or(first, |t| t.span);
+        let within = tokens_within(&self.cst?.tokens, Span { start, end });
         Some(Span {
-            start: first.start,
-            end: last.end,
+            start: within.first()?.span.start,
+            end: within.last()?.span.end,
         })
     }
 
     /// The span of the first token starting at or after `start`; `None`
     /// where none does or no CST is attached.
     pub(crate) fn token_span_from(&self, start: u32) -> Option<Span> {
-        self.cst?
-            .tokens
-            .iter()
-            .find(|t| t.span.start >= start)
-            .map(|t| t.span)
+        let tokens = &self.cst?.tokens;
+        let at = tokens.partition_point(|t| t.span.start < start);
+        tokens.get(at).map(|t| t.span)
     }
 
     /// The span of the token with text ending at `end`; `None` where none
@@ -2254,9 +2252,8 @@ impl<'a> Printer<'a> {
             return;
         };
         let mut previous_end: Option<u32> = None;
-        for token in cst.tokens.iter().filter(|t| {
-            t.span.start >= span.start && t.span.end <= span.end && t.span.start < t.span.end
-        }) {
+        let words = tokens_within(&cst.tokens, span).iter();
+        for token in words.filter(|t| t.span.start < t.span.end) {
             if previous_end.is_some_and(|end| end < token.span.start) {
                 self.space();
             }
@@ -2276,9 +2273,8 @@ impl<'a> Printer<'a> {
             return;
         };
         let mut previous_end: Option<u32> = None;
-        for token in cst.tokens.iter().filter(|t| {
-            t.span.start >= span.start && t.span.end <= span.end && t.span.start < t.span.end
-        }) {
+        let words = tokens_within(&cst.tokens, span).iter();
+        for token in words.filter(|t| t.span.start < t.span.end) {
             if previous_end.is_some_and(|end| end < token.span.start) {
                 self.space();
             }

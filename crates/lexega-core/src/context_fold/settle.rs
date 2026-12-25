@@ -5,7 +5,7 @@
 //! paths ([`settle_runs`]).
 
 use crate::context_fold::held_texts::{
-    held_text_read, raw_variable_in, routine_names, AssignedTexts,
+    held_text_read, routine_names, writes_variable_text, AssignedTexts, SplicedTexts,
 };
 use crate::context_fold::in_force::RoutinePlace;
 use crate::context_fold::keys::{StaticKeys, VarId};
@@ -15,10 +15,10 @@ use crate::context_fold::steps::{
     resolve_steps, DefinedInText, PendingStep, StatementStep, StepAssignment, TextOrigin,
 };
 use crate::context_fold::text_effects::{text_place, text_session_kept, TextStart};
-use crate::context_fold::touches::{CarriedRoutines, Leaves, ScriptTouches};
+use crate::context_fold::touches::{CarriedInto, Leaves, ScriptTouches};
 use crate::context_fold::variables::{FlowVariable, VariableScope};
 use crate::dynamic_bodies::{BuiltSteps, DynamicBodies};
-use crate::{ast, dialect, driver, ir, lexer, IdentKey};
+use crate::{ast, dialect, ir, lexer, IdentKey};
 
 /// A statement whose SQL text writes a variable raw, or that calls the
 /// routine a variable's value names, read again once every statement is
@@ -38,12 +38,13 @@ pub(super) struct HeldRun<'s> {
 
 /// A [`HeldRun`] with what the flow-insensitive reading of the variables
 /// ([`AssignedTexts`]) knows of the text it runs.
-pub(super) struct PreparedRun<'s> {
-    pub(super) step: usize,
+pub struct PreparedRun<'s> {
+    pub step: usize,
     stmt: &'s ast::AstStmt,
+    scope: VariableScope,
     /// The pieces of the text it runs: where it calls a routine by value,
     /// those of the argument that routine runs as SQL text.
-    pub(super) pieces: Vec<ir::dynamic_sql::TextPiece>,
+    pub pieces: Vec<ir::dynamic_sql::TextPiece>,
     /// What it sets of the namespace apart from the text it runs.
     namespace: NamespaceSet,
     /// The routine's run, where it calls one by value that runs SQL text.
@@ -52,7 +53,7 @@ pub(super) struct PreparedRun<'s> {
     may_not_run: bool,
     /// Each variable written raw read as each text it may hold, a value not
     /// known standing where it is written.
-    texts: Option<Vec<Vec<ir::dynamic_sql::TextPiece>>>,
+    texts: Option<SplicedTexts>,
     /// Whether `texts` holds the text of every variable written raw in it.
     known: bool,
 }
@@ -81,7 +82,7 @@ impl<'s> PreparedRun<'s> {
             Some(ValueTarget { variable, exec }) => {
                 let (names, unknown) = assigned
                     .texts(variable, &mut Vec::new())
-                    .map_or((Vec::new(), true), |texts| routine_names(&texts, sql));
+                    .map_or((Vec::new(), true), |texts| routine_names(&texts.list, sql));
                 let running: Vec<ir::dynamic_sql::SqlRun<'s>> = names
                     .iter()
                     .filter_map(|name| ir::dynamic_sql::sql_run_named(exec, name.clone(), sql))
@@ -123,12 +124,11 @@ impl<'s> PreparedRun<'s> {
             None => (None, false, pieces),
         };
         let texts = assigned.spliced(&pieces, scope, &mut Vec::new());
-        let known = texts
-            .as_ref()
-            .is_some_and(|texts| !texts.iter().any(|text| raw_variable_in(text)));
+        let known = texts.as_ref().is_some_and(SplicedTexts::known);
         Self {
             step,
             stmt,
+            scope,
             pieces,
             namespace,
             run,
@@ -138,57 +138,84 @@ impl<'s> PreparedRun<'s> {
         }
     }
 
+    /// The pieces of the text it runs where it calls a routine by value and
+    /// every routine the value may name runs SQL text in one place: the
+    /// statement runs that text, and calls no routine.
+    pub fn text_alone(&self) -> Option<&[ir::dynamic_sql::TextPiece]> {
+        (self.run.is_some() && !self.may_not_run).then_some(self.pieces.as_slice())
+    }
+
+    /// Where it is written.
+    pub fn owner(&self) -> lexer::token::Span {
+        self.stmt.span()
+    }
+
+    /// The scope its variables are read in.
+    pub fn scope(&self) -> VariableScope {
+        self.scope
+    }
+
     /// Whether the text it runs is read along the script's paths: a
-    /// variable written raw in it holds texts not known wherever it is
-    /// read, as one built from its own earlier value does.
-    pub(super) fn along_paths(&self) -> bool {
-        !self.pieces.is_empty() && !self.known
+    /// variable is written raw in it, and each path holds the text it was
+    /// last given.
+    pub fn along_paths(&self) -> bool {
+        writes_variable_text(&self.pieces)
     }
 }
 
-/// Passes of the script's paths whose texts read along them may change
-/// what the next reads, before they are not read along the paths.
-pub(super) const PATH_ROUNDS: usize = 3;
-
 /// The steps, before the texts statements run are read into them, and what
 /// [`settle_runs`] reads them against, kept to settle them again.
-pub(super) struct SettleBase {
-    pub(super) steps: Vec<StatementStep>,
-    pub(super) pending: Vec<PendingStep>,
-    pub(super) keys: StaticKeys,
-    pub(super) named: std::collections::BTreeMap<IdentKey, Vec<usize>>,
-    pub(super) routines: usize,
+pub struct SettleBase {
+    pub steps: Vec<StatementStep>,
+    pub pending: Vec<PendingStep>,
+    pub keys: StaticKeys,
+    pub named: std::collections::BTreeMap<IdentKey, Vec<usize>>,
+    pub routines: usize,
+}
+
+/// The texts a run that writes a variable's text in is read with
+/// ([`settle_runs`]).
+#[derive(Clone, Copy)]
+pub enum TextsOf<'p> {
+    /// Those its variables are ever assigned.
+    Assignments,
+    /// The one the statement writes, its variables not known: the script's
+    /// paths are walked next, and say which they hold.
+    PathsNext,
+    /// Those the script's paths reach it with, by its step.
+    Paths(&'p std::collections::BTreeMap<usize, Vec<Vec<ir::dynamic_sql::TextPiece>>>),
 }
 
 /// What [`settle_runs`] reads and settles.
-pub(super) struct SettleInputs<'a> {
-    pub(super) steps: &'a mut Vec<StatementStep>,
-    pub(super) pending: Vec<PendingStep>,
-    pub(super) keys: &'a mut StaticKeys,
-    pub(super) reading: &'a mut DynamicBodies,
-    pub(super) text_starts: &'a mut std::collections::BTreeMap<(u32, u32), TextStart>,
-    pub(super) routine_spans: &'a [lexer::token::Span],
-    pub(super) named: &'a std::collections::BTreeMap<IdentKey, Vec<usize>>,
-    pub(super) holders: &'a [Option<usize>],
+pub struct SettleInputs<'a> {
+    pub steps: &'a mut Vec<StatementStep>,
+    pub pending: Vec<PendingStep>,
+    pub keys: &'a mut StaticKeys,
+    pub reading: &'a mut DynamicBodies,
+    pub text_starts: &'a mut std::collections::BTreeMap<(u32, u32), TextStart>,
+    pub routine_spans: &'a [lexer::token::Span],
+    pub named: &'a std::collections::BTreeMap<IdentKey, Vec<usize>>,
+    pub holders: &'a [Option<usize>],
     /// What a run of each routine leaves its caller.
-    pub(super) leaves: &'a [Leaves],
-    pub(super) routines: usize,
+    pub leaves: &'a [Leaves],
+    pub routines: usize,
     /// The routines the scripts run before leave in force.
-    pub(super) carried: &'a CarriedRoutines,
-    pub(super) sql: &'a str,
-    pub(super) dialect: &'a dyn dialect::Dialect,
+    pub carried: &'a dyn CarriedInto,
+    pub sql: &'a str,
+    pub dialect: &'a dyn dialect::Dialect,
 }
 
-/// The steps of `inputs` with the SQL text each of `runs` runs read: the
-/// texts the flow-insensitive reading knows; else, where `paths` gives its
-/// step, the texts the script's paths reach it with, each alone, as a path
-/// that reaches it with a variable unassigned holds a value not known
-/// there; else the text as written. Then what each statement's text calls,
+/// The steps of `inputs` with the SQL text each of `runs` runs read: where
+/// `texts_of` gives its step, the texts the script's paths reach it with,
+/// each alone, as a path that reaches it with a variable unassigned holds a
+/// value not known there; where they do not, or hold one not known that the
+/// flow-insensitive reading knows, the texts that reading gives; else the
+/// text as written. Then what each statement's text calls,
 /// defines and puts in force, and the steps resolved against the routines
 /// ([`resolve_steps`]).
-pub(super) fn settle_runs(
+pub fn settle_runs(
     runs: &[PreparedRun<'_>],
-    paths: &std::collections::BTreeMap<usize, Vec<Vec<ir::dynamic_sql::TextPiece>>>,
+    texts_of: TextsOf<'_>,
     inputs: SettleInputs<'_>,
 ) -> ScriptTouches {
     let SettleInputs {
@@ -219,7 +246,9 @@ pub(super) fn settle_runs(
             effect_step.text_keeps = text_session_kept(dialect.script_flow().run_session, run);
             effect_step.text_may_not_run = held.may_not_run;
             pending_step.text_run = Some(held.stmt.span());
-            pending_step.runs = pending_step.runs.map(|_| driver::ContextKind::Dynamic);
+            pending_step.runs = pending_step
+                .runs
+                .map(|_| crate::statement_runs::ContextKind::Dynamic);
             let start = match text_place(run) {
                 ir::dynamic_sql::RunPlace::Session => Some(TextStart::Caller),
                 ir::dynamic_sql::RunPlace::SessionDatabase(database) => {
@@ -237,15 +266,18 @@ pub(super) fn settle_runs(
         }
         // Past what one reading holds, the text as the statement writes
         // it, which its first reading read.
-        let (texts, none_yet) = match (held.known, paths.get(&held.step)) {
-            (false, Some(texts)) => (texts.clone(), false),
-            (true, Some(_) | None) | (false, None) => (
-                held.texts
-                    .clone()
-                    .unwrap_or_else(|| vec![held.pieces.clone()]),
-                true,
-            ),
+        let along = match texts_of {
+            TextsOf::PathsNext if held.along_paths() => Some((vec![held.pieces.clone()], true)),
+            TextsOf::PathsNext | TextsOf::Assignments => None,
+            TextsOf::Paths(paths) => paths
+                .get(&held.step)
+                .filter(|texts| !held.known || !texts.iter().any(|text| writes_variable_text(text)))
+                .map(|texts| (texts.clone(), false)),
         };
+        let (texts, none_yet) = along.unwrap_or_else(|| {
+            let assigned = held.texts.as_ref().map(SplicedTexts::each);
+            (assigned.unwrap_or_else(|| vec![held.pieces.clone()]), true)
+        });
         if held.run.is_none() && none_yet && texts.iter().all(|text| *text == held.pieces) {
             continue;
         }
@@ -299,6 +331,14 @@ pub(super) fn settle_runs(
             }
         }
         pending_step.text_read = true;
+        // What text run elsewhere calls, defines and puts in force is none
+        // of this session's.
+        if steps
+            .get(at)
+            .is_some_and(StatementStep::runs_text_elsewhere)
+        {
+            continue;
+        }
         pending_step.text_table_called = read.table_called.clone();
         pending_step.text_called = read.called.clone();
         pending_step.text_executes = read.executes.clone();

@@ -4,12 +4,14 @@
 //! The facts the DDL families derive for a statement, with the command plan
 //! and what the families read a script's statements with ([`DdlReading`]).
 
-use crate::context_fold::ScriptContextFold;
+use crate::facts::reasoning::ScriptFold;
 use crate::families::calls::{routine_calls, split_calls, statement_calls_at, StatementCalls};
 use crate::families::ddl_family::{ddl_family, DdlFamily, FamilyReader, Stub};
 use crate::families::evaluate::StatementFactsSink;
-use crate::families::query::{unload_query_facts, QueryReading};
+use crate::families::nested_in;
+use crate::families::query::{unload_query_facts, with_expressions, QueryReading};
 use crate::flatten::collect_declare_handlers;
+use crate::relations::effects::{procedure_rename, ProcedureRename};
 use crate::routines::documented_routine;
 use crate::{ast, facts, ir, lexer};
 
@@ -62,6 +64,7 @@ pub(crate) fn ddl_statement_facts(
     // The texts its variables hold name what `IDENTIFIER($v)` names.
     let _values = fold.enter_statement(stmt.span().start);
     let function_catalog = functions.at(stmt.span().start);
+    let nested_before = nested_in(out);
     let family = ddl_family(stmt, sql, placeholders);
     if only.is_some_and(|reader| family.reader() != reader) {
         return;
@@ -109,7 +112,9 @@ pub(crate) fn ddl_statement_facts(
                 }
             }
             push_facts(out, || {
-                let mut facts = facts::extract::derive_facts_from_table_plan(&plan, sql);
+                let mut facts = with_expressions(stmt, query, nested_before, |expressions| {
+                    facts::extract::derive_facts_from_table_plan(&plan, expressions)
+                });
                 // `SELECT … INTO new_table` is a query: its kind is `select`.
                 if matches!(stmt, ast::AstStmt::Select(_)) {
                     facts.kind = facts::StatementKind::Select;
@@ -133,8 +138,8 @@ pub(crate) fn ddl_statement_facts(
                     }
                 }
                 // A table an earlier statement of the script made temporary; a
-                // CREATE states its own. A `TRUNCATE` of a list truncates temporary
-                // tables alone where each it lists is one.
+                // CREATE states its own. A `TRUNCATE` or a `DROP` of a list acts on
+                // temporary tables alone where each it lists is one.
                 let start = stmt.span().start;
                 let creates =
                     matches!(stmt, ast::AstStmt::CreateTable(_) | ast::AstStmt::Select(_));
@@ -153,8 +158,7 @@ pub(crate) fn ddl_statement_facts(
                         target.temporary
                             || query
                                 .relations
-                                .relations
-                                .at(start)
+                                .at(start, fold.reading())
                                 .temporary(&named, &fold.session_context_at(start))
                     });
                 if made_temporary {
@@ -211,7 +215,16 @@ pub(crate) fn ddl_statement_facts(
                     // and attached to `ddl.view`.
                     if let ast::AstStmt::CreateView(cv) = stmt {
                         if let Some(ddl) = facts.ddl.as_mut() {
-                            ddl.view = facts::extract::project_view_prelude_facts(cv, sql);
+                            let (view, nested) =
+                                with_expressions(stmt, query, nested_before, |expressions| {
+                                    let view = facts::extract::project_view_prelude_facts(
+                                        cv,
+                                        &expressions,
+                                    );
+                                    (view, expressions.into_nested())
+                                });
+                            ddl.view = view;
+                            facts.nested_queries.extend(nested);
                         }
                     }
                     if let ast::AstStmt::AlterView(av) = stmt {
@@ -493,9 +506,9 @@ pub(crate) fn ddl_statement_facts(
             });
         }
         // Functions, a generic `DROP FUNCTION` among them.
-        DdlFamily::Function(plan) => {
-            push_facts(out, || function_facts(stmt, plan, sql, script_reasoning))
-        }
+        DdlFamily::Function(plan) => push_facts(out, || {
+            function_facts(stmt, plan, query, nested_before, script_reasoning)
+        }),
         DdlFamily::CreateFunction(f) => push_facts(out, || {
             function_facts(
                 stmt,
@@ -505,7 +518,8 @@ pub(crate) fn ddl_statement_facts(
                     fold.synonyms(),
                     script_reasoning,
                 ),
-                sql,
+                query,
+                nested_before,
                 script_reasoning,
             )
         }),
@@ -518,7 +532,8 @@ pub(crate) fn ddl_statement_facts(
                     fold.synonyms(),
                     script_reasoning,
                 ),
-                sql,
+                query,
+                nested_before,
                 script_reasoning,
             )
         }),
@@ -694,7 +709,9 @@ pub(crate) fn ddl_statement_facts(
         // pattern as `DdlPlanKind` / `MssqlDdlKind` for DDL statements.
         DdlFamily::Policy(plan, origin) => {
             push_facts(out, || {
-                facts::extract::derive_facts_from_policy_plan(&plan, origin, sql)
+                with_expressions(stmt, query, nested_before, |expressions| {
+                    facts::extract::derive_facts_from_policy_plan(&plan, origin, expressions)
+                })
             });
         }
         DdlFamily::Integration(plan) => {
@@ -738,7 +755,12 @@ pub(crate) fn ddl_statement_facts(
                 let mut facts = facts::extract::derive_facts_from_backup_plan(&plan, sql);
                 facts.ddl =
                     command_plan(stmt, sql, placeholders, function_catalog, query, reasoning).map(
-                        |plan| facts::extract::ddl_of_plan(&plan, facts::ObjectKind::Database),
+                        |plan| {
+                            Box::new(facts::extract::ddl_of_plan(
+                                &plan,
+                                facts::ObjectKind::Database,
+                            ))
+                        },
                     );
                 facts
             });
@@ -846,7 +868,12 @@ pub(crate) fn ddl_statement_facts(
                 let mut facts = facts::extract::derive_facts_from_restore_plan(&plan, sql);
                 facts.ddl =
                     command_plan(stmt, sql, placeholders, function_catalog, query, reasoning).map(
-                        |plan| facts::extract::ddl_of_plan(&plan, facts::ObjectKind::Database),
+                        |plan| {
+                            Box::new(facts::extract::ddl_of_plan(
+                                &plan,
+                                facts::ObjectKind::Database,
+                            ))
+                        },
                     );
                 facts
             });
@@ -1127,8 +1154,14 @@ pub(crate) fn ddl_statement_facts(
             push_facts(out, || {
                 let mut facts = facts::extract::derive_facts_mssql_audit(kind, a.span, audit);
                 facts.ddl =
-                    command_plan(stmt, sql, placeholders, function_catalog, query, reasoning)
-                        .map(|plan| facts::extract::ddl_of_plan(&plan, facts::ObjectKind::Generic));
+                    command_plan(stmt, sql, placeholders, function_catalog, query, reasoning).map(
+                        |plan| {
+                            Box::new(facts::extract::ddl_of_plan(
+                                &plan,
+                                facts::ObjectKind::Generic,
+                            ))
+                        },
+                    );
                 facts
             });
         }
@@ -1147,8 +1180,14 @@ pub(crate) fn ddl_statement_facts(
             push_facts(out, || {
                 let mut facts = facts::extract::derive_facts_stmt_kind_only(kind, e.span);
                 facts.ddl =
-                    command_plan(stmt, sql, placeholders, function_catalog, query, reasoning)
-                        .map(|plan| facts::extract::ddl_of_plan(&plan, facts::ObjectKind::Generic));
+                    command_plan(stmt, sql, placeholders, function_catalog, query, reasoning).map(
+                        |plan| {
+                            Box::new(facts::extract::ddl_of_plan(
+                                &plan,
+                                facts::ObjectKind::Generic,
+                            ))
+                        },
+                    );
                 facts
             });
         }
@@ -1208,8 +1247,14 @@ pub(crate) fn ddl_statement_facts(
                     security_object,
                 );
                 facts.ddl =
-                    command_plan(stmt, sql, placeholders, function_catalog, query, reasoning)
-                        .map(|plan| facts::extract::ddl_of_plan(&plan, facts::ObjectKind::Generic));
+                    command_plan(stmt, sql, placeholders, function_catalog, query, reasoning).map(
+                        |plan| {
+                            Box::new(facts::extract::ddl_of_plan(
+                                &plan,
+                                facts::ObjectKind::Generic,
+                            ))
+                        },
+                    );
                 facts
             });
         }
@@ -1258,25 +1303,64 @@ pub(crate) fn ddl_statement_facts(
                 }
             });
             let routine = documented_routine(sql, e.called_name_span());
+            let command_passwords = ddl.fold.command_passwords();
             let mssql_exec_facts = Some(facts::ddl::MssqlExecFacts {
                 procedure_name: procedure_name_lower.clone(),
                 args_text: args_text_lower,
-                args: facts::extract::project_call_arguments(args, sql, routine),
+                args: facts::extract::project_call_arguments(args, sql, routine, command_passwords),
             });
             // An `EXEC` of a procedure names it as a `CALL` does, with its
             // arguments; `EXEC (@sql)` calls none.
             let procedure = e.called_name_span().map(|_| {
                 let plan =
                     command_plan(stmt, sql, placeholders, function_catalog, query, reasoning);
-                let ddl = facts::extract::derive_facts_from_command(
+                let mut ddl = facts::extract::derive_facts_from_command(
                     facts::extract::CommandKind::MssqlExec,
                     e.span,
                     plan.as_ref(),
                     sql,
                 )
                 .ddl;
+                // `EXEC sp_rename` of a table renames it as `RENAME TABLE` does,
+                // of a column as `ALTER TABLE … RENAME COLUMN` does.
+                let renames = procedure_rename(e, sql).and_then(|rename| match rename {
+                    ProcedureRename::Table { from, to } => Some(facts::ddl::TableFacts {
+                        renamed: true,
+                        renames: vec![facts::ddl::TableRenamePair {
+                            from: facts::extract::ddl_target_name(&from),
+                            to: facts::extract::ddl_target_name(&to),
+                        }],
+                        ..facts::ddl::TableFacts::default()
+                    }),
+                    ProcedureRename::Column { table, from, to } => {
+                        let name = |name: String| {
+                            facts::identity::IdentName::of_as(
+                                name,
+                                facts::identity::TextOrigin::NameIn(e.span),
+                                crate::dialect::NameKind::Column,
+                            )
+                        };
+                        Some(facts::ddl::TableFacts {
+                            renamed_columns: vec![facts::ddl::ColumnRenamePair {
+                                from: name(from),
+                                to: name(to),
+                                table: Some(facts::extract::ddl_target_name(&table)),
+                            }],
+                            ..facts::ddl::TableFacts::default()
+                        })
+                    }
+                    ProcedureRename::Unread { .. } => None,
+                });
+                if let (Some(ddl), Some(renames)) = (ddl.as_mut(), renames) {
+                    ddl.table = Some(renames);
+                }
                 let call = facts::ddl::CallFacts {
-                    arguments: facts::extract::project_call_arguments(args, sql, routine),
+                    arguments: facts::extract::project_call_arguments(
+                        args,
+                        sql,
+                        routine,
+                        command_passwords,
+                    ),
                 };
                 (ddl, call)
             });
@@ -1359,6 +1443,7 @@ pub(crate) fn ddl_statement_facts(
                         args,
                         sql,
                         documented_routine(sql, Some(*name)),
+                        ddl.fold.command_passwords(),
                     ),
                 });
                 facts
@@ -1422,15 +1507,21 @@ pub(crate) fn ddl_statement_facts(
         }
         // A grantee of unstated kind is the principal the script creates
         // of its name before the statement, where it shows one; a
-        // permission written with no `ON` is on the database the script's
-        // `USE` names. With a catalog, the reasoning provider answers what
-        // the grant reaches.
+        // permission written with no `ON`, and MySQL's `ON *`, is on the
+        // database the script's `USE` names: the session's schema where
+        // the dialect's database is the schema. With a catalog, the
+        // reasoning provider answers what the grant reaches.
         DdlFamily::Privilege(mut plan) => {
             let at = stmt.span().start;
             plan.settle_grantees(|name, namespace| {
                 fold.created_principal_at(sql, name, at, namespace)
             });
-            plan.settle_current_database(fold.session_context_at(at).db.as_deref());
+            let session = fold.session_context_at(at);
+            plan.settle_current_database(match query.meaning.database_level {
+                crate::dialect::DatabaseLevel::Schema => session.schema.as_deref(),
+                crate::dialect::DatabaseLevel::AboveSchema
+                | crate::dialect::DatabaseLevel::NotStated => session.db.as_deref(),
+            });
             push_facts(out, || {
                 privilege_plan_facts(&plan, sql, query.catalog, reasoning)
             })
@@ -1457,7 +1548,8 @@ pub(crate) fn ddl_statement_facts(
 fn function_facts(
     stmt: &ast::AstStmt,
     mut plan: ir::FunctionPlan,
-    sql: &str,
+    query: &QueryReading<'_>,
+    nested_before: usize,
     script_reasoning: &dyn facts::reasoning::ScriptReasoning,
 ) -> facts::StatementFacts {
     if let ast::AstStmt::CreateFunction(s) = stmt {
@@ -1470,7 +1562,9 @@ fn function_facts(
             }
         }
     }
-    facts::extract::derive_facts_from_function_plan(&plan, sql)
+    with_expressions(stmt, query, nested_before, |expressions| {
+        facts::extract::derive_facts_from_function_plan(&plan, stmt.node_id(), expressions)
+    })
 }
 
 /// The facts of a procedure `plan`, the plan of `stmt`, with the
@@ -1620,7 +1714,7 @@ pub(crate) struct DdlReading<'a> {
     pub(super) sql: &'a str,
     /// The placeholder spans `sql` was parsed with.
     placeholders: &'a [lexer::token::Span],
-    pub(super) fold: &'a ScriptContextFold,
+    pub(super) fold: &'a dyn ScriptFold,
     /// The script's function catalogs, in the dialect it was parsed in.
     functions: &'a ir::ScriptFunctions,
     reasoning: &'a dyn facts::reasoning::Reasoning,
@@ -1641,7 +1735,7 @@ impl<'a> DdlReading<'a> {
         script: &ast::AstScript,
         sql: &'a str,
         placeholders: &'a [lexer::token::Span],
-        fold: &'a ScriptContextFold,
+        fold: &'a dyn ScriptFold,
         functions: &'a ir::ScriptFunctions,
         reasoning: &'a dyn facts::reasoning::Reasoning,
         query: &'a QueryReading<'a>,

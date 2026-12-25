@@ -34,6 +34,7 @@ use crate::ast::{
 use crate::dialect::{Dialect, LabelPosition, SnowflakeDialect};
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Operator, Punctuation, Span, Token, TokenKind};
+use crate::secrets::{Naming, SecretPlace};
 use crate::syntax::{
     SyntaxJinjaInlineFragment, SyntaxJinjaInlineFragmentId, SyntaxJinjaInlineFragmentKind,
 };
@@ -154,6 +155,10 @@ pub struct Parser<'a> {
     /// seen while parsing, so consumers that quote source text can mask
     /// them and a credential value never reaches an output.
     pub(crate) redaction_spans: Vec<crate::lexer::token::Span>,
+    /// Those of [`Self::redaction_spans`], once for each time recorded, that
+    /// are variables and placeholders written for what is named for a secret
+    /// only as a key; any other is taken as a secret's.
+    pub(crate) key_places: Vec<crate::lexer::token::Span>,
     /// Where each dollar-quoted region read as a routine's or a block's
     /// body opens: code, whose comments are the code's. Any other
     /// dollar-quoted region is a string, data whose text holds no comment.
@@ -179,6 +184,13 @@ pub struct Parser<'a> {
     /// hold a comma or a sort direction (`ORDER BY total <text>`), and says
     /// nothing of a name or a value. Empty unless a caller installs them.
     pub(crate) unknown_text: Vec<crate::lexer::token::Span>,
+    /// The source as it reads, for the bodies written as strings of each
+    /// depth; empty where the caller gives none.
+    pub(crate) readings: &'a [String],
+    /// How many bodies written as strings hold what this reads.
+    pub(crate) depth: usize,
+    /// The bodies written as strings met.
+    pub(crate) bodies_met: super::as_read::BodiesMet,
     pub(crate) id_gen: Rc<crate::ast::NodeIdGenerator>,
     /// Whether the statement `parse_statement` reads next is the first of a
     /// batch: set by the script loop for its top-level statement, and taken
@@ -208,6 +220,9 @@ pub struct Parser<'a> {
     /// variable target list (PL/pgSQL), where `INTO` would otherwise name a
     /// new table, and a statement led by `PERFORM` as a query.
     pub(crate) dollar_body_block_depth: u32,
+    /// Where the declarations in a block's body last found to open no nested
+    /// block end: a `DECLARE` before it opens none.
+    pub(crate) declared_without_block_to: usize,
     /// Whether the body being read is one an `END` closes (a block's, an
     /// `IF`'s, a loop's), where a block closes at such an `END`
     /// ([`Self::closes_block_at`]).
@@ -828,12 +843,16 @@ impl<'a> Parser<'a> {
             idx: 0,
             recovery_errors: Vec::new(),
             redaction_spans: Vec::new(),
+            key_places: Vec::new(),
             foreign_bodies: Vec::new(),
             dollar_bodies: Vec::new(),
             read_bodies: Vec::new(),
             cut_statements: Vec::new(),
             placeholder_spans: Vec::new(),
             unknown_text: Vec::new(),
+            readings: &[],
+            depth: 0,
+            bodies_met: super::as_read::BodiesMet::default(),
             id_gen: Rc::new(crate::ast::NodeIdGenerator::new()),
             batch_start: false,
             batch_ended: false,
@@ -843,6 +862,7 @@ impl<'a> Parser<'a> {
             odbc_call: None,
             loop_body_depth: 0,
             dollar_body_block_depth: 0,
+            declared_without_block_to: 0,
             in_end_closed_body: false,
             in_connect_by: false,
             declared_columns: std::collections::HashMap::new(),
@@ -975,33 +995,6 @@ impl<'a> Parser<'a> {
             && first.kind.is_string_literal()
             && !self.span_overlaps_placeholder(first.span);
         recorded.then_some(first.span)
-    }
-
-    /// Promote a dynamic-SQL string argument that overlaps a rendered
-    /// placeholder to [`crate::ast::AstLiteral::StringWithJinja`]. The render
-    /// substitutes an undefined `{{ … }}` to a placeholder span; the string
-    /// text no longer shows the hole, but the injected value splices in there
-    /// at run time — the classic dynamic-SQL injection splice. Marking it
-    /// StringWithJinja makes the dynamic-SQL classifier treat the argument as a
-    /// dynamic Concat rather than a clean literal. A literal with no placeholder
-    /// (or any non-string expression) is returned unchanged.
-    pub(crate) fn promote_placeholder_dynamic_sql_arg(
-        &self,
-        expr: crate::ast::AstExpr,
-    ) -> crate::ast::AstExpr {
-        if let crate::ast::AstExpr::Literal {
-            node_id,
-            literal: crate::ast::AstLiteral::String { span },
-        } = &expr
-        {
-            if self.span_overlaps_placeholder(*span) {
-                return crate::ast::AstExpr::Literal {
-                    node_id: *node_id,
-                    literal: crate::ast::AstLiteral::StringWithJinja { span: *span },
-                };
-            }
-        }
-        expr
     }
 
     /// Track one level of parser recursion at the current token's span.
@@ -1819,6 +1812,7 @@ impl<'a> Parser<'a> {
             template_blocks: self.template_blocks(),
             comment_spans: self.comment_spans(),
             read_bodies: self.take_read_bodies(),
+            as_read: None,
         })
     }
 
@@ -1910,7 +1904,7 @@ impl<'a> Parser<'a> {
     /// a variable or a placeholder ([`AstScript::secret_places`]): a span
     /// that is one such token, or a `:` bind marker and the name or number
     /// after it. None inside a body in another language than SQL.
-    fn take_secrets(&mut self) -> (Vec<Span>, Vec<Span>) {
+    fn take_secrets(&mut self) -> (Vec<Span>, Vec<SecretPlace>) {
         use crate::parser::principal::{is_bind_reference, is_placeholder_token};
         // An expression kept as not parsed is text no statement read. Only
         // those the parse kept are here: a read undone dropped its own.
@@ -1934,25 +1928,43 @@ impl<'a> Parser<'a> {
             }
         };
         let foreign = std::mem::take(&mut self.foreign_bodies);
-        let (secrets, mut places): (Vec<Span>, Vec<Span>) =
-            std::mem::take(&mut self.redaction_spans)
-                .into_iter()
-                .filter(|span| {
-                    !foreign
-                        .iter()
-                        .any(|body| body.start <= span.start && span.end <= body.end)
-                })
-                .partition(|span| !place(span));
-        places.sort_by_key(|span| (span.start, span.end));
+        let (secrets, places): (Vec<Span>, Vec<Span>) = std::mem::take(&mut self.redaction_spans)
+            .into_iter()
+            .filter(|span| {
+                !foreign
+                    .iter()
+                    .any(|body| body.start <= span.start && span.end <= body.end)
+            })
+            .partition(|span| !place(span));
+        // How often each place is recorded other than as a key's.
+        let mut recorded: std::collections::BTreeMap<(u32, u32), i64> = Default::default();
+        for at in &places {
+            *recorded.entry((at.start, at.end)).or_default() += 1;
+        }
+        for at in std::mem::take(&mut self.key_places) {
+            *recorded.entry((at.start, at.end)).or_default() -= 1;
+        }
+        let mut places: Vec<SecretPlace> = places
+            .into_iter()
+            .map(|at| SecretPlace {
+                at,
+                naming: match recorded.get(&(at.start, at.end)) {
+                    Some(..=0) => Naming::Key,
+                    Some(_) | None => Naming::Secret,
+                },
+            })
+            .collect();
+        places.sort_by_key(|place| (place.at.start, place.at.end));
         places.dedup();
         (secrets, places)
     }
 
     /// Runs `read`, keeping none of the secrets it records.
     pub(crate) fn without_recording_secrets<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
-        let recorded = self.redaction_spans.len();
+        let recorded = (self.redaction_spans.len(), self.key_places.len());
         let value = read(self);
-        self.redaction_spans.truncate(recorded);
+        self.redaction_spans.truncate(recorded.0);
+        self.key_places.truncate(recorded.1);
         value
     }
 
@@ -2620,6 +2632,11 @@ impl<'a> Parser<'a> {
                     let result = if is_alter_view_prelude {
                         self.idx = saved_idx;
                         self.try_parse_alter_view()
+                    } else if self.words_end(self.idx, &["EVENT", "TRIGGER"]).is_some() {
+                        // PostgreSQL `ALTER EVENT TRIGGER`; `TRIGGER` is
+                        // reserved in MySQL, so no event is named so unquoted.
+                        self.idx = saved_idx;
+                        self.try_parse_alter_pg_event_trigger_stmt()
                     } else if is_alter_event {
                         // T-SQL `ALTER EVENT SESSION <name> ON …`, else MySQL's.
                         self.idx = saved_idx;
@@ -3324,7 +3341,18 @@ impl<'a> Parser<'a> {
                         if is_trigger_state {
                             // It's ALTER TABLE ... ENABLE/DISABLE TRIGGER
                             self.idx = saved_idx;
-                            self.try_parse_pg_alter_table_trigger_state_stmt()
+                            let read = self.try_parse_pg_alter_table_trigger_state_stmt();
+                            // Another action follows: every one is the
+                            // table's.
+                            let more = self.peek_non_trivia().is_some_and(|t| {
+                                t.kind == TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+                            });
+                            if read.is_ok() && more {
+                                self.idx = saved_idx;
+                                self.try_parse_alter_table_stmt_with_parser()
+                            } else {
+                                read
+                            }
                         } else {
                             // Normal ALTER TABLE
                             self.idx = saved_idx;
@@ -3484,9 +3512,10 @@ impl<'a> Parser<'a> {
                 crate::dialect::GrantGrammar::ObjectTypePrivilegeLevel => {
                     crate::parser::mysql_grant::parse_revoke_mysql(self)
                 }
-                crate::dialect::GrantGrammar::IamRole | crate::dialect::GrantGrammar::Standard => {
-                    self.try_parse_revoke_stmt()
+                crate::dialect::GrantGrammar::IamRole => {
+                    crate::parser::bq_grant::parse_revoke_bq(self)
                 }
+                crate::dialect::GrantGrammar::Standard => self.try_parse_revoke_stmt(),
             },
             TokenKind::Keyword(Keyword::Deny) => self.try_parse_deny_stmt(),
             // COMMENT [IF EXISTS] ON; the word alone is a name.
@@ -4281,6 +4310,8 @@ impl<'a> Parser<'a> {
                             message: "CREATE statement requires object type (TABLE, PROCEDURE, FUNCTION, etc.)".to_string(),
                         },
                     ))
+                } else if self.class_instance_at(type_at) {
+                    self.try_parse_create_class_instance()
                 } else {
                     // Unknown CREATE type
                     let create_type_name = create_type_lexeme.unwrap_or("UNKNOWN");
@@ -4487,6 +4518,11 @@ impl<'a> Parser<'a> {
                     self.source,
                 ) {
                     self.try_parse_mssql_restore_stmt()
+                } else if crate::parser::scripting::mssql_server_command_end(self, self.idx)
+                    .is_some()
+                {
+                    // RESTORE HEADERONLY and its like restore nothing.
+                    crate::parser::scripting::try_parse_mssql_server_command(self)
                 } else {
                     self.try_parse_restore_stmt()
                 }
@@ -4903,11 +4939,9 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Keyword(Keyword::Case) => {
-                let begin_start = first.span.start;
                 crate::parser::scripting::try_parse_case_stmt_in_block(
                     self,
                     crate::parser::scripting::StmtContext::Block,
-                    begin_start,
                 )
             }
             TokenKind::Keyword(Keyword::Begin) => self.parse_begin_statement(),
@@ -5910,6 +5944,7 @@ impl<'a> Parser<'a> {
             template_blocks: self.template_blocks(),
             comment_spans: self.comment_spans(),
             read_bodies: self.take_read_bodies(),
+            as_read: None,
         };
 
         if errors.is_empty() {
@@ -8109,12 +8144,48 @@ impl<'a> Parser<'a> {
         Some((next, name))
     }
 
-    /// The stage reference `@name[/path]` whose `@` is token `at`
-    /// ([`Self::stage_name_at`]): the path is what is written against the
-    /// name with no gap, up to a `;`, `,` or parenthesis. `None` where no
-    /// name follows the `@`.
+    /// The named stage's reference `@name[/path]` whose `@` is token `at`
+    /// ([`Self::stage_source_at`]). `None` for a table's or the user's.
     pub(crate) fn stage_ref_at(&self, at: usize) -> Option<crate::ast::AstStageRef> {
-        let (next, name) = self.stage_name_at(at)?;
+        let (_, source) = self.stage_source_at(at)?;
+        (source.name.name_kind == crate::ast::AstTableNameKind::Stage).then_some(source.stage)
+    }
+
+    /// The stage whose `@` is token `at`, which its name kind tells apart: a
+    /// named one (`@s`, [`Self::stage_name_at`]), a table's own (`@%t`) or
+    /// the user's (`@~`). With the index past the path written against it
+    /// with no gap, up to a `;`, `,` or parenthesis.
+    pub(crate) fn stage_source_at(&self, at: usize) -> Option<(usize, crate::ast::AstStageSource)> {
+        use crate::ast::{AstObjectRef, AstTableNameKind};
+        let sign = self
+            .tokens
+            .get(at)
+            .filter(|t| t.kind == TokenKind::Unknown && t.lexeme(self.source) == "@")?;
+        let against = |word: &str| {
+            self.tokens
+                .get(at + 1)
+                .filter(|t| t.span.start == sign.span.end && t.lexeme(self.source) == word)
+        };
+        let (next, name) = if against("%").is_some() {
+            let (next, mut table) = self.object_ref_at(at + 2, self.id_gen.next())?;
+            table.name_kind = AstTableNameKind::TableStage;
+            (next, table)
+        } else if let Some(tilde) = against("~") {
+            let user = AstObjectRef {
+                name_kind: AstTableNameKind::UserStage,
+                node_id: self.id_gen.next(),
+                span: Span {
+                    start: sign.span.start,
+                    end: tilde.span.end,
+                },
+                // The user's stage: no name of its own.
+                parts: None,
+                identifier: None,
+            };
+            (at + 2, user)
+        } else {
+            self.stage_name_at(at)?
+        };
         let past = self.gapless_run_end(next, name.span.end);
         let end = self
             .tokens_span(next, past)
@@ -8123,7 +8194,23 @@ impl<'a> Parser<'a> {
             start: name.span.end,
             end,
         });
-        Some(crate::ast::AstStageRef { name, path })
+        let whole = AstObjectRef {
+            name_kind: name.name_kind,
+            node_id: self.id_gen.next(),
+            span: Span {
+                start: sign.span.start,
+                end,
+            },
+            // A stage and its path: no parts; the name is `stage.name`.
+            parts: None,
+            identifier: None,
+        };
+        let source = crate::ast::AstStageSource {
+            name: whole,
+            stage: crate::ast::AstStageRef { name, path },
+            options: None,
+        };
+        Some((past, source))
     }
 
     /// The index past the tokens from `from` written against what ends at
@@ -8871,21 +8958,7 @@ fn sqlcmd_credentials(source: &str, written: Span, verb: Option<SqlcmdVerb>) -> 
                 }
             }
         }
-        // Each command of the line, written apart by `&` or `|`, runs the
-        // program its first word names.
-        None => {
-            let mut command: Vec<std::ops::Range<usize>> = Vec::new();
-            let mut read_to = 0;
-            for word in &words {
-                if text[read_to..word.start].contains(['&', '|']) {
-                    found.extend(client_password_options(text, &command));
-                    command.clear();
-                }
-                read_to = word.end;
-                command.push(word.clone());
-            }
-            found.extend(client_password_options(text, &command));
-        }
+        None => found.extend(crate::secrets::command_passwords(text)),
         Some(
             SqlcmdVerb::Client(SqlcmdNames::Nothing | SqlcmdNames::File | SqlcmdNames::Choice(_))
             | SqlcmdVerb::Include
@@ -8912,7 +8985,7 @@ fn sqlcmd_credentials(source: &str, written: Span, verb: Option<SqlcmdVerb>) -> 
 /// The words of `text`, a sqlcmd line's arguments, as byte ranges: written
 /// apart by white space outside double quotes, and, in an operating-system
 /// command, by the shell's `&`, `|`, `<` and `>`.
-fn sqlcmd_words(text: &str, os_command: bool) -> Vec<std::ops::Range<usize>> {
+pub(crate) fn sqlcmd_words(text: &str, os_command: bool) -> Vec<std::ops::Range<usize>> {
     let mut words = Vec::new();
     let mut start: Option<usize> = None;
     let mut quoted = false;
@@ -8938,7 +9011,7 @@ fn sqlcmd_words(text: &str, os_command: bool) -> Vec<std::ops::Range<usize>> {
 
 /// `range` of `text` inside the double quotes written around it, where they
 /// are.
-fn unquoted(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+pub(crate) fn unquoted(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
     let written = &text[range.clone()];
     match written.len() >= 2 && written.starts_with('"') && written.ends_with('"') {
         true => range.start + 1..range.end - 1,
@@ -8948,7 +9021,7 @@ fn unquoted(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize>
 
 /// Whether `text` is a sqlcmd variable's reference written alone
 /// (`$(name)`): a name, not a value.
-fn is_sqlcmd_variable(text: &str) -> bool {
+pub(crate) fn is_sqlcmd_variable(text: &str) -> bool {
     text.strip_prefix("$(")
         .and_then(|rest| rest.strip_suffix(')'))
         .is_some_and(|name| !name.contains(['(', ')']))
@@ -8956,42 +9029,22 @@ fn is_sqlcmd_variable(text: &str) -> bool {
 
 /// The value of each `-P` option among `words` of `text`: written against
 /// it (`-Ppw`) or as the word after it (`-P pw`). sqlcmd reads options in
-/// their case: `-p` is another option.
-fn password_options(text: &str, words: &[std::ops::Range<usize>]) -> Vec<std::ops::Range<usize>> {
+/// their case: `-p` is another option. An option may follow a value not known
+/// ([`crate::secrets::UNKNOWN_TEXT`]) with no space between.
+pub(crate) fn password_options(
+    text: &str,
+    words: &[std::ops::Range<usize>],
+) -> Vec<std::ops::Range<usize>> {
     let mut found = Vec::new();
     for (k, word) in words.iter().enumerate() {
-        let written = &text[word.clone()];
+        let written = text[word.clone()].trim_start_matches(crate::secrets::UNKNOWN_TEXT);
         if written == "-P" {
             found.extend(words.get(k + 1).map(|value| unquoted(text, value.clone())));
         } else if written.starts_with("-P") {
-            found.push(unquoted(text, word.start + 2..word.end));
+            found.push(unquoted(text, word.end - written.len() + 2..word.end));
         }
     }
     found
-}
-
-/// [`password_options`] of `command`, the words of one operating-system
-/// command written in `text`, where the program its first word names takes
-/// its password after `-P`: `sqlcmd`, `bcp`, `osql`, `isql`, by its file
-/// name, with a path or `.exe` or not.
-fn client_password_options(
-    text: &str,
-    command: &[std::ops::Range<usize>],
-) -> Vec<std::ops::Range<usize>> {
-    let Some(program) = command.first() else {
-        return Vec::new();
-    };
-    let program = &text[unquoted(text, program.clone())];
-    let file = program
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(program)
-        .to_ascii_lowercase();
-    let file = file.strip_suffix(".exe").unwrap_or(&file);
-    match ["sqlcmd", "bcp", "osql", "isql"].contains(&file) {
-        true => password_options(text, &command[1..]),
-        false => Vec::new(),
-    }
 }
 
 /// Whether `tok` holds source text: not the end of input, nor a token the

@@ -67,320 +67,6 @@ fn slug_from_remote_url(url: &str) -> Option<String> {
     }
 }
 
-#[cfg(test)]
-mod git_tests {
-    use super::slug_from_remote_url;
-
-    /// The files a `git diff --name-status -z` listing changes, sorted, in
-    /// a repository whose root is a dbt project of dbt's default paths.
-    fn changed_files(listing: &[u8]) -> Result<super::ChangedFiles, String> {
-        let projects = super::ProjectsAtCommit::of_files(&[("dbt_project.yml", "name: 'p'\n")]);
-        changed_files_among(listing, &projects)
-    }
-
-    /// `listing`, as `git diff --name-status -z` prints it, as `git diff
-    /// --raw -z` does: each entry headed by its modes, objects and status.
-    fn raw(listing: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut fields = listing.split(|byte| *byte == 0).filter(|f| !f.is_empty());
-        while let Some(status) = fields.next() {
-            out.extend_from_slice(b":100644 100644 0000000 0000000 ");
-            out.extend_from_slice(status);
-            out.push(0);
-            let paths = if matches!(status.first(), Some(b'R' | b'C')) {
-                2
-            } else {
-                1
-            };
-            for path in fields.by_ref().take(paths) {
-                out.extend_from_slice(path);
-                out.push(0);
-            }
-        }
-        out
-    }
-
-    /// The files a listing changes, sorted, among `projects`.
-    fn changed_files_among(
-        listing: &[u8],
-        projects: &super::ProjectsAtCommit,
-    ) -> Result<super::ChangedFiles, String> {
-        let names = super::SqlNames::default();
-        let sorting = super::Sorting {
-            names: &names,
-            macro_owner: |path: &std::path::Path| {
-                lexega_core::template::macro_path_owner(projects, path)
-            },
-            config_project: |path: &std::path::Path| {
-                lexega_core::template::dbt_config_project(projects, path)
-            },
-            listing: super::Listing::Every,
-        };
-        let listing = raw(listing);
-        super::listed(&listing)
-            .and_then(|entries| super::sort_changed(entries, &sorting))
-            .map_err(|e| e.to_string())
-    }
-
-    fn other_paths(changed: &super::ChangedFiles) -> Vec<String> {
-        changed
-            .others
-            .iter()
-            .map(|entry| format!("{}: {}", entry.path, entry.reasons().join("; ")))
-            .collect()
-    }
-
-    // Every path a listing changes is sorted: a path not read as SQL, a
-    // submodule entry and a dbt project's YAML configuration are listed
-    // apart from the files read.
-    #[test]
-    fn every_changed_path_is_listed_with_what_a_run_makes_of_it() {
-        let names = "M\0README.md\0M\0models/schema.yml\0A\0seeds/s.csv\0\
-                     M\0packages.yml\0M\0etc/conf.yml\0M\0f.pgsql\0M\0g.sql.j2\0";
-        let changed = changed_files(names.as_bytes()).expect("names are UTF-8");
-        assert_eq!(changed.sql.files, ["f.pgsql", "g.sql.j2"]);
-        assert_eq!(
-            other_paths(&changed),
-            [
-                "README.md: ",
-                "models/schema.yml: dbt configuration (project file dbt_project.yml): compared only through the SQL, hooks and grants of the models it configures",
-                "seeds/s.csv: ",
-                "packages.yml: dbt configuration (project file dbt_project.yml): compared only through the SQL, hooks and grants of the models it configures",
-                "etc/conf.yml: ",
-            ]
-        );
-        let listing = b":160000 160000 0000000 0000000 M\0vendor/lib\0";
-        let names = super::SqlNames::default();
-        let sorting = super::Sorting {
-            names: &names,
-            macro_owner: |_: &std::path::Path| None,
-            config_project: |_: &std::path::Path| None,
-            listing: super::Listing::Every,
-        };
-        let changed = super::listed(listing)
-            .and_then(|entries| super::sort_changed(entries, &sorting))
-            .expect("listing reads");
-        assert_eq!(
-            other_paths(&changed),
-            ["vendor/lib: submodule: its files are not in this repository"]
-        );
-    }
-
-    #[test]
-    fn slug_parses_common_remote_forms() {
-        assert_eq!(
-            slug_from_remote_url("git@github.com:acme/data-models.git"),
-            Some("acme/data-models".to_string())
-        );
-        assert_eq!(
-            slug_from_remote_url("https://github.com/acme/data-models"),
-            Some("acme/data-models".to_string())
-        );
-        assert_eq!(
-            slug_from_remote_url("https://gitlab.com/acme/platform/data-models.git"),
-            Some("platform/data-models".to_string())
-        );
-        assert_eq!(
-            slug_from_remote_url("https://dev.azure.com/acme/Data/_git/models"),
-            Some("Data/models".to_string())
-        );
-        assert_eq!(slug_from_remote_url(""), None);
-    }
-
-    #[test]
-    fn every_changed_sql_file_is_read_or_listed_as_skipped() {
-        let names = "M\0models/plain.sql\0M\0models/café.sql\0A\0models/quo\"te.sql\0\
-                     M\0models/upper.SQL\0M\0tests/assert_positive.sql\0\
-                     M\0dbt_packages/pkg/models/m.sql\0M\0macros/grants.sql\0\
-                     D\0models/macros/helper.sql\0M\0README.md\0M\0jobs/load.py\0";
-        let changed = changed_files(names.as_bytes()).expect("names are UTF-8");
-        assert_eq!(changed.embedded, ["jobs/load.py"]);
-        let changed = changed.sql;
-        assert_eq!(
-            changed.files,
-            [
-                "models/plain.sql",
-                "models/café.sql",
-                "models/quo\"te.sql",
-                "models/upper.SQL",
-                "tests/assert_positive.sql",
-                "dbt_packages/pkg/models/m.sql",
-                // A folder named `macros` under the model path holds models.
-                "models/macros/helper.sql",
-            ]
-        );
-        let skipped: Vec<_> = changed
-            .skipped
-            .iter()
-            .map(|s| (s.path.to_string_lossy().into_owned(), s.reason.to_string()))
-            .collect();
-        assert_eq!(
-            skipped,
-            [(
-                "macros/grants.sql".to_string(),
-                "in a macro path of dbt_project.yml: macro definitions, not statements".to_string()
-            )]
-        );
-    }
-
-    // A changed file is a macro file where a dbt project the commit holds
-    // says: under its `macro-paths`, wherever they point, an installed
-    // package's own read from the package's `dbt_project.yml`, a project
-    // nested in a package its own. A file no project's macro path holds is
-    // none.
-    #[test]
-    fn a_changed_file_is_a_macro_file_where_its_project_says() {
-        let projects = super::ProjectsAtCommit::of_files(&[
-            (
-                "transform/shop/dbt_project.yml",
-                "name: 'shop'\nmacro-paths: [\"my_macros\", \"./shared/macros/\", \"../common/macros\"]\npackages-install-path: vendor\n",
-            ),
-            (
-                "transform/shop/vendor/pkg/dbt_project.yml",
-                "name: 'pkg'\nmacro-paths: [\"pmacros\"]\n",
-            ),
-            (
-                "transform/shop/vendor/pkg/integration_tests/dbt_project.yml",
-                "name: 'pkg_tests'\n",
-            ),
-        ]);
-        let names = "M\0transform/shop/my_macros/a.sql\0M\0transform/shop/shared/macros/b.sql\0\
-                     M\0transform/shop/macros/c.sql\0M\0transform/shop/vendor/pkg/pmacros/d.sql\0\
-                     M\0transform/shop/vendor/pkg/macros/e.sql\0M\0transform/shop/vendor/bare/macros/f.sql\0\
-                     M\0transform/shop/models/g.sql\0M\0scripts/macros/h.sql\0\
-                     M\0transform/shop/vendor/pkg/integration_tests/macros/i.sql\0\
-                     M\0transform/common/macros/j.sql\0M\0transform/common/models/k.sql\0";
-        let changed = changed_files_among(names.as_bytes(), &projects).expect("names are UTF-8");
-        let skipped: Vec<_> = changed
-            .sql
-            .skipped
-            .iter()
-            .map(|s| s.path.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            skipped,
-            [
-                "transform/shop/my_macros/a.sql",
-                "transform/shop/shared/macros/b.sql",
-                "transform/shop/vendor/pkg/pmacros/d.sql",
-                // A package without a `dbt_project.yml` has dbt's default.
-                "transform/shop/vendor/bare/macros/f.sql",
-                "transform/shop/vendor/pkg/integration_tests/macros/i.sql",
-                "transform/common/macros/j.sql",
-            ]
-        );
-        assert_eq!(
-            changed.sql.files,
-            [
-                "transform/shop/macros/c.sql",
-                "transform/shop/vendor/pkg/macros/e.sql",
-                "transform/shop/models/g.sql",
-                "scripts/macros/h.sql",
-                "transform/common/models/k.sql",
-            ]
-        );
-    }
-
-    // A commit's project whose macro path is `..` takes no file another
-    // project is around, nor a file in no project: it holds only its own
-    // project's files, and the skip names it.
-    #[test]
-    fn a_parent_macro_path_at_a_commit_claims_only_its_own_projects_files() {
-        let names = "A\0tools/dbt_project.yml\0M\0shop/models/m.sql\0M\0shop/macros/a.sql\0\
-                     M\0scripts/load.sql\0M\0tools/t.sql\0";
-        let projects = super::ProjectsAtCommit::of_files(&[
-            ("shop/dbt_project.yml", "name: 'shop'\n"),
-            (
-                "tools/dbt_project.yml",
-                "name: 'tools'\nmacro-paths: [\"..\"]\n",
-            ),
-        ]);
-        let changed = changed_files_among(names.as_bytes(), &projects).expect("names are UTF-8");
-        assert_eq!(changed.sql.files, ["shop/models/m.sql", "scripts/load.sql"]);
-        let skipped: Vec<_> = changed
-            .sql
-            .skipped
-            .iter()
-            .map(|s| format!("{}: {}", s.path.display(), s.reason))
-            .collect();
-        assert_eq!(
-            skipped,
-            [
-                "shop/macros/a.sql: in a macro path of shop/dbt_project.yml: macro definitions, not statements",
-                "tools/t.sql: in a macro path of tools/dbt_project.yml: macro definitions, not statements",
-            ]
-        );
-    }
-
-    // dbt reads only `.sql` files of a macro path: a file of another SQL
-    // name there is SQL.
-    #[test]
-    fn only_a_sql_file_of_a_macro_path_is_a_macro_file() {
-        let changed =
-            changed_files(b"M\0macros/m.sql\0M\0macros/grant.pgsql\0").expect("names are UTF-8");
-        assert_eq!(changed.sql.files, ["macros/grant.pgsql"]);
-        let skipped: Vec<_> = changed
-            .sql
-            .skipped
-            .iter()
-            .map(|s| s.path.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(skipped, ["macros/m.sql"]);
-    }
-
-    #[test]
-    fn a_changed_name_that_is_not_utf8_is_an_error() {
-        let error = changed_files(b"M\0models/\xff.sql\0").expect_err("not UTF-8");
-        assert!(error.contains("not valid UTF-8"), "{error}");
-        let error = changed_files(b"M\0jobs/\xff.py\0").expect_err("not UTF-8");
-        assert!(error.contains("not valid UTF-8"), "{error}");
-    }
-
-    #[test]
-    fn a_name_that_is_not_utf8_of_a_file_no_run_reads_is_listed_as_written() {
-        let changed = changed_files(b"M\0assets/caf\xe9.png\0A\0x.sq\xff\0M\0models/a.sql\0")
-            .expect("only names of files read must be UTF-8");
-        assert_eq!(changed.sql.files, ["models/a.sql"]);
-        assert!(changed.sql.skipped.is_empty());
-        assert!(changed.embedded.is_empty());
-        assert_eq!(
-            other_paths(&changed),
-            ["assets/caf\u{fffd}.png: ", "x.sq\u{fffd}: "]
-        );
-    }
-
-    #[test]
-    fn a_moved_sql_file_keeps_its_former_path_and_a_file_moved_off_sql_is_removed() {
-        let listing = b"R100\0legacy.sql\0archive/legacy.sql\0\
-                        R087\0q.sql\0q.txt\0\
-                        R100\0notes.txt\0n.sql\0\
-                        R095\0macros/m.sql\0models/m.sql\0\
-                        C090\0a.sql\0b.sql\0";
-        let changed = changed_files(listing).expect("names are UTF-8");
-        assert_eq!(
-            changed.sql.files,
-            [
-                "archive/legacy.sql",
-                "q.sql",
-                "n.sql",
-                "models/m.sql",
-                "b.sql"
-            ]
-        );
-        assert_eq!(
-            changed.sql.renamed_from.into_iter().collect::<Vec<_>>(),
-            [("archive/legacy.sql".to_string(), "legacy.sql".to_string())]
-        );
-        let skipped: Vec<_> = changed
-            .sql
-            .skipped
-            .iter()
-            .map(|s| s.path.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(skipped, ["macros/m.sql"]);
-    }
-}
-
 /// The root of the git repository the working directory is in.
 pub fn get_git_repo_root() -> Option<PathBuf> {
     repository_root_of(Path::new("."))
@@ -388,7 +74,7 @@ pub fn get_git_repo_root() -> Option<PathBuf> {
 
 /// The root of the git repository `dir` is in, as git names it; `None`
 /// outside any repository or where git cannot be run.
-pub(crate) fn repository_root_of(dir: &Path) -> Option<PathBuf> {
+pub fn repository_root_of(dir: &Path) -> Option<PathBuf> {
     use std::process::Command;
 
     let output = Command::new("git")
@@ -1657,4 +1343,318 @@ pub(crate) fn read_source_at_commit(
     lexega_core::extract::decode_source(&output.stdout).map_err(|e| {
         FileAtCommitError::Unreadable(UnreadAtCommit::NotText(super::io::not_text_reason(&e)))
     })
+}
+
+#[cfg(test)]
+mod git_tests {
+    use super::slug_from_remote_url;
+
+    /// The files a `git diff --name-status -z` listing changes, sorted, in
+    /// a repository whose root is a dbt project of dbt's default paths.
+    fn changed_files(listing: &[u8]) -> Result<super::ChangedFiles, String> {
+        let projects = super::ProjectsAtCommit::of_files(&[("dbt_project.yml", "name: 'p'\n")]);
+        changed_files_among(listing, &projects)
+    }
+
+    /// `listing`, as `git diff --name-status -z` prints it, as `git diff
+    /// --raw -z` does: each entry headed by its modes, objects and status.
+    fn raw(listing: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut fields = listing.split(|byte| *byte == 0).filter(|f| !f.is_empty());
+        while let Some(status) = fields.next() {
+            out.extend_from_slice(b":100644 100644 0000000 0000000 ");
+            out.extend_from_slice(status);
+            out.push(0);
+            let paths = if matches!(status.first(), Some(b'R' | b'C')) {
+                2
+            } else {
+                1
+            };
+            for path in fields.by_ref().take(paths) {
+                out.extend_from_slice(path);
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    /// The files a listing changes, sorted, among `projects`.
+    fn changed_files_among(
+        listing: &[u8],
+        projects: &super::ProjectsAtCommit,
+    ) -> Result<super::ChangedFiles, String> {
+        let names = super::SqlNames::default();
+        let sorting = super::Sorting {
+            names: &names,
+            macro_owner: |path: &std::path::Path| {
+                lexega_core::template::macro_path_owner(projects, path)
+            },
+            config_project: |path: &std::path::Path| {
+                lexega_core::template::dbt_config_project(projects, path)
+            },
+            listing: super::Listing::Every,
+        };
+        let listing = raw(listing);
+        super::listed(&listing)
+            .and_then(|entries| super::sort_changed(entries, &sorting))
+            .map_err(|e| e.to_string())
+    }
+
+    fn other_paths(changed: &super::ChangedFiles) -> Vec<String> {
+        changed
+            .others
+            .iter()
+            .map(|entry| format!("{}: {}", entry.path, entry.reasons().join("; ")))
+            .collect()
+    }
+
+    // Every path a listing changes is sorted: a path not read as SQL, a
+    // submodule entry and a dbt project's YAML configuration are listed
+    // apart from the files read.
+    #[test]
+    fn every_changed_path_is_listed_with_what_a_run_makes_of_it() {
+        let names = "M\0README.md\0M\0models/schema.yml\0A\0seeds/s.csv\0\
+                     M\0packages.yml\0M\0etc/conf.yml\0M\0f.pgsql\0M\0g.sql.j2\0";
+        let changed = changed_files(names.as_bytes()).expect("names are UTF-8");
+        assert_eq!(changed.sql.files, ["f.pgsql", "g.sql.j2"]);
+        assert_eq!(
+            other_paths(&changed),
+            [
+                "README.md: ",
+                "models/schema.yml: dbt configuration (project file dbt_project.yml): compared only through the SQL, hooks and grants of the models it configures",
+                "seeds/s.csv: ",
+                "packages.yml: dbt configuration (project file dbt_project.yml): compared only through the SQL, hooks and grants of the models it configures",
+                "etc/conf.yml: ",
+            ]
+        );
+        let listing = b":160000 160000 0000000 0000000 M\0vendor/lib\0";
+        let names = super::SqlNames::default();
+        let sorting = super::Sorting {
+            names: &names,
+            macro_owner: |_: &std::path::Path| None,
+            config_project: |_: &std::path::Path| None,
+            listing: super::Listing::Every,
+        };
+        let changed = super::listed(listing)
+            .and_then(|entries| super::sort_changed(entries, &sorting))
+            .expect("listing reads");
+        assert_eq!(
+            other_paths(&changed),
+            ["vendor/lib: submodule: its files are not in this repository"]
+        );
+    }
+
+    #[test]
+    fn slug_parses_common_remote_forms() {
+        assert_eq!(
+            slug_from_remote_url("git@github.com:acme/data-models.git"),
+            Some("acme/data-models".to_string())
+        );
+        assert_eq!(
+            slug_from_remote_url("https://github.com/acme/data-models"),
+            Some("acme/data-models".to_string())
+        );
+        assert_eq!(
+            slug_from_remote_url("https://gitlab.com/acme/platform/data-models.git"),
+            Some("platform/data-models".to_string())
+        );
+        assert_eq!(
+            slug_from_remote_url("https://dev.azure.com/acme/Data/_git/models"),
+            Some("Data/models".to_string())
+        );
+        assert_eq!(slug_from_remote_url(""), None);
+    }
+
+    #[test]
+    fn every_changed_sql_file_is_read_or_listed_as_skipped() {
+        let names = "M\0models/plain.sql\0M\0models/café.sql\0A\0models/quo\"te.sql\0\
+                     M\0models/upper.SQL\0M\0tests/assert_positive.sql\0\
+                     M\0dbt_packages/pkg/models/m.sql\0M\0macros/grants.sql\0\
+                     D\0models/macros/helper.sql\0M\0README.md\0M\0jobs/load.py\0";
+        let changed = changed_files(names.as_bytes()).expect("names are UTF-8");
+        assert_eq!(changed.embedded, ["jobs/load.py"]);
+        let changed = changed.sql;
+        assert_eq!(
+            changed.files,
+            [
+                "models/plain.sql",
+                "models/café.sql",
+                "models/quo\"te.sql",
+                "models/upper.SQL",
+                "tests/assert_positive.sql",
+                "dbt_packages/pkg/models/m.sql",
+                // A folder named `macros` under the model path holds models.
+                "models/macros/helper.sql",
+            ]
+        );
+        let skipped: Vec<_> = changed
+            .skipped
+            .iter()
+            .map(|s| (s.path.to_string_lossy().into_owned(), s.reason.to_string()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [(
+                "macros/grants.sql".to_string(),
+                "in a macro path of dbt_project.yml: macro definitions, not statements".to_string()
+            )]
+        );
+    }
+
+    // A changed file is a macro file where a dbt project the commit holds
+    // says: under its `macro-paths`, wherever they point, an installed
+    // package's own read from the package's `dbt_project.yml`, a project
+    // nested in a package its own. A file no project's macro path holds is
+    // none.
+    #[test]
+    fn a_changed_file_is_a_macro_file_where_its_project_says() {
+        let projects = super::ProjectsAtCommit::of_files(&[
+            (
+                "transform/shop/dbt_project.yml",
+                "name: 'shop'\nmacro-paths: [\"my_macros\", \"./shared/macros/\", \"../common/macros\"]\npackages-install-path: vendor\n",
+            ),
+            (
+                "transform/shop/vendor/pkg/dbt_project.yml",
+                "name: 'pkg'\nmacro-paths: [\"pmacros\"]\n",
+            ),
+            (
+                "transform/shop/vendor/pkg/integration_tests/dbt_project.yml",
+                "name: 'pkg_tests'\n",
+            ),
+        ]);
+        let names = "M\0transform/shop/my_macros/a.sql\0M\0transform/shop/shared/macros/b.sql\0\
+                     M\0transform/shop/macros/c.sql\0M\0transform/shop/vendor/pkg/pmacros/d.sql\0\
+                     M\0transform/shop/vendor/pkg/macros/e.sql\0M\0transform/shop/vendor/bare/macros/f.sql\0\
+                     M\0transform/shop/models/g.sql\0M\0scripts/macros/h.sql\0\
+                     M\0transform/shop/vendor/pkg/integration_tests/macros/i.sql\0\
+                     M\0transform/common/macros/j.sql\0M\0transform/common/models/k.sql\0";
+        let changed = changed_files_among(names.as_bytes(), &projects).expect("names are UTF-8");
+        let skipped: Vec<_> = changed
+            .sql
+            .skipped
+            .iter()
+            .map(|s| s.path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                "transform/shop/my_macros/a.sql",
+                "transform/shop/shared/macros/b.sql",
+                "transform/shop/vendor/pkg/pmacros/d.sql",
+                // A package without a `dbt_project.yml` has dbt's default.
+                "transform/shop/vendor/bare/macros/f.sql",
+                "transform/shop/vendor/pkg/integration_tests/macros/i.sql",
+                "transform/common/macros/j.sql",
+            ]
+        );
+        assert_eq!(
+            changed.sql.files,
+            [
+                "transform/shop/macros/c.sql",
+                "transform/shop/vendor/pkg/macros/e.sql",
+                "transform/shop/models/g.sql",
+                "scripts/macros/h.sql",
+                "transform/common/models/k.sql",
+            ]
+        );
+    }
+
+    // A commit's project whose macro path is `..` takes no file another
+    // project is around, nor a file in no project: it holds only its own
+    // project's files, and the skip names it.
+    #[test]
+    fn a_parent_macro_path_at_a_commit_claims_only_its_own_projects_files() {
+        let names = "A\0tools/dbt_project.yml\0M\0shop/models/m.sql\0M\0shop/macros/a.sql\0\
+                     M\0scripts/load.sql\0M\0tools/t.sql\0";
+        let projects = super::ProjectsAtCommit::of_files(&[
+            ("shop/dbt_project.yml", "name: 'shop'\n"),
+            (
+                "tools/dbt_project.yml",
+                "name: 'tools'\nmacro-paths: [\"..\"]\n",
+            ),
+        ]);
+        let changed = changed_files_among(names.as_bytes(), &projects).expect("names are UTF-8");
+        assert_eq!(changed.sql.files, ["shop/models/m.sql", "scripts/load.sql"]);
+        let skipped: Vec<_> = changed
+            .sql
+            .skipped
+            .iter()
+            .map(|s| format!("{}: {}", s.path.display(), s.reason))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                "shop/macros/a.sql: in a macro path of shop/dbt_project.yml: macro definitions, not statements",
+                "tools/t.sql: in a macro path of tools/dbt_project.yml: macro definitions, not statements",
+            ]
+        );
+    }
+
+    // dbt reads only `.sql` files of a macro path: a file of another SQL
+    // name there is SQL.
+    #[test]
+    fn only_a_sql_file_of_a_macro_path_is_a_macro_file() {
+        let changed =
+            changed_files(b"M\0macros/m.sql\0M\0macros/grant.pgsql\0").expect("names are UTF-8");
+        assert_eq!(changed.sql.files, ["macros/grant.pgsql"]);
+        let skipped: Vec<_> = changed
+            .sql
+            .skipped
+            .iter()
+            .map(|s| s.path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(skipped, ["macros/m.sql"]);
+    }
+
+    #[test]
+    fn a_changed_name_that_is_not_utf8_is_an_error() {
+        let error = changed_files(b"M\0models/\xff.sql\0").expect_err("not UTF-8");
+        assert!(error.contains("not valid UTF-8"), "{error}");
+        let error = changed_files(b"M\0jobs/\xff.py\0").expect_err("not UTF-8");
+        assert!(error.contains("not valid UTF-8"), "{error}");
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_of_a_file_no_run_reads_is_listed_as_written() {
+        let changed = changed_files(b"M\0assets/caf\xe9.png\0A\0x.sq\xff\0M\0models/a.sql\0")
+            .expect("only names of files read must be UTF-8");
+        assert_eq!(changed.sql.files, ["models/a.sql"]);
+        assert!(changed.sql.skipped.is_empty());
+        assert!(changed.embedded.is_empty());
+        assert_eq!(
+            other_paths(&changed),
+            ["assets/caf\u{fffd}.png: ", "x.sq\u{fffd}: "]
+        );
+    }
+
+    #[test]
+    fn a_moved_sql_file_keeps_its_former_path_and_a_file_moved_off_sql_is_removed() {
+        let listing = b"R100\0legacy.sql\0archive/legacy.sql\0\
+                        R087\0q.sql\0q.txt\0\
+                        R100\0notes.txt\0n.sql\0\
+                        R095\0macros/m.sql\0models/m.sql\0\
+                        C090\0a.sql\0b.sql\0";
+        let changed = changed_files(listing).expect("names are UTF-8");
+        assert_eq!(
+            changed.sql.files,
+            [
+                "archive/legacy.sql",
+                "q.sql",
+                "n.sql",
+                "models/m.sql",
+                "b.sql"
+            ]
+        );
+        assert_eq!(
+            changed.sql.renamed_from.into_iter().collect::<Vec<_>>(),
+            [("archive/legacy.sql".to_string(), "legacy.sql".to_string())]
+        );
+        let skipped: Vec<_> = changed
+            .sql
+            .skipped
+            .iter()
+            .map(|s| s.path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(skipped, ["macros/m.sql"]);
+    }
 }

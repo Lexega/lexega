@@ -8815,7 +8815,8 @@ fn is_introduced_argument(arg: &crate::ast::AstFunctionArg) -> bool {
         | AstFunctionArg::Unparsed { .. }
         | AstFunctionArg::Table { .. }
         | AstFunctionArg::DataType { .. }
-        | AstFunctionArg::NonValue { .. } => false,
+        | AstFunctionArg::NonValue { .. }
+        | AstFunctionArg::Stage { .. } => false,
     }
 }
 
@@ -8846,7 +8847,8 @@ fn get_function_arg_span(arg: &crate::ast::AstFunctionArg) -> crate::lexer::Span
         AstFunctionArg::Unparsed { span }
         | AstFunctionArg::Table { span, .. }
         | AstFunctionArg::DataType { span, .. }
-        | AstFunctionArg::NonValue { span, .. } => *span,
+        | AstFunctionArg::NonValue { span, .. }
+        | AstFunctionArg::Stage { span, .. } => *span,
         AstFunctionArg::Introduced {
             keyword_span,
             value,
@@ -8915,11 +8917,25 @@ fn format_function_arg(
             printer.space();
             format_expression(printer, value)
         }
-        AstFunctionArg::Unparsed { span } | AstFunctionArg::Table { span, .. } => {
+        AstFunctionArg::Unparsed { span }
+        | AstFunctionArg::Table { span, .. }
+        | AstFunctionArg::Stage { span, .. } => {
             printer.push_span(*span);
             Ok(())
         }
-        AstFunctionArg::DataType { data_type, .. } => format_type_argument(printer, data_type),
+        AstFunctionArg::DataType {
+            named, data_type, ..
+        } => {
+            if let Some(named) = named {
+                format_identifier(printer, &named.name)?;
+                printer.space();
+                printer.push_span(named.arrow_span);
+                printer.space();
+                printer.push_keyword_span(named.type_keyword_span);
+                printer.space();
+            }
+            format_type_argument(printer, data_type)
+        }
         // As the identifier and call it was read as before: each word in
         // identifier case (`day`, `WEEK(MONDAY)`).
         AstFunctionArg::NonValue { span, .. } => {

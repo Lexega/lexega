@@ -85,7 +85,8 @@ pub fn decode_string_literal_text_with_map(raw: &str) -> Option<(String, Vec<u32
 }
 
 /// [`decode_string_literal_text_with_map`], read as `dialect` reads it.
-pub(crate) fn decode_string_literal_text_with_map_in(
+#[doc(hidden)]
+pub fn decode_string_literal_text_with_map_in(
     raw: &str,
     dialect: &dyn crate::dialect::Dialect,
 ) -> Option<(String, Vec<u32>)> {
@@ -492,7 +493,8 @@ pub fn extract_table_ref_from_object_span(
         }
     };
 
-    table_ref.place_in(session);
+    // A span read with no name the parser read is placed as a catalog's.
+    table_ref.place_in(crate::ir::ddl_plan::NameScope::Catalog, session);
     Some(table_ref)
 }
 
@@ -512,7 +514,8 @@ pub fn apply_session_defaults_to_table_ref(table: &mut TableRef, session: &Sessi
 /// The `db` and `schema` parts of `table` with the session defaults for
 /// the parts it omits, by the rule of
 /// [`apply_session_defaults_to_table_ref`].
-pub(crate) fn session_default_parts<'a>(
+#[doc(hidden)]
+pub fn session_default_parts<'a>(
     table: &'a TableRef,
     session: &'a SessionContext,
 ) -> (Option<&'a str>, Option<&'a str>) {
@@ -537,6 +540,7 @@ mod session_default_tests {
             schema: Some("s".to_string()),
             search_path: Vec::new(),
             unknown: Vec::new(),
+            making: None,
         };
         let bare = TableRef::new("t".to_string());
         let cases = [

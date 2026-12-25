@@ -4,44 +4,13 @@
 //! The texts a script's variables hold, and the literals the script runs
 //! through them.
 
-use crate::context_fold::path_state::SPLICED_TEXT_CHOICES;
 use crate::context_fold::text_flows::TextFlows;
 use crate::context_fold::variables::{variable_key, FlowVariable, VariableNames, VariableScope};
+use crate::context_fold::StatementOrder;
 use crate::dynamic_bodies::{DecodedLiterals, JoinedRun};
+use crate::ir::dynamic_sql::HoleQuoting;
+use crate::secrets::{CommandPassword, CommandPasswords};
 use crate::{dialect, ir, lexer, IdentKey};
-
-/// The text `id` of `held` holds, its literals those of `sql`, read as a
-/// variable's text spliced in place is ([`held_parts`]): `None` past those
-/// bounds, at a break, and where a literal of it does not decode.
-pub(super) fn held_string(
-    held: &[HeldText],
-    id: HeldId,
-    sql: &str,
-    dialect: &dyn dialect::Dialect,
-    decoded: &mut DecodedLiterals,
-) -> Option<String> {
-    let mut text = String::new();
-    let mut run: Vec<ir::dynamic_sql::RunPart> = Vec::new();
-    let mut end_run = |run: &mut Vec<ir::dynamic_sql::RunPart>, text: &mut String| {
-        let joined = JoinedRun::of(sql, run, dialect, decoded);
-        let read = joined.places.own.len() == run.len();
-        text.push_str(&joined.text);
-        run.clear();
-        read
-    };
-    for part in held_written_parts(held, id)? {
-        match part {
-            WrittenPart::Run(part) => run.push(part),
-            WrittenPart::Decoded(written) => {
-                if !end_run(&mut run, &mut text) {
-                    return None;
-                }
-                text.push_str(&written);
-            }
-        }
-    }
-    end_run(&mut run, &mut text).then_some(text)
-}
 
 /// The literals of `assigned` whose variable is one `executed` names in the
 /// same scope, compared as normalized identifiers: as assigned where the
@@ -88,7 +57,10 @@ pub(super) fn executed_variable_literals(
         if whole {
             out.push(literal.clone());
         }
-        for (quoted, written) in [(false, operand), (true, quoted_operand)] {
+        for (quoting, written) in [
+            (HoleQuoting::Raw, operand),
+            (HoleQuoting::LitQuoter, quoted_operand),
+        ] {
             if !written {
                 continue;
             }
@@ -97,7 +69,7 @@ pub(super) fn executed_variable_literals(
                     ir::dynamic_sql::ExecutedLiteral::Run(vec![ir::dynamic_sql::RunPart {
                         literal: *span,
                         within: None,
-                        quoted,
+                        quoting,
                     }])
                 }
                 ir::dynamic_sql::ExecutedLiteral::Run(parts) => {
@@ -175,6 +147,12 @@ pub(super) enum TextEvent {
     Assigned(ir::dynamic_sql::AssignedText),
     /// The text of these pieces is run as SQL.
     Executed(Vec<ir::dynamic_sql::TextPiece>),
+    /// The text of these pieces, an argument of a call written at `argument`,
+    /// is run as an operating-system command.
+    Command {
+        argument: lexer::token::Span,
+        pieces: Vec<ir::dynamic_sql::TextPiece>,
+    },
 }
 
 /// What the statements of a script run through its variables
@@ -185,6 +163,25 @@ pub(crate) struct RunThroughVariables {
     /// The runs of the texts statements run with a variable's literals
     /// spliced in ([`push_spliced_runs`]).
     pub(super) spliced: Vec<ir::dynamic_sql::ExecutedLiteral>,
+    /// The texts each operating-system command may be.
+    pub(super) commands: Vec<CommandText>,
+}
+
+/// A text an argument run as an operating-system command may be.
+pub(super) struct CommandText {
+    /// Where the argument is written; `None` for a value of a variable so run
+    /// that no command is known to run.
+    pub(super) argument: Option<lexer::token::Span>,
+    pub(super) parts: Vec<CommandPart>,
+}
+
+/// A part of a [`CommandText`].
+pub(super) enum CommandPart {
+    Written(ir::dynamic_sql::RunPart),
+    /// A character written by its code (`CHAR(34)`).
+    Character(char),
+    /// Text not known here, and the variable that holds it, where one does.
+    Unknown(Option<lexer::token::Span>),
 }
 
 /// The literals the statements of `events` run as written through a
@@ -200,13 +197,19 @@ pub(crate) struct RunThroughVariables {
 pub(super) fn literals_run_through_variables(
     mut events: Vec<(u32, VariableScope, TextEvent)>,
     names: VariableNames<'_>,
+    order: &StatementOrder<'_>,
 ) -> RunThroughVariables {
     use ir::dynamic_sql::{RunPart, TextPiece};
     let mut out = RunThroughVariables {
         as_written: Vec::new(),
         spliced: Vec::new(),
+        commands: Vec::new(),
     };
     events.sort_by_key(|(at, _, _)| *at);
+    let mut commands = events
+        .iter()
+        .any(|(_, _, event)| matches!(event, TextEvent::Command { .. }))
+        .then(CommandReading::default);
     // Every text assigned, in the order written; each variable's text as of
     // the statement read last. A text holds only texts written before it.
     let mut held: Vec<HeldText> = Vec::new();
@@ -216,15 +219,32 @@ pub(super) fn literals_run_through_variables(
     let mut read: std::collections::BTreeSet<HeldId> = std::collections::BTreeSet::new();
     let mut long_spliced: std::collections::BTreeSet<(u32, u32)> =
         std::collections::BTreeSet::new();
-    for (_, scope, event) in events {
+    for (at, scope, event) in events {
         match event {
             TextEvent::Assigned(assigned) => {
                 let Some(variable) = names.variable(scope, &assigned.name, assigned.session) else {
                     continue;
                 };
                 let latest = |variable: FlowVariable| texts.get(&variable).copied();
+                let written = commands.is_some().then(|| assigned.pieces.clone());
                 let text = splice_variables(assigned.pieces, scope, latest, &held, names);
-                texts.insert(variable, HeldId(held.len()));
+                let id = HeldId(held.len());
+                if let (Some(commands), Some(written)) = (&mut commands, written) {
+                    commands.note(id, at, &text, &written);
+                    commands.assigned(id, variable.clone());
+                }
+                texts.insert(variable, id);
+                held.push(text);
+            }
+            TextEvent::Command { argument, pieces } => {
+                let Some(commands) = &mut commands else {
+                    continue;
+                };
+                let latest = |variable: FlowVariable| texts.get(&variable).copied();
+                let text = splice_variables(pieces.clone(), scope, latest, &held, names);
+                let id = HeldId(held.len());
+                commands.note(id, at, &text, &pieces);
+                commands.run.push((id, argument));
                 held.push(text);
             }
             TextEvent::Executed(pieces) => {
@@ -257,18 +277,317 @@ pub(super) fn literals_run_through_variables(
             }
         }
     }
+    if let Some(commands) = commands {
+        out.commands = commands.texts(&held, order);
+    }
     out
 }
+
+/// The passwords each of `commands`, of `sql` read under `dialect`, writes
+/// ([`lexega_syntax::secrets::command_passwords`]).
+pub(super) fn passwords_in_commands(
+    commands: &[CommandText],
+    sql: &str,
+    dialect: &dyn dialect::Dialect,
+) -> CommandPasswords {
+    let mut decoded = DecodedLiterals::new();
+    let mut out = CommandPasswords::default();
+    for command in commands {
+        let mut text = String::new();
+        // Where each part's text ends in `text`, and what wrote it.
+        let mut written: Vec<(usize, PartWritten)> = Vec::new();
+        for part in &command.parts {
+            let by = match part {
+                CommandPart::Written(part) => {
+                    let joined = JoinedRun::of(sql, &[*part], dialect, &mut decoded);
+                    text.push_str(&joined.text);
+                    PartWritten::Literal(joined.places)
+                }
+                CommandPart::Character(character) => {
+                    text.push(*character);
+                    PartWritten::Unknown(None)
+                }
+                CommandPart::Unknown(variable) => {
+                    text.push(lexega_syntax::secrets::UNKNOWN_TEXT);
+                    PartWritten::Unknown(*variable)
+                }
+            };
+            written.push((text.len(), by));
+        }
+        for range in lexega_syntax::secrets::command_passwords(&text) {
+            let mut literals = Vec::new();
+            let mut variables = Vec::new();
+            let mut start = 0;
+            for (end, by) in &written {
+                let (from, to) = (range.start.max(start), range.end.min(*end));
+                if from < to {
+                    match by {
+                        PartWritten::Literal(places) => places.map_back(
+                            lexer::token::Span {
+                                start: (from - start) as u32,
+                                end: (to - start) as u32,
+                            },
+                            &mut literals,
+                        ),
+                        PartWritten::Unknown(variable) => variables.extend(*variable),
+                    }
+                }
+                start = *end;
+            }
+            // Marks alone around a value not known (`'-P "' + @pw + '"'`) are
+            // none of the password.
+            let known: String = text[range]
+                .chars()
+                .filter(|c| *c != lexega_syntax::secrets::UNKNOWN_TEXT)
+                .collect();
+            let value = known.contains(char::is_alphanumeric).then_some(known);
+            let password = CommandPassword {
+                literals: match value {
+                    Some(_) => literals,
+                    None => Vec::new(),
+                },
+                value,
+                variables,
+            };
+            out.push(command.argument, password);
+        }
+    }
+    out
+}
+
+/// What wrote a part of a command's text ([`passwords_in_commands`]).
+enum PartWritten {
+    Literal(ir::dynamic_sql::LiteralPlaces),
+    /// Text not known, or a character no literal writes.
+    Unknown(Option<lexer::token::Span>),
+}
+
+/// What reading the texts of a script's operating-system commands takes
+/// beside the texts its variables hold ([`literals_run_through_variables`]).
+#[derive(Default)]
+struct CommandReading {
+    /// Each piece of a text held that is a break there though what was
+    /// written is a variable or a character, by the text and its place.
+    lost: std::collections::BTreeMap<(HeldId, usize), ir::dynamic_sql::TextPiece>,
+    /// The texts assigned to each variable, in the order written.
+    of_variable: std::collections::BTreeMap<FlowVariable, Vec<HeldId>>,
+    variable_of: std::collections::BTreeMap<HeldId, FlowVariable>,
+    /// Where the statement that writes each text starts.
+    written_at: std::collections::BTreeMap<HeldId, u32>,
+    /// Each command's text, with where its argument is written.
+    run: Vec<(HeldId, lexer::token::Span)>,
+}
+
+impl CommandReading {
+    /// The texts one command is read as at most, and the pieces and the bytes
+    /// of source each holds at most.
+    const TEXTS: usize = SPLICED_TEXT_CHOICES;
+    const PIECES: usize = 256;
+    const BYTES: usize = 32 * 1024;
+
+    /// Notes where `text`, held as `id`, is written, and what it does not keep
+    /// of `written`, the pieces it was made of.
+    fn note(
+        &mut self,
+        id: HeldId,
+        at: u32,
+        text: &HeldText,
+        written: &[ir::dynamic_sql::TextPiece],
+    ) {
+        use ir::dynamic_sql::TextPiece;
+        self.written_at.insert(id, at);
+        for (place, (piece, written)) in text
+            .pieces
+            .iter()
+            .zip(ir::dynamic_sql::flattened(written))
+            .enumerate()
+        {
+            if let (HeldPiece::Break, TextPiece::Variable { .. } | TextPiece::Character { .. }) =
+                (piece, written)
+            {
+                self.lost.insert((id, place), written.clone());
+            }
+        }
+    }
+
+    fn assigned(&mut self, id: HeldId, variable: FlowVariable) {
+        self.of_variable
+            .entry(variable.clone())
+            .or_default()
+            .push(id);
+        self.variable_of.insert(id, variable);
+    }
+
+    /// The texts each command may be, and each value of a variable they are
+    /// built from.
+    fn texts(&self, held: &[HeldText], order: &StatementOrder<'_>) -> Vec<CommandText> {
+        let mut out = Vec::new();
+        let mut variables = std::collections::BTreeSet::new();
+        for &(id, argument) in &self.run {
+            let mut met = Vec::new();
+            let mut texts = Vec::new();
+            texts.extend(self.parts(held, id, None, &mut met));
+            for &(last, within) in &met {
+                variables.extend(self.variable_of.get(&last));
+                for other in self.others(last, within, order) {
+                    if texts.len() >= Self::TEXTS {
+                        break;
+                    }
+                    texts.extend(self.parts(held, id, Some((last, other)), &mut Vec::new()));
+                }
+            }
+            out.extend(texts.into_iter().map(|parts| CommandText {
+                argument: Some(argument),
+                parts,
+            }));
+        }
+        let values = variables
+            .into_iter()
+            .filter_map(|variable| self.of_variable.get(variable))
+            .flatten();
+        for id in values {
+            let parts = self.parts(held, *id, None, &mut Vec::new());
+            out.extend(parts.map(|parts| CommandText {
+                argument: None,
+                parts,
+            }));
+        }
+        out
+    }
+
+    /// The values other than `last`, its variable's last before the text
+    /// `within` that writes it, that the variable may hold there: each
+    /// assigned before, back to one that surely ran; and each assigned after
+    /// it in a loop around it that does not give the variable another first.
+    fn others(&self, last: HeldId, within: HeldId, order: &StatementOrder<'_>) -> Vec<HeldId> {
+        let at = |id: HeldId| self.written_at.get(&id).copied();
+        let values = self
+            .variable_of
+            .get(&last)
+            .and_then(|variable| self.of_variable.get(variable));
+        let (Some(read), Some(values)) = (at(within), values) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let place = values.partition_point(|value| *value <= last);
+        // The one that surely gives the variable a value before it is read.
+        let mut given = None;
+        for &value in values[..place].iter().rev() {
+            if value != last {
+                out.push(value);
+            }
+            given = at(value).filter(|written| order.surely_ran(*written, read));
+            if given.is_some() || out.len() >= Self::TEXTS {
+                break;
+            }
+        }
+        for &value in &values[place..] {
+            let around = at(value).and_then(|written| order.loop_around(written, read));
+            let (Some(around), true) = (around, out.len() < Self::TEXTS) else {
+                break;
+            };
+            if value != within && !given.is_some_and(|given| order.is_in(given, around)) {
+                out.push(value);
+            }
+        }
+        out
+    }
+
+    /// The parts of the text `id`, each text held in it read in place, the
+    /// first of `swapped` as the second; each text met, with the one that
+    /// writes it. `None` past the bounds.
+    fn parts(
+        &self,
+        held: &[HeldText],
+        id: HeldId,
+        swapped: Option<(HeldId, HeldId)>,
+        met: &mut Vec<(HeldId, HeldId)>,
+    ) -> Option<Vec<CommandPart>> {
+        use ir::dynamic_sql::TextPiece;
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        let mut pieces = 0usize;
+        let mut open = vec![(id, 0usize)];
+        while let Some((id, place)) = open.pop() {
+            let Some(piece) = held.get(id.0)?.pieces.get(place) else {
+                continue;
+            };
+            open.push((id, place + 1));
+            pieces += 1;
+            if pieces > Self::PIECES || open.len() > Self::PIECES {
+                return None;
+            }
+            let part = match piece {
+                HeldPiece::Literal(part) => CommandPart::Written(*part),
+                HeldPiece::Held { id: inner, quoting } => {
+                    met.push((*inner, id));
+                    let read = match swapped {
+                        Some((last, other)) if last == *inner => other,
+                        Some(_) | None => *inner,
+                    };
+                    if *quoting == HoleQuoting::Raw {
+                        open.push((read, 0));
+                        continue;
+                    }
+                    match held_literal(held, read) {
+                        Some(part) => CommandPart::Written(ir::dynamic_sql::RunPart {
+                            quoting: *quoting,
+                            ..part
+                        }),
+                        None => CommandPart::Unknown(None),
+                    }
+                }
+                HeldPiece::Decoded(_) => CommandPart::Unknown(None),
+                HeldPiece::Break => match self.lost.get(&(id, place)) {
+                    Some(TextPiece::Variable { at, .. }) => CommandPart::Unknown(Some(*at)),
+                    Some(TextPiece::Character { character, .. }) => {
+                        CommandPart::Character(*character)
+                    }
+                    Some(
+                        TextPiece::Literal(_)
+                        | TextPiece::QuotedLiteral(_)
+                        | TextPiece::QuotedName(_)
+                        | TextPiece::TemplateText { .. }
+                        | TextPiece::Verbatim(_)
+                        | TextPiece::Value { .. }
+                        | TextPiece::Rewritten { .. }
+                        | TextPiece::Choice { .. }
+                        | TextPiece::Break,
+                    )
+                    | None => CommandPart::Unknown(None),
+                },
+            };
+            if let CommandPart::Written(part) = &part {
+                let source = part.within.unwrap_or(part.literal);
+                bytes += source.end.saturating_sub(source.start) as usize;
+                if bytes > Self::BYTES {
+                    return None;
+                }
+            }
+            out.push(part);
+        }
+        Some(out)
+    }
+}
+
+/// The most texts one SQL text spliced from two or more variables, each
+/// holding several, is read as: a bound on the work, the product of their
+/// counts. Past it, the text is computed and not known. So is a variable's
+/// that may hold more texts of several pieces than this and than it is
+/// assigned: each of a chain of values that writes the one before twice (a
+/// `CASE` of it, and of it and more) has twice as many. The script's literals
+/// bound the texts that are one written whole.
+pub const SPLICED_TEXT_CHOICES: usize = 64;
 
 /// A variable's literal at most this many bytes long, or text of several
 /// pieces whose literals are, is spliced into every run that writes it
 /// ([`push_spliced_runs`]); a longer literal into the first only, a longer
 /// text into none, so the runs read stay linear in the source.
-const SPLICED_LITERAL_BYTES: u32 = 1024;
+pub(super) const SPLICED_LITERAL_BYTES: u32 = 1024;
 
 /// Pieces a variable's text of several pieces spliced in place may hold at
 /// most ([`held_parts`]), each text it holds counted.
-const SPLICED_TEXT_PIECES: usize = 64;
+pub const SPLICED_TEXT_PIECES: usize = 64;
 
 /// The runs of `pieces` that hold a variable's literal spliced in at its
 /// place ([`held_literal`], written quoted where the variable is), or the
@@ -297,13 +616,13 @@ fn push_spliced_runs(
         match *piece {
             HeldPiece::Literal(part) => run.push(part),
             HeldPiece::Break | HeldPiece::Decoded(_) => end_run(&mut run, &mut spliced),
-            HeldPiece::Held { id, quoted } => {
+            HeldPiece::Held { id, quoting } => {
                 let parts = match held_literal(held, id) {
                     Some(part) => (part.literal.end.saturating_sub(part.literal.start)
                         <= SPLICED_LITERAL_BYTES
                         || long_spliced.insert((part.literal.start, part.literal.end)))
-                    .then(|| vec![RunPart { quoted, ..part }]),
-                    None if !quoted => held_parts(held, id),
+                    .then(|| vec![RunPart { quoting, ..part }]),
+                    None if quoting == HoleQuoting::Raw => held_parts(held, id),
                     None => None,
                 };
                 match parts {
@@ -335,7 +654,7 @@ fn held_parts(held: &[HeldText], id: HeldId) -> Option<Vec<ir::dynamic_sql::RunP
 
 /// [`held_parts`], with the text decoded from SQL text the script runs
 /// kept in place, its bytes counted.
-fn held_written_parts(held: &[HeldText], id: HeldId) -> Option<Vec<WrittenPart>> {
+pub fn held_written_parts(held: &[HeldText], id: HeldId) -> Option<Vec<WrittenPart>> {
     let mut parts = Vec::new();
     let mut pieces = 0usize;
     let mut bytes = 0u32;
@@ -366,9 +685,17 @@ fn held_written_parts(held: &[HeldText], id: HeldId) -> Option<Vec<WrittenPart>>
                 u32::try_from(written.len()).unwrap_or(u32::MAX),
             ),
             HeldPiece::Break => return None,
-            HeldPiece::Held { id, quoted: true } => {
+            // A text holds only texts written before it.
+            HeldPiece::Held {
+                id,
+                quoting: HoleQuoting::Raw,
+            } => {
+                stack.push(held.get(id.0)?.pieces.iter());
+                continue;
+            }
+            HeldPiece::Held { id, quoting } => {
                 let part = ir::dynamic_sql::RunPart {
-                    quoted: true,
+                    quoting: *quoting,
                     ..held_literal(held, *id)?
                 };
                 let source = part.within.unwrap_or(part.literal);
@@ -376,11 +703,6 @@ fn held_written_parts(held: &[HeldText], id: HeldId) -> Option<Vec<WrittenPart>>
                     WrittenPart::Run(part),
                     source.end.saturating_sub(source.start),
                 )
-            }
-            // A text holds only texts written before it.
-            HeldPiece::Held { id, quoted: false } => {
-                stack.push(held.get(id.0)?.pieces.iter());
-                continue;
             }
         };
         bytes = bytes.saturating_add(length);
@@ -391,81 +713,19 @@ fn held_written_parts(held: &[HeldText], id: HeldId) -> Option<Vec<WrittenPart>>
     }
 }
 
-/// The pieces of the text `id` holds, the texts it holds by reference
-/// spliced in: at most [`SPLICED_TEXT_PIECES`] of them, `None` past that.
-pub(super) fn held_text_pieces(
-    held: &[HeldText],
-    id: HeldId,
-    sql: &str,
-    dialect: &dyn dialect::Dialect,
-    decoded: &mut DecodedLiterals,
-) -> Option<Vec<ir::dynamic_sql::TextPiece>> {
-    use ir::dynamic_sql::TextPiece;
-    let mut out = Vec::new();
-    let mut stack = vec![held.get(id.0)?.pieces.iter()];
-    loop {
-        let next = match stack.last_mut() {
-            Some(top) => top.next(),
-            None => return Some(out),
-        };
-        let Some(piece) = next else {
-            stack.pop();
-            continue;
-        };
-        if out.len() >= SPLICED_TEXT_PIECES {
-            return None;
-        }
-        let part = match *piece {
-            HeldPiece::Literal(part) => part,
-            // Text with no place in the script is none a run reads here.
-            HeldPiece::Break | HeldPiece::Decoded(_) => {
-                out.push(TextPiece::Break);
-                continue;
-            }
-            HeldPiece::Held { id, quoted: true } => match held_literal(held, id) {
-                Some(part) => ir::dynamic_sql::RunPart {
-                    quoted: true,
-                    ..part
-                },
-                None => {
-                    out.push(TextPiece::Break);
-                    continue;
-                }
-            },
-            // A text holds only texts written before it.
-            HeldPiece::Held { id, quoted: false } => {
-                stack.push(held.get(id.0)?.pieces.iter());
-                continue;
-            }
-        };
-        out.push(match (part.within, part.quoted) {
-            (None, false) => TextPiece::Literal(part.literal),
-            (None, true) => TextPiece::QuotedLiteral(part.literal),
-            (Some(within), _) => {
-                let joined = JoinedRun::of(sql, &[part], dialect, decoded);
-                TextPiece::TemplateText {
-                    literal: part.literal,
-                    within,
-                    text: (joined.places.own.len() == 1).then_some(joined.text),
-                }
-            }
-        });
-    }
-}
-
 /// A text of [`literals_run_through_variables`], by its place among the
 /// texts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct HeldId(pub(super) usize);
+pub struct HeldId(pub usize);
 
 /// A variable's text, built of pieces ([`literals_run_through_variables`]).
-pub(super) struct HeldText {
-    pub(super) pieces: Vec<HeldPiece>,
+pub struct HeldText {
+    pub pieces: Vec<HeldPiece>,
 }
 
 /// A piece of a [`HeldText`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum HeldPiece {
+pub enum HeldPiece {
     /// A literal operand's text.
     Literal(ir::dynamic_sql::RunPart),
     /// The text of a literal written in SQL text the script runs, not in
@@ -473,14 +733,13 @@ pub(super) enum HeldPiece {
     Decoded(std::sync::Arc<str>),
     /// Text not known here: the pieces on its two sides do not join.
     Break,
-    /// A variable's text, spliced in by reference; `quoted` where the
-    /// variable is written as a quoted literal, its text then one literal
-    /// written whole.
-    Held { id: HeldId, quoted: bool },
+    /// A variable's text, spliced in by reference, written as `quoting` writes
+    /// it: where that quotes it, its text is one literal written whole.
+    Held { id: HeldId, quoting: HoleQuoting },
 }
 
 /// A part of a text held ([`held_written_parts`]).
-enum WrittenPart {
+pub enum WrittenPart {
     Run(ir::dynamic_sql::RunPart),
     Decoded(std::sync::Arc<str>),
 }
@@ -493,7 +752,7 @@ const HELD_LITERAL_LINKS: usize = 16;
 /// in by reference to the text `texts` says it holds (of `held`), marked
 /// quoted where it is written quoted. A variable with no text, or written
 /// quoted where its text is not one literal written whole, is a break.
-pub(super) fn splice_variables(
+pub fn splice_variables(
     pieces: Vec<ir::dynamic_sql::TextPiece>,
     scope: VariableScope,
     texts: impl Fn(FlowVariable) -> Option<HeldId>,
@@ -505,21 +764,19 @@ pub(super) fn splice_variables(
         pieces: Vec::with_capacity(pieces.len()),
     };
     for piece in ir::dynamic_sql::flattened(&pieces) {
-        let (name, session, quoted) = match piece {
+        let (name, session, quoting) = match piece {
             TextPiece::Variable {
                 name,
                 quoting,
                 session,
                 ..
-            } => (
-                name,
-                *session,
-                *quoting == ir::dynamic_sql::HoleQuoting::LitQuoter,
-            ),
+            } => (name, *session, *quoting),
             TextPiece::Literal(_)
             | TextPiece::QuotedLiteral(_)
+            | TextPiece::QuotedName(_)
             | TextPiece::TemplateText { .. }
             | TextPiece::Verbatim(_)
+            | TextPiece::Character { .. }
             | TextPiece::Value { .. }
             | TextPiece::Rewritten { .. }
             | TextPiece::Choice { .. }
@@ -534,9 +791,9 @@ pub(super) fn splice_variables(
         let found = names
             .variable(scope, name, session)
             .and_then(&texts)
-            .filter(|id| !quoted || held_literal(held, *id).is_some());
+            .filter(|id| quoting == HoleQuoting::Raw || held_literal(held, *id).is_some());
         out.pieces.push(match found {
-            Some(id) => HeldPiece::Held { id, quoted },
+            Some(id) => HeldPiece::Held { id, quoting },
             None => HeldPiece::Break,
         });
     }
@@ -546,9 +803,11 @@ pub(super) fn splice_variables(
 /// The literal the text `id` holds, where its text is one literal written
 /// whole: held there, or through texts that each hold only another's
 /// ([`held_text_followed`]).
-fn held_literal(held: &[HeldText], id: HeldId) -> Option<ir::dynamic_sql::RunPart> {
+pub fn held_literal(held: &[HeldText], id: HeldId) -> Option<ir::dynamic_sql::RunPart> {
     match held.get(held_text_followed(held, id)?.0)?.pieces.as_slice() {
-        [HeldPiece::Literal(part)] if part.within.is_none() && !part.quoted => Some(*part),
+        [HeldPiece::Literal(part)] if part.within.is_none() && part.quoting == HoleQuoting::Raw => {
+            Some(*part)
+        }
         [..] => None,
     }
 }
@@ -560,7 +819,7 @@ fn held_text_followed(held: &[HeldText], mut id: HeldId) -> Option<HeldId> {
         match held.get(id.0)?.pieces.as_slice() {
             [HeldPiece::Held {
                 id: inner,
-                quoted: false,
+                quoting: HoleQuoting::Raw,
             }] => id = *inner,
             [..] => return Some(id),
         }
@@ -571,7 +830,7 @@ fn held_text_followed(held: &[HeldText], mut id: HeldId) -> Option<HeldId> {
 /// The texts the local variables of a script are assigned, read once every
 /// statement is: a variable whose every assignment is text known where it
 /// is written holds one of those texts, or none yet ([`Self::texts`]).
-pub(super) struct AssignedTexts<'e> {
+pub struct AssignedTexts<'e> {
     /// Each variable's assignments.
     by_variable: std::collections::BTreeMap<FlowVariable, Vec<&'e ir::dynamic_sql::AssignedText>>,
     names: VariableNames<'e>,
@@ -581,9 +840,76 @@ pub(super) struct AssignedTexts<'e> {
     /// one.
     text_sets_none: bool,
     /// Each variable's texts, once read from no other variable's.
-    read: std::cell::RefCell<
-        std::collections::BTreeMap<FlowVariable, Option<Vec<Vec<ir::dynamic_sql::TextPiece>>>>,
-    >,
+    read: std::cell::RefCell<std::collections::BTreeMap<FlowVariable, Option<HeldTexts>>>,
+    /// The names those of each variable written as a quoted name write.
+    read_names: std::cell::RefCell<std::collections::BTreeMap<FlowVariable, Option<HeldTexts>>>,
+}
+
+/// The texts a variable may hold ([`AssignedTexts::texts`]), shared by every
+/// text written with it.
+#[derive(Clone)]
+pub(super) struct HeldTexts {
+    pub(super) list: std::sync::Arc<[Vec<ir::dynamic_sql::TextPiece>]>,
+    /// None of them writes a variable raw.
+    known: bool,
+}
+
+impl HeldTexts {
+    fn new(list: Vec<Vec<ir::dynamic_sql::TextPiece>>) -> Self {
+        HeldTexts {
+            known: !list.iter().any(|text| writes_variable_text(text)),
+            list: list.into(),
+        }
+    }
+}
+
+/// The texts pieces make with the variables written in them read as each
+/// text they may hold ([`AssignedTexts::spliced`]).
+#[derive(Clone)]
+pub(super) struct SplicedTexts(Vec<SplicedPiece>);
+
+#[derive(Clone)]
+enum SplicedPiece {
+    Written(ir::dynamic_sql::TextPiece),
+    /// Each text the variable written there may hold.
+    Held(HeldTexts),
+}
+
+impl SplicedTexts {
+    /// Whether none of the texts writes a variable raw.
+    pub(super) fn known(&self) -> bool {
+        self.0.iter().all(|piece| match piece {
+            SplicedPiece::Written(piece) => !writes_variable_text(std::slice::from_ref(piece)),
+            SplicedPiece::Held(held) => held.known,
+        })
+    }
+
+    /// Each of the texts.
+    pub(super) fn each(&self) -> Vec<Vec<ir::dynamic_sql::TextPiece>> {
+        let mut out: Vec<Vec<ir::dynamic_sql::TextPiece>> = vec![Vec::new()];
+        for piece in &self.0 {
+            match piece {
+                SplicedPiece::Written(piece) => {
+                    for text in &mut out {
+                        text.push(piece.clone());
+                    }
+                }
+                SplicedPiece::Held(held) => {
+                    out = out
+                        .iter()
+                        .flat_map(|before| {
+                            held.list.iter().map(move |text| {
+                                let mut joined = before.clone();
+                                joined.extend(text.iter().cloned());
+                                joined
+                            })
+                        })
+                        .collect();
+                }
+            }
+        }
+        out
+    }
 }
 
 impl<'e> AssignedTexts<'e> {
@@ -602,7 +928,7 @@ impl<'e> AssignedTexts<'e> {
                         by_variable.entry(variable).or_default().push(text);
                     }
                 }
-                TextEvent::Executed(_) => {}
+                TextEvent::Executed(_) | TextEvent::Command { .. } => {}
             }
         }
         let text_sets_none = match dialect.script_flow().dynamic_sql_variables {
@@ -616,6 +942,7 @@ impl<'e> AssignedTexts<'e> {
             flows,
             text_sets_none,
             read: std::cell::RefCell::default(),
+            read_names: std::cell::RefCell::default(),
         }
     }
 
@@ -631,18 +958,38 @@ impl<'e> AssignedTexts<'e> {
         &self,
         variable: &FlowVariable,
         seen: &mut Vec<FlowVariable>,
-    ) -> Option<Vec<Vec<ir::dynamic_sql::TextPiece>>> {
+    ) -> Option<HeldTexts> {
         // A variable met again inside its own texts is on a cycle: it holds
         // no text known from wherever it is read, so each answer holds
         // wherever it is read.
         if let Some(read) = self.read.borrow().get(variable) {
             return read.clone();
         }
-        let texts = self.texts_from(variable, seen);
+        let texts = self.texts_from(variable, seen).map(HeldTexts::new);
         self.read
             .borrow_mut()
             .insert(variable.clone(), texts.clone());
         texts
+    }
+
+    /// The names the texts of `variable` write ([`name_of`]); `None` where
+    /// one of them writes none.
+    fn names_held(
+        &self,
+        variable: &FlowVariable,
+        seen: &mut Vec<FlowVariable>,
+    ) -> Option<HeldTexts> {
+        if let Some(read) = self.read_names.borrow().get(variable) {
+            return read.clone();
+        }
+        let names = self.texts(variable, seen).and_then(|held| {
+            let names: Option<Vec<_>> = held.list.iter().map(|text| name_of(text)).collect();
+            names.map(HeldTexts::new)
+        });
+        self.read_names
+            .borrow_mut()
+            .insert(variable.clone(), names.clone());
+        names
     }
 
     /// The values assigned to `variable`, of any scope, that are a literal
@@ -674,6 +1021,8 @@ impl<'e> AssignedTexts<'e> {
         let assigned = self.by_variable.get(variable)?;
         seen.push(variable.clone());
         let mut out = Vec::new();
+        let mut held = std::collections::HashSet::new();
+        let mut built = 0usize;
         for text in assigned {
             // A value read from a row, a routine or part of the variable,
             // and a bare name a `SELECT` may read from its row, are not
@@ -684,8 +1033,10 @@ impl<'e> AssignedTexts<'e> {
                     | ir::dynamic_sql::TextPiece::Value { .. } => true,
                     ir::dynamic_sql::TextPiece::Literal(_)
                     | ir::dynamic_sql::TextPiece::QuotedLiteral(_)
+                    | ir::dynamic_sql::TextPiece::QuotedName(_)
                     | ir::dynamic_sql::TextPiece::TemplateText { .. }
                     | ir::dynamic_sql::TextPiece::Verbatim(_)
+                    | ir::dynamic_sql::TextPiece::Character { .. }
                     | ir::dynamic_sql::TextPiece::Rewritten { .. }
                     | ir::dynamic_sql::TextPiece::Choice { .. }
                     | ir::dynamic_sql::TextPiece::Break => false,
@@ -702,8 +1053,10 @@ impl<'e> AssignedTexts<'e> {
                         }
                         ir::dynamic_sql::TextPiece::Literal(_)
                         | ir::dynamic_sql::TextPiece::QuotedLiteral(_)
+                        | ir::dynamic_sql::TextPiece::QuotedName(_)
                         | ir::dynamic_sql::TextPiece::TemplateText { .. }
                         | ir::dynamic_sql::TextPiece::Verbatim(_)
+                        | ir::dynamic_sql::TextPiece::Character { .. }
                         | ir::dynamic_sql::TextPiece::Value { .. }
                         | ir::dynamic_sql::TextPiece::Rewritten { .. }
                         | ir::dynamic_sql::TextPiece::Choice { .. }
@@ -717,7 +1070,17 @@ impl<'e> AssignedTexts<'e> {
                 seen.pop();
                 return None;
             };
-            out.extend(spliced);
+            for pieces in spliced.each() {
+                if !held.insert(pieces.clone()) {
+                    continue;
+                }
+                built += usize::from(whole_literal(&pieces).is_none());
+                out.push(pieces);
+            }
+            if built > SPLICED_TEXT_CHOICES.max(assigned.len()) {
+                seen.pop();
+                return None;
+            }
         }
         seen.pop();
         out.iter()
@@ -726,8 +1089,8 @@ impl<'e> AssignedTexts<'e> {
     }
 
     /// The texts `pieces`, written in `scope`, make with each variable
-    /// written raw in them replaced by each text it may hold
-    /// ([`Self::texts`]); a variable whose texts are not known, or that
+    /// written raw or as a quoted name in them replaced by each text it may
+    /// hold ([`Self::texts`]); a variable whose texts are not known, or that
     /// would make, with another's, more than [`SPLICED_TEXT_CHOICES`]
     /// texts, stands where it is written.
     /// `None` where one is a variable `seen`, met again inside its own
@@ -737,33 +1100,37 @@ impl<'e> AssignedTexts<'e> {
         pieces: &[ir::dynamic_sql::TextPiece],
         scope: VariableScope,
         seen: &mut Vec<FlowVariable>,
-    ) -> Option<Vec<Vec<ir::dynamic_sql::TextPiece>>> {
-        let mut out: Vec<Vec<ir::dynamic_sql::TextPiece>> = vec![Vec::new()];
+    ) -> Option<SplicedTexts> {
+        let mut out: Vec<SplicedPiece> = Vec::new();
+        // How many texts they make.
+        let mut texts = 1usize;
         for piece in pieces {
-            let (name, session) = match piece {
+            let (name, session, quoting) = match piece {
                 ir::dynamic_sql::TextPiece::Variable {
                     name,
-                    quoting: ir::dynamic_sql::HoleQuoting::Raw,
+                    quoting: quoting @ (HoleQuoting::Raw | HoleQuoting::IdentQuoter),
                     session,
                     ..
-                } => (name, *session),
+                } => (name, *session, *quoting),
                 ir::dynamic_sql::TextPiece::Variable {
                     quoting:
-                        ir::dynamic_sql::HoleQuoting::IdentQuoter
-                        | ir::dynamic_sql::HoleQuoting::LitQuoter,
+                        HoleQuoting::LitQuoter
+                        | HoleQuoting::Number
+                        | HoleQuoting::QuotesDoubled(_)
+                        | HoleQuoting::OwnText,
                     ..
                 }
                 | ir::dynamic_sql::TextPiece::Literal(_)
                 | ir::dynamic_sql::TextPiece::QuotedLiteral(_)
+                | ir::dynamic_sql::TextPiece::QuotedName(_)
                 | ir::dynamic_sql::TextPiece::TemplateText { .. }
                 | ir::dynamic_sql::TextPiece::Verbatim(_)
+                | ir::dynamic_sql::TextPiece::Character { .. }
                 | ir::dynamic_sql::TextPiece::Value { .. }
                 | ir::dynamic_sql::TextPiece::Rewritten { .. }
                 | ir::dynamic_sql::TextPiece::Choice { .. }
                 | ir::dynamic_sql::TextPiece::Break => {
-                    for text in &mut out {
-                        text.push(piece.clone());
-                    }
+                    out.push(SplicedPiece::Written(piece.clone()));
                     continue;
                 }
             };
@@ -775,32 +1142,27 @@ impl<'e> AssignedTexts<'e> {
                 return None;
             }
             let held = variable
-                .and_then(|variable| self.texts(&variable, seen))
-                .filter(|held| {
-                    out.len() == 1
-                        || out
-                            .len()
-                            .checked_mul(held.len())
-                            .is_some_and(|texts| texts <= SPLICED_TEXT_CHOICES)
-                });
-            let Some(held) = held else {
-                for text in &mut out {
-                    text.push(piece.clone());
-                }
-                continue;
-            };
-            out = out
-                .iter()
-                .flat_map(|before| {
-                    held.iter().map(move |text| {
-                        let mut joined = before.clone();
-                        joined.extend(text.iter().cloned());
-                        joined
-                    })
+                .and_then(|variable| match quoting {
+                    HoleQuoting::Raw
+                    | HoleQuoting::LitQuoter
+                    | HoleQuoting::Number
+                    | HoleQuoting::QuotesDoubled(_)
+                    | HoleQuoting::OwnText => self.texts(&variable, seen),
+                    HoleQuoting::IdentQuoter => self.names_held(&variable, seen),
                 })
-                .collect();
+                .and_then(|held| {
+                    let made = texts.checked_mul(held.list.len())?;
+                    (texts == 1 || made <= SPLICED_TEXT_CHOICES).then_some((held, made))
+                });
+            out.push(match held {
+                Some((held, made)) => {
+                    texts = made;
+                    SplicedPiece::Held(held)
+                }
+                None => SplicedPiece::Written(piece.clone()),
+            });
         }
-        Some(out)
+        Some(SplicedTexts(out))
     }
 }
 
@@ -809,7 +1171,7 @@ impl<'e> AssignedTexts<'e> {
 /// pieces a splice may hold ([`SPLICED_TEXT_PIECES`],
 /// [`SPLICED_LITERAL_BYTES`]), read at each run, so the reading stays
 /// linear in the source.
-pub(super) fn held_text_read(pieces: &[ir::dynamic_sql::TextPiece]) -> bool {
+pub fn held_text_read(pieces: &[ir::dynamic_sql::TextPiece]) -> bool {
     whole_literal(pieces).is_some()
         || (pieces.len() <= SPLICED_TEXT_PIECES && literal_bytes(pieces) <= SPLICED_LITERAL_BYTES)
 }
@@ -820,11 +1182,11 @@ fn literal_bytes(pieces: &[ir::dynamic_sql::TextPiece]) -> u32 {
         .iter()
         .map(|piece| match piece {
             ir::dynamic_sql::TextPiece::Literal(span)
-            | ir::dynamic_sql::TextPiece::QuotedLiteral(span) => {
-                span.end.saturating_sub(span.start)
-            }
+            | ir::dynamic_sql::TextPiece::QuotedLiteral(span)
+            | ir::dynamic_sql::TextPiece::QuotedName(span) => span.end.saturating_sub(span.start),
             ir::dynamic_sql::TextPiece::TemplateText { .. }
             | ir::dynamic_sql::TextPiece::Verbatim(_)
+            | ir::dynamic_sql::TextPiece::Character { .. }
             | ir::dynamic_sql::TextPiece::Variable { .. }
             | ir::dynamic_sql::TextPiece::Value { .. }
             | ir::dynamic_sql::TextPiece::Rewritten { .. }
@@ -834,21 +1196,26 @@ fn literal_bytes(pieces: &[ir::dynamic_sql::TextPiece]) -> u32 {
         .sum()
 }
 
-/// Whether `pieces` write a variable raw, at any depth: a text whose value
-/// is not known there.
-pub(super) fn raw_variable_in(pieces: &[ir::dynamic_sql::TextPiece]) -> bool {
+/// Whether `pieces` write a variable's text, raw or as a quoted name, at any
+/// depth: what the text they make names is not known without it. Written as a
+/// quoted literal it is a value, whatever it holds.
+pub fn writes_variable_text(pieces: &[ir::dynamic_sql::TextPiece]) -> bool {
     ir::dynamic_sql::flattened(pieces)
         .into_iter()
         .any(|piece| match piece {
             ir::dynamic_sql::TextPiece::Variable { quoting, .. } => match quoting {
-                ir::dynamic_sql::HoleQuoting::Raw => true,
-                ir::dynamic_sql::HoleQuoting::IdentQuoter
-                | ir::dynamic_sql::HoleQuoting::LitQuoter => false,
+                HoleQuoting::Raw | HoleQuoting::IdentQuoter => true,
+                HoleQuoting::LitQuoter
+                | HoleQuoting::Number
+                | HoleQuoting::QuotesDoubled(_)
+                | HoleQuoting::OwnText => false,
             },
             ir::dynamic_sql::TextPiece::Literal(_)
             | ir::dynamic_sql::TextPiece::QuotedLiteral(_)
+            | ir::dynamic_sql::TextPiece::QuotedName(_)
             | ir::dynamic_sql::TextPiece::TemplateText { .. }
             | ir::dynamic_sql::TextPiece::Verbatim(_)
+            | ir::dynamic_sql::TextPiece::Character { .. }
             | ir::dynamic_sql::TextPiece::Value { .. }
             | ir::dynamic_sql::TextPiece::Rewritten { .. }
             | ir::dynamic_sql::TextPiece::Choice { .. }
@@ -860,7 +1227,7 @@ pub(super) fn raw_variable_in(pieces: &[ir::dynamic_sql::TextPiece]) -> bool {
 /// name, each once: one for each text that is a literal; whether a text
 /// names none known (a value not known, which names no routine the run
 /// knows).
-pub(super) fn routine_names(
+pub fn routine_names(
     texts: &[Vec<ir::dynamic_sql::TextPiece>],
     sql: &str,
 ) -> (Vec<Vec<IdentKey>>, bool) {
@@ -879,14 +1246,22 @@ pub(super) fn routine_names(
     (names, unknown)
 }
 
+/// The text `pieces` make written as a quoted name, where they are one literal
+/// written whole.
+fn name_of(pieces: &[ir::dynamic_sql::TextPiece]) -> Option<Vec<ir::dynamic_sql::TextPiece>> {
+    whole_literal(pieces).map(|literal| vec![ir::dynamic_sql::TextPiece::QuotedName(literal)])
+}
+
 /// The literal `pieces` are, where they are one literal run whole.
-pub(crate) fn whole_literal(pieces: &[ir::dynamic_sql::TextPiece]) -> Option<lexer::token::Span> {
+pub fn whole_literal(pieces: &[ir::dynamic_sql::TextPiece]) -> Option<lexer::token::Span> {
     use ir::dynamic_sql::TextPiece;
     match pieces {
         [TextPiece::Literal(literal)] => Some(*literal),
         [TextPiece::QuotedLiteral(_)
+        | TextPiece::QuotedName(_)
         | TextPiece::TemplateText { .. }
         | TextPiece::Verbatim(_)
+        | TextPiece::Character { .. }
         | TextPiece::Variable { .. }
         | TextPiece::Value { .. }
         | TextPiece::Rewritten { .. }

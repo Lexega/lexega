@@ -73,11 +73,20 @@ per platform so that each carries only its own dependencies:
 | `lexega-sf-catalog` | Snowflake | the Snowflake Go driver |
 | `lexega-dbx-catalog` | Databricks | HTTPS `GET` requests to the workspace's Unity Catalog and SCIM APIs; no third-party dependency |
 | `lexega-mssql-catalog` | SQL Server | the Microsoft SQL Server Go driver |
+| `lexega-pg-catalog` | PostgreSQL 11 and later | the pgx Go driver |
+| `lexega-mysql-catalog` | MySQL 8.0 and later | the Go-MySQL-Driver, under the Mozilla Public License 2.0 |
 
-An extractor connects to one warehouse or workspace and reads metadata —
+An extractor connects to one warehouse, server or workspace and reads metadata —
 system views, `SHOW` output, and the platform's catalog and identity APIs,
 never rows of your tables — then writes the snapshot `analyze --catalog`
 reads. It issues no statement that writes.
+
+What a user needs to read everything:
+
+| Platform | Rights |
+|----------|--------|
+| PostgreSQL | `CONNECT` on the database. PostgreSQL shows every user how tables, views and functions are defined. |
+| MySQL | `SHOW VIEW`, `REFERENCES`, `TRIGGER`, `EVENT` and `SHOW_ROUTINE` on `*.*`. MySQL shows the SQL of a view only to a user who also has `SELECT` on it. Without `SELECT`, the snapshot has every table and column, and says which views have no SQL. |
 
 Build one with `go build` in its directory. `catalog pull` runs the extractor
 beside the `lexega` binary or on `PATH`, or the one `--sidecar` names; when

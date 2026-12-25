@@ -7,8 +7,8 @@
 use crate::{ast, facts, ir, lexer};
 
 /// The family of facts that reads a statement, with what its selection
-/// lowered: one per family [`ddl_statement_facts`] dispatches on.
-pub(crate) enum DdlFamily<'s> {
+/// lowered: one per family [`ddl_statement_facts`](crate::families::ddl_facts::ddl_statement_facts) dispatches on.
+pub enum DdlFamily<'s> {
     Stage(ir::StagePlan),
     DynamicTable(ir::DynamicTablePlan),
     Table(ir::TablePlan, Option<&'s ast::AstObjectRef>),
@@ -376,6 +376,7 @@ impl DdlFamily<'_> {
             DdlFamily::Stub(Stub::Command(
                 C::Call
                 | C::CreateSnapshot
+                | C::CreateClassInstance
                 | C::AlterSnapshot
                 | C::DropSnapshot
                 | C::CreateContact
@@ -538,7 +539,7 @@ impl DdlFamily<'_> {
 /// with `placeholders`. Every statement is named here, so a new one is
 /// given a family, or none, before it compiles; where several families
 /// read one statement (`DROP <kind>`), the first that takes it reads it.
-pub(crate) fn ddl_family<'s>(
+pub fn ddl_family<'s>(
     stmt: &'s ast::AstStmt,
     sql: &str,
     placeholders: &[lexer::token::Span],
@@ -547,13 +548,11 @@ pub(crate) fn ddl_family<'s>(
     let kind_only = |kind| DdlFamily::Stub(Stub::KindOnly(kind, stmt.span()));
     // `SELECT … INTO new_table` makes the table it fills: the table family
     // reads that table as it reads a `CREATE TABLE … AS`'s.
-    if let ast::AstStmt::Select(sel) = stmt {
-        if let Some(ast::AstSelectIntoTarget::NewTable(into)) = sel.into_target.as_deref() {
-            return DdlFamily::Table(
-                ir::table_plan::lower_select_into_to_table_plan(into, sel.node_id, sel.span, sql),
-                None,
-            );
-        }
+    if let Some(into) = stmt.into_new_table() {
+        return DdlFamily::Table(
+            ir::table_plan::lower_select_into_to_table_plan(into, stmt.node_id(), stmt.span(), sql),
+            None,
+        );
     }
     match stmt {
         ast::AstStmt::CreateStage(s) => {
@@ -785,6 +784,7 @@ pub(crate) fn ddl_family<'s>(
                 | K::Warehouse
                 | K::Integration
                 | K::ExternalVolume
+                | K::ClassInstance
                 | K::Connection
                 | K::Stream
                 | K::Task
@@ -1343,11 +1343,12 @@ pub(crate) fn ddl_family<'s>(
         ast::AstStmt::AlterPgTrigger(_) => {
             DdlFamily::Plan(facts::extract::DdlPlanKind::AlterPgTrigger)
         }
-        ast::AstStmt::DropPgTrigger(_) => {
-            DdlFamily::Plan(facts::extract::DdlPlanKind::DropPgTrigger)
-        }
+        ast::AstStmt::DropTrigger(_) => DdlFamily::Plan(facts::extract::DdlPlanKind::DropTrigger),
         ast::AstStmt::PgCreateEventTrigger(_) => {
             DdlFamily::Plan(facts::extract::DdlPlanKind::CreatePgEventTrigger)
+        }
+        ast::AstStmt::PgAlterEventTrigger(_) => {
+            DdlFamily::Plan(facts::extract::DdlPlanKind::AlterPgEventTrigger)
         }
         ast::AstStmt::PgDropIndex(_) => DdlFamily::Plan(facts::extract::DdlPlanKind::DropPgIndex),
         ast::AstStmt::PgDropExtension(_) => {
@@ -1521,9 +1522,6 @@ pub(crate) fn ddl_family<'s>(
         ast::AstStmt::MssqlSetOption(_) => {
             DdlFamily::Mssql(facts::extract::MssqlDdlKind::SetOption)
         }
-        ast::AstStmt::DropMssqlTrigger(_) => {
-            DdlFamily::Mssql(facts::extract::MssqlDdlKind::DropTrigger)
-        }
         ast::AstStmt::MssqlTriggerState(_) => {
             DdlFamily::Mssql(facts::extract::MssqlDdlKind::TriggerState)
         }
@@ -1556,6 +1554,9 @@ pub(crate) fn ddl_family<'s>(
         })),
         ast::AstStmt::UndropType(_) => DdlFamily::Stub(Stub::Command(C::UndropType)),
         ast::AstStmt::CreateSnapshot(_) => DdlFamily::Stub(Stub::Command(C::CreateSnapshot)),
+        ast::AstStmt::CreateClassInstance(_) => {
+            DdlFamily::Stub(Stub::Command(C::CreateClassInstance))
+        }
         ast::AstStmt::AlterSnapshot(_) => DdlFamily::Stub(Stub::Command(C::AlterSnapshot)),
         ast::AstStmt::CreateContact(_) => DdlFamily::Stub(Stub::Command(C::CreateContact)),
         ast::AstStmt::AlterContact(_) => DdlFamily::Stub(Stub::Command(C::AlterContact)),
@@ -1825,7 +1826,7 @@ pub(crate) fn ddl_family<'s>(
 }
 
 /// How a statement no family reads is read.
-pub(crate) enum Stub {
+pub enum Stub {
     /// Its kind alone: it names no object.
     KindOnly(facts::StatementKind, lexer::Span),
     /// What it does to the object it names ([`facts::extract::derive_facts_from_command`]).

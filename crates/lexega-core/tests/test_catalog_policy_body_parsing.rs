@@ -95,6 +95,9 @@ fn test_enrich_policy_dependencies() {
     };
 
     let mut snapshot = CatalogSnapshot {
+        definitions: Vec::new(),
+        definitions_unread: Vec::new(),
+        listed_at: None,
         schema_version: lexega_core::CATALOG_SCHEMA_VERSION,
         listing: lexega_core::catalog::CatalogListing::Inventory,
         generated_at: None,

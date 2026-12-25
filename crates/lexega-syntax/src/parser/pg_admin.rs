@@ -1036,6 +1036,66 @@ impl<'a> Parser<'a> {
     // ALTER TABLE name ENABLE ALWAYS TRIGGER trigger_name
     // =======================================================================
 
+    /// `DISABLE`, or `ENABLE [REPLICA | ALWAYS]`, at the current token.
+    pub(crate) fn parse_trigger_state_action(
+        &mut self,
+    ) -> ParseResult<PgAlterTableTriggerStateAction> {
+        self.skip_trivia();
+        let Some((past, action)) = self.trigger_state_words_at(self.idx) else {
+            return Err(ParseError::invalid_statement(
+                self.current_span(),
+                "Expected ENABLE or DISABLE".to_string(),
+            ));
+        };
+        self.idx = past;
+        Ok(action)
+    }
+
+    /// The index past `DISABLE`, or `ENABLE [REPLICA | ALWAYS]`, at `at`, and
+    /// the state it sets.
+    fn trigger_state_words_at(&self, at: usize) -> Option<(usize, PgAlterTableTriggerStateAction)> {
+        use PgAlterTableTriggerStateAction as Action;
+        let forms: [(&[&str], Action); 4] = [
+            (&["DISABLE"], Action::Disable),
+            (&["ENABLE", "ALWAYS"], Action::EnableAlways),
+            (&["ENABLE", "REPLICA"], Action::EnableReplica),
+            (&["ENABLE"], Action::Enable),
+        ];
+        forms
+            .into_iter()
+            .find_map(|(words, action)| Some((self.words_end(at, words)?, action)))
+    }
+
+    /// The state the action written from `first` up to `past` sets, and the
+    /// triggers it takes: `{ENABLE [REPLICA | ALWAYS] | DISABLE} TRIGGER {ALL |
+    /// USER | name, …}`.
+    pub(crate) fn trigger_state_in(
+        &self,
+        first: usize,
+        past: usize,
+    ) -> Option<(
+        PgAlterTableTriggerStateAction,
+        PgAlterTableTriggerStateTarget,
+    )> {
+        let (at, action) = self.trigger_state_words_at(first)?;
+        let mut at = self.words_end(at, &["TRIGGER"])?;
+        if self.words_end(at, &["ALL"]) == Some(past) {
+            return Some((action, PgAlterTableTriggerStateTarget::All));
+        }
+        if self.words_end(at, &["USER"]) == Some(past) {
+            return Some((action, PgAlterTableTriggerStateTarget::User));
+        }
+        let mut names = Vec::new();
+        loop {
+            let end = self.object_name_end(at)?;
+            names.push(self.tokens_span(at, end)?);
+            if end == past {
+                return Some((action, PgAlterTableTriggerStateTarget::Named(names)));
+            }
+            at = self.words_end(end, &[","])?;
+        }
+    }
+
     // ALTER TABLE [IF EXISTS] [ONLY] name [*]
     //     { ENABLE [REPLICA | ALWAYS] TRIGGER { name | ALL | USER }
     //     | DISABLE TRIGGER { name | ALL | USER } }
@@ -1094,38 +1154,7 @@ impl<'a> Parser<'a> {
             end: table_end,
         };
 
-        // Action: ENABLE [REPLICA|ALWAYS] | DISABLE.
-        let action_tok = self
-            .advance()
-            .ok_or_eof(self.current_span(), vec!["ENABLE or DISABLE".to_string()])?;
-        let action_lexeme = action_tok.lexeme(self.source);
-        let action = if action_lexeme.eq_ignore_ascii_case("DISABLE") {
-            PgAlterTableTriggerStateAction::Disable
-        } else if action_lexeme.eq_ignore_ascii_case("ENABLE") {
-            let mut act = PgAlterTableTriggerStateAction::Enable;
-            if let Some(tok) = self.peek_non_trivia() {
-                if matches!(tok.kind, TokenKind::Identifier { .. }) {
-                    let lex = tok.lexeme(self.source);
-                    if lex.eq_ignore_ascii_case("ALWAYS") {
-                        self.advance()
-                            .ok_or_eof(self.current_span(), vec!["ALWAYS".to_string()])?;
-                        act = PgAlterTableTriggerStateAction::EnableAlways;
-                    } else if lex.eq_ignore_ascii_case("REPLICA") {
-                        self.advance()
-                            .ok_or_eof(self.current_span(), vec!["REPLICA".to_string()])?;
-                        act = PgAlterTableTriggerStateAction::EnableReplica;
-                    }
-                }
-            }
-            act
-        } else {
-            return Err(ParseError::new(
-                action_tok.span,
-                ParseErrorKind::InvalidStatement {
-                    message: format!("expected ENABLE or DISABLE, got {}", action_lexeme),
-                },
-            ));
-        };
+        let action = self.parse_trigger_state_action()?;
 
         // TRIGGER keyword (Identifier).
         self.advance()
@@ -1146,33 +1175,33 @@ impl<'a> Parser<'a> {
         } else {
             // Named trigger (possibly schema-qualified).
             let name = self.parse_object_name_span()?;
-            let name_start = name.start;
-            let mut name_end = name.end;
+            let mut end = name.end;
+            let mut names = vec![name];
             // T-SQL names a list of triggers (`trg_a, trg_b`); read under a
             // dialect whose statements end where their grammar does.
             let mut list_end = self.idx;
+            let mut listed = Vec::new();
             while self
                 .tokens
                 .get(list_end)
                 .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Comma)))
             {
-                match self.object_name_end(list_end + 1) {
-                    Some(next) => list_end = next,
-                    None => break,
-                }
+                let next = self.object_name_end(list_end + 1);
+                let Some((next, name)) =
+                    next.zip(next.and_then(|next| self.tokens_span(list_end + 1, next)))
+                else {
+                    break;
+                };
+                listed.push(name);
+                list_end = next;
             }
             let bound = self.clauses_bound(list_end);
             if bound != usize::MAX && bound > self.idx {
-                name_end = self.tokens[bound - 1].span.end;
+                names.append(&mut listed);
+                end = self.tokens[bound - 1].span.end;
                 self.idx = bound;
             }
-            (
-                PgAlterTableTriggerStateTarget::Named(Span {
-                    start: name_start,
-                    end: name_end,
-                }),
-                name_end,
-            )
+            (PgAlterTableTriggerStateTarget::Named(names), end)
         };
 
         let span = Span { start, end };

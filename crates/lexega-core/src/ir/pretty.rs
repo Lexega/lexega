@@ -501,6 +501,7 @@ fn write_plan(f: &mut fmt::Formatter<'_>, plan: &RelPlan, depth: usize) -> fmt::
             target,
             kind,
             disposition,
+            template,
             ..
         } => {
             f.write_str("CreateTableForm")?;
@@ -514,7 +515,11 @@ fn write_plan(f: &mut fmt::Formatter<'_>, plan: &RelPlan, depth: usize) -> fmt::
                 f.write_str(" ")?;
                 f.write_str("ifnotexists")?;
             }
-            writeln!(f)
+            writeln!(f)?;
+            match template {
+                Some(template) => write_plan(f, template, depth + 1),
+                None => Ok(()),
+            }
         }
 
         // ── CTE scoping ─────────────────────────────────────────────────
@@ -788,8 +793,8 @@ fn write_scalar(f: &mut fmt::Formatter<'_>, expr: &ScalarExpr) -> fmt::Result {
             f.write_str("case")?;
             write!(f, "/{}", branches.len())
         }
-        ScalarExpr::Cast { try_cast, .. } => {
-            if *try_cast {
+        ScalarExpr::Cast { kind, .. } => {
+            if kind.null_on_failure() {
                 f.write_str("trycast")
             } else {
                 f.write_str("cast")

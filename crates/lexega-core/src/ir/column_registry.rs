@@ -22,6 +22,7 @@ pub(crate) struct ColumnRegistry {
 struct SourceColumns {
     by_name: BTreeMap<IdentKey, ColumnId>,
     by_position: BTreeMap<u32, ColumnId>,
+    others: Option<ColumnId>,
     /// The source's keys and ids, in allocation order.
     in_order: Vec<(ColumnKey, ColumnId)>,
 }
@@ -32,6 +33,7 @@ impl ColumnRegistry {
         match key {
             ColumnKey::Name(name) => columns.by_name.get(name),
             ColumnKey::Position(index) => columns.by_position.get(index),
+            ColumnKey::Others => columns.others.as_ref(),
         }
         .copied()
     }
@@ -57,6 +59,7 @@ impl ColumnRegistry {
         match &key {
             ColumnKey::Name(name) => columns.by_name.insert(name.clone(), id),
             ColumnKey::Position(index) => columns.by_position.insert(*index, id),
+            ColumnKey::Others => columns.others.replace(id),
         };
         columns.in_order.push((key, id));
         self.order.push((source, id));

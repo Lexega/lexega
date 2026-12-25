@@ -136,7 +136,7 @@ pub(crate) enum IrSchemaCreateOrigin {
 /// IR-internal mirror of [`crate::ast::AstAlterSchemaActionKind`]. The
 /// public-facts equivalent in `src/facts/ddl.rs::SchemaAlterAction` is
 /// projected from this enum at the single boundary point in
-/// `src/facts/extract.rs::project_schema_alter_action`. The IR-side
+/// `src/facts/extract/database.rs::project_schema_alter_action`. The IR-side
 /// type stays `pub(crate)` so engine-internal divergence (e.g.
 /// carrying source spans, principal references) does not leak into the
 /// public schema.

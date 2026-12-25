@@ -10,8 +10,6 @@ core.rs::identifier_name_expression	whether `IDENTIFIER(` or the first part of a
 core.rs::name_region_step	whether a token goes on a name region a template may write into (CREATE TABLE, CREATE VIEW); the shared reader reads the region (object_ref_of_range)
 core.rs::property_list_items	property key: a name and its dotted parts (delta.appendOnly), held as written
 core.rs::read_object_name	the shared reader
-create_masking_policy.rs::parse_masking_policy_signature	parameter name: one part
-create_row_access_policy.rs::parse_row_access_signature	parameter name: one part
 create_stage.rs::try_parse_credential_option	option key: a word, not an object name
 create_table.rs::try_parse_create_table_stmt	the name region before the column list, absorbing what a template writes; the shared reader reads the region (object_ref_of_range)
 create_view.rs::try_parse_create_view_stmt_with_parser	the name region before the column list, absorbing what a template writes; the shared reader reads the region (object_ref_of_range)
@@ -53,6 +51,7 @@ pg_prepare.rs::try_parse_pg_prepare_stmt	prepared statement name: a session obje
 pg_utility.rs::parse_prefixed_column	column name: one part
 pg_utility.rs::skip_index_key_modifiers	skips an index key's operator class and options
 pg_utility.rs::take_do_language	language name: a word, or a string (`LANGUAGE 'plpgsql'`), not an object name
+policy_signature.rs::parse_policy_parameter	parameter name: one part
 principal.rs::mysql_account_host_at	MySQL account host (`'u'@host.example`), not an object name
 principal.rs::names_routine_or_part	lookahead: a key after a `.` is a part of a dotted name, no key; no name is kept
 principal.rs::setting_name_end	setting key lookahead for secret recording
@@ -87,7 +86,6 @@ sql_stmt.rs::parse_delete_target	the qualified star after the shared reader's na
 sql_stmt.rs::parse_update_set_assignments	column name of a T-SQL mutator call (`col.Method(…)`, `col .WRITE (…)`): one part, the `.` before the method
 sql_stmt.rs::try_parse_merge_stmt_with_parser	the word NAME of UPDATE ALL BY NAME
 table_ref.rs::at_hint_list_without_with	lookahead: a table hint list written without WITH
-table_ref.rs::parse_table_factor_impl	the file path after a stage's name (`@d1.s1.stg/f.csv`), read after the shared reader's name
 table_ref.rs::read_declared_column	declared column name: one part
 table_ref.rs::stream_prefix_at	lookahead: STREAM before a table's name
 table_ref.rs::try_parse_index_hints	index name in a hint: one part

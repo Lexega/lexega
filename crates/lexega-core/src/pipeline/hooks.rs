@@ -48,6 +48,7 @@ pub(super) fn commented_statements(
     let Ok(script) = parse_with_optional_dialect(template, dialect, &[]) else {
         return Vec::new();
     };
+    let template = script.text(template);
     let tokens = crate::ir::normalize::tokenize_in_force(template, reading.as_ref()).tokens;
     let semicolon = lexer::TokenKind::Punctuation(lexer::Punctuation::Semi);
     let mut out = Vec::new();
@@ -208,6 +209,7 @@ impl HookAnalysis {
             comments: &comments,
             masked: &masked,
             stand_ins: &text.stand_ins,
+            as_read: None,
         }
         .prefix(
             lexer::token::Span {

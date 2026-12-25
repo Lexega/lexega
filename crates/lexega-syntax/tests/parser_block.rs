@@ -5949,7 +5949,7 @@ fn perform_reads_its_query_as_a_select_and_formats_as_written() {
             assert_eq!(p.query.span(), p.span, "{src}");
             let mut first = p.query.as_ref();
             while let AstStmt::SetSelect(set) = first {
-                first = set.left.as_ref();
+                first = set.first.as_ref();
             }
             let AstStmt::Select(select) = first else {
                 panic!("expected a select: {first:?}");

@@ -206,9 +206,32 @@ pub struct DataType {
     /// The fields of a struct, in order (`STRUCT<city STRING, …>`).
     pub fields: Vec<DataTypeField>,
     pub timezone: Option<String>,
+    /// The schema collection a typed `xml` validates against: T-SQL
+    /// `xml (DOCUMENT sales.OrderSchema)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xml_schema: Option<XmlSchemaFacts>,
     /// Dialect-original spelling, preserved for `matches:` glob
     /// predicates over dialect-specific shapes.
     pub raw: String,
+}
+
+/// The XML schema collection a typed `xml` validates its values against.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct XmlSchemaFacts {
+    pub collection: super::identity::TableRef,
+    /// `document`: each value is one document with a single top element
+    /// (`DOCUMENT`); `content`: a fragment (`CONTENT`, the default).
+    pub content: XmlContent,
+}
+
+/// What a typed `xml` value may be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum XmlContent {
+    Document,
+    Content,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

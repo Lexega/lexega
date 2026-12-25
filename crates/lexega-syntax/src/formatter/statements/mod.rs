@@ -30,6 +30,7 @@ pub mod dml;
 pub mod drop_integration;
 pub mod drop_network_policy;
 pub mod drop_policy_misc;
+pub mod drop_trigger;
 pub mod multi_insert;
 pub mod password_policy;
 pub mod pg_utility;
@@ -81,6 +82,7 @@ pub use drop_network_policy::format_drop_network_policy;
 pub use drop_policy_misc::{
     format_drop_aggregation_policy, format_drop_authentication_policy, format_drop_masking_policy,
 };
+pub use drop_trigger::format_drop_trigger;
 pub use multi_insert::format_multi_insert;
 pub use password_policy::{
     format_alter_password_policy, format_create_password_policy, format_drop_password_policy,
@@ -89,7 +91,7 @@ pub use pg_utility::{
     format_alter_pg_trigger, format_alter_sequence, format_alter_type, format_analyze,
     format_comment_on, format_create_extension, format_create_index, format_create_pg_trigger,
     format_create_sequence, format_create_synonym, format_create_type, format_do_block,
-    format_drop_pg_trigger, format_vacuum,
+    format_vacuum,
 };
 pub use pipe_chain::format_pipe_chain;
 pub use projection_policy::{

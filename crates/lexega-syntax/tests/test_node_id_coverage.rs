@@ -365,7 +365,8 @@ impl NodeIdCollector {
                         },
                         AstFunctionArg::Unparsed { .. }
                         | AstFunctionArg::DataType { .. }
-                        | AstFunctionArg::NonValue { .. } => {}
+                        | AstFunctionArg::NonValue { .. }
+                        | AstFunctionArg::Stage { .. } => {}
                         AstFunctionArg::Table {
                             partition_by,
                             order_by,

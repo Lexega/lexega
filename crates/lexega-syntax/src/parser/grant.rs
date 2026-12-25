@@ -948,7 +948,7 @@ fn parse_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGrantObject> {
         let scope = parse_object_scope(p)?;
         return Ok(AstGrantObject::AllInScope {
             kind,
-            kind_span: Some(kind_span),
+            kind_span,
             scope,
         });
     }
@@ -1023,7 +1023,7 @@ fn parse_object_scope(p: &mut Parser<'_>) -> ParseResult<AstObjectScope> {
         let kw = consume_one(p)?;
         let name_span = p.parse_qualified_name_span()?;
         Ok(AstObjectScope::Database {
-            keyword_span: Some(kw.span),
+            keyword_span: kw.span,
             name_span,
         })
     } else if lex.eq_ignore_ascii_case("SCHEMA") {
@@ -1153,11 +1153,17 @@ pub(crate) fn parse_grantee(p: &mut Parser<'_>) -> ParseResult<AstGrantee> {
         });
     }
     if peek_lexeme_eq(p, "SHARE") {
-        let kw = consume_one(p)?;
+        let mut keyword_span = consume_one(p)?.span;
+        let package = p.words_end(p.idx, &["IN", "APPLICATION", "PACKAGE"]);
+        if let Some(past) = package {
+            keyword_span.end = p.tokens[past - 1].span.end;
+            p.idx = past;
+        }
         let name_span = p.parse_principal_span()?;
         return Ok(AstGrantee::Share {
-            keyword_span: kw.span,
+            keyword_span,
             name_span,
+            application_package: package.is_some(),
         });
     }
     if peek_lexeme_eq(p, "RECIPIENT") && peek_lexemes_n(p, 2).len() == 2 {

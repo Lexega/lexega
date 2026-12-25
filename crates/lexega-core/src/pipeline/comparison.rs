@@ -29,11 +29,13 @@ pub struct ScriptAnalysis {
     /// The report, as the same analysis without a comparison gives it.
     pub report: analyzer::AnalysisReport,
     /// The text analysed, after the substitution pre-passes: every span of
-    /// `statement_facts` indexes it.
+    /// `statement_facts` indexes it as it reads ([`Self::text`]).
     pub render: template::RenderArtifacts,
+    /// The text as the analysis read it, where `render`'s is not that.
+    pub(super) as_read: Option<crate::ast::AsRead>,
     /// Each statement's facts, in the order its rules were evaluated on
-    /// them; none where the corpus holds no rule. A statement read by more
-    /// than one fact family has the facts of each.
+    /// them. A statement read by more than one fact family has the facts of
+    /// each.
     pub statement_facts: Vec<StatementFactsAt>,
     /// `render`'s text as a report prints it whole: each run of what the
     /// report masks printed as one mask whatever its length, every line
@@ -50,6 +52,14 @@ pub struct ScriptAnalysis {
 }
 
 impl ScriptAnalysis {
+    /// The text every span of the analysis is of: `render`'s as it reads
+    /// ([`crate::ast::AsRead`]).
+    pub fn text(&self) -> &str {
+        self.as_read
+            .as_ref()
+            .map_or(self.render.sql.as_str(), crate::ast::AsRead::text)
+    }
+
     /// Place `evidence` at byte `offset` of `render`'s text as the report
     /// places a finding there: its line and column, the template line and
     /// the macro that wrote it where a template was rendered, and its place
@@ -66,6 +76,7 @@ impl ScriptAnalysis {
             lines: &lines,
             source_map: self.render.source_map.as_ref(),
             source_file: Some(source_file),
+            as_read: self.as_read.as_ref(),
         }
         .place(evidence, offset);
     }
@@ -79,6 +90,7 @@ impl ScriptAnalysis {
             lines: &lines,
             source_map: self.render.source_map.as_ref(),
             source_file: None,
+            as_read: self.as_read.as_ref(),
         }
         .written(offset)
         .1
@@ -93,6 +105,7 @@ impl ScriptAnalysis {
             comments: &self.comment_spans,
             masked: &self.masked_runs,
             stand_ins: &self.render.stand_ins,
+            as_read: self.as_read.as_ref(),
         }
         .finding_preview(span)
     }
@@ -101,6 +114,10 @@ impl ScriptAnalysis {
     /// report masks of it printed as one mask, as its previews print it;
     /// every other character as written.
     pub fn masked_text(&self, span: lexer::token::Span) -> String {
+        let span = self
+            .as_read
+            .as_ref()
+            .map_or(span, |read| read.written(span));
         facts::secrets::masked_fixed(
             &self.render.sql,
             span.start as usize,
@@ -125,7 +142,7 @@ pub enum RaisedOn {
 /// The findings of an analysis before they are folded into its report, each
 /// with what it was raised on, and the rules reported once per occurrence.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct KeptFindings {
+pub struct KeptFindings {
     pub(super) occurrences: Vec<(Vec<RaisedOn>, analyzer::RuleMatch)>,
     pub(super) per_statement_rules: std::collections::HashSet<String>,
 }

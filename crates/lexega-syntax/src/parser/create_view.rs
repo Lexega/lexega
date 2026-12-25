@@ -34,7 +34,7 @@ use crate::ast::{
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResultExt};
 use crate::lexer::{Keyword, Span, TokenKind};
 use crate::parser::core::Parser;
-use crate::parser::create_table::PolicyClause;
+use crate::parser::create_table::{PolicyClause, StorageKey};
 use crate::parser::principal::next_non_trivia_idx;
 use crate::parser::tag::TagListShape;
 
@@ -52,9 +52,20 @@ struct CreateViewOptions {
     contacts: Vec<crate::ast::AstContact>,
     copies: Vec<crate::ast::AstCopiedMetadata>,
     data_metric_functions: Vec<crate::ast::AstMetricFunction>,
+    default_collation: Option<Span>,
     change_tracking_span: Option<Span>,
     copy_grants_span: Option<Span>,
     comment_span: Option<Span>,
+    /// The string of `COMMENT [=] '…'`.
+    comment: Option<Span>,
+    schema_mode: Option<crate::ast::AstViewSchemaMode>,
+    nocopy_span: Option<Span>,
+    /// The keys of `PARTITIONED BY (…)`.
+    partition_keys: Vec<Span>,
+    dist_style: Option<crate::ast::AstDistStyle>,
+    dist_key_present: bool,
+    sort_key: Option<crate::ast::AstSortKeySpec>,
+    backup: Option<crate::ast::AstBackupMode>,
     /// PostgreSQL `WITH ( option [= value], ... )` clause.
     with_options_span: Option<Span>,
     with_options: Vec<AstObjectProperty>,
@@ -109,9 +120,18 @@ impl CreateViewOptions {
             } else {
                 self.data_metric_functions
             },
+            default_collation: self.default_collation.or(other.default_collation),
             change_tracking_span: self.change_tracking_span.or(other.change_tracking_span),
             copy_grants_span: self.copy_grants_span.or(other.copy_grants_span),
             comment_span: self.comment_span.or(other.comment_span),
+            comment: self.comment.or(other.comment),
+            schema_mode: self.schema_mode.or(other.schema_mode),
+            nocopy_span: self.nocopy_span.or(other.nocopy_span),
+            partition_keys: first_listed(self.partition_keys, other.partition_keys),
+            dist_style: self.dist_style.or(other.dist_style),
+            dist_key_present: self.dist_key_present || other.dist_key_present,
+            sort_key: self.sort_key.or(other.sort_key),
+            backup: self.backup.or(other.backup),
             with_options_span: self.with_options_span.or(other.with_options_span),
             with_options: first_listed(self.with_options, other.with_options),
             properties: self
@@ -389,6 +409,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     let mut span = keyword_span;
     let mut secure_span: Option<Span> = None;
     let mut temp_kind_span: Option<Span> = None;
+    let mut global_temporary_span: Option<Span> = None;
     let mut volatile_span: Option<Span> = None;
     let mut recursive_span: Option<Span> = None;
     let mut materialized_span: Option<Span> = None;
@@ -460,6 +481,10 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
                 .expect_invariant("LOCAL/GLOBAL keyword should be available after peek");
             start_span = Some(t.span);
             end_span = Some(t.span);
+            let global = t
+                .lexeme(parser.source)
+                .eq_ignore_ascii_case("GLOBAL")
+                .then_some(t.span);
 
             // After LOCAL/GLOBAL, check for view type keyword
             if let Some(tok2) = parser.peek() {
@@ -472,6 +497,8 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
                     );
                     if t2.lexeme(parser.source).eq_ignore_ascii_case("VOLATILE") {
                         volatile_span = Some(t2.span);
+                    } else if parser.dialect.global_temporary_is_shared() {
+                        global_temporary_span = global;
                     }
                     end_span = Some(t2.span);
                 }
@@ -765,12 +792,15 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     // ---- Materialized view specific clauses: PARTITION BY, CLUSTER BY, OPTIONS ----
     let mut partition_by_span: Option<Span> = None;
     let mut cluster_by_span: Option<Span> = None;
+    let mut partition_keys: Vec<Span> = Vec::new();
+    let mut cluster_keys: Vec<Span> = Vec::new();
     let mut bq_options_span: Option<Span> = None;
 
     if materialized_span.is_some() {
         // PARTITION BY expr (BigQuery)
         if let Some(tok) = parser.peek() {
             if matches!(tok.kind, TokenKind::Keyword(Keyword::Partition)) {
+                let part_idx = parser.idx;
                 let part_tok = parser.advance().expect_invariant("PARTITION after peek");
                 let part_start = part_tok.span.start;
                 // Consume BY
@@ -793,6 +823,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
                     }
                 }
                 let part_end = parser.tokens[parser.idx.saturating_sub(1)].span.end;
+                partition_keys = parser.partition_keys_at(part_idx, parser.idx);
                 partition_by_span = Some(Span {
                     start: part_start,
                     end: part_end,
@@ -804,6 +835,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         // CLUSTER BY (exprs) (BigQuery / Snowflake)
         if let Some(tok) = parser.peek() {
             if matches!(tok.kind, TokenKind::Keyword(Keyword::Cluster)) {
+                let cluster_idx = parser.idx;
                 let cluster_tok = parser.advance().expect_invariant("CLUSTER after peek");
                 let cluster_start = cluster_tok.span.start;
                 // Consume BY
@@ -848,6 +880,12 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
                     }
                 }
                 let cluster_end = parser.tokens[parser.idx.saturating_sub(1)].span.end;
+                cluster_keys = parser
+                    .parse_cluster_by_expressions(cluster_idx, parser.idx)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|key| key.span())
+                    .collect();
                 cluster_by_span = Some(Span {
                     start: cluster_start,
                     end: cluster_end,
@@ -950,6 +988,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     let contacts = options.contacts;
     let copies = options.copies;
     let data_metric_functions = options.data_metric_functions;
+    let default_collation = options.default_collation;
     let change_tracking_span = options.change_tracking_span;
     let copy_grants_span = options.copy_grants_span;
     let comment_span = options.comment_span;
@@ -958,6 +997,16 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     let properties = options.properties;
     let storage_format = options.storage_format;
     let location = options.location;
+    let comment = options.comment;
+    let schema_mode = options.schema_mode;
+    let nocopy_span = options.nocopy_span;
+    if partition_keys.is_empty() {
+        partition_keys = options.partition_keys;
+    }
+    let dist_style = options.dist_style;
+    let dist_key_present = options.dist_key_present;
+    let sort_key = options.sort_key;
+    let backup = options.backup;
     let metrics = options.metrics;
     let metrics_language = options.metrics_language;
 
@@ -1244,6 +1293,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         definer,
         sql_security,
         temp_kind_span,
+        global_temporary_span,
         volatile_span,
         recursive_span,
         view_keyword_span,
@@ -1269,6 +1319,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         copies,
         data_metric_functions,
         attributes,
+        default_collation,
         change_tracking_span,
         copy_grants_span,
         comment_span,
@@ -1283,6 +1334,15 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         materialized_span,
         partition_by_span,
         cluster_by_span,
+        partition_keys,
+        cluster_keys,
+        comment,
+        schema_mode,
+        nocopy_span,
+        dist_style,
+        dist_key_present,
+        sort_key,
+        backup,
         bq_options_span,
         properties,
         metrics: metrics.map(|with_metrics| crate::ast::AstViewMetrics {
@@ -2121,7 +2181,6 @@ fn try_parse_single_view_column(
         data_type_read,
         not_null,
         comment_span,
-        comment,
         masking_policy_span,
         masking_policy,
         masking_policy_using,
@@ -2129,6 +2188,7 @@ fn try_parse_single_view_column(
         projection_policy,
         tag_span,
         tags,
+        comment: comment.or_else(|| parser.options_description(&options)),
         options,
         full_span: column_span,
         unread,
@@ -2208,9 +2268,18 @@ fn parse_create_view_options(
     let mut contacts = Vec::new();
     let mut copies = Vec::new();
     let mut data_metric_functions = Vec::new();
+    let mut default_collation = None;
     let mut change_tracking_span = None;
     let mut copy_grants_span = None;
     let mut comment_span = None;
+    let mut comment = None;
+    let mut schema_mode = None;
+    let mut nocopy_span = None;
+    let mut partition_keys = Vec::new();
+    let mut dist_style = None;
+    let mut dist_key_present = false;
+    let mut sort_key = None;
+    let mut backup = None;
     let mut with_options_span = None;
     let mut with_options: Vec<AstObjectProperty> = Vec::new();
     let mut properties: Vec<crate::ast::AstTableProperty> = Vec::new();
@@ -2222,6 +2291,50 @@ fn parse_create_view_options(
     let mut idx = start_idx;
     while idx < end_idx {
         let tok = &parser.tokens[idx];
+        // Databricks' `WITH SCHEMA { BINDING | COMPENSATION | [TYPE] EVOLUTION }`.
+        {
+            use crate::ast::AstViewSchemaMode as M;
+            let read = [
+                (&["WITH", "SCHEMA", "BINDING"][..], M::Binding),
+                (&["WITH", "SCHEMA", "COMPENSATION"][..], M::Compensation),
+                (
+                    &["WITH", "SCHEMA", "TYPE", "EVOLUTION"][..],
+                    M::TypeEvolution,
+                ),
+                (&["WITH", "SCHEMA", "EVOLUTION"][..], M::Evolution),
+            ]
+            .into_iter()
+            .find_map(|(words, mode)| Some((parser.words_end(idx, words)?, mode)))
+            .filter(|&(past, _)| past <= end_idx);
+            if let Some((past, mode)) = read {
+                schema_mode = Some(mode);
+                idx = past;
+                continue;
+            }
+        }
+        // Databricks' `NOCOPY *`.
+        if let Some(past) = parser
+            .words_end(idx, &["NOCOPY", "*"])
+            .filter(|&past| past <= end_idx)
+        {
+            nocopy_span = parser.tokens_span(idx, past);
+            idx = past;
+            continue;
+        }
+        // Databricks' `DEFAULT COLLATION <collation>`.
+        if let Some(at) = parser
+            .words_end(idx, &["DEFAULT", "COLLATION"])
+            .filter(|&at| at < end_idx)
+        {
+            if let Some((past, span)) = parser
+                .name_span_at(at, crate::parser::core::NamePosition::Object)
+                .filter(|(past, _)| *past <= end_idx)
+            {
+                default_collation = Some(span);
+                idx = past;
+                continue;
+            }
+        }
         // Snowflake's `[WITH] DATA METRIC FUNCTION (function ON (col, …), …)`.
         let metric_open = parser
             .any_words_end(
@@ -2253,6 +2366,31 @@ fn parse_create_view_options(
         if parser.word_at(idx, "LANGUAGE") && idx + 1 < end_idx && parser.is_word_at(idx + 1) {
             metrics_language = Some(parser.tokens[idx + 1].span);
             idx += 2;
+            continue;
+        }
+        // Redshift's `DISTSTYLE`, `DISTKEY`, `SORTKEY` and `BACKUP` of a
+        // materialized view.
+        if let Some((past, key)) = parser
+            .storage_key_at(idx)
+            .filter(|(past, _)| *past <= end_idx)
+        {
+            match key {
+                StorageKey::DistStyle(style) => dist_style = Some(style),
+                StorageKey::DistKey => dist_key_present = true,
+                StorageKey::SortKey(spec) => sort_key = Some(spec),
+                StorageKey::Backup(mode) => backup = Some(mode),
+            }
+            idx = past;
+            continue;
+        }
+        // A materialized view's `PARTITIONED BY (…)`.
+        if let Some(past) = parser
+            .words_end(idx, &["PARTITIONED", "BY"])
+            .and_then(|open| parser.parens_end(open))
+            .filter(|&past| past <= end_idx)
+        {
+            partition_keys = parser.partition_keys_at(idx, past);
+            idx = past;
             continue;
         }
         // Redshift's `USING <format>`, `LOCATION '…'` and `TABLE PROPERTIES
@@ -2545,6 +2683,7 @@ fn parse_create_view_options(
             while idx < end_idx {
                 let t = &parser.tokens[idx];
                 if t.kind.is_string_literal() {
+                    comment = Some(t.span);
                     idx += 1;
                     break;
                 }
@@ -2571,9 +2710,18 @@ fn parse_create_view_options(
         contacts,
         copies,
         data_metric_functions,
+        default_collation,
         change_tracking_span,
         copy_grants_span,
         comment_span,
+        comment,
+        schema_mode,
+        nocopy_span,
+        partition_keys,
+        dist_style,
+        dist_key_present,
+        sort_key,
+        backup,
         with_options_span,
         with_options,
         properties,

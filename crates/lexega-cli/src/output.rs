@@ -922,9 +922,72 @@ fn print_explanation_document(document: &serde_json::Value, yaml: bool) {
     }
 }
 
+/// A statement of the facts document.
+#[derive(serde::Serialize)]
+struct TracedFacts<'a> {
+    line: usize,
+    statement: &'a str,
+    facts: &'a lexega_core::facts::StatementFacts,
+    /// A statement of SQL text another one runs: its facts' spans are places
+    /// in that text.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    in_sql_text: bool,
+}
+
+impl<'a> TracedFacts<'a> {
+    fn of(trace: &'a analyzer::StatementTrace) -> Option<Self> {
+        Some(TracedFacts {
+            line: trace.line_number,
+            statement: &trace.statement_preview,
+            facts: trace.facts.as_ref()?,
+            in_sql_text: trace.in_sql_text,
+        })
+    }
+}
+
+/// Write the facts document over `statements` to `out`, as YAML where `yaml`,
+/// else as JSON, a statement at a time: the whole document is many times the
+/// size of the script.
+fn write_statement_facts(
+    mut out: impl std::io::Write,
+    statements: &[TracedFacts<'_>],
+    yaml: bool,
+) -> std::io::Result<()> {
+    if yaml {
+        writeln!(out, "mode: statement_facts")?;
+        writeln!(out, "total_statements: {}", statements.len())?;
+        if statements.is_empty() {
+            writeln!(out, "statements: []")?;
+        } else {
+            writeln!(out, "statements:")?;
+        }
+        for statement in statements {
+            // A list of one: its item is written as the document's list's is.
+            let item = super::io::yaml_text(std::slice::from_ref(statement))
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            out.write_all(item.as_bytes())?;
+        }
+    } else {
+        #[derive(serde::Serialize)]
+        struct Document<'a> {
+            mode: &'static str,
+            total_statements: usize,
+            statements: &'a [TracedFacts<'a>],
+        }
+        let document = Document {
+            mode: "statement_facts",
+            total_statements: statements.len(),
+            statements,
+        };
+        serde_json::to_writer_pretty(&mut out, &document)?;
+        writeln!(out)?;
+    }
+    out.flush()
+}
+
 /// Render `report.statement_traces[].facts` — the per-statement
 /// [`lexega_core::facts::StatementFacts`] tree the rules were evaluated
-/// against. Populated only in trace mode. JSON output serializes
+/// against. Populated only in trace mode. JSON and YAML output serialize
 /// `StatementFacts` directly.
 ///
 /// GROUP BY modifiers (`ROLLUP` / `CUBE` / `GROUPING SETS` /
@@ -933,37 +996,22 @@ fn print_explanation_document(document: &serde_json::Value, yaml: bool) {
 pub fn print_fact_explanation(report: &analyzer::AnalysisReport, _source: &str, format: &str) {
     use lexega_core::facts::query::{ScopeKind, TableAccessKind};
 
-    if report.statement_traces.is_empty() {
-        eprintln!("Error: --explain-facts requires --trace mode to populate semantic info");
-        eprintln!("Try: analyze query.sql --explain-facts (trace is auto-enabled)");
-        return;
-    }
-
-    if format == "json" {
-        // Public-schema JSON: serialize each `StatementFacts` carrier
-        // verbatim. The schemars-derived shape is the customer contract.
-        let mut facts_json = Vec::new();
-        for sig in &report.statement_traces {
-            if let Some(ref facts) = sig.facts {
-                facts_json.push(serde_json::json!({
-                    "line": sig.line_number,
-                    "statement": sig.statement_preview.clone(),
-                    "facts": facts,
-                }));
-            }
+    // `--explain-facts` turns trace mode on, so an input with no statements
+    // (empty, or only comments) is the one that leaves no trace: its
+    // document lists none.
+    if format == "json" || format == "yaml" {
+        // Each `StatementFacts` carrier verbatim, the same document in either
+        // format. The schemars-derived shape is the customer contract.
+        let statements: Vec<TracedFacts<'_>> = report
+            .statement_traces
+            .iter()
+            .filter_map(TracedFacts::of)
+            .collect();
+        let out = std::io::BufWriter::new(std::io::stdout().lock());
+        if let Err(e) = write_statement_facts(out, &statements, format == "yaml") {
+            eprintln!("Error writing explanation: {}", e);
+            std::process::exit(1);
         }
-        let out = serde_json::json!({
-            "mode": "statement_facts",
-            "total_statements": facts_json.len(),
-            "statements": facts_json,
-        });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).unwrap_or_else(|e| {
-                eprintln!("Error serializing facts JSON: {}", e);
-                std::process::exit(1);
-            })
-        );
         return;
     }
 
@@ -1258,7 +1306,9 @@ pub fn print_fact_explanation(report: &analyzer::AnalysisReport, _source: &str, 
         println!();
     }
 
-    if !found_any {
+    if report.statement_traces.is_empty() {
+        println!("The input holds no statements.");
+    } else if !found_any {
         println!("No statement facts extracted.");
         println!("This may indicate that statements were skipped or had no extractable facts.");
     }

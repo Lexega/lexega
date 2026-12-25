@@ -757,7 +757,8 @@ fn pipe_queries_are_read_and_kept() {
         };
         assert!(
             matches!(
-                set.pairing
+                set.rest[0]
+                    .pairing
                     .as_deref()
                     .and_then(|pairing| pairing.names.as_ref()),
                 Some(lexega_syntax::ast::AstSetNames::ByName { .. })
@@ -805,7 +806,7 @@ fn pipe_queries_are_read_and_kept() {
         let Some(AstStmt::SetSelect(set)) = script.stmts.first() else {
             panic!("a set operation: {:?}", script.stmts);
         };
-        let pairing = set.pairing.as_deref().expect("a pairing");
+        let pairing = set.rest[0].pairing.as_deref().expect("a pairing");
         assert_eq!(pairing.mode.as_ref().map(|mode| mode.kind), mode, "{sql}");
         let read = match pairing.names.as_ref() {
             Some(AstSetNames::Corresponding { .. }) => None,

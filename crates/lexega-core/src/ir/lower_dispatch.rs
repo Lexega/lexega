@@ -83,7 +83,8 @@ pub fn lower_stmt(stmt: &AstStmt, inputs: &IrLowerInputs) -> Result<LoweredState
 
 /// Which lowering [`lower_stmt`] gives a statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StatementRoute {
+#[doc(hidden)]
+pub enum StatementRoute {
     /// The relational lowering: a query, a DML statement, a relation made
     /// from a query, or policy DDL with predicates.
     Relational,
@@ -101,7 +102,8 @@ pub(crate) enum StatementRoute {
 /// The lowering [`lower_stmt`] gives `stmt`: every `AstStmt` variant is
 /// listed explicitly, so a new variant breaks the build and forces a
 /// routing decision.
-pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
+#[doc(hidden)]
+pub fn route(stmt: &AstStmt) -> StatementRoute {
     match stmt {
         AstStmt::Select(_)
         | AstStmt::Perform(_)
@@ -203,13 +205,18 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
             Some(_) => StatementRoute::Relational,
             None => StatementRoute::Ddl,
         },
+        // A template query that parsed is read as a query is: the table
+        // lowers with it as its input.
         AstStmt::CreateTable(ct) => match ct.variant {
             crate::ast::AstCreateTableVariant::Ctas => StatementRoute::Relational,
+            crate::ast::AstCreateTableVariant::UsingTemplate => match ct.template_query {
+                Some(Ok(_)) => StatementRoute::Relational,
+                Some(Err(_)) | None => StatementRoute::Ddl,
+            },
             crate::ast::AstCreateTableVariant::Plain
             | crate::ast::AstCreateTableVariant::Like
             | crate::ast::AstCreateTableVariant::Clone
             | crate::ast::AstCreateTableVariant::Copy
-            | crate::ast::AstCreateTableVariant::UsingTemplate
             | crate::ast::AstCreateTableVariant::FromArchive
             | crate::ast::AstCreateTableVariant::FromSnapshotSet => StatementRoute::Ddl,
         },
@@ -367,6 +374,7 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::CreatePasswordPolicy(_)
         | AstStmt::CreatePgTrigger(_)
         | AstStmt::PgCreateEventTrigger(_)
+        | AstStmt::PgAlterEventTrigger(_)
         | AstStmt::CreatePipe(_)
         | AstStmt::CreateProcedure(_)
         | AstStmt::CreateProjectionPolicy(_)
@@ -421,12 +429,11 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::DropExternalAccessIntegration(_)
         | AstStmt::DropExternalLocation(_)
         | AstStmt::DropMaskingPolicy(_)
-        | AstStmt::DropMssqlTrigger(_)
+        | AstStmt::DropTrigger(_)
         | AstStmt::MssqlTriggerState(_)
         | AstStmt::DropNetworkPolicy(_)
         | AstStmt::DropPasswordPolicy(_)
         | AstStmt::DropPgPolicy(_)
-        | AstStmt::DropPgTrigger(_)
         | AstStmt::DropPipe(_)
         | AstStmt::DropProjectionPolicy(_)
         | AstStmt::DropJoinPolicy(_)
@@ -550,6 +557,7 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::AlterService(_)
         | AstStmt::CreateNotebook(_)
         | AstStmt::CreateSnapshot(_)
+        | AstStmt::CreateClassInstance(_)
         | AstStmt::AlterSnapshot(_)
         | AstStmt::CreateContact(_)
         | AstStmt::AlterContact(_)
@@ -619,26 +627,30 @@ fn place_relation_target(
     if let Some(target) = plan.target.as_mut() {
         let at_run_time = crate::ir::utils::slice_span(source, target.span)
             .is_some_and(crate::ir::utils::written_at_run_time);
-        // A table the session holds takes no part from it.
-        let held = match target.scope {
-            crate::ir::ddl_plan::NameScope::Session => true,
-            crate::ir::ddl_plan::NameScope::Catalog => false,
-        };
-        if !at_run_time && !held {
-            session.place(&mut target.db, &mut target.schema);
+        // A table the session holds, or the dialect's for temporary
+        // tables, takes no part from it.
+        if !at_run_time {
+            target
+                .scope
+                .place(session, &mut target.db, &mut target.schema);
         }
     }
 }
 
 /// Whether an object of `kind` named without its catalog and schema is the
-/// one of that name in the session's: a relation, or a function or
-/// procedure, which Databricks and Snowflake create in the current schema.
+/// one of that name in the session's: a relation, a stream or a synonym, or a
+/// function or procedure, which Databricks and Snowflake create in the
+/// current schema.
 pub(crate) fn placed_in_session(kind: crate::facts::identity::ObjectKind) -> bool {
     use crate::facts::identity::ObjectKind;
     names_a_relation(kind)
         || matches!(
             kind,
-            ObjectKind::Function | ObjectKind::Procedure | ObjectKind::Routine
+            ObjectKind::Function
+                | ObjectKind::Procedure
+                | ObjectKind::Routine
+                | ObjectKind::Stream
+                | ObjectKind::Synonym
         )
 }
 
@@ -741,6 +753,7 @@ pub(crate) fn names_a_relation(kind: crate::facts::identity::ObjectKind) -> bool
         | ObjectKind::PrivacyPolicy
         | ObjectKind::RestrictedSessionScope
         | ObjectKind::Snapshot
+        | ObjectKind::ClassInstance
         | ObjectKind::SnapshotPolicy
         | ObjectKind::SnapshotSet
         | ObjectKind::StorageLifecyclePolicy

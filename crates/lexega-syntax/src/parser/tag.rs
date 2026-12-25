@@ -601,13 +601,21 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse `ALLOWED_VALUES '<v1>' [, ...]`. The keyword is consumed
-    /// here; no `=` separates it from the literal list.
+    /// Parse `ALLOWED_VALUES '<v1>' [, ...]`, the list bare or in
+    /// parentheses. The keyword is consumed here; no `=` separates it from
+    /// the literal list.
     fn parse_tag_allowed_values(&mut self) -> ParseResult<AstTagAllowedValues> {
         let keyword_tok = self
             .advance()
             .ok_or_eof(self.current_span(), vec!["ALLOWED_VALUES".to_string()])?;
         let keyword_span = keyword_tok.span;
+        let open = self
+            .peek()
+            .filter(|tok| matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)))
+            .map(|tok| tok.span);
+        if open.is_some() {
+            self.advance().expect_invariant("( peeked above");
+        }
 
         let mut value_spans: Vec<Span> = Vec::new();
         let first_tok = self
@@ -643,12 +651,15 @@ impl<'a> Parser<'a> {
             value_spans.push(value_tok.span);
             end = value_tok.span.end;
         }
+        if open.is_some() {
+            end = self.expect_punct(Punctuation::RParen, ")")?.end;
+        }
 
         Ok(AstTagAllowedValues {
             keyword_span,
             values_span: Span {
-                start: value_spans
-                    .first()
+                start: open
+                    .or(value_spans.first().copied())
                     .map(|s| s.start)
                     .unwrap_or(keyword_span.end),
                 end,

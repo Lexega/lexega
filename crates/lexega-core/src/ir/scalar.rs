@@ -31,6 +31,8 @@
 
 use super::column::ColumnId;
 use super::plan::{RelPlan, WindowCall};
+use crate::facts::expr::CastKind;
+use crate::facts::literal::{DataType, IntervalValue};
 use crate::lexer::Span;
 
 /// Identifies a query scope for correlation.
@@ -40,17 +42,67 @@ use crate::lexer::Span;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ScopeId(pub u32);
 
-/// Resolved SQL type. Placeholder with no concrete variants.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+/// A type an expression writes. Two are the same type by `repr` and `params`,
+/// however each is written.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(from = "StoredType")]
 pub struct SqlType {
-    /// Temporary: just the catalog-reported type string, uppercased.
-    /// Replaced by a proper enum before analyses consume it.
+    /// The type's name, uppercased.
     pub repr: String,
     /// The length, precision and scale written after the name, as
     /// `(10,2)` without spaces; empty where none is written or `repr`
     /// already holds them.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub params: String,
+    /// The type by its parts, as facts give it.
+    #[serde(skip_serializing)]
+    pub data_type: Box<DataType>,
+}
+
+/// What a serialized [`SqlType`] holds: what tells it from another.
+#[derive(serde::Deserialize)]
+struct StoredType {
+    repr: String,
+    #[serde(default)]
+    params: String,
+}
+
+impl From<StoredType> for SqlType {
+    fn from(stored: StoredType) -> Self {
+        Self {
+            params: stored.params,
+            ..Self::named(&stored.repr)
+        }
+    }
+}
+
+impl SqlType {
+    /// The type named `name`, which no text of the statement writes as one.
+    pub fn named(name: &str) -> Self {
+        Self {
+            repr: name.to_ascii_uppercase(),
+            params: String::new(),
+            data_type: Box::new(crate::facts::extract::classify_catalog_data_type(name)),
+        }
+    }
+
+    fn compared(&self) -> (&str, &str) {
+        (&self.repr, &self.params)
+    }
+}
+
+impl PartialEq for SqlType {
+    fn eq(&self, other: &Self) -> bool {
+        self.compared() == other.compared()
+    }
+}
+
+impl Eq for SqlType {}
+
+impl std::hash::Hash for SqlType {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.compared().hash(state);
+    }
 }
 
 /// IR-level scalar expression. Smaller surface than `AstExpr`:
@@ -167,7 +219,7 @@ pub enum ScalarExpr {
     Cast {
         expr: Box<ScalarExpr>,
         target_type: SqlType,
-        try_cast: bool,
+        kind: CastKind,
         span: Span,
     },
 
@@ -420,6 +472,14 @@ pub enum NonValue {
     /// A name that is no column: the `utf8mb4` of MySQL's
     /// `CONVERT(s USING utf8mb4)`.
     Name(crate::context::node_metadata::IdentKey),
+    /// A stage a file function is passed (Snowflake
+    /// `GET_PRESIGNED_URL(@s/a, 'x.pdf')`), and the path within it.
+    Stage {
+        /// The stage, or the table whose own stage it is.
+        stage: crate::context::node_metadata::TableRef,
+        owner: crate::ast::StageOwner,
+        path: Option<String>,
+    },
 }
 
 /// Quantifier on a comparison.
@@ -442,7 +502,7 @@ pub enum QuantifiedRhs {
 /// Typed classification of `ScalarExpr::UnaryOp.op`. Closed;
 /// every variant the lowerer emits has a dedicated kind.
 ///
-/// Variants enumerate the COMPLETE set emitted by `src/ir/lower.rs`:
+/// Variants enumerate the COMPLETE set emitted by `src/ir/lower/`:
 ///
 /// - `Not` — `BinaryOperator::Not` produced by the parser (prefix `NOT`).
 /// - `Neg` / `Plus` — unary arithmetic.
@@ -1068,6 +1128,12 @@ pub enum Lit {
     Float(String),
     /// Single-quoted string literal, raw.
     Str(String),
+    /// An interval (`INTERVAL '1' DAY`) as written, and its length where the
+    /// text says one.
+    Interval {
+        written: String,
+        length: Option<IntervalValue>,
+    },
     /// `X'...'` or `B'...'` etc. The leading tag is preserved.
     Bytes {
         tag: String,
@@ -1082,14 +1148,93 @@ pub enum Lit {
     Variant(String),
     /// A variable or routine parameter declared around the statement, or a
     /// name the lexer marks as a variable (`@v`): `name` is its identity,
-    /// keyed as a column's name is, `written` the name as written.
+    /// keyed as a column's name is, `written` the name as written. Snowflake's
+    /// `:v` and `$v` too.
     Variable {
         name: crate::context::node_metadata::IdentKey,
         written: String,
+        column: VariableColumn,
     },
 }
 
+impl Lit {
+    /// The column a variable's value is, where the script's reading knows of
+    /// one: the variable is read as that column is.
+    pub fn held_column(&self) -> Option<ColumnId> {
+        match self {
+            Lit::Variable {
+                column: VariableColumn::Held(column),
+                ..
+            } => Some(*column),
+            Lit::Variable {
+                column: VariableColumn::NotKnown | VariableColumn::Engine | VariableColumn::RowsRead,
+                ..
+            } => None,
+            Lit::Null
+            | Lit::Default
+            | Lit::Bool(_)
+            | Lit::Integer(_)
+            | Lit::Float(_)
+            | Lit::Str(_)
+            | Lit::Interval { .. }
+            | Lit::Bytes { .. }
+            | Lit::Typed { .. }
+            | Lit::Variant(_) => None,
+        }
+    }
+}
+
+/// What the script's reading knows of the value a variable holds where the
+/// statement starts. Which value a variable holds is no part of which
+/// variable it is: any two compare, and hash, alike.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum VariableColumn {
+    /// The value is this column's
+    /// ([`crate::ir::column::ColumnOrigin::Variable`]).
+    Held(ColumnId),
+    /// The script does not show it: a parameter of a routine no call here
+    /// runs, a variable code not read may have set.
+    #[default]
+    NotKnown,
+    /// The engine sets it (`@@ROWCOUNT`, `SQLROWCOUNT`): drawn from no
+    /// column.
+    Engine,
+    /// The statement reads the rows it holds, each column of them a column
+    /// of its own.
+    RowsRead,
+}
+
+impl PartialEq for VariableColumn {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for VariableColumn {}
+
+impl std::hash::Hash for VariableColumn {
+    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
+}
+
 impl ScalarExpr {
+    /// Whether the expression is a value the script does not show, which may
+    /// be drawn from a column it does not name: a parameter or variable whose
+    /// value is not known, a parameter marker, text not read.
+    pub fn is_a_value_not_shown(&self) -> bool {
+        matches!(
+            self,
+            ScalarExpr::Opaque { .. }
+                | ScalarExpr::Lit {
+                    value: Lit::Variant(_)
+                        | Lit::Variable {
+                            column: VariableColumn::NotKnown,
+                            ..
+                        },
+                    ..
+                }
+        )
+    }
+
     /// Source span.
     pub fn span(&self) -> Span {
         match self {
@@ -1120,7 +1265,8 @@ impl ScalarExpr {
     }
 
     /// The function this expression calls, where it is a call.
-    pub(crate) fn called_function(&self) -> Option<&super::plan::ResolvedFunc> {
+    #[doc(hidden)]
+    pub fn called_function(&self) -> Option<&super::plan::ResolvedFunc> {
         match self {
             ScalarExpr::FuncCall { func, .. } => Some(func),
             ScalarExpr::Row { .. }

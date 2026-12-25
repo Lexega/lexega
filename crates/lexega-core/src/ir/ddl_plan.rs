@@ -65,6 +65,9 @@ pub struct DdlPlan {
     /// one. `None` for verbs that don't reference a named object
     /// (e.g. `BEGIN TRANSACTION`).
     pub target: Option<DdlTarget>,
+    /// The class the object made or dropped is an instance of (Snowflake
+    /// `SNOWFLAKE.ML.FORECAST`).
+    pub instance_of: Option<DdlTarget>,
     /// Each storage path the statement names, its string quotes included,
     /// and what the statement does with it.
     pub locations: Vec<(Span, crate::facts::LocationAccess)>,
@@ -177,6 +180,12 @@ pub struct DdlPlan {
     /// T-SQL `DROP STATISTICS t.s, …`) and the owner `ALTER STATISTICS …
     /// OWNER TO` gives it; `None` for every other statement.
     pub statistics: Option<IrStatisticsDetail>,
+    /// What a statement that defines a trigger says it is on and runs at;
+    /// `None` for every other statement, and for MySQL's `CREATE TRIGGER`,
+    /// whose plan holds its own.
+    pub trigger_definition: Option<Box<IrTriggerDefinition>>,
+    /// What a `DROP TRIGGER`'s `ON` names; `None` for every other statement.
+    pub drop_trigger: Option<IrDropTriggerDetail>,
     /// BigQuery `ASSERT expr [AS description]` typed identity.
     /// Populated only when this `DdlPlan` originated from
     /// [`crate::ast::AstStmt::BqAssert`]; `None` for every other AST
@@ -229,12 +238,14 @@ pub struct DdlPlan {
     /// Each table a `TRUNCATE` lists, in order. Empty for every other AST
     /// kind, and for a `TRUNCATE` whose tables are no list of names or one
     /// with a name not read.
-    pub(crate) truncated: Vec<TruncatedTable>,
+    #[doc(hidden)]
+    pub truncated: Vec<TruncatedTable>,
 }
 
 /// One table a `TRUNCATE` lists ([`DdlPlan::truncated`]).
 #[derive(Debug, Clone)]
-pub(crate) struct TruncatedTable {
+#[doc(hidden)]
+pub struct TruncatedTable {
     pub(crate) target: DdlTarget,
     /// PostgreSQL `ONLY` before it: the table alone, none of a table that
     /// inherits from it.
@@ -743,6 +754,16 @@ impl DdlPlan {
     }
 }
 
+/// What a column's definition says of the column.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclaredColumn {
+    /// The type, as written.
+    pub data_type: Option<String>,
+    /// Whether the column may be NULL; `None` where the definition leaves it
+    /// to something not read, such as the type.
+    pub nullable: Option<bool>,
+}
+
 /// Typed per-element ALTER-action identity carried on
 /// [`DdlPlan::schema_mutations`].
 ///
@@ -780,11 +801,19 @@ pub enum DdlSchemaMutation {
     AddColumn {
         column_name: String,
         placement: ColumnPlacement,
+        /// `ADD COLUMN IF NOT EXISTS`: a column there is kept.
+        if_not_exists: bool,
+        /// Its type and whether it may be NULL, as its definition says.
+        declared: DeclaredColumn,
     },
     /// `ALTER TABLE x DROP COLUMN col` — column count shrinks.
     /// `column_name` is the un-normalized identifier text from the
-    /// AST.
-    DropColumn { column_name: String },
+    /// AST; `if_exists`: `DROP COLUMN IF EXISTS`, a column not there drops
+    /// nothing.
+    DropColumn {
+        column_name: String,
+        if_exists: bool,
+    },
     /// `ALTER TABLE x RENAME COLUMN from TO to` — a column's name
     /// changes. Both names are the un-normalized identifier text from
     /// the AST.
@@ -937,18 +966,72 @@ pub enum NameScope {
     /// or schema.
     #[default]
     Catalog,
-    /// The session itself: a T-SQL temporary table (`#t`, `##t`, kept in
-    /// `tempdb`) or table variable (`@t`, which takes no prefix), the same
-    /// object whatever database, user or schema is in force.
+    /// The session itself: a T-SQL table variable (`@t`), in no database
+    /// or schema.
     Session,
+    /// A temporary table the dialect keeps in a namespace of its own
+    /// (T-SQL `#t`, `##t` in `tempdb.dbo`), whatever database, user or
+    /// schema is in force or written on the name.
+    Temporary,
 }
 
 impl NameScope {
     /// The scope of a name of `kind`.
     pub(crate) fn of(kind: crate::ast::AstTableNameKind) -> Self {
-        match crate::ir::lower::names_a_session_table(kind) {
-            true => NameScope::Session,
-            false => NameScope::Catalog,
+        use crate::ast::AstTableNameKind;
+        match kind {
+            AstTableNameKind::LocalTemp | AstTableNameKind::GlobalTemp => NameScope::Temporary,
+            AstTableNameKind::TableVariable => NameScope::Session,
+            AstTableNameKind::Catalog
+            | AstTableNameKind::Stage
+            | AstTableNameKind::TableStage
+            | AstTableNameKind::UserStage
+            | AstTableNameKind::Rowset
+            | AstTableNameKind::Templated
+            | AstTableNameKind::Location
+            | AstTableNameKind::StatementResult => NameScope::Catalog,
+        }
+    }
+
+    /// Place a name of this scope, written with `db` and `schema` where it
+    /// names them, under `session`: a catalog's name as
+    /// [`crate::ir::SessionContext::place`] does; a temporary table in the
+    /// dialect's namespace for them, over any part written; a table
+    /// variable nowhere. The parts the name leaves to the session whose
+    /// value the session does not know.
+    pub fn place(
+        self,
+        session: &crate::ir::SessionContext,
+        db: &mut Option<String>,
+        schema: &mut Option<String>,
+    ) -> Vec<crate::ir::SessionPart> {
+        match self {
+            NameScope::Catalog => {
+                let unknown = session.unknown_left_out(db, schema);
+                session.place(db, schema);
+                unknown
+            }
+            NameScope::Session => Vec::new(),
+            NameScope::Temporary => {
+                if let Some((database, own)) = self.fixed_place() {
+                    *db = Some(database.to_string());
+                    *schema = Some(own.to_string());
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// The database and schema a name of this scope is in whatever the
+    /// session holds or the name writes: a temporary table's, the dialect's
+    /// namespace for them; `None` where they are the name's or the
+    /// session's.
+    pub fn fixed_place(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            NameScope::Temporary => {
+                crate::ir::normalize::dialect_in_force().temporary_tables_namespace()
+            }
+            NameScope::Catalog | NameScope::Session => None,
         }
     }
 }
@@ -1184,6 +1267,10 @@ pub enum IrIndexAlterAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IrTriggerDetail {
     pub action: IrTriggerAlterAction,
+    /// The table the trigger is on; `None` for an event trigger.
+    pub table: Option<Span>,
+    /// The principal `OWNER TO` names.
+    pub new_owner: Option<Span>,
 }
 
 /// IR-side typed identity of a single `ALTER TRIGGER <action>` clause.
@@ -1197,15 +1284,68 @@ pub enum IrTriggerAlterAction {
     RenameTo,
     /// `ALTER TRIGGER … [NO] DEPENDS ON EXTENSION …`.
     DependsOnExtension,
+    /// `ALTER EVENT TRIGGER … OWNER TO …`.
+    OwnerTo,
 }
 
 /// Typed sibling carrier for `ALTER TABLE … {ENABLE|DISABLE}
 /// TRIGGER …` and T-SQL `{ENABLE|DISABLE} TRIGGER … ON …`. Lives on
 /// [`DdlPlan::pg_trigger_state`]; `None` for every other AST kind. Parallel-shape sibling of [`IrTriggerDetail`]
 /// — different action vocabulary, different SQL surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct IrTriggerStateDetail {
     pub action: IrTriggerStateAction,
+    pub triggers: IrTriggersNamed,
+    /// What the triggers are on.
+    pub on: IrTriggerOn,
+}
+
+/// The triggers an `ENABLE` or `DISABLE TRIGGER` takes.
+#[derive(Debug, Clone)]
+pub enum IrTriggersNamed {
+    /// Each named, in the order written.
+    Named(Vec<Span>),
+    All,
+    /// PostgreSQL's `USER`: all but those that check a constraint.
+    User,
+}
+
+/// What a `DROP TRIGGER` names besides the triggers it drops
+/// ([`DdlPlan::drop_trigger`]).
+#[derive(Debug, Clone)]
+pub struct IrDropTriggerDetail {
+    /// What its `ON` names, where it writes one.
+    pub on: Option<IrTriggerOn>,
+}
+
+/// What a trigger is on and when it runs, as the statement defining it says.
+#[derive(Debug, Clone)]
+pub struct IrTriggerDefinition {
+    pub on: IrTriggerOn,
+    /// When it runs against the statement that fires it; `None` for a
+    /// PostgreSQL event trigger, whose event says so.
+    pub timing: Option<crate::catalog::HookTiming>,
+    /// The writes of its table it runs at.
+    pub events: crate::catalog::WriteEvents,
+    /// The events of a database's or the server's trigger, where each is
+    /// named.
+    pub named_events: Vec<Span>,
+    /// The columns of `UPDATE OF`.
+    pub update_columns: Vec<Span>,
+    /// Whether it runs for each row, else once for each statement; `None`
+    /// for one on no table.
+    pub per_row: Option<bool>,
+}
+
+/// What a `DROP TRIGGER`'s `ON` names.
+#[derive(Debug, Clone)]
+pub enum IrTriggerOn {
+    /// The table the trigger is on.
+    Table(DdlTarget),
+    /// `ON DATABASE`: a DDL trigger of the database the statement runs in.
+    Database,
+    /// `ON ALL SERVER`: a DDL or logon trigger of the server.
+    Server,
 }
 
 /// What a statistics statement names besides the statistics object

@@ -55,13 +55,65 @@ enum CiMode {
     Snapshot { detail: String },
 }
 
+/// What a run of `ci` measures, with its own options taken out of what it
+/// was given.
+struct CiRun {
+    mode: CiMode,
+    paths: Vec<String>,
+    options: Vec<String>,
+}
+
+/// The commit range a run of `ci` given `args` reviews; `None` where it
+/// analyzes the tree as it is. Exits as the run would where it is given
+/// what `ci` refuses, or runs outside CI.
+pub fn reviewed_range(args: &[String], ext: &dyn Extension) -> Option<String> {
+    match run_of(args, ext).mode {
+        CiMode::Change { range, .. } => Some(range),
+        CiMode::Snapshot { .. } => None,
+    }
+}
+
+/// Whether `args` ask for the help of `ci`.
+pub fn asks_for_help(args: &[String]) -> bool {
+    CI_OPTIONS.mentions(&args[2..], CiOption::Help)
+}
+
 pub fn handle_ci_command(args: &[String], ext: &dyn Extension) {
-    let rest = &args[2..];
-    if CI_OPTIONS.mentions(rest, CiOption::Help) {
+    if asks_for_help(args) {
         super::usage::print_ci_usage(&args[0], ext);
         return;
     }
+    let CiRun {
+        mode,
+        paths,
+        options,
+    } = run_of(args, ext);
+    let recursion = recursion_flag(&options);
+    match mode {
+        CiMode::Change { range, detail } => {
+            eprintln!("ci: {} → reviewing {}", detail, range);
+            let mut forwarded = vec![args[0].clone(), "review".to_string(), range];
+            forwarded.extend(paths);
+            forwarded.extend(recursion);
+            forwarded.extend(options);
+            crate::dispatch(&forwarded, ext);
+        }
+        CiMode::Snapshot { detail } => {
+            eprintln!("ci: {} → analyzing current state", detail);
+            let mut forwarded = vec![args[0].clone(), "analyze".to_string()];
+            forwarded.extend(snapshot_paths(paths, &options));
+            forwarded.extend(recursion);
+            let (options, dropped) = strip_review_only_options(options);
+            for flag in dropped {
+                eprintln!("ci: no pull request on this run — ignoring {}", flag);
+            }
+            forwarded.extend(options);
+            crate::dispatch(&forwarded, ext);
+        }
+    }
+}
 
+fn run_of(args: &[String], ext: &dyn Extension) -> CiRun {
     // ci-only overrides — consumed here, never forwarded.
     let mut forced_snapshot = false;
     let mut forced_range: Option<String> = None;
@@ -74,7 +126,7 @@ pub fn handle_ci_command(args: &[String], ext: &dyn Extension) {
                 CiArg::Range(range) => forced_range = Some(range),
                 CiArg::Help => {
                     super::usage::print_ci_usage(&args[0], ext);
-                    return;
+                    process::exit(0);
                 }
             },
             Err(error) => refuse(&error, || super::usage::print_ci_usage(&args[0], ext)),
@@ -85,7 +137,6 @@ pub fn handle_ci_command(args: &[String], ext: &dyn Extension) {
     }
 
     let (paths, options) = split_paths_and_options(&remaining);
-    let recursion = recursion_flag(&options);
 
     // A path after the options started would be forwarded as an EXTRA
     // positional and double-analyze the tree — refuse instead of guessing.
@@ -130,27 +181,10 @@ pub fn handle_ci_command(args: &[String], ext: &dyn Extension) {
         }
     };
 
-    match mode {
-        CiMode::Change { range, detail } => {
-            eprintln!("ci: {} → reviewing {}", detail, range);
-            let mut forwarded = vec![args[0].clone(), "review".to_string(), range];
-            forwarded.extend(paths);
-            forwarded.extend(recursion);
-            forwarded.extend(options);
-            crate::dispatch(&forwarded, ext);
-        }
-        CiMode::Snapshot { detail } => {
-            eprintln!("ci: {} → analyzing current state", detail);
-            let mut forwarded = vec![args[0].clone(), "analyze".to_string()];
-            forwarded.extend(snapshot_paths(paths, &options));
-            forwarded.extend(recursion);
-            let (options, dropped) = strip_review_only_options(options);
-            for flag in dropped {
-                eprintln!("ci: no pull request on this run — ignoring {}", flag);
-            }
-            forwarded.extend(options);
-            crate::dispatch(&forwarded, ext);
-        }
+    CiRun {
+        mode,
+        paths,
+        options,
     }
 }
 
@@ -209,7 +243,7 @@ fn recursion_flag(options: &[String]) -> Option<String> {
 /// Leading non-flag arguments are paths; everything from the first flag
 /// onward is forwarded verbatim, so flag VALUES are never misread as
 /// paths.
-fn split_paths_and_options(args: &[String]) -> (Vec<String>, Vec<String>) {
+pub fn split_paths_and_options(args: &[String]) -> (Vec<String>, Vec<String>) {
     let split = args
         .iter()
         .position(|a| a.starts_with('-'))
@@ -235,7 +269,7 @@ fn snapshot_paths(paths: Vec<String>, options: &[String]) -> Vec<String> {
 /// The repository's top directory from the working directory (`..`,
 /// `../..`); `.` at the top, and where git names no repository (outside
 /// one, or git not run), the working directory being the tree.
-fn repository_top() -> String {
+pub fn repository_top() -> String {
     let depth = super::git::working_prefix().map_or(0, |prefix| {
         prefix.split('/').filter(|part| !part.is_empty()).count()
     });

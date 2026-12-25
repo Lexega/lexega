@@ -241,6 +241,8 @@ fn format_alter_table_action(
         DropColumn {
             drop_span,
             column_span,
+            // `IF EXISTS` is written inside `columns_span`.
+            if_exists: _,
             columns_span,
             columns,
         } => {
@@ -643,6 +645,11 @@ fn format_alter_table_action(
             printer.push_span(*tags_span);
         }
         SetColumnTag {
+            assignments_span,
+            added: true,
+            ..
+        } => printer.push_span(*assignments_span),
+        SetColumnTag {
             alter_span,
             column_span,
             column_name_span,
@@ -971,6 +978,7 @@ fn format_alter_table_action(
         | Unknown {
             text: crate::ast::UnreadText { span },
         }
+        | TriggerState { span, .. }
         | NamedAction { span, .. } => {
             emit_words_before(printer, action.span.start, Some(span.start));
             printer.push_span(*span);

@@ -809,7 +809,7 @@ fn a_comment_after_a_set_operations_order_by_is_kept() {
     let Some(AstStmt::SetSelect(set)) = script.stmts.first() else {
         panic!("a set operation: {:?}", script.stmts);
     };
-    let right = set.right.span();
+    let right = set.last().span();
     assert_eq!(
         &sql[right.start as usize..right.end as usize],
         "select a from s"

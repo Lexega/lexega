@@ -268,6 +268,9 @@ fn fetch_uri(uri: &str) -> Result<String, Box<dyn std::error::Error>> {
             )
         })?;
 
+        // The Azure CLI downloads only to a file it can seek in.
+        let staged = StagedUpload::new()?;
+        let downloaded = staged.path("blob");
         let output = Command::new("az")
             .args([
                 "storage",
@@ -277,10 +280,10 @@ fn fetch_uri(uri: &str) -> Result<String, Box<dyn std::error::Error>> {
                 container,
                 "--name",
                 blob_path,
-                "--file",
-                "/dev/stdout",
                 "--no-progress",
+                "--file",
             ])
+            .arg(&downloaded)
             .output()
             .map_err(|e| {
                 format!(
@@ -295,7 +298,7 @@ fn fetch_uri(uri: &str) -> Result<String, Box<dyn std::error::Error>> {
                 format!("az storage blob download failed for '{}': {}", uri, stderr).into(),
             );
         }
-        return Ok(String::from_utf8(output.stdout)?);
+        return Ok(String::from_utf8(fs::read(&downloaded)?)?);
     }
 
     // A web address: a pre-signed URL or a public endpoint.
@@ -986,7 +989,7 @@ pub fn write_new_uri(uri: &str, content: &str) -> Result<NewObject, Box<dyn std:
 
 /// Whether `uri` is a web address, which inputs are fetched from and
 /// outputs are never written to.
-pub(crate) fn is_web_uri(uri: &str) -> bool {
+pub fn is_web_uri(uri: &str) -> bool {
     ["https://", "http://"].iter().any(|scheme| {
         uri.get(..scheme.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
@@ -998,12 +1001,12 @@ pub(crate) fn is_web_uri(uri: &str) -> bool {
 /// in it are created exclusively, so a link planted at a name is never
 /// followed. It and what it holds are removed when this is dropped, whether
 /// the command succeeded or not.
-pub(crate) struct StagedUpload {
+pub struct StagedUpload {
     dir: PathBuf,
 }
 
 impl StagedUpload {
-    pub(crate) fn new() -> std::io::Result<Self> {
+    pub fn new() -> std::io::Result<Self> {
         use std::hash::{BuildHasher, Hasher};
 
         let root = std::env::temp_dir();
@@ -1025,12 +1028,12 @@ impl StagedUpload {
     }
 
     /// Where a file called `name` is, or will be made by a command.
-    pub(crate) fn path(&self, name: &str) -> PathBuf {
+    pub fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
 
     /// Make the file `name` holding `content`; it must not exist.
-    pub(crate) fn write(&self, name: &str, content: &[u8]) -> std::io::Result<PathBuf> {
+    pub fn write(&self, name: &str, content: &[u8]) -> std::io::Result<PathBuf> {
         use std::io::Write;
 
         let mut options = fs::OpenOptions::new();
@@ -1106,6 +1109,50 @@ pub struct HttpClient {
     direct: ureq::Agent,
 }
 
+/// Why there is no client that trusts one certificate alone.
+#[derive(Debug)]
+pub enum OneCertificateError {
+    /// The certificate could not be fetched, or is none.
+    NotRead(String),
+    /// The server gives none: it answered with this status and body.
+    NotGiven { status: u16, body: Vec<u8> },
+    /// The one fetched has this SHA-256 digest.
+    Another([u8; 32]),
+}
+
+impl std::fmt::Display for OneCertificateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRead(reason) => f.write_str(reason),
+            Self::NotGiven { status, .. } => {
+                write!(f, "it didn't send a certificate (it answered {status})")
+            }
+            Self::Another(digest) => {
+                let pairs: Vec<String> = digest.iter().map(|b| format!("{b:02X}")).collect();
+                let pairs = pairs.join(":");
+                write!(
+                    f,
+                    "its certificate has a different SHA-256 fingerprint: {pairs}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for OneCertificateError {}
+
+/// The certificates a client takes.
+enum Trusted {
+    /// Those the operating system trusts.
+    TheSystems,
+    One(ureq::tls::Certificate<'static>),
+    /// Any: only to fetch a certificate whose digest is then compared.
+    Any,
+}
+
+/// The longest a file with one certificate may be.
+const CERTIFICATE_BYTES: u64 = 64 * 1024;
+
 /// How long making a connection may take.
 const HTTP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -1120,18 +1167,59 @@ impl HttpClient {
         Self::with_proxy(ureq::Proxy::try_from_env())
     }
 
+    /// A client that trusts the certificate `url` gives and no other, for a
+    /// server whose certificate no authority signed. The certificate is taken
+    /// only where `digest` is its SHA-256 digest, and nothing is sent before.
+    pub fn trusting_only(url: &str, digest: &[u8; 32]) -> Result<Self, OneCertificateError> {
+        use sha2::{Digest, Sha256};
+        let not_read = OneCertificateError::NotRead;
+        let proxy = ureq::Proxy::try_from_env();
+        let fetched = Self::trusting(proxy.clone(), &Trusted::Any).send(&HttpRequest {
+            method: HttpMethod::Get,
+            url,
+            headers: &[],
+            body: None,
+            timeout: Some(HTTP_CONNECT_TIMEOUT),
+            body_limit: Some(CERTIFICATE_BYTES),
+        });
+        let fetched = fetched.map_err(not_read)?;
+        let status = fetched.status;
+        let held = fetched.read_body().map_err(not_read)?;
+        if status != 200 {
+            return Err(OneCertificateError::NotGiven { status, body: held });
+        }
+        let certificate = ureq::tls::Certificate::from_pem(&held);
+        let certificate = certificate.map_err(|e| not_read(e.to_string()))?;
+        let own: [u8; 32] = Sha256::digest(certificate.der()).into();
+        if own != *digest {
+            return Err(OneCertificateError::Another(own));
+        }
+        Ok(Self::trusting(proxy, &Trusted::One(certificate)))
+    }
+
     fn with_proxy(proxy: Option<ureq::Proxy>) -> Self {
+        Self::trusting(proxy, &Trusted::TheSystems)
+    }
+
+    fn trusting(proxy: Option<ureq::Proxy>, trusted: &Trusted) -> Self {
         HttpClient {
-            proxied: Self::agent(proxy),
-            direct: Self::agent(None),
+            proxied: Self::agent(proxy, trusted),
+            direct: Self::agent(None, trusted),
         }
     }
 
-    fn agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
+    fn agent(proxy: Option<ureq::Proxy>, trusted: &Trusted) -> ureq::Agent {
         use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+        let roots = match trusted {
+            Trusted::TheSystems | Trusted::Any => RootCerts::PlatformVerifier,
+            Trusted::One(certificate) => {
+                RootCerts::new_with_certs(std::slice::from_ref(certificate))
+            }
+        };
         let tls = TlsConfig::builder()
             .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::PlatformVerifier)
+            .root_certs(roots)
+            .disable_verification(matches!(trusted, Trusted::Any))
             .unversioned_rustls_crypto_provider(std::sync::Arc::new(
                 rustls::crypto::ring::default_provider(),
             ))
@@ -2353,6 +2441,58 @@ impl ReportedPaths {
     }
 }
 
+/// The folders and files `--exclude` names. What is in them is read, so
+/// the rest of a run knows what they define, and is not checked.
+#[derive(Debug, Default)]
+pub(crate) struct LeftOut {
+    /// Each as given, and by the path the run reports it by.
+    given: Vec<(String, String)>,
+}
+
+impl LeftOut {
+    /// Those of `paths`, or why one names no folder or file.
+    pub(crate) fn of(paths: &[String], names: &ReportedPaths) -> Result<Self, String> {
+        let given =
+            paths.iter().map(
+                |path| match path.trim().is_empty() || path.contains(['*', '?']) {
+                    true => Err(format!(
+                    "--exclude takes a folder or a file, such as `--exclude archive`, not '{path}'"
+                )),
+                    false => Ok((path.clone(), names.name(Path::new(path)))),
+                },
+            );
+        Ok(Self {
+            given: given.collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Those that hold the file reported as `name`.
+    fn holding<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        let holds = move |at: &str| {
+            name.strip_prefix(at)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let given = self.given.iter().filter(move |(_, at)| holds(at));
+        given.map(|(given, _)| given.as_str())
+    }
+
+    /// Whether the file reported as `name` is left out.
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        self.holding(name).next().is_some()
+    }
+
+    /// Which of them, as given, hold one of `files`, and which hold none.
+    pub(crate) fn split<'a>(
+        &'a self,
+        files: &'a std::collections::BTreeSet<String>,
+    ) -> (Vec<&'a str>, Vec<&'a str>) {
+        let holding: std::collections::BTreeSet<&str> =
+            files.iter().flat_map(|file| self.holding(file)).collect();
+        let given = self.given.iter().map(|(given, _)| given.as_str());
+        given.partition(|given| holding.contains(given))
+    }
+}
+
 /// `path` as text with `/` between its parts on every platform.
 pub fn slash_separated(path: &Path) -> String {
     let text = path.display().to_string();
@@ -2802,15 +2942,34 @@ pub fn read_governing_file(
     uri: &str,
     range: Option<&super::git::CommitRange>,
 ) -> Result<GoverningText, GoverningReadError> {
+    let read = read_as_the_base_has_it(uri, range)?;
+    Ok(GoverningText {
+        uri: uri.to_string(),
+        text: read.text,
+        change: read
+            .change
+            .map(|(path, change)| GoverningFileChange { file, path, change }),
+    })
+}
+
+/// A file as the base of a range has it.
+#[derive(Debug)]
+pub struct ReadAtBase {
+    pub text: String,
+    /// The file's path in the repository, and what the range does to it.
+    pub change: Option<(String, FileChange)>,
+}
+
+/// Read the file `uri` names as [`read_governing_file`] does.
+pub fn read_as_the_base_has_it(
+    uri: &str,
+    range: Option<&super::git::CommitRange>,
+) -> Result<ReadAtBase, GoverningReadError> {
     use super::git::{read_file_at_commit, FileAtCommitError};
 
     let given = || {
         resolve_uri(uri)
-            .map(|text| GoverningText {
-                uri: uri.to_string(),
-                text,
-                change: None,
-            })
+            .map(|text| ReadAtBase { text, change: None })
             .map_err(|e| GoverningReadError::Given(e.to_string()))
     };
     let Some(range) = range else {
@@ -2832,13 +2991,7 @@ pub fn read_governing_file(
             reason: reason.to_string(),
         }),
     };
-    let changed = |change| {
-        Some(GoverningFileChange {
-            file,
-            path: path.clone(),
-            change,
-        })
-    };
+    let changed = |change| Some((path.clone(), change));
     // Something at the head that is not a readable file is not the base's
     // version, and is a file the range adds where the base has none.
     let head = at(&range.head);
@@ -2849,18 +3002,14 @@ pub fn read_governing_file(
                 Ok(Some(_)) | Err(_) => changed(FileChange::Modified),
                 Ok(None) => changed(FileChange::Removed),
             };
-            Ok(GoverningText {
-                uri: uri.to_string(),
-                text: base,
-                change,
-            })
+            Ok(ReadAtBase { text: base, change })
         }
         None => {
             let change = match head {
                 Ok(Some(_)) | Err(_) => changed(FileChange::Added),
                 Ok(None) => None,
             };
-            given().map(|given| GoverningText { change, ..given })
+            given().map(|given| ReadAtBase { change, ..given })
         }
     }
 }

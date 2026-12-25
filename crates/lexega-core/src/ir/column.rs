@@ -46,7 +46,18 @@ impl ColumnId {
     pub fn as_u32(self) -> u32 {
         self.0
     }
+
+    /// The place of a variable's column among the statement's variables;
+    /// `None` for any other column. Variables' ids come after every other
+    /// id, so what a script left in a variable changes no other.
+    #[inline]
+    pub fn variable_index(self) -> Option<u32> {
+        self.0.checked_sub(VARIABLES_FROM)
+    }
 }
+
+/// The id of a statement's first variable.
+const VARIABLES_FROM: u32 = 1 << 31;
 
 impl fmt::Display for ColumnId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -67,6 +78,8 @@ impl fmt::Display for ColumnId {
 #[derive(Debug, Default, Clone)]
 pub struct ColumnIdAllocator {
     next: u32,
+    /// How many variables' columns are allocated.
+    variables: u32,
     bindings: BindingTable,
 }
 
@@ -74,6 +87,7 @@ impl ColumnIdAllocator {
     pub fn new() -> Self {
         Self {
             next: 0,
+            variables: 0,
             bindings: BindingTable::new(),
         }
     }
@@ -85,15 +99,43 @@ impl ColumnIdAllocator {
     /// ([`ColumnBinding::display_name`]); for SetOp-unified ids, the first
     /// branch's. Empty strings are tolerated for anonymous intermediate
     /// columns but should be avoided when a meaningful name is in scope.
-    pub fn fresh(&mut self, origin: ColumnOrigin, display_name: impl Into<String>) -> ColumnId {
+    pub fn fresh(&mut self, origin: ColumnOrigin, display_name: impl Into<ColumnName>) -> ColumnId {
         let id = ColumnId(self.next);
         self.next = self
             .next
             .checked_add(1)
+            .filter(|next| *next < VARIABLES_FROM)
             .expect_invariant("ColumnId overflow");
+        self.bind(id, origin, display_name.into())
+    }
+
+    /// As [`Self::fresh`], for the value of a variable
+    /// ([`ColumnOrigin::Variable`]): an id after every other's.
+    pub(crate) fn fresh_variable(
+        &mut self,
+        variable: crate::ir::variable::FlowVariable,
+        field: Option<ColumnKey>,
+        span: Span,
+        display_name: ColumnName,
+    ) -> ColumnId {
+        let id = ColumnId(
+            VARIABLES_FROM
+                .checked_add(self.variables)
+                .expect_invariant("ColumnId overflow"),
+        );
+        self.variables += 1;
+        let origin = ColumnOrigin::Variable {
+            variable,
+            field,
+            span,
+        };
+        self.bind(id, origin, display_name)
+    }
+
+    fn bind(&mut self, id: ColumnId, origin: ColumnOrigin, display_name: ColumnName) -> ColumnId {
         let binding = ColumnBinding {
             id,
-            display_name: display_name.into(),
+            display_name,
             origin,
             ty: None,
             explicit_alias: None,
@@ -142,7 +184,7 @@ impl ColumnIdAllocator {
         }
     }
 
-    /// Total number of ids allocated (== number of bindings recorded).
+    /// How many ids [`Self::fresh`] allocated.
     pub fn count(&self) -> u32 {
         self.next
     }
@@ -172,7 +214,7 @@ impl ColumnIdAllocator {
                 producing_node: crate::ast::NodeId::new(0),
                 expr_span: crate::lexer::Span { start: 0, end: 0 },
             },
-            String::new(),
+            ColumnName::default(),
         )
     }
 }
@@ -193,6 +235,26 @@ pub struct BindingTable {
 }
 
 impl BindingTable {
+    /// The one column of the two a join's merged `column` holds the value
+    /// of, as its binding states: the preserved side's of a join that keeps
+    /// one side. `None` where it holds both, an inner or a full join's, and
+    /// for a column no join merges.
+    pub fn kept_side(&self, column: ColumnId) -> Option<ColumnId> {
+        match &self.get(column)?.origin {
+            ColumnOrigin::Merged { value, .. } => match value {
+                MergedValue::Side { kept, .. } => Some(*kept),
+                MergedValue::Both { .. } | MergedValue::Either { .. } => None,
+            },
+            ColumnOrigin::Table { .. }
+            | ColumnOrigin::Computed { .. }
+            | ColumnOrigin::SetOp { .. }
+            | ColumnOrigin::OuterRef { .. }
+            | ColumnOrigin::RecursiveRef { .. }
+            | ColumnOrigin::Unattributed { .. }
+            | ColumnOrigin::Variable { .. } => None,
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
@@ -267,6 +329,70 @@ impl BindingTable {
     }
 }
 
+/// The name a column is looked up and compared by, which says whether it is
+/// folded: a folded name folds again to another where the statement quotes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnName {
+    /// The folded name of a column a source lists, an alias, or a name a list
+    /// or a clause declares; a position as `$<n>`.
+    Folded(IdentKey),
+    /// Text as the statement writes it: a name, its quotes kept, or, for a
+    /// column with no name of its own, what makes it.
+    Written(String),
+}
+
+impl Default for ColumnName {
+    /// No name.
+    fn default() -> Self {
+        ColumnName::Written(String::new())
+    }
+}
+
+impl ColumnName {
+    /// The name as it is compared.
+    pub fn key(&self) -> IdentKey {
+        match self {
+            ColumnName::Folded(key) => key.clone(),
+            ColumnName::Written(text) => {
+                IdentKey::new_as(text, crate::ir::normalize::NameKind::Column)
+            }
+        }
+    }
+
+    /// The name written so that it reads back as [`Self::key`]: a folded one
+    /// that folds to another quoted.
+    pub fn written(&self) -> String {
+        match self {
+            ColumnName::Folded(key) => {
+                crate::ir::lower::written_as(key, crate::ir::normalize::NameKind::Column)
+                    .unwrap_or_else(|| key.as_str().to_string())
+            }
+            ColumnName::Written(text) => text.clone(),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            ColumnName::Folded(key) => key.as_str(),
+            ColumnName::Written(text) => text,
+        }
+    }
+}
+
+impl std::ops::Deref for ColumnName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<IdentKey> for ColumnName {
+    fn from(key: IdentKey) -> Self {
+        ColumnName::Folded(key)
+    }
+}
+
 /// The full binding record for a [`ColumnId`].
 ///
 /// Stored in a side-table keyed by `ColumnId`, not inlined into `RelPlan`
@@ -280,7 +406,7 @@ pub struct ColumnBinding {
     /// column with no name of its own, the text of what makes it, a select
     /// item with no alias by its own text. How the statement spells a name
     /// is [`crate::facts::extract::WrittenColumnNames`]'s.
-    pub display_name: String,
+    pub display_name: ColumnName,
     pub origin: ColumnOrigin,
     /// Optional resolved SQL type. `None` when the catalog cannot resolve it.
     pub ty: Option<crate::ir::scalar::SqlType>,
@@ -363,6 +489,9 @@ impl MergedValue {
     }
 }
 
+/// How the columns a source has and the plan does not list are shown.
+const OTHERS_TEXT: &str = "*";
+
 /// How a statement reads a column of a source.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WrittenColumn {
@@ -371,11 +500,14 @@ pub enum WrittenColumn {
     /// By position, from 0 (`$1` is 0), where nothing the plan or the
     /// catalog fixes says which column is there.
     Position(u32),
+    /// By a `*` where a value goes: every column of the source the plan
+    /// does not list, read together.
+    Others,
 }
 
 impl WrittenColumn {
     /// What the column is registered and compared under: a name folded
-    /// as a column name, or the position.
+    /// as a column name, the position, or the columns not listed.
     pub fn key(&self) -> ColumnKey {
         match self {
             WrittenColumn::Name(name) => ColumnKey::Name(IdentKey::new_as(
@@ -383,22 +515,24 @@ impl WrittenColumn {
                 crate::ir::normalize::NameKind::Column,
             )),
             WrittenColumn::Position(index) => ColumnKey::Position(*index),
+            WrittenColumn::Others => ColumnKey::Others,
         }
     }
 
-    /// The name as written, or `$<index + 1>`.
+    /// The name as written, `$<index + 1>`, or `*`.
     pub fn text(&self) -> std::borrow::Cow<'_, str> {
         match self {
             WrittenColumn::Name(name) => std::borrow::Cow::Borrowed(name),
             WrittenColumn::Position(index) => std::borrow::Cow::Owned(position_text(*index)),
+            WrittenColumn::Others => std::borrow::Cow::Borrowed(OTHERS_TEXT),
         }
     }
 
-    /// The name as written; `None` for a position.
+    /// The name as written; `None` for a position and for `*`.
     pub fn name(&self) -> Option<&str> {
         match self {
             WrittenColumn::Name(name) => Some(name),
-            WrittenColumn::Position(_) => None,
+            WrittenColumn::Position(_) | WrittenColumn::Others => None,
         }
     }
 }
@@ -409,23 +543,27 @@ pub enum ColumnKey {
     Name(IdentKey),
     /// From 0.
     Position(u32),
+    /// Every column of the source the plan does not list
+    /// ([`WrittenColumn::Others`]).
+    Others,
 }
 
 impl ColumnKey {
-    /// The folded name; `None` for a position.
+    /// The folded name; `None` for a position and for `*`.
     pub fn name(&self) -> Option<&IdentKey> {
         match self {
             ColumnKey::Name(name) => Some(name),
-            ColumnKey::Position(_) => None,
+            ColumnKey::Position(_) | ColumnKey::Others => None,
         }
     }
 
-    /// The folded name, or `$<index + 1>`.
-    pub fn display_name(&self) -> String {
-        match self {
-            ColumnKey::Name(name) => name.as_str().to_string(),
-            ColumnKey::Position(index) => position_text(*index),
-        }
+    /// The folded name, `$<index + 1>`, or `*`.
+    pub fn display_name(&self) -> ColumnName {
+        ColumnName::Folded(match self {
+            ColumnKey::Name(name) => name.clone(),
+            ColumnKey::Position(index) => IdentKey::from_normalized(position_text(*index)),
+            ColumnKey::Others => IdentKey::from_normalized(OTHERS_TEXT.to_string()),
+        })
     }
 }
 
@@ -488,6 +626,17 @@ pub enum ColumnOrigin {
         column: WrittenColumn,
         span: Span,
     },
+    /// The value a variable holds where the statement starts, as the
+    /// script's statements before it left it; of a variable that holds a
+    /// row, the value of its `field`. No source lists it, and no node of the
+    /// plan makes it.
+    ///
+    /// `span` is the first reference's.
+    Variable {
+        variable: crate::ir::variable::FlowVariable,
+        field: Option<ColumnKey>,
+        span: Span,
+    },
 }
 
 #[cfg(test)]
@@ -498,8 +647,11 @@ mod tests {
     fn a_position_is_written_from_one() {
         let _folding = crate::ir::normalize::default_folding();
         assert_eq!(WrittenColumn::Position(0).text(), "$1");
-        assert_eq!(ColumnKey::Position(0).display_name(), "$1");
-        assert_eq!(ColumnKey::Position(u32::MAX).display_name(), "$4294967296");
+        assert_eq!(ColumnKey::Position(0).display_name().as_str(), "$1");
+        assert_eq!(
+            ColumnKey::Position(u32::MAX).display_name().as_str(),
+            "$4294967296"
+        );
         assert_eq!(WrittenColumn::Position(0).key(), ColumnKey::Position(0));
         assert_eq!(WrittenColumn::Position(0).name(), None);
     }
@@ -518,6 +670,6 @@ mod tests {
                 crate::ir::normalize::NameKind::Column
             ))
         );
-        assert_eq!(key.display_name(), "EMAIL");
+        assert_eq!(key.display_name().as_str(), "EMAIL");
     }
 }

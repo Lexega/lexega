@@ -4,7 +4,7 @@
 //! The per-statement sink the families' facts go to, and the evaluation of
 //! the rule corpus on each statement's facts.
 
-use crate::context_fold::ScriptContextFold;
+use crate::facts::reasoning::ScriptFold;
 use crate::pipeline::comparison::{KeptStatements, StatementFactsAt};
 use crate::{analyzer, ast, facts, lexer, rules};
 
@@ -21,7 +21,7 @@ pub(crate) struct StatementFactsSink<'a> {
     body_regions: &'a [lexer::token::Span],
     defined_regions: &'a [lexer::token::Span],
     procedure_bodies_analyzed: usize,
-    retained: Option<Vec<facts::StatementFacts>>,
+    retained: Option<Vec<Box<facts::StatementFacts>>>,
     /// Each statement's facts as recorded, unmasked, and each rule finding
     /// with the statement it was raised on, in the order raised: kept only
     /// for a comparison.
@@ -113,11 +113,17 @@ impl<'a> StatementFactsSink<'a> {
         &mut self,
         statement: lexer::token::Span,
         facts: &facts::StatementFacts,
-        fold: &ScriptContextFold,
+        fold: &dyn ScriptFold,
         secrets: &std::rc::Rc<facts::secrets::Secrets>,
+        counted: bool,
     ) {
-        self.metrics
-            .populate_from_fact(facts, self.body_regions, self.defined_regions);
+        self.metrics.populate_from_fact(
+            facts,
+            self.body_regions,
+            self.defined_regions,
+            fold.reading(),
+            !counted,
+        );
         if let Some((kept, _)) = &mut self.kept {
             let (database, schema) = fold.namespace_at(statement.start);
             kept.push(StatementFactsAt {
@@ -127,7 +133,7 @@ impl<'a> StatementFactsSink<'a> {
                 schema: schema.cloned(),
             });
         }
-        if let Some(ddl) = &facts.ddl {
+        if let Some(ddl) = facts.ddl.as_ref().filter(|_| counted) {
             if let Some(proc_facts) = &ddl.procedure {
                 if proc_facts.body.is_some() {
                     self.procedure_bodies_analyzed += 1;
@@ -141,7 +147,7 @@ impl<'a> StatementFactsSink<'a> {
         }
         if let Some(out) = &mut self.retained {
             match secrets.printed(facts) {
-                Ok(printed) => out.push(printed),
+                Ok(printed) => out.push(Box::new(printed)),
                 Err(e) => eprintln!(
                     "WARNING: a statement's facts are left out of the trace: a secret they quote could not be masked ({e})"
                 ),
@@ -163,10 +169,17 @@ impl<'a> StatementFactsSink<'a> {
     }
 }
 
+/// The rule evaluation of each statement, as a trace keeps it.
+pub(crate) struct RuleTrace {
+    pub(crate) explanations: Vec<analyzer::StatementExplanation>,
+    /// The explanations list the rules that did not match.
+    pub(crate) rejected: bool,
+}
+
 /// What a [`StatementFactsSink`] gathered over a run.
 pub(crate) struct SinkTotals {
     pub(crate) procedure_bodies_analyzed: usize,
-    pub(crate) retained: Option<Vec<facts::StatementFacts>>,
+    pub(crate) retained: Option<Vec<Box<facts::StatementFacts>>>,
     pub(crate) lost_analysis: std::collections::BTreeSet<u32>,
     pub(crate) read_in_part: std::collections::BTreeSet<u32>,
 }
@@ -211,11 +224,11 @@ impl StatementReadings {
 /// The findings [`evaluate_raised`] gives, without their statements.
 pub(crate) fn evaluate_statements<'s, 'k>(
     flat: &[&'s ast::AstStmt],
-    fold: &ScriptContextFold,
+    fold: &dyn ScriptFold,
     secrets: &std::rc::Rc<facts::secrets::Secrets>,
     corpus: &[rules::Rule],
     sink: Option<&mut StatementFactsSink<'k>>,
-    trace: Option<&mut Vec<analyzer::StatementExplanation>>,
+    trace: Option<&mut RuleTrace>,
     read: impl FnMut(
         usize,
         &'s ast::AstStmt,
@@ -241,11 +254,11 @@ pub(crate) fn evaluate_statements<'s, 'k>(
 /// walk finds before its record is printed.
 pub(super) fn evaluate_raised<'s, 'k>(
     flat: &[&'s ast::AstStmt],
-    fold: &ScriptContextFold,
+    fold: &dyn ScriptFold,
     secrets: &std::rc::Rc<facts::secrets::Secrets>,
     corpus: &[rules::Rule],
     mut sink: Option<&mut StatementFactsSink<'k>>,
-    mut trace: Option<&mut Vec<analyzer::StatementExplanation>>,
+    mut trace: Option<&mut RuleTrace>,
     mut read: impl FnMut(
         usize,
         &'s ast::AstStmt,
@@ -256,9 +269,6 @@ pub(super) fn evaluate_raised<'s, 'k>(
     let mut findings = Vec::new();
     // The statement each of `findings` was raised on.
     let mut raised_on: Vec<lexer::token::Span> = Vec::new();
-    if corpus.is_empty() {
-        return Vec::new();
-    }
     // The statements holding the current one, each with the range of
     // `findings` it raised. `flat` lists a holder before what it holds, and
     // a held statement's span lies inside its holder's.
@@ -271,22 +281,47 @@ pub(super) fn evaluate_raised<'s, 'k>(
         {
             holders.pop();
         }
-        let mut readings = StatementReadings::default();
-        read(position, stmt, sink.as_deref_mut(), &mut readings);
-        secrets.add(&readings.secrets);
         let raised_from = findings.len();
-        if let Some(facts) = readings.into_record() {
-            evaluate_facts_into(
-                fold,
-                secrets,
-                &facts,
-                corpus,
-                stmt.span(),
-                &mut findings,
-                sink.as_deref_mut(),
-                trace.as_deref_mut(),
-            );
+        // The statement is read in each context that runs it, else where it
+        // is written; the ledger counts it once.
+        let runs = fold.readings_of(span);
+        let reading_count = runs.len().max(1);
+        for reading in 0..reading_count {
+            let _reading = runs
+                .get(reading)
+                .map(|&run| facts::reasoning::ReadingScope::open(fold, run));
+            let mut readings = StatementReadings::default();
+            read(position, stmt, sink.as_deref_mut(), &mut readings);
+            secrets.add(&readings.secrets);
+            if let Some(facts) = readings.into_record() {
+                evaluate_facts_into(
+                    fold,
+                    secrets,
+                    &facts,
+                    corpus,
+                    stmt.span(),
+                    &mut findings,
+                    sink.as_deref_mut(),
+                    trace.as_deref_mut(),
+                    reading == 0,
+                );
+            }
         }
+        // Readings that give one finding at one place report it once.
+        let mut seen: Vec<(String, Option<lexer::token::Span>, String)> = Vec::new();
+        let mut kept = Vec::new();
+        for finding in findings.split_off(raised_from) {
+            let key = (
+                finding.rule_id.clone(),
+                finding.source_span,
+                finding.message.clone(),
+            );
+            if !seen.contains(&key) {
+                seen.push(key);
+                kept.push(finding);
+            }
+        }
+        findings.extend(kept);
         // A holder whose query runs what it holds (a data-modifying CTE)
         // has already judged it: the same finding at the same place is
         // reported once.
@@ -325,14 +360,15 @@ pub(super) fn evaluate_raised<'s, 'k>(
 /// A message's placeholder values and an explanation's fact values are
 /// printed as `secrets` prints the statement's facts.
 fn evaluate_facts_into(
-    fold: &ScriptContextFold,
+    fold: &dyn ScriptFold,
     secrets: &std::rc::Rc<facts::secrets::Secrets>,
     facts: &facts::StatementFacts,
     rules_corpus: &[rules::Rule],
     stmt_span: lexer::token::Span,
     findings_out: &mut Vec<rules::Finding>,
     mut facts_out: Option<&mut StatementFactsSink<'_>>,
-    trace_out: Option<&mut Vec<analyzer::StatementExplanation>>,
+    trace_out: Option<&mut RuleTrace>,
+    counted: bool,
 ) {
     // Overlay this statement's folded session context (active role, …)
     // so rule predicates can compose it. No overlay (and no clone) when
@@ -361,7 +397,7 @@ fn evaluate_facts_into(
     // predicate paths quote compared values, print each value as that
     // carrier does.
     if let Some(sink) = facts_out.as_deref_mut() {
-        sink.record(stmt_span, facts, fold, secrets);
+        sink.record(stmt_span, facts, fold, secrets, counted);
     }
     let raised_before = findings_out.len();
     match trace_out {
@@ -374,7 +410,11 @@ fn evaluate_facts_into(
             for e in &evaluated {
                 findings_out.extend(e.findings.iter().cloned());
             }
-            trace.push(build_statement_explanation(stmt_span, evaluated));
+            trace.explanations.push(build_statement_explanation(
+                stmt_span,
+                evaluated,
+                trace.rejected,
+            ));
         }
         None => {
             findings_out.extend(rules::engine::evaluate_rules_masking(
@@ -393,10 +433,11 @@ fn evaluate_facts_into(
 /// explain results. Splits matched-vs-rejected and attaches each
 /// rejected rule's `RuleExplanation` (rendered path strings). Its preview
 /// is quoted once the report's masked text is known
-/// ([`QuotedSource::statement_preview`]).
+/// ([`QuotedSource::statement_preview`]). `rejected`: list the rejected rules.
 fn build_statement_explanation(
     stmt_span: lexer::token::Span,
     evaluated: Vec<rules::engine::EvaluatedRule>,
+    rejected: bool,
 ) -> analyzer::StatementExplanation {
     let statement_preview = String::new();
     let mut matched_rules = Vec::new();
@@ -404,7 +445,7 @@ fn build_statement_explanation(
     for e in evaluated {
         if e.matched {
             matched_rules.push(e.rule_id);
-        } else {
+        } else if rejected {
             rejected_rules.push(analyzer::RejectedRuleExplanation {
                 rule_id: e.rule_id,
                 explanation: e.explanation,

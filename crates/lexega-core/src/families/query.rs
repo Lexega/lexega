@@ -5,11 +5,14 @@
 //! ([`QueryReading`]), the facts of a query, the kind a row statement keeps,
 //! and the reading of a script's last statement ([`LastStatement`]).
 
-use crate::context_fold::ScriptContextFold;
+use std::collections::BTreeSet;
+
+use crate::context::node_metadata::TableRef;
+use crate::facts::reasoning::ScriptFold;
 use crate::families::evaluate::StatementFactsSink;
 use crate::relations::effects::{holds_unread_query, plan_writes, reads_nothing, PlanWrite};
 use crate::relations::{LoweredQuery, ReadRelations};
-use crate::script_state::RelatedScript;
+use crate::script_state::ScriptWalk;
 use crate::secrets::statement_secrets;
 use crate::{ast, catalog, dialect, facts, ir, lexer, template, IdentKey};
 
@@ -21,7 +24,7 @@ pub(crate) struct QueryReading<'a> {
     /// Where the render wrote text the run cannot see
     /// ([`template::RenderArtifacts::holes`]).
     pub(crate) holes: template::TemplateHoles<'a>,
-    pub(crate) fold: &'a ScriptContextFold,
+    pub(crate) fold: &'a dyn ScriptFold,
     /// The script's function catalogs, in the dialect it was parsed in.
     pub(crate) functions: &'a ir::ScriptFunctions,
     /// What that dialect states its syntax means.
@@ -29,7 +32,7 @@ pub(crate) struct QueryReading<'a> {
     pub(crate) catalog: Option<&'a crate::catalog::CatalogIndex>,
     /// The relations the script's statements make, which a name `catalog`
     /// does not have may name, and the statements reading them lowered,
-    /// each taken in place of lowering it again ([`script_relations`]).
+    /// each taken in place of lowering it again.
     pub(crate) relations: &'a ReadRelations,
     pub(crate) model_catalog: Option<&'a ir::model_catalog::ModelCatalog>,
     pub(crate) reasoning: &'a dyn facts::reasoning::Reasoning,
@@ -50,6 +53,9 @@ struct QueryPosition<'q> {
     relations: catalog::RelationsAt<'q>,
     meaning: dialect::SyntaxMeaning,
     holes: template::TemplateHoles<'q>,
+    /// How many nested queries the readings of the statement before this one
+    /// found.
+    nested_before: usize,
     _values: ir::statement_values::StatementValues,
 }
 
@@ -78,9 +84,10 @@ impl QueryReading<'_> {
             function_catalog: self.functions.at(position),
             session,
             declared: self.fold.declared_at(position),
-            relations: self.relations.relations.at(position),
+            relations: self.relations.at(position, self.fold.reading()),
             meaning: self.meaning,
             holes: self.holes,
+            nested_before: 0,
             _values: values,
         }
     }
@@ -166,17 +173,19 @@ impl QueryReading<'_> {
             self.reasoning,
             self.placeholders,
             output_columns,
+            at.nested_before,
         );
         (facts, derived_facts, own_index)
     }
 }
 
 /// A script read as its analysis reads it, for lowering its statements
-/// where they start ([`Self::lower`]); made by
-/// [`ScriptWithFunctions::reading`](crate::ScriptWithFunctions::reading).
+/// where they start ([`Self::lower`]).
 pub struct ScriptReading<'r> {
     /// The script's state through its relations.
-    pub(crate) state: RelatedScript<'r>,
+    pub(crate) state: Box<dyn ScriptWalk + 'r>,
+    /// The script's text.
+    pub(crate) src: &'r str,
     /// The placeholder spans the text was parsed with.
     pub(crate) placeholders: &'r [lexer::token::Span],
     /// Where the render wrote text the run cannot see.
@@ -186,15 +195,86 @@ pub struct ScriptReading<'r> {
     pub(crate) model_catalog: Option<&'r ir::model_catalog::ModelCatalog>,
 }
 
+impl<'r> ScriptReading<'r> {
+    /// The functions triggers run at a write: the script's triggers, and
+    /// those of the scripts it was read after.
+    pub fn trigger_functions(&self) -> &[crate::catalog::TriggerFunction] {
+        &self.state.relations().relations.trigger_functions
+    }
+
+    /// The script `src`, its relations read with `inputs` by the state
+    /// `read` makes of them.
+    pub fn new(
+        src: &'r str,
+        inputs: crate::script_state::RelationInputs<'r>,
+        read: impl FnOnce(crate::script_state::RelationInputs<'r>) -> Box<dyn ScriptWalk + 'r>,
+    ) -> Self {
+        let placeholders = inputs.placeholders;
+        let holes = inputs.holes;
+        let meaning = inputs.dialect.syntax_meaning();
+        let catalog = inputs.catalog;
+        let model_catalog = inputs.models;
+        ScriptReading {
+            state: read(inputs),
+            src,
+            placeholders,
+            holes,
+            meaning,
+            catalog,
+            model_catalog,
+        }
+    }
+}
+
 impl ScriptReading<'_> {
     /// The script's fold.
-    pub fn fold(&self) -> &ScriptContextFold {
+    pub fn fold(&self) -> &dyn ScriptFold {
         self.state.fold()
     }
 
     /// The function catalog in force at each statement.
     pub fn functions(&self) -> &ir::ScriptFunctions {
         self.state.functions()
+    }
+
+    /// The relation `table` names in a statement starting at `at`, by where
+    /// it stands there; by the parts written where the statement finds none.
+    pub fn found(
+        &self,
+        table: &crate::context::node_metadata::TableRef,
+        at: u32,
+    ) -> crate::context::node_metadata::TableKey {
+        use crate::context::node_metadata::TableKey;
+        let session = self.fold().session_context_at(at);
+        match self.state.relations().at(at, None).place(table, &session) {
+            Some(place) => TableKey::found_at(table, place.database.clone(), place.schema.clone()),
+            None => TableKey::of(table),
+        }
+    }
+
+    /// Leave in `carried` what the script leaves the script run after it.
+    pub fn leave_for_next(&self, carried: &mut crate::run_scripts::CarriedRelations) {
+        self.state.leave_for_next(carried);
+    }
+
+    /// Whether `table`, as a statement starting at `at` names it, is one its
+    /// session alone holds: a temporary table a statement before made, a
+    /// T-SQL `#t`, or a table variable.
+    pub fn is_a_session_table(
+        &self,
+        table: &crate::context::node_metadata::TableRef,
+        at: u32,
+    ) -> bool {
+        let kept_apart = ir::ddl_plan::NameScope::Temporary.fixed_place();
+        let place = table.db.as_deref().zip(table.schema.as_deref());
+        let variable = place.is_none() && table.name.starts_with('@');
+        variable
+            || (kept_apart.is_some() && place == kept_apart)
+            || self
+                .state
+                .relations()
+                .at(at, None)
+                .temporary(table, &self.fold().session_context_at(at))
     }
 
     /// `stmt`, a statement of the script, lowered as the analysis lowers a
@@ -216,7 +296,7 @@ impl ScriptReading<'_> {
     > {
         let relations = self.state.relations();
         let query = QueryReading {
-            sql: self.state.src,
+            sql: self.src,
             placeholders: self.placeholders,
             holes: self.holes,
             fold: self.state.fold(),
@@ -230,9 +310,36 @@ impl ScriptReading<'_> {
             last: None,
         };
         let at = query.at(stmt.span().start);
+        // The relations lowered each statement where it is written.
+        let lowered = self
+            .fold()
+            .reads_where_written()
+            .then(|| relations.take_lowered(stmt.span()))
+            .flatten();
         query
-            .lower(stmt, &at, relations.take_lowered(stmt.span()))
+            .lower(stmt, &at, lowered)
             .map(|(plan, catalog_ctx, bindings, facts, _)| (plan, catalog_ctx, bindings, facts))
+    }
+
+    /// The values and conditions `stmt`, a scripting statement, holds outside
+    /// any query (an `IF`'s condition), each lowered where the statement
+    /// starts, as [`Self::lower`] lowers a query there.
+    pub fn lower_values(&self, stmt: &ast::AstStmt) -> (Vec<ir::ScalarExpr>, ir::BindingTable) {
+        let held = facts::secrets::script_values(stmt);
+        let written: Vec<&ast::AstExpr> = held.iter().flat_map(|value| value.exprs()).collect();
+        let at = stmt.span().start;
+        let declared = self.fold().declared_at(at);
+        let around = ir::lower::AroundStatement {
+            declared: &declared,
+            meaning: self.meaning,
+            relations: self.state.relations().at(at, None),
+            holes: self.holes,
+        };
+        let session = self.fold().session_context_at(at);
+        let functions = self.functions().at(at);
+        let (lowered, bindings) =
+            ir::lower::lower_values_outside_query(&written, self.src, functions, &session, around);
+        (lowered.into_iter().flatten().collect(), bindings)
     }
 }
 
@@ -275,7 +382,7 @@ fn row_statement_kind(stmt: &ast::AstStmt) -> Option<facts::StatementKind> {
         | ast::AstStmt::MssqlGoto(_)
         | ast::AstStmt::MssqlLabel(_)
         | ast::AstStmt::CreateMssqlTrigger(_)
-        | ast::AstStmt::DropMssqlTrigger(_)
+        | ast::AstStmt::DropTrigger(_)
         | ast::AstStmt::MssqlTriggerState(_)
         | ast::AstStmt::Savepoint(_)
         | ast::AstStmt::MssqlBulkInsert(_)
@@ -391,6 +498,7 @@ fn row_statement_kind(stmt: &ast::AstStmt) -> Option<facts::StatementKind> {
         | ast::AstStmt::AlterService(_)
         | ast::AstStmt::CreateNotebook(_)
         | ast::AstStmt::CreateSnapshot(_)
+        | ast::AstStmt::CreateClassInstance(_)
         | ast::AstStmt::AlterSnapshot(_)
         | ast::AstStmt::CreateContact(_)
         | ast::AstStmt::AlterContact(_)
@@ -457,8 +565,8 @@ fn row_statement_kind(stmt: &ast::AstStmt) -> Option<facts::StatementKind> {
         | ast::AstStmt::AlterSequence(_)
         | ast::AstStmt::CreatePgTrigger(_)
         | ast::AstStmt::AlterPgTrigger(_)
-        | ast::AstStmt::DropPgTrigger(_)
         | ast::AstStmt::PgCreateEventTrigger(_)
+        | ast::AstStmt::PgAlterEventTrigger(_)
         | ast::AstStmt::CreateDomain(_)
         | ast::AstStmt::AlterDomain(_)
         | ast::AstStmt::DropDomain(_)
@@ -615,6 +723,29 @@ fn row_statement_kind(stmt: &ast::AstStmt) -> Option<facts::StatementKind> {
     }
 }
 
+/// Hands `read` the reader of the expressions `stmt` holds outside any query,
+/// read as the query family reads a statement there. `nested_before`: how many
+/// nested queries the readings of the statement before this one found.
+pub(super) fn with_expressions<R>(
+    stmt: &ast::AstStmt,
+    query: &QueryReading<'_>,
+    nested_before: usize,
+    read: impl FnOnce(facts::extract::ExpressionReader<'_>) -> R,
+) -> R {
+    let at = query.at(stmt.span().start);
+    read(facts::extract::ExpressionReader::new(
+        query.sql,
+        at.function_catalog,
+        &at.session,
+        at.around(),
+        query.catalog,
+        query.model_catalog,
+        query.reasoning,
+        query.placeholders,
+        nested_before,
+    ))
+}
+
 /// The facts of the query an unload reads, the table form's
 /// `SELECT * FROM <table>` among them, read as the query family reads a
 /// statement where the query starts; `None` where it does not lower.
@@ -649,7 +780,8 @@ pub(super) fn unload_query_facts(
 /// at), read with `query`: its plan's, what earlier statements made stale,
 /// and the dynamic SQL its expressions run; `None` where it does not lower.
 /// `facts_out` is told when the lowering lost the statement's analysis;
-/// `secrets_out` takes the secrets its walk finds.
+/// `secrets_out` takes the secrets its walk finds. `nested_before`: how many
+/// nested queries the other families found in the statement.
 pub(crate) fn query_facts(
     position: usize,
     stmt: &ast::AstStmt,
@@ -657,11 +789,25 @@ pub(crate) fn query_facts(
     script_reasoning: &mut dyn facts::reasoning::ScriptReasoning,
     facts_out: Option<&mut StatementFactsSink<'_>>,
     mut secrets_out: Option<(&dyn dialect::Dialect, &mut facts::secrets::Found)>,
+    nested_before: usize,
 ) -> Option<facts::StatementFacts> {
+    // A batch separator (`GO`) runs nothing: it has no facts.
+    if ir::lower_dispatch::route(stmt) == ir::lower_dispatch::StatementRoute::Separator {
+        return None;
+    }
     let sql = query.sql;
-    let at = query.at(stmt.span().start);
+    let at = QueryPosition {
+        nested_before,
+        ..query.at(stmt.span().start)
+    };
     let function_catalog = at.function_catalog;
-    let lowered = query.lower(stmt, &at, query.relations.take_lowered(stmt.span()));
+    // The relations lowered each statement where it is written.
+    let written = query
+        .fold
+        .reads_where_written()
+        .then(|| query.relations.take_lowered(stmt.span()))
+        .flatten();
+    let lowered = query.lower(stmt, &at, written);
     let (rel_plan, catalog_ctx, bindings, stmt_facts, policy_facts) = match lowered {
         Ok(t) => t,
         Err(_) => return None,
@@ -734,21 +880,39 @@ pub(crate) fn query_facts(
     if let Some(kind) = row_statement_kind(stmt) {
         facts.kind = kind;
     }
-    // The tables the session holds: named as one, or a table it writes that
-    // an earlier statement of the script made temporary.
-    let mut held_by_session = stmt_facts.session_tables.clone();
+    // The tables the session holds: named as one, or one an earlier
+    // statement of the script made temporary. Each by name, as an event of a
+    // scope is of its whole source, alias included; those read apart from
+    // those written, as a statement can read a table and make a temporary
+    // one of its name.
+    let of_session = |table: &&TableRef| {
+        let session_tables = &stmt_facts.session_tables;
+        let named_as_one = table.span.is_some_and(|at| session_tables.contains(&at));
+        named_as_one || at.relations.temporary(table, &at.session)
+    };
+    let name =
+        |table: &TableRef| facts::extract::project_metadata_table_ref(table, table.span).canonical;
+    let read_of_session: BTreeSet<String> = derived
+        .tables_read
+        .iter()
+        .filter(of_session)
+        .map(name)
+        .collect();
     let mut writes = Vec::new();
     plan_writes(&rel_plan, &mut writes);
-    held_by_session.extend(writes.iter().filter_map(|write| {
-        let (PlanWrite::Insert { target, .. }
-        | PlanWrite::Update { target, .. }
-        | PlanWrite::Merge { target, .. }
-        | PlanWrite::Rows { target }
-        | PlanWrite::Removes { target }) = write;
-        target
-            .span
-            .filter(|_| at.relations.temporary(target, &at.session))
-    }));
+    let mut written_of_session: BTreeSet<String> = writes
+        .iter()
+        .map(|write| {
+            let (PlanWrite::Insert { target, .. }
+            | PlanWrite::Update { target, .. }
+            | PlanWrite::Merge { target, .. }
+            | PlanWrite::Rows { target, .. }
+            | PlanWrite::Removes { target }) = write;
+            *target
+        })
+        .filter(of_session)
+        .map(name)
+        .collect();
     // The table the statement itself makes temporary: a `CREATE TEMPORARY
     // TABLE … AS`, a `SELECT … INTO #t` or `INTO TEMP t`.
     if let ir::plan::RelPlan::CreateAsQuery {
@@ -757,15 +921,29 @@ pub(crate) fn query_facts(
         ..
     } = &rel_plan
     {
-        held_by_session.extend(target.span);
+        written_of_session.insert(name(target));
     }
     if let Some(query_facts) = facts.query.as_mut() {
         query_facts.conflict = facts::extract::project_conflict(stmt, sql);
         let held = |event: &facts::query::TableEvent| {
-            event
-                .source_span
-                .is_some_and(|span| held_by_session.contains(&span))
+            let held = match event.access_kind {
+                facts::query::TableAccessKind::Read => &read_of_session,
+                facts::query::TableAccessKind::ReadAndWritten
+                | facts::query::TableAccessKind::Written
+                | facts::query::TableAccessKind::DeletedFrom
+                | facts::query::TableAccessKind::Updated
+                | facts::query::TableAccessKind::Truncated
+                | facts::query::TableAccessKind::InsertedInto
+                | facts::query::TableAccessKind::Created => &written_of_session,
+            };
+            held.contains(&event.table.canonical)
         };
+        for event in &mut query_facts.tables_used {
+            event.temporary = held(event);
+        }
+        for joined in &mut query_facts.temporal_join_tables {
+            joined.temporary = read_of_session.contains(&joined.table.canonical);
+        }
         for event in query_facts
             .reads_table
             .iter_mut()

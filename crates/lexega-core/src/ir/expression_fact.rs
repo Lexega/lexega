@@ -76,6 +76,8 @@ pub struct ScanIndex {
     /// The [`TableRef`] of each `Scan`, `CteRef`, `ModelRef` and DML
     /// target, by the `NodeId` carried in [`ColumnOrigin::Table`].
     tables: HashMap<NodeId, TableRef>,
+    /// The user's function each table function of one calls, by its node.
+    functions: HashMap<NodeId, TableRef>,
     /// The table-origin column each column a `CteRef` or `DerivedTable`
     /// lists is, where the plan's pairing reaches one.
     sources: BTreeMap<ColumnId, ColumnId>,
@@ -87,9 +89,23 @@ impl ScanIndex {
         self.tables.get(node)
     }
 
+    /// The user's function the table function with node id `node` calls.
+    pub fn function(&self, node: &NodeId) -> Option<&TableRef> {
+        self.functions.get(node)
+    }
+
+    /// The user's table function `column` is a column of.
+    pub fn function_of(&self, column: ColumnId, bindings: &BindingTable) -> Option<&TableRef> {
+        let source = self.source_column(column, bindings)?;
+        let ColumnOrigin::Table { table_node, .. } = &bindings.get(source)?.origin else {
+            return None;
+        };
+        self.function(table_node)
+    }
+
     /// The table `assignment` writes: that of the node whose row it
     /// writes, else the statement's `target`.
-    pub(crate) fn written_table<'s>(
+    pub fn written_table<'s>(
         &'s self,
         assignment: &Assignment,
         target: &'s TableRef,
@@ -99,13 +115,14 @@ impl ScanIndex {
 
     /// The table `column` resolves to: its own for a table column, the
     /// paired table column's for a column a reference lists, none for
-    /// an unattributed column.
-    pub(crate) fn table_of(&self, column: ColumnId, bindings: &BindingTable) -> Option<&TableRef> {
+    /// an unattributed column or a variable's value.
+    pub fn table_of(&self, column: ColumnId, bindings: &BindingTable) -> Option<&TableRef> {
         let source = self.source_column(column, bindings)?;
         let binding = bindings.get(source)?;
         match &binding.origin {
             ColumnOrigin::Table { table_node, .. } => self.tables.get(table_node),
             ColumnOrigin::Unattributed { .. }
+            | ColumnOrigin::Variable { .. }
             | ColumnOrigin::Computed { .. }
             | ColumnOrigin::Merged { .. }
             | ColumnOrigin::SetOp { .. }
@@ -114,14 +131,29 @@ impl ScanIndex {
         }
     }
 
-    /// The column of a source `column` is: itself for a table column
-    /// and for an unattributed one, whose source is unknown, else the
-    /// table column the plan's pairing leads to, if any.
-    pub(crate) fn source_column(
+    /// The name and table of the column `column` resolves to: the table
+    /// column it leads to where it leads to one ([`Self::source_column`]),
+    /// its name with its table; else its own name, with no table.
+    pub(crate) fn resolved_column(
         &self,
         column: ColumnId,
         bindings: &BindingTable,
-    ) -> Option<ColumnId> {
+    ) -> Option<(String, Option<TableRef>)> {
+        let own = bindings.get(column)?;
+        let resolved = self.table_of(column, bindings).zip(
+            self.source_column(column, bindings)
+                .and_then(|source| bindings.get(source)),
+        );
+        Some(match resolved {
+            Some((table, source)) => (source.display_name.written(), Some(table.clone())),
+            None => (own.display_name.written(), None),
+        })
+    }
+
+    /// The column of a source `column` is: itself for a table column
+    /// and for an unattributed one, whose source is unknown, else the
+    /// table column the plan's pairing leads to, if any.
+    pub fn source_column(&self, column: ColumnId, bindings: &BindingTable) -> Option<ColumnId> {
         match &bindings.get(column)?.origin {
             ColumnOrigin::Table { .. } | ColumnOrigin::Unattributed { .. } => Some(column),
             ColumnOrigin::Computed { .. } | ColumnOrigin::Merged { .. } => {
@@ -129,7 +161,9 @@ impl ScanIndex {
             }
             ColumnOrigin::SetOp { .. }
             | ColumnOrigin::OuterRef { .. }
-            | ColumnOrigin::RecursiveRef { .. } => None,
+            | ColumnOrigin::RecursiveRef { .. }
+            // No source has it.
+            | ColumnOrigin::Variable { .. } => None,
         }
     }
 }
@@ -172,6 +206,7 @@ pub(crate) fn build_scan_index_over(plans: &[&RelPlan]) -> ScanIndex {
 
     struct Builder {
         tables: HashMap<NodeId, TableRef>,
+        functions: HashMap<NodeId, TableRef>,
     }
     impl<'a> RelPlanVisitor<'a> for Builder {
         fn visit_rel_plan(&mut self, plan: &'a RelPlan) {
@@ -231,8 +266,13 @@ pub(crate) fn build_scan_index_over(plans: &[&RelPlan]) -> ScanIndex {
                             .insert(target.target_node, target.target.clone());
                     }
                 }
+                RelPlan::TableFunction { call, node_id, .. } => {
+                    let called = call.called_function();
+                    if let Some(function) = called.and_then(ResolvedFunc::users) {
+                        self.functions.insert(*node_id, function.clone());
+                    }
+                }
                 RelPlan::Values { .. }
-                | RelPlan::TableFunction { .. }
                 | RelPlan::Lockstep { .. }
                 | RelPlan::CreateTableForm { .. }
                 | RelPlan::ParseRecovery { .. }
@@ -263,6 +303,7 @@ pub(crate) fn build_scan_index_over(plans: &[&RelPlan]) -> ScanIndex {
 
     let mut b = Builder {
         tables: HashMap::new(),
+        functions: HashMap::new(),
     };
     let mut sources = BTreeMap::new();
     for plan in plans {
@@ -276,6 +317,7 @@ pub(crate) fn build_scan_index_over(plans: &[&RelPlan]) -> ScanIndex {
     }
     ScanIndex {
         tables: b.tables,
+        functions: b.functions,
         sources,
     }
 }
@@ -334,7 +376,7 @@ pub fn scalar_to_expression_fact(
         ScalarExpr::Column { column, .. } => {
             let (display_name, resolved_table) = match bindings.get(*column) {
                 Some(binding) => (
-                    binding.display_name.clone(),
+                    binding.display_name.written(),
                     scan_index.table_of(*column, bindings).cloned(),
                 ),
                 None => (String::new(), None),
@@ -351,7 +393,7 @@ pub fn scalar_to_expression_fact(
         ScalarExpr::PatternVarRef { column, .. } => {
             let display_name = bindings
                 .get(*column)
-                .map(|b| b.display_name.clone())
+                .map(|b| b.display_name.written())
                 .unwrap_or_default();
             ExpressionFact::Column(ColumnRef::new(display_name))
         }
@@ -714,7 +756,7 @@ fn lit_to_expression_fact(value: &Lit) -> ExpressionFact {
         Lit::Bool(true) => ("TRUE".to_string(), "boolean"),
         Lit::Bool(false) => ("FALSE".to_string(), "boolean"),
         Lit::Integer(s) | Lit::Float(s) => (s.clone(), "number"),
-        Lit::Str(s) => (s.clone(), "string"),
+        Lit::Str(s) | Lit::Interval { written: s, .. } => (s.clone(), "string"),
         Lit::Bytes { tag, value } => (format!("{}'{}'", tag, value), "string"),
         Lit::Typed { type_name, value } => (format!("{} '{}'", type_name, value), "string"),
         Lit::Variant(s) | Lit::Variable { written: s, .. } => (s.clone(), "string"),

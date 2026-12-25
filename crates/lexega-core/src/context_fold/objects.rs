@@ -12,19 +12,19 @@ use crate::relations::effects::{procedure_rename, ProcedureRename};
 use crate::{ast, dialect, facts, ir, lexer, IdentKey};
 
 /// What a statement of a script does to the `MODE` of the network rule it
-/// names ([`ScriptContextFold::network_rule_mode`]).
+/// names.
 #[derive(Debug, Clone)]
-pub(super) struct NetworkRuleEvent {
+pub struct NetworkRuleEvent {
     /// The rule, each part as written, normalized.
-    pub(super) name: facts::reasoning::TableIdentity,
+    pub name: facts::reasoning::TableIdentity,
     /// Where its name is written.
-    pub(super) at: lexer::token::Span,
-    pub(super) left: NetworkRuleLeft,
+    pub at: lexer::token::Span,
+    pub left: NetworkRuleLeft,
 }
 
 /// What a statement leaves a network rule as ([`NetworkRuleEvent`]).
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum NetworkRuleLeft {
+pub enum NetworkRuleLeft {
     /// Standing, with this `MODE`.
     Mode(String),
     /// `CREATE … IF NOT EXISTS`: standing with this `MODE` where it did not
@@ -79,30 +79,15 @@ impl NetworkRuleEvent {
     }
 }
 
-/// `table`'s properties after `changes`: each removed key dropped, each
-/// key set given its new value.
-pub(super) fn apply_properties(
-    table: &mut Vec<facts::SettingFacts>,
-    changes: &[facts::SettingFacts],
-) {
-    for change in changes {
-        table.retain(|property| property.key.normalized != change.key.normalized);
-        if !change.unset {
-            table.push(change.clone());
-        }
-    }
-}
-
-/// What a top-level statement does to the properties of a table
-/// ([`ScriptContextFold::target_properties_at`]).
+/// What a top-level statement does to the properties of a table.
 #[derive(Debug, Clone)]
-pub(super) struct PropertyChange {
-    pub(super) table: ir::TableTarget,
-    pub(super) change: PropertyChangeKind,
+pub struct PropertyChange {
+    pub table: ir::TableTarget,
+    pub change: PropertyChangeKind,
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum PropertyChangeKind {
+pub enum PropertyChangeKind {
     /// A `CREATE TABLE` that replaces any table of its name: its own
     /// properties, none of those before.
     Replace(Vec<facts::SettingFacts>),
@@ -274,10 +259,9 @@ fn table_target(target: &ir::ddl_plan::DdlTarget) -> ir::TableTarget {
     }
 }
 
-/// What a statement of a script makes of the name of a principal
-/// ([`ScriptContextFold::created_principal_at`]).
+/// What a statement of a script makes of the name of a principal.
 #[derive(Debug, Clone)]
-pub(crate) struct PrincipalEvent {
+pub struct PrincipalEvent {
     /// The namespace the name is in.
     pub(crate) namespace: ir::privilege_plan::PrincipalNamespace,
     /// The name, as the dialect compares a principal's ([`principal_key`]).
@@ -336,14 +320,14 @@ impl PrincipalEvent {
 
 /// The principal named at `span` of `sql`, its last part as the dialect
 /// compares a principal's name.
-pub(super) fn principal_key(sql: &str, span: lexer::token::Span) -> Option<IdentKey> {
+pub fn principal_key(sql: &str, span: lexer::token::Span) -> Option<IdentKey> {
     let written = ir::utils::slice_span(sql, span)?.trim();
     let last = ir::lower_ddl::split_qualified(written).pop()?;
     Some(IdentKey::new_as(&last, dialect::NameKind::Principal))
 }
 
 /// The network rule `target` names, each part as written, normalized.
-pub(super) fn network_rule_identity(
+pub fn network_rule_identity(
     target: &ir::NetworkRuleTarget,
 ) -> Option<facts::reasoning::TableIdentity> {
     let parts = ir::lower_ddl::split_qualified(&target.name);
@@ -356,11 +340,11 @@ pub(super) fn network_rule_identity(
     ))
 }
 
-/// A table variable a script declares ([`ScriptContextFold::declared_tables_at`]).
+/// A table variable a script declares.
 #[derive(Debug, Clone)]
-pub(crate) struct DeclaredTable {
-    /// The batch it lives in.
-    pub(super) batch: usize,
+pub struct DeclaredTable {
+    /// Where the batch it lives in starts.
+    pub(super) batch: u32,
     /// Where its declaration starts.
     pub(super) at: u32,
     pub(super) name: IdentKey,
@@ -371,8 +355,10 @@ pub(crate) struct DeclaredTable {
 /// A statement a script prepares (`PREPARE name …`), and the values each
 /// `EXECUTE name` after it, before the name is prepared again, binds.
 #[derive(Debug, Clone)]
-pub(crate) struct PreparedStatement {
-    name: IdentKey,
+pub struct PreparedStatement {
+    pub(super) name: IdentKey,
+    /// The `PREPARE`.
+    pub(super) statement: lexer::token::Span,
     /// The text prepared: the statement PostgreSQL's `PREPARE … AS` holds,
     /// or the expression MySQL's `PREPARE … FROM` runs.
     pub(super) text: lexer::token::Span,
@@ -393,6 +379,7 @@ impl PreparedStatement {
             };
             prepared.push(PreparedStatement {
                 name,
+                statement: prepare.span,
                 text,
                 executions: Vec::new(),
             });

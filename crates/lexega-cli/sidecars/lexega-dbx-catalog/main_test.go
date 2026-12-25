@@ -279,7 +279,7 @@ func TestPullCatalogReadsTheWholeTable(t *testing.T) {
 
 	tablesSeen := 0
 	db, tableCount, policies, refs, securables, err := databricksPullCatalog(
-		context.Background(), srv.Client(), srv.URL, "test-token", "main", 0, &tablesSeen)
+		context.Background(), srv.Client(), srv.URL, "test-token", "main", 0, &tablesSeen, withoutDefinitions)
 	if err != nil {
 		t.Fatalf("pull failed: %v", err)
 	}
@@ -430,7 +430,7 @@ func TestListCallsFollowNextPageToken(t *testing.T) {
 	}
 
 	tablesSeen := 0
-	db, tableCount, _, _, _, err := databricksPullCatalog(ctx, srv.Client(), srv.URL, "test-token", "main", 0, &tablesSeen)
+	db, tableCount, _, _, _, err := databricksPullCatalog(ctx, srv.Client(), srv.URL, "test-token", "main", 0, &tablesSeen, withoutDefinitions)
 	if err != nil {
 		t.Fatalf("pull catalog: %v", err)
 	}

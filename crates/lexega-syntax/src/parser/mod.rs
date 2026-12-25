@@ -44,6 +44,7 @@ pub mod alter_table;
 pub mod alter_user_account;
 pub mod alter_view;
 pub mod api_integration;
+mod as_read;
 pub mod assembly;
 pub mod authentication_policy;
 pub mod backup;
@@ -70,6 +71,7 @@ pub mod dbx_statements;
 pub mod dbx_storage_credential;
 pub mod dbx_volume;
 pub mod drop_network_policy;
+pub mod drop_trigger;
 pub mod dynamic_table;
 pub mod explain;
 pub mod expr;
@@ -117,6 +119,7 @@ pub mod pg_policy;
 pub mod pg_prepare;
 pub mod pg_utility;
 pub mod pipe;
+mod policy_signature;
 pub mod principal;
 pub mod procedure_params;
 pub mod projection_policy;
@@ -221,14 +224,17 @@ pub fn try_parse_script_with_placeholders(
     dialect: Option<&dyn crate::dialect::Dialect>,
     placeholder_spans: &[crate::lexer::token::Span],
 ) -> ParseResult<AstScript> {
-    let mut parser = match dialect {
-        Some(d) => core::Parser::with_dialect(source, tokens, d),
-        None => core::Parser::new(source, tokens),
-    };
-    parser.set_placeholder_spans(placeholder_spans);
-    let script = parser.try_parse_script()?;
-    parser.verify_all_tokens_consumed()?;
-    Ok(script)
+    as_read::read_script(source, |readings| {
+        let mut parser = match dialect {
+            Some(d) => core::Parser::with_dialect(source, tokens, d),
+            None => core::Parser::new(source, tokens),
+        };
+        parser.set_placeholder_spans(placeholder_spans);
+        parser.readings = readings;
+        let script = parser.try_parse_script()?;
+        parser.verify_all_tokens_consumed()?;
+        Ok((script, parser.bodies_met))
+    })
 }
 
 /// [`try_parse_script_with_dialect`] of text a script builds, where each of
@@ -240,11 +246,14 @@ pub fn try_parse_script_with_unknown_text(
     dialect: &dyn crate::dialect::Dialect,
     unknown_text: &[crate::lexer::token::Span],
 ) -> ParseResult<AstScript> {
-    let mut parser = core::Parser::with_dialect(source, tokens, dialect);
-    parser.unknown_text = unknown_text.to_vec();
-    let script = parser.try_parse_script()?;
-    parser.verify_all_tokens_consumed()?;
-    Ok(script)
+    as_read::read_script(source, |readings| {
+        let mut parser = core::Parser::with_dialect(source, tokens, dialect);
+        parser.unknown_text = unknown_text.to_vec();
+        parser.readings = readings;
+        let script = parser.try_parse_script()?;
+        parser.verify_all_tokens_consumed()?;
+        Ok((script, parser.bodies_met))
+    })
 }
 
 /// Parse a single SQL or Snowflake Scripting statement, returning a Result.

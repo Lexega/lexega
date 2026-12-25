@@ -9,7 +9,6 @@ use crate::context_fold::in_force::{
     altered_routine, dropped_routines, AlterRead, RenamedTo, RoutineChange, RoutineName,
     RoutinePlace,
 };
-use crate::context_fold::keys::{rule_identity, RuleKey};
 use crate::context_fold::text_effects::TextBody;
 use crate::context_fold::touches::rights_leaves;
 use crate::relations::effects::{procedure_rename, ProcedureRename};
@@ -18,11 +17,11 @@ use crate::relations::triggers::{
     pg_trigger_rows,
 };
 use crate::routines::routine_name;
-use crate::{ast, dialect, driver, facts, ir, lexer, IdentKey};
+use crate::{ast, dialect, facts, ir, lexer, IdentKey};
 
 /// What kind of body runs with no call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum BodyKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BodyKind {
     Trigger,
     Rule,
     Task,
@@ -34,7 +33,7 @@ impl BodyKind {
     /// Whether it runs in a session of its own, apart from the script's: a
     /// trigger or a rule runs in the statement's that fires it; a scheduled
     /// body where `scheduled` says so of its kind.
-    pub(super) fn runs_apart(self, scheduled: dialect::ScheduledBodies) -> bool {
+    pub fn runs_apart(self, scheduled: dialect::ScheduledBodies) -> bool {
         let session = match self {
             BodyKind::Trigger | BodyKind::Rule => return false,
             BodyKind::Task => scheduled.tasks,
@@ -48,59 +47,9 @@ impl BodyKind {
     }
 }
 
-/// A body that runs with no call, by its kind and its name as the session
-/// fills it, with the table where its name is the table's alone.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct BodyKey {
-    pub(super) kind: BodyKind,
-    pub(super) name: RuleKey,
-    pub(super) on: KeyOn,
-    /// Where a rename to a name not read moved it (the start of that
-    /// statement), its `name` the one it had: no statement names it then.
-    pub(super) unnamed_at: Option<u32>,
-}
-
-/// What a body's name is unique within, past its schema.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum KeyOn {
-    /// Its table, as the session fills it.
-    Table(RuleKey),
-    /// The current database: a T-SQL `ON DATABASE` trigger or a PostgreSQL
-    /// event trigger, whose name holds the database.
-    Database,
-    /// The server: a T-SQL `ON ALL SERVER` trigger.
-    Server,
-    /// Its schema alone, or a table the statement does not write.
-    Unwritten,
-}
-
-impl BodyKey {
-    /// Whether `other` and this may name one body: of the same kind and
-    /// scope, with names and tables that may be the same where both write
-    /// one; a body renamed to a name not read, only itself.
-    pub(super) fn may_name(&self, other: &BodyKey) -> bool {
-        if self.unnamed_at != other.unnamed_at {
-            return false;
-        }
-        let names = rule_identity(&self.name).partial_match(&rule_identity(&other.name));
-        let on = match (&self.on, &other.on) {
-            (KeyOn::Table(a), KeyOn::Table(b)) => rule_identity(a).partial_match(&rule_identity(b)),
-            (KeyOn::Database, KeyOn::Database)
-            | (KeyOn::Server, KeyOn::Server)
-            | (KeyOn::Table(_) | KeyOn::Unwritten, KeyOn::Unwritten)
-            | (KeyOn::Unwritten, KeyOn::Table(_) | KeyOn::Database | KeyOn::Server)
-            | (KeyOn::Database | KeyOn::Server, KeyOn::Unwritten) => true,
-            (KeyOn::Table(_), KeyOn::Database | KeyOn::Server)
-            | (KeyOn::Database, KeyOn::Table(_) | KeyOn::Server)
-            | (KeyOn::Server, KeyOn::Table(_) | KeyOn::Database) => false,
-        };
-        self.kind == other.kind && names && on
-    }
-}
-
 /// Whether a body's or a routine's identity names one surely.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Identity {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Identity {
     /// Its schema is known, and its table's where its name is the table's.
     Complete,
     /// A part of it is not known.
@@ -111,20 +60,20 @@ pub(super) enum Identity {
 /// name, the table it is on, and, where the statement defines it, what it
 /// runs at.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct BodyWritten {
-    pub(super) kind: BodyKind,
-    pub(super) name: facts::reasoning::TableIdentity,
-    pub(super) on: WrittenOn,
-    pub(super) runs_at: RunsAt,
+pub struct BodyWritten {
+    pub kind: BodyKind,
+    pub name: facts::reasoning::TableIdentity,
+    pub on: WrittenOn,
+    pub runs_at: RunsAt,
     /// Where the statement places it among the triggers of its table that
     /// run at its writes ([`WrittenOrder`]).
-    pub(super) order: Option<WrittenOrder>,
+    pub order: Option<WrittenOrder>,
 }
 
 /// A trigger written to activate right after or right before another of
 /// its table, by the other's name (MySQL's `FOLLOWS` / `PRECEDES`).
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum WrittenOrder {
+pub enum WrittenOrder {
     Follows(facts::reasoning::TableIdentity),
     Precedes(facts::reasoning::TableIdentity),
 }
@@ -138,7 +87,7 @@ impl BodyWritten {
 
 /// What a statement writes a body to be on.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum WrittenOn {
+pub enum WrittenOn {
     Table(facts::reasoning::TableIdentity),
     /// T-SQL `ON DATABASE`; a PostgreSQL event trigger.
     Database,
@@ -150,7 +99,7 @@ pub(super) enum WrittenOn {
 
 impl WrittenOn {
     /// The table it names, as written.
-    pub(super) fn table(&self) -> Option<facts::reasoning::TableIdentity> {
+    pub fn table(&self) -> Option<facts::reasoning::TableIdentity> {
         match self {
             WrittenOn::Table(table) => Some(table.clone()),
             WrittenOn::Database | WrittenOn::Server | WrittenOn::Unwritten => None,
@@ -161,11 +110,14 @@ impl WrittenOn {
 /// Whether a definition ends the body or the routine of its identity in
 /// force.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Replaces {
+pub enum Replaces {
     /// `CREATE OR REPLACE`, `CREATE OR ALTER`, T-SQL `ALTER`.
     ThatInForce,
     /// Adds one: a plain `CREATE` fails where one stands.
     Nothing,
+    /// `IF NOT EXISTS`: adds one where none stands, and where one does
+    /// leaves it, failing in nothing.
+    IfAbsent,
 }
 
 impl Replaces {
@@ -174,6 +126,20 @@ impl Replaces {
         match or_clause.map(|clause| clause.word) {
             Some(ast::AstOrWord::Replace | ast::AstOrWord::Alter) => Self::ThatInForce,
             Some(ast::AstOrWord::Refresh) | None => Self::Nothing,
+        }
+    }
+
+    /// What an `OR <word>` clause, and an `IF NOT EXISTS` written at
+    /// `if_not_exists`, make of a definition.
+    fn guarded(
+        or_clause: Option<&ast::AstOrClause>,
+        if_not_exists: Option<lexer::token::Span>,
+    ) -> Self {
+        match (Self::of(or_clause), if_not_exists) {
+            (Self::Nothing, Some(_)) => Self::IfAbsent,
+            (replaces @ (Self::ThatInForce | Self::Nothing | Self::IfAbsent), Some(_) | None) => {
+                replaces
+            }
         }
     }
 
@@ -193,14 +159,14 @@ impl Replaces {
 
 /// Whether a body runs from where it is defined.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Starts {
+pub enum Starts {
     Running,
     Stopped,
 }
 
 /// What a statement does to a body that runs with no call.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum BodyChangeKind {
+pub enum BodyChangeKind {
     /// It defines one that runs these routines.
     Define {
         runs: Vec<RoutinePlace>,
@@ -208,23 +174,20 @@ pub(super) enum BodyChangeKind {
         replaces: Replaces,
     },
     /// It gives one these routines to run.
-    Rebody {
-        runs: Vec<RoutinePlace>,
-    },
-    Drop,
+    Rebody { runs: Vec<RoutinePlace> },
+    /// It drops one; `if_exists`: one that is not there is no failure.
+    Drop { if_exists: bool },
     /// It disables or suspends one.
     Stop,
     /// It enables or resumes one.
     Start,
     /// It names one `to`, on the table it is on.
-    Rename {
-        to: BodyRenamedTo,
-    },
+    Rename { to: BodyRenamedTo },
 }
 
 /// The name a rename gives a body.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum BodyRenamedTo {
+pub enum BodyRenamedTo {
     /// As written.
     Name(facts::reasoning::TableIdentity),
     /// The one the text of the variable written at these bytes writes
@@ -244,7 +207,7 @@ pub(super) enum BodyRenamedTo {
 /// its own where `apart`, on the table `on` names as the text writes it, at
 /// what `runs_at` says.
 #[derive(Debug, Clone)]
-pub(super) enum BodyChange {
+pub enum BodyChange {
     Named(BodyWritten, BodyChangeKind),
     StartAll(BodyKind),
     Unkeyed(Unkeyed),
@@ -257,34 +220,13 @@ pub(super) enum BodyChange {
     },
 }
 
-impl BodyChange {
-    /// Whether it may put a body that runs with no call in force: a
-    /// definition, a new body, a start, one the paths cannot hold apart,
-    /// one SQL text defines; not a drop, a stop or a rename.
-    pub(super) fn puts_in_force(&self) -> bool {
-        match self {
-            BodyChange::Named(
-                _,
-                BodyChangeKind::Define { .. }
-                | BodyChangeKind::Rebody { .. }
-                | BodyChangeKind::Start,
-            )
-            | BodyChange::StartAll(_)
-            | BodyChange::Unkeyed(_)
-            | BodyChange::InText { .. } => true,
-            BodyChange::Named(
-                _,
-                BodyChangeKind::Drop | BodyChangeKind::Stop | BodyChangeKind::Rename { .. },
-            ) => false,
-        }
-    }
-}
+impl BodyChange {}
 
 /// What a body in force that the paths cannot hold apart, and that may run
 /// any routine, may change, not known after every statement from where it
 /// is put in force on; each holds what the one before it does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Unkeyed {
+pub enum Unkeyed {
     /// No such body.
     #[default]
     None,
@@ -298,7 +240,7 @@ pub(super) enum Unkeyed {
 /// Where the routines a definition runs come from, before every routine of
 /// the script is known.
 #[derive(Debug, Clone)]
-pub(super) enum BodyRuns {
+pub enum BodyRuns {
     /// The body the statement holds: the routine it creates.
     Held,
     /// The function the statement names (PostgreSQL `EXECUTE FUNCTION`),
@@ -310,7 +252,7 @@ pub(super) enum BodyRuns {
 /// the routines are known: each change, the routines a definition runs
 /// still to be found, and the body a statement runs now (`EXECUTE TASK`).
 #[derive(Debug, Clone, Default)]
-pub(super) struct BodyStatement {
+pub struct BodyStatement {
     pub(super) changes: Vec<(BodyWritten, BodyChangeRead)>,
     pub(super) start_all: Option<BodyKind>,
     pub(super) executes: Option<(BodyKind, IdentKey)>,
@@ -323,10 +265,10 @@ pub(super) struct BodyStatement {
 
 /// A [`BodyChangeKind`] as the statement is read.
 #[derive(Debug, Clone)]
-pub(super) enum BodyChangeRead {
+pub enum BodyChangeRead {
     Define(BodyRuns, Starts, Replaces),
     Rebody,
-    Drop,
+    Drop { if_exists: bool },
     Stop,
     Start,
     Rename(BodyRenamedTo),
@@ -334,13 +276,23 @@ pub(super) enum BodyChangeRead {
 
 /// The triggers a statement enables or disables all of ([`table_trigger_states`]).
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum TriggerScope {
+pub enum TriggerScope {
     /// Those on the table, as written.
     Table(facts::reasoning::TableIdentity),
     /// The T-SQL `ON DATABASE` triggers of the session's database.
     Database,
     /// The T-SQL `ON ALL SERVER` triggers.
     Server,
+}
+
+/// Whether `action` lets a trigger run: one enabled for replication only may.
+fn turns_on(action: ast::PgAlterTableTriggerStateAction) -> bool {
+    match action {
+        ast::PgAlterTableTriggerStateAction::Disable => false,
+        ast::PgAlterTableTriggerStateAction::Enable
+        | ast::PgAlterTableTriggerStateAction::EnableAlways
+        | ast::PgAlterTableTriggerStateAction::EnableReplica => true,
+    }
 }
 
 /// The triggers `stmt`, a statement of `sql`, enables or disables all of,
@@ -367,19 +319,27 @@ pub(super) fn table_trigger_states(stmt: &ast::AstStmt, sql: &str) -> Vec<(Trigg
         };
         return scope.map(|scope| (scope, enables)).into_iter().collect();
     }
+    if let ast::AstStmt::AlterTable(s) = stmt {
+        let Some(table) = written_identity(sql, s.name.span) else {
+            return Vec::new();
+        };
+        return s
+            .trigger_states()
+            .filter(|(_, target)| match target {
+                ast::PgAlterTableTriggerStateTarget::All
+                | ast::PgAlterTableTriggerStateTarget::User => true,
+                ast::PgAlterTableTriggerStateTarget::Named(_) => false,
+            })
+            .map(|(action, _)| (TriggerScope::Table(table.clone()), turns_on(action)))
+            .collect();
+    }
     if let ast::AstStmt::PgAlterTableTriggerState(s) = stmt {
         match s.target {
             ast::PgAlterTableTriggerStateTarget::All
             | ast::PgAlterTableTriggerStateTarget::User => {}
             ast::PgAlterTableTriggerStateTarget::Named(_) => return Vec::new(),
         }
-        // A trigger enabled for replication only may run.
-        let enables = match s.action {
-            ast::PgAlterTableTriggerStateAction::Disable => false,
-            ast::PgAlterTableTriggerStateAction::Enable
-            | ast::PgAlterTableTriggerStateAction::EnableAlways
-            | ast::PgAlterTableTriggerStateAction::EnableReplica => true,
-        };
+        let enables = turns_on(s.action);
         return written_identity(sql, s.table_name)
             .map(|table| (TriggerScope::Table(table), enables))
             .into_iter()
@@ -390,7 +350,7 @@ pub(super) fn table_trigger_states(stmt: &ast::AstStmt, sql: &str) -> Vec<(Trigg
 
 /// The name T-SQL's `sp_rename` gives an object, its `newname` `text`: one
 /// part, the object's own name; `sp_rename` changes no schema.
-pub(super) fn sp_renamed_to(text: &str) -> RoutineName {
+pub fn sp_renamed_to(text: &str) -> RoutineName {
     RoutineName {
         database: None,
         schema: None,
@@ -422,7 +382,7 @@ impl BodyStatement {
             BodyChangeRead::Define(BodyRuns::Named(_, at), ..) => Some(*at),
             BodyChangeRead::Define(BodyRuns::Held, ..)
             | BodyChangeRead::Rebody
-            | BodyChangeRead::Drop
+            | BodyChangeRead::Drop { .. }
             | BodyChangeRead::Stop
             | BodyChangeRead::Start
             | BodyChangeRead::Rename(_) => None,
@@ -431,7 +391,7 @@ impl BodyStatement {
 
     /// The bodies it may put in force: each it creates, replaces or starts,
     /// and every one of a kind it starts; a body whose action it holds runs
-    /// the routine at `held` among the text's ([`TextCalls::routines`]),
+    /// the routine at `held` among the text's,
     /// and, where its text's fold read none, any routine. A function named
     /// through `unknown`, text the run does not know, may be any routine.
     pub(super) fn in_force(
@@ -466,7 +426,9 @@ impl BodyStatement {
                     }
                 }
                 BodyChangeRead::Start => Some(TextBody::Started(written.kind)),
-                BodyChangeRead::Drop | BodyChangeRead::Stop | BodyChangeRead::Rename(_) => None,
+                BodyChangeRead::Drop { .. } | BodyChangeRead::Stop | BodyChangeRead::Rename(_) => {
+                    None
+                }
             })
             .collect();
         out.extend(self.start_all.map(TextBody::Started));
@@ -478,7 +440,7 @@ impl BodyStatement {
         self.changes.iter().any(|(_, change)| match change {
             BodyChangeRead::Define(BodyRuns::Held, ..) | BodyChangeRead::Rebody => true,
             BodyChangeRead::Define(BodyRuns::Named(..), ..)
-            | BodyChangeRead::Drop
+            | BodyChangeRead::Drop { .. }
             | BodyChangeRead::Stop
             | BodyChangeRead::Start
             | BodyChangeRead::Rename(_) => false,
@@ -528,7 +490,7 @@ impl BodyStatement {
                 order: None,
             })
         };
-        // A T-SQL trigger of a database or the server, else on a table.
+        // A trigger of a database or the server (T-SQL), else on a table.
         let mssql = |name: lexer::token::Span,
                      scope: Option<ast::MssqlDdlTriggerScope>,
                      table: Option<lexer::token::Span>| {
@@ -587,7 +549,7 @@ impl BodyStatement {
                         ))
                     }
                 }),
-                running(Replaces::Nothing),
+                running(Replaces::guarded(None, s.if_not_exists_span)),
             ),
             ast::AstStmt::CreateMssqlTrigger(s) => one(
                 mssql(s.name_span, s.ddl_scope, Some(s.target_span)).map(|written| {
@@ -598,8 +560,7 @@ impl BodyStatement {
                             mssql_trigger_events(s),
                             Vec::new(),
                             (false, false),
-                            // `INSTEAD OF` is read in no form apart.
-                            crate::catalog::HookTiming::After,
+                            crate::relations::triggers::mssql_trigger_timing(s),
                         ),
                     })
                 }),
@@ -667,11 +628,17 @@ impl BodyStatement {
             ),
             ast::AstStmt::CreateTask(s) => one(
                 named(BodyKind::Task, s.name_span, None),
-                running(Replaces::of(s.or_clause.as_ref())),
+                running(Replaces::guarded(
+                    s.or_clause.as_ref(),
+                    s.if_not_exists_span,
+                )),
             ),
             ast::AstStmt::CreateAlert(s) => one(
                 named(BodyKind::Alert, s.name_span, None),
-                running(Replaces::of(s.or_clause.as_ref())),
+                running(Replaces::guarded(
+                    s.or_clause.as_ref(),
+                    s.if_not_exists_span,
+                )),
             ),
             ast::AstStmt::CreateEvent(s) => one(
                 named(BodyKind::Event, s.name_span, None),
@@ -683,7 +650,7 @@ impl BodyStatement {
                         }
                         ast::EventEnableState::Disable => Starts::Stopped,
                     },
-                    Replaces::Nothing,
+                    Replaces::guarded(None, s.if_not_exists_span),
                 ),
             ),
             ast::AstStmt::AlterTask(s) => {
@@ -750,7 +717,9 @@ impl BodyStatement {
             }
             ast::AstStmt::DropTask(s) => one(
                 named(BodyKind::Task, s.name_span, None),
-                BodyChangeRead::Drop,
+                BodyChangeRead::Drop {
+                    if_exists: s.if_exists_span.is_some(),
+                },
             ),
             // `ALTER TRIGGER name ON table RENAME TO new_name`.
             ast::AstStmt::AlterPgTrigger(s) => match &s.action {
@@ -765,20 +734,53 @@ impl BodyStatement {
                 }
                 ast::PgAlterTriggerAction::DependsOnExtension { .. } => Self::default(),
             },
-            ast::AstStmt::DropPgTrigger(s) => one(
-                named(BodyKind::Trigger, s.trigger_name, Some(s.table_name)),
-                BodyChangeRead::Drop,
-            ),
+            ast::AstStmt::PgAlterEventTrigger(s) => {
+                let trigger = mssql(s.name, Some(ast::MssqlDdlTriggerScope::Database), None);
+                match s.action {
+                    ast::AstPgEventTriggerAction::State(action) => match turns_on(action) {
+                        true => one(trigger, BodyChangeRead::Start),
+                        false => one(trigger, BodyChangeRead::Stop),
+                    },
+                    ast::AstPgEventTriggerAction::RenameTo { name } => {
+                        match written_identity(sql, name) {
+                            Some(to) => {
+                                one(trigger, BodyChangeRead::Rename(BodyRenamedTo::Name(to)))
+                            }
+                            None => Self::default(),
+                        }
+                    }
+                    ast::AstPgEventTriggerAction::OwnerTo { .. } => Self::default(),
+                }
+            }
+            // Each trigger, on the table `ON` names, or of the database or
+            // the server it names.
+            ast::AstStmt::DropTrigger(s) => {
+                let (table, scope) = match s.on {
+                    None if s.event => (None, Some(ast::MssqlDdlTriggerScope::Database)),
+                    Some(ast::AstTriggerOn::Table(table)) => (Some(table), None),
+                    Some(ast::AstTriggerOn::Database) => {
+                        (None, Some(ast::MssqlDdlTriggerScope::Database))
+                    }
+                    Some(ast::AstTriggerOn::AllServer) => {
+                        (None, Some(ast::MssqlDdlTriggerScope::AllServer))
+                    }
+                    None => (None, None),
+                };
+                many(
+                    s.trigger_names
+                        .iter()
+                        .filter_map(|name| mssql(*name, scope, table))
+                        .collect(),
+                    BodyChangeRead::Drop {
+                        if_exists: s.if_exists,
+                    },
+                )
+            }
             ast::AstStmt::PgDropRule(s) => one(
                 named(BodyKind::Rule, s.rule_name, Some(s.table_name)),
-                BodyChangeRead::Drop,
-            ),
-            ast::AstStmt::DropMssqlTrigger(s) => many(
-                s.trigger_names
-                    .iter()
-                    .filter_map(|span| mssql(*span, s.ddl_scope, None))
-                    .collect(),
-                BodyChangeRead::Drop,
+                BodyChangeRead::Drop {
+                    if_exists: s.if_exists,
+                },
             ),
             ast::AstStmt::Drop(s) => {
                 let kind = match s.object_kind {
@@ -867,6 +869,7 @@ impl BodyStatement {
                     | ast::AstObjectKind::PrivacyPolicy
                     | ast::AstObjectKind::RestrictedSessionScope
                     | ast::AstObjectKind::Snapshot
+                    | ast::AstObjectKind::ClassInstance
                     | ast::AstObjectKind::SnapshotPolicy
                     | ast::AstObjectKind::SnapshotSet
                     | ast::AstObjectKind::StorageLifecyclePolicy
@@ -904,9 +907,12 @@ impl BodyStatement {
                     | ast::AstObjectKind::Other { .. } => None,
                 };
                 match (kind, &s.target_name) {
-                    (Some(kind), Some(target)) => {
-                        one(named(kind, target.span, None), BodyChangeRead::Drop)
-                    }
+                    (Some(kind), Some(target)) => one(
+                        named(kind, target.span, None),
+                        BodyChangeRead::Drop {
+                            if_exists: s.if_exists_span.is_some(),
+                        },
+                    ),
                     (Some(_) | None, None) | (None, Some(_)) => Self {
                         routines: dropped_routines(s, sql, dialect),
                         ..Self::default()
@@ -953,25 +959,46 @@ impl BodyStatement {
                     ) => Self::default(),
                 }
             }
+            ast::AstStmt::AlterTable(s) => Self {
+                changes: s
+                    .trigger_states()
+                    .flat_map(|(action, target)| {
+                        let change = match turns_on(action) {
+                            true => BodyChangeRead::Start,
+                            false => BodyChangeRead::Stop,
+                        };
+                        let names = match target {
+                            ast::PgAlterTableTriggerStateTarget::Named(names) => names.as_slice(),
+                            // Every trigger of the table: [`table_trigger_states`].
+                            ast::PgAlterTableTriggerStateTarget::All
+                            | ast::PgAlterTableTriggerStateTarget::User => &[],
+                        };
+                        let table = Some(s.name.span);
+                        names
+                            .iter()
+                            .filter_map(move |name| named(BodyKind::Trigger, *name, table))
+                            .map(move |written| (written, change.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect(),
+                ..Self::default()
+            },
             ast::AstStmt::PgAlterTableTriggerState(s) => {
-                let written = match s.target {
-                    ast::PgAlterTableTriggerStateTarget::Named(span) => {
-                        Some(named(BodyKind::Trigger, span, Some(s.table_name)))
-                    }
+                let change = match turns_on(s.action) {
+                    true => BodyChangeRead::Start,
+                    false => BodyChangeRead::Stop,
+                };
+                match &s.target {
+                    ast::PgAlterTableTriggerStateTarget::Named(names) => many(
+                        names
+                            .iter()
+                            .filter_map(|name| named(BodyKind::Trigger, *name, Some(s.table_name)))
+                            .collect(),
+                        change,
+                    ),
+                    // Every trigger of the table: [`table_trigger_states`].
                     ast::PgAlterTableTriggerStateTarget::All
-                    | ast::PgAlterTableTriggerStateTarget::User => None,
-                };
-                let enables = match s.action {
-                    ast::PgAlterTableTriggerStateAction::Disable => false,
-                    ast::PgAlterTableTriggerStateAction::Enable
-                    | ast::PgAlterTableTriggerStateAction::EnableAlways
-                    | ast::PgAlterTableTriggerStateAction::EnableReplica => true,
-                };
-                // Every trigger of the table: [`table_trigger_states`].
-                match (written, enables) {
-                    (Some(written), true) => one(written, BodyChangeRead::Start),
-                    (Some(written), false) => one(written, BodyChangeRead::Stop),
-                    (None, true | false) => Self::default(),
+                    | ast::PgAlterTableTriggerStateTarget::User => Self::default(),
                 }
             }
             ast::AstStmt::ExecuteTask(s) => Self {
@@ -1077,7 +1104,7 @@ impl BodyStatement {
                     Kind::RenameTo { new_name_span, .. } => Some(AlterRead::Name(*new_name_span)),
                     Kind::SetSchema { name_span, .. } => Some(AlterRead::Schema(*name_span)),
                     Kind::ExecuteAs { mode, .. } => Some(AlterRead::Rights(rights_leaves(
-                        Some(driver::mode_rights(mode)),
+                        Some(crate::statement_runs::mode_rights(mode)),
                         dialect,
                     ))),
                     Kind::SetSecure { .. }
@@ -1227,7 +1254,6 @@ impl BodyStatement {
             | ast::AstStmt::AlterAggregationPolicy(_)
             | ast::AstStmt::AlterProjectionPolicy(_)
             | ast::AstStmt::AlterStorageIntegration(_)
-            | ast::AstStmt::AlterTable(_)
             | ast::AstStmt::AlterView(_)
             | ast::AstStmt::AlterMaterializedView(_)
             | ast::AstStmt::AlterDynamicTable(_)
@@ -1277,6 +1303,7 @@ impl BodyStatement {
             | ast::AstStmt::AlterService(_)
             | ast::AstStmt::CreateNotebook(_)
             | ast::AstStmt::CreateSnapshot(_)
+            | ast::AstStmt::CreateClassInstance(_)
             | ast::AstStmt::AlterSnapshot(_)
             | ast::AstStmt::CreateContact(_)
             | ast::AstStmt::AlterContact(_)

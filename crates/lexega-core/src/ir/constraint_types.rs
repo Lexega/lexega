@@ -857,6 +857,13 @@ impl<'a> LiteralValue<'a> {
     }
 }
 
+/// The number written `text`, as a literal writes one: digits, with a decimal
+/// point or an exponent. `None` for any other text.
+pub(crate) fn decimal_value(text: &str) -> Option<f64> {
+    Decimal::parse(text)?;
+    text.parse().ok()
+}
+
 /// A decimal number written in digits, exactly: `0.digits × 10^exponent`,
 /// `digits` without leading or trailing zeros; zero has no digits.
 #[derive(PartialEq, Eq)]

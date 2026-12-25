@@ -291,35 +291,35 @@ fn test_alter_trigger_no_depends_on_extension() {
 #[test]
 fn test_drop_trigger_basic() {
     let sql = "DROP TRIGGER my_trigger ON my_table";
-    assert!(parses_as(sql, |s| matches!(s, AstStmt::DropPgTrigger(_))));
+    assert!(parses_as(sql, |s| matches!(s, AstStmt::DropTrigger(_))));
     format_and_verify(sql);
 }
 
 #[test]
 fn test_drop_trigger_if_exists() {
     let sql = "DROP TRIGGER IF EXISTS my_trigger ON my_table";
-    assert!(parses_as(sql, |s| matches!(s, AstStmt::DropPgTrigger(_))));
+    assert!(parses_as(sql, |s| matches!(s, AstStmt::DropTrigger(_))));
     format_and_verify(sql);
 }
 
 #[test]
 fn test_drop_trigger_cascade() {
     let sql = "DROP TRIGGER my_trigger ON my_table CASCADE";
-    assert!(parses_as(sql, |s| matches!(s, AstStmt::DropPgTrigger(_))));
+    assert!(parses_as(sql, |s| matches!(s, AstStmt::DropTrigger(_))));
     format_and_verify(sql);
 }
 
 #[test]
 fn test_drop_trigger_restrict() {
     let sql = "DROP TRIGGER my_trigger ON my_table RESTRICT";
-    assert!(parses_as(sql, |s| matches!(s, AstStmt::DropPgTrigger(_))));
+    assert!(parses_as(sql, |s| matches!(s, AstStmt::DropTrigger(_))));
     format_and_verify(sql);
 }
 
 #[test]
 fn test_drop_trigger_if_exists_cascade() {
     let sql = "DROP TRIGGER IF EXISTS old_trigger ON public.my_table CASCADE";
-    assert!(parses_as(sql, |s| matches!(s, AstStmt::DropPgTrigger(_))));
+    assert!(parses_as(sql, |s| matches!(s, AstStmt::DropTrigger(_))));
     format_and_verify(sql);
 }
 
@@ -338,7 +338,7 @@ DROP TRIGGER IF EXISTS old_trigger ON users CASCADE;
     let trigger_count = script
         .stmts
         .iter()
-        .filter(|s| matches!(s, AstStmt::CreatePgTrigger(_) | AstStmt::DropPgTrigger(_)))
+        .filter(|s| matches!(s, AstStmt::CreatePgTrigger(_) | AstStmt::DropTrigger(_)))
         .count();
     assert_eq!(trigger_count, 3, "Should parse all 3 trigger statements");
     format_and_verify(sql);

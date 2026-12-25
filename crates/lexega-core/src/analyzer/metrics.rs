@@ -225,8 +225,8 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::DropTrigger
         | K::PgCreateTrigger
         | K::PgAlterTrigger
-        | K::PgDropTrigger
         | K::PgCreateEventTrigger
+        | K::PgAlterEventTrigger
         | K::PgAlterTableTriggerState
         | K::CreateStage
         | K::AlterStage
@@ -290,6 +290,7 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::AlterNotebook
         | K::DropNotebook
         | K::CreateSnapshot
+        | K::CreateClassInstance
         | K::AlterSnapshot
         | K::DropSnapshot
         | K::DropObject
@@ -385,7 +386,6 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::MssqlAlterExternalModel
         | K::MssqlDropExternalModel
         | K::MssqlCreateVectorIndex
-        | K::MssqlDropTrigger
         | K::MssqlTriggerState
         | K::BqCreateModel
         | K::BqAlterModel
@@ -522,7 +522,8 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
     }
 }
 
-/// Semantic information for a single statement (immutable after creation).
+/// Semantic information for a single statement, over every context that
+/// runs it.
 ///
 /// Sourced from IR-native [`StatementFacts`] via
 /// [`StatementLedger::populate_from_facts`].
@@ -618,6 +619,9 @@ pub(crate) struct CatalogSubject {
     pub(crate) created: bool,
     /// The statement naming it.
     pub(crate) statement: Span,
+    /// The context that runs the statement its facts were read in; `None`
+    /// where they were read where it is written.
+    pub(crate) reading: Option<crate::facts::reasoning::Reading>,
 }
 
 impl CatalogSubject {
@@ -656,6 +660,58 @@ impl StatementSemantics {
         } else {
             &[]
         }
+    }
+
+    /// Add what the statement names in another context that runs it, as
+    /// `other` holds it: a bare name is another object in another schema.
+    fn add_reading(&mut self, other: StatementSemantics) {
+        fn add<T: PartialEq>(into: &mut Vec<T>, from: impl IntoIterator<Item = T>) {
+            for item in from {
+                if !into.contains(&item) {
+                    into.push(item);
+                }
+            }
+        }
+        let StatementSemantics {
+            classification: _,
+            kind: _,
+            span: _,
+            defined: _,
+            has_where: _,
+            has_tautology_where: _,
+            tables_read,
+            tables_written,
+            tables_modified_ddl,
+            ddl_target,
+            acted_object_kind,
+            privilege_target,
+            further_objects,
+            run_target,
+            further_reads,
+            unnamed_reads,
+            unnamed_objects,
+            catalog_subjects,
+        } = other;
+        let acted = acted_object_kind
+            .zip(ddl_target)
+            .filter(|(_, target)| self.ddl_target.as_ref() != Some(target));
+        let granted = privilege_target.filter(|own| self.privilege_target.as_ref() != Some(own));
+        let run = run_target.filter(|own| self.run_target.as_ref() != Some(own));
+        add(&mut self.tables_read, tables_read);
+        add(&mut self.tables_written, tables_written);
+        add(&mut self.tables_modified_ddl, tables_modified_ddl);
+        add(
+            &mut self.further_objects,
+            acted
+                .into_iter()
+                .chain(granted)
+                .chain(run)
+                .chain(further_objects),
+        );
+        add(&mut self.further_reads, further_reads);
+        add(&mut self.unnamed_reads, unnamed_reads);
+        add(&mut self.unnamed_objects, unnamed_objects);
+        self.catalog_subjects.extend(catalog_subjects);
     }
 
     /// The object a DDL statement targets, of whatever kind (only if
@@ -824,12 +880,17 @@ impl StatementLedger {
     ///
     /// `defined_regions` are the bodies whose statements the script defines
     /// and does not run: those of routines, triggers, events, tasks and
-    /// rules, not of a `DO` block.
+    /// rules, not of a `DO` block. `reading` is the context the facts were
+    /// read in, where they were read in one that runs the statement. Where the
+    /// statement was read in one before (`again`), what it names in this one
+    /// is added to its entry, and the statement is not counted twice.
     pub fn populate_from_fact(
         &mut self,
         fact: &StatementFacts,
         body_regions: &[Span],
         defined_regions: &[Span],
+        reading: Option<crate::facts::reasoning::Reading>,
+        again: bool,
     ) {
         self.finalized = true;
         let classification = classify_statement_kind(fact.kind);
@@ -979,6 +1040,7 @@ impl StatementLedger {
                 queried: true,
                 created: false,
                 statement: span,
+                reading,
             };
             catalog_subjects.extend(
                 q.reads_table
@@ -1015,6 +1077,7 @@ impl StatementLedger {
                     Some(crate::facts::DdlAction::Create)
                 ),
                 statement: span,
+                reading,
             });
         }
 
@@ -1134,7 +1197,11 @@ impl StatementLedger {
         // and a later one adds only the tables it names for the catalog
         // question (add_statement, first-wins by span start).
         let nid = NodeId::new(span.start);
-        self.add_statement(nid, semantics);
+        if !again {
+            self.add_statement(nid, semantics);
+        } else if let Some(first) = self.entries.get_mut(&nid).filter(|e| e.span == span) {
+            first.add_reading(semantics);
+        }
     }
 
     /// Derive all metrics from ledger (never store derived values)
@@ -1193,7 +1260,8 @@ impl StatementLedger {
             .count();
 
         // Databases and schemas accessed, each once by how the dialect
-        // compares its name, as first written.
+        // compares its name, as first written. A temporary table kept apart
+        // from the schemas is in none of them.
         let mut databases: BTreeMap<String, String> = BTreeMap::new();
         let mut schemas: BTreeMap<(Option<String>, String), String> = BTreeMap::new();
         let accessed = self.entries.values().flat_map(|s| {
@@ -1204,6 +1272,9 @@ impl StatementLedger {
                 .cloned()
         });
         for table in accessed {
+            if table.is_kept_apart() {
+                continue;
+            }
             let db_key = table
                 .db
                 .as_deref()
@@ -1540,6 +1611,7 @@ mod tests {
             queried: false,
             created,
             statement,
+            reading: None,
         }
     }
 

@@ -351,7 +351,6 @@ impl<'a> Parser<'a> {
         // A rendered-template placeholder inside the executed string is an
         // injection splice; mark it so the dynamic-SQL classifier treats the
         // arg as dynamic, not a clean literal.
-        let command = self.promote_placeholder_dynamic_sql_arg(command);
         let mut args = vec![crate::ast::AstCallArg {
             node_id: self.id_gen.next(),
             span: Span { start, end },

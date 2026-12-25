@@ -15,14 +15,16 @@ use crate::lexer::Span;
 pub fn column_ref_for(bindings: &BindingTable, id: ColumnId, span: Span) -> ColumnRef {
     match bindings.get(id) {
         Some(binding) => {
-            let mut col_ref = ColumnRef::new(binding.display_name.clone()).with_span(span);
+            let mut col_ref = ColumnRef::new(binding.display_name.written()).with_span(span);
             match &binding.origin {
                 // An unattributed column is a column of a table that is
                 // not known.
                 ColumnOrigin::Table { .. } | ColumnOrigin::Unattributed { .. } => {
                     col_ref = col_ref.with_source_type(ColumnSourceType::BaseTable);
                 }
-                ColumnOrigin::Computed { .. } | ColumnOrigin::Merged { .. } => {
+                ColumnOrigin::Computed { .. }
+                | ColumnOrigin::Merged { .. }
+                | ColumnOrigin::Variable { .. } => {
                     col_ref = col_ref.with_source_type(ColumnSourceType::Unknown);
                 }
                 ColumnOrigin::SetOp { .. }
@@ -402,7 +404,9 @@ pub fn lit_to_value(lit: &Lit) -> Option<String> {
     match lit {
         Lit::Null | Lit::Default => None,
         Lit::Bool(b) => Some(b.to_string()),
-        Lit::Integer(s) | Lit::Float(s) | Lit::Str(s) => Some(s.clone()),
+        Lit::Integer(s) | Lit::Float(s) | Lit::Str(s) | Lit::Interval { written: s, .. } => {
+            Some(s.clone())
+        }
         Lit::Bytes { value, .. } | Lit::Typed { value, .. } => Some(value.clone()),
         Lit::Variant(_) | Lit::Variable { .. } => None,
     }

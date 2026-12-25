@@ -24,19 +24,19 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	_ "github.com/microsoft/go-mssqldb"
+	_ "github.com/microsoft/go-mssqldb/integratedauth/krb5"
 )
 
 var version = "dev"
@@ -54,107 +54,6 @@ var thirdPartyLicenses string
 // policies (MsSqlCatalogProvider::supports_policies == false), so the policy
 // fields are intentionally absent.
 // ---------------------------------------------------------------------------
-
-type CatalogIdent struct {
-	Name          string `json:"name"`
-	CaseSensitive bool   `json:"case_sensitive,omitempty"`
-}
-
-type CatalogColumn struct {
-	Name     CatalogIdent `json:"name"`
-	DataType *string      `json:"data_type,omitempty"`
-	Nullable *bool        `json:"nullable,omitempty"`
-}
-
-type CatalogTable struct {
-	Name    CatalogIdent    `json:"name"`
-	Kind    string          `json:"kind,omitempty"`
-	Columns []CatalogColumn `json:"columns,omitempty"`
-	// ColumnsInOrder says Columns lists the table's columns in the order
-	// the table declares them.
-	ColumnsInOrder bool `json:"columns_in_order,omitempty"`
-
-	RowCountEstimate *uint64 `json:"row_count_estimate,omitempty"`
-	BytesEstimate    *uint64 `json:"bytes_estimate,omitempty"`
-
-	Constraints []CatalogConstraint `json:"constraints,omitempty"`
-}
-
-type CatalogObjectName struct {
-	Database CatalogIdent `json:"database"`
-	Schema   CatalogIdent `json:"schema"`
-	Name     CatalogIdent `json:"name"`
-}
-
-type CatalogConstraint struct {
-	Kind string  `json:"kind,omitempty"`
-	Name *string `json:"name,omitempty"`
-
-	Columns []CatalogIdent `json:"columns,omitempty"`
-
-	RefTable   *CatalogObjectName `json:"ref_table,omitempty"`
-	RefColumns []CatalogIdent     `json:"ref_columns,omitempty"`
-
-	Enforced *bool `json:"enforced,omitempty"`
-	Rely     *bool `json:"rely,omitempty"`
-}
-
-type CatalogSchema struct {
-	Name   CatalogIdent   `json:"name"`
-	Tables []CatalogTable `json:"tables,omitempty"`
-}
-
-type CatalogDatabase struct {
-	Name    CatalogIdent    `json:"name"`
-	Schemas []CatalogSchema `json:"schemas,omitempty"`
-}
-
-// CatalogRoleEdge mirrors a role-membership edge. In SQL Server,
-// `ALTER ROLE r ADD MEMBER m` makes m inherit r's privileges, so the
-// privileges of r (parent/granted) flow to m (child/receiver).
-type CatalogRoleEdge struct {
-	ParentRole  string `json:"parent"`
-	ChildRole   string `json:"child"`
-	GrantOption bool   `json:"grant_option,omitempty"`
-}
-
-type CatalogObjectPrivilege struct {
-	Role       string `json:"role"`
-	Privilege  string `json:"privilege"`
-	ObjectType string `json:"object_type"`
-	ObjectFQN  string `json:"object"`
-}
-
-type CatalogUserRole struct {
-	User string `json:"user"`
-	Role string `json:"role"`
-}
-
-type CatalogGrants struct {
-	RoleHierarchy    []CatalogRoleEdge        `json:"role_hierarchy,omitempty"`
-	ObjectPrivileges []CatalogObjectPrivilege `json:"object_privileges,omitempty"`
-	UserRoles        []CatalogUserRole        `json:"user_roles,omitempty"`
-}
-
-type CatalogSnapshot struct {
-	SchemaVersion uint32            `json:"schema_version"`
-	GeneratedAt   *string           `json:"generated_at,omitempty"`
-	Source        *string           `json:"source,omitempty"`
-	Provider      *string           `json:"provider,omitempty"`
-	Databases     []CatalogDatabase `json:"databases,omitempty"`
-	Grants        *CatalogGrants    `json:"grants,omitempty"`
-}
-
-const schemaVersion = 2
-
-// tableKey identifies a table within a single database.
-type tableKey struct{ schema, table string }
-
-// marshalSnapshot renders the snapshot as the indented JSON the Rust engine
-// loads via CatalogSnapshot::load_from_path.
-func marshalSnapshot(snapshot CatalogSnapshot) ([]byte, error) {
-	return json.MarshalIndent(snapshot, "", "  ")
-}
 
 // systemDatabases are skipped unless --include-system-db is passed.
 var systemDatabases = map[string]bool{
@@ -174,16 +73,8 @@ type pullArgs struct {
 	// echoed into the snapshot. Always normalized to "mssql".
 	Provider string
 
-	Server   string
-	Port     int
-	User     string
-	Database string
-
-	PasswordEnv         string
-	ConnectionStringEnv string
-
-	Encrypt         string
-	TrustServerCert bool
+	connection
+	windowsAccount
 	IncludeSystemDB bool
 
 	IncludeDB []string
@@ -192,10 +83,8 @@ type pullArgs struct {
 
 	IncludeGrants bool
 	MaxGrants     int
-}
 
-func progressf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, format+"\n", args...)
+	Definitions definitionOptions
 }
 
 func main() {
@@ -233,8 +122,14 @@ func usage() {
 	fmt.Fprintf(os.Stderr, "Connection flags (password via env by default):\n")
 	fmt.Fprintf(os.Stderr, "  --server <host>            SQL Server host (required unless --connection-string-env)\n")
 	fmt.Fprintf(os.Stderr, "  --port <n>                 Port (default: 1433)\n")
-	fmt.Fprintf(os.Stderr, "  --user <name>              SQL login\n")
+	fmt.Fprintf(os.Stderr, "  --auth sql|kerberos        How to sign in (default: sql, a SQL Server login)\n")
+	fmt.Fprintf(os.Stderr, "  --user <name>              SQL Server login. With --auth kerberos, a Windows account with its domain,\n")
+	fmt.Fprintf(os.Stderr, "                             such as reader@CORP.EXAMPLE.COM; without it, the account you ran kinit for\n")
 	fmt.Fprintf(os.Stderr, "  --password-env <ENV>       Env var holding password (default: MSSQL_PASSWORD)\n")
+	fmt.Fprintf(os.Stderr, "  --keytab <file>            Sign in with this keytab file, not a password (--auth kerberos only)\n")
+	fmt.Fprintf(os.Stderr, "  --kdc <host>               Domain controller (--auth kerberos only; default: ask DNS)\n")
+	fmt.Fprintf(os.Stderr, "  --spn <name>               Name the domain knows SQL Server by (--auth kerberos only;\n")
+	fmt.Fprintf(os.Stderr, "                             default: MSSQLSvc/<server>:<port>)\n")
 	fmt.Fprintf(os.Stderr, "  --database <name>          Initial database to connect to (optional)\n")
 	fmt.Fprintf(os.Stderr, "  --encrypt true|false|disable  TLS mode (default: true)\n")
 	fmt.Fprintf(os.Stderr, "  --trust-server-cert        Skip server certificate validation\n")
@@ -244,21 +139,11 @@ func usage() {
 	fmt.Fprintf(os.Stderr, "  --exclude-db <DB>          Repeatable\n")
 	fmt.Fprintf(os.Stderr, "  --include-system-db        Include master/model/msdb/tempdb\n")
 	fmt.Fprintf(os.Stderr, "  --max-tables <n>           Cap total tables (default: 0 = unlimited)\n\n")
+	fmt.Fprint(os.Stderr, definitionUsage("views, routines, triggers and Agent jobs",
+		"keep the texts of that snapshot whose objects have not changed"))
 	fmt.Fprintf(os.Stderr, "Grant graph flags:\n")
 	fmt.Fprintf(os.Stderr, "  --include-grants           Pull object privileges + role membership\n")
 	fmt.Fprintf(os.Stderr, "  --max-grants <n>           Cap object privileges (default: 500000)\n")
-}
-
-type ioDiscard struct{}
-
-func (ioDiscard) Write(p []byte) (int, error) { return len(p), nil }
-
-type multiString []string
-
-func (m *multiString) String() string { return strings.Join(*m, ",") }
-func (m *multiString) Set(v string) error {
-	*m = append(*m, v)
-	return nil
 }
 
 func parsePullArgs(argv []string) (pullArgs, error) {
@@ -268,18 +153,13 @@ func parsePullArgs(argv []string) (pullArgs, error) {
 	var a pullArgs
 	fs.StringVar(&a.Out, "out", "", "")
 	fs.StringVar(&a.Provider, "provider", "mssql", "")
-	fs.StringVar(&a.Server, "server", "", "")
-	fs.IntVar(&a.Port, "port", 1433, "")
-	fs.StringVar(&a.User, "user", "", "")
-	fs.StringVar(&a.Database, "database", "", "")
-	fs.StringVar(&a.PasswordEnv, "password-env", "MSSQL_PASSWORD", "")
-	fs.StringVar(&a.ConnectionStringEnv, "connection-string-env", "", "")
-	fs.StringVar(&a.Encrypt, "encrypt", "true", "")
-	fs.BoolVar(&a.TrustServerCert, "trust-server-cert", false, "")
+	a.connection.flags(fs, 1433, "MSSQL_PASSWORD")
+	a.windowsAccount.flags(fs)
 	fs.BoolVar(&a.IncludeSystemDB, "include-system-db", false, "")
 	fs.IntVar(&a.MaxTables, "max-tables", 0, "")
 	fs.BoolVar(&a.IncludeGrants, "include-grants", false, "")
 	fs.IntVar(&a.MaxGrants, "max-grants", 500000, "")
+	definitions := definitionFlags(fs)
 
 	var includeDB multiString
 	var excludeDB multiString
@@ -304,30 +184,144 @@ func parsePullArgs(argv []string) (pullArgs, error) {
 		return pullArgs{}, fmt.Errorf("invalid --provider: %q (expected mssql)", a.Provider)
 	}
 
-	usingConnString := a.ConnectionStringEnv != ""
-	if !usingConnString && strings.TrimSpace(a.Server) == "" {
-		return pullArgs{}, errors.New("--server is required (or set --connection-string-env)")
+	options, err := definitions()
+	if err != nil {
+		return pullArgs{}, err
 	}
+	a.Definitions = options
 
-	switch strings.ToLower(strings.TrimSpace(a.Encrypt)) {
-	case "true", "false", "disable":
+	if err := a.connection.check(); err != nil {
+		return a, err
+	}
+	return a, a.windowsAccount.check(a.connection)
+}
+
+const (
+	authSQL      = "sql"
+	authKerberos = "kerberos"
+)
+
+// windowsAccount is how a Windows account signs in, through its domain's
+// Kerberos: with its password, a keytab file, or the ticket kinit got.
+type windowsAccount struct {
+	Auth   string
+	Keytab string
+	KDC    string
+	SPN    string
+}
+
+func (w *windowsAccount) flags(fs *flag.FlagSet) {
+	fs.StringVar(&w.Auth, "auth", authSQL, "")
+	fs.StringVar(&w.Keytab, "keytab", "", "")
+	fs.StringVar(&w.KDC, "kdc", "", "")
+	fs.StringVar(&w.SPN, "spn", "", "")
+}
+
+func (w windowsAccount) check(c connection) error {
+	switch w.Auth {
+	case authSQL:
+		if w.Keytab != "" || w.KDC != "" || w.SPN != "" {
+			return errors.New("--keytab, --kdc and --spn need --auth kerberos")
+		}
+		return nil
+	case authKerberos:
 	default:
-		return pullArgs{}, fmt.Errorf("invalid --encrypt: %q (expected true, false, or disable)", a.Encrypt)
+		return fmt.Errorf("invalid --auth: %q (expected sql or kerberos)", w.Auth)
 	}
+	if c.ConnectionStringEnv != "" {
+		return errors.New("--auth kerberos and --connection-string-env can't be used together")
+	}
+	if c.User == "" {
+		if w.Keytab != "" || w.KDC != "" {
+			return errors.New("--keytab and --kdc need --user")
+		}
+		return nil
+	}
+	if name, realm := accountOf(c.User); name == "" || realm == "" {
+		return errors.New("with --auth kerberos, --user is the account with its domain, such as reader@CORP.EXAMPLE.COM")
+	}
+	// It is written to a file of settings, where a line break starts another.
+	if strings.ContainsAny(w.KDC+c.User, " \t\r\n{}[]") {
+		return errors.New("--user and --kdc can't have spaces or brackets in them")
+	}
+	return nil
+}
 
-	return a, nil
+// accountOf splits an account into its name and its domain's realm, which a
+// domain writes in capitals.
+func accountOf(user string) (name, realm string) {
+	name, realm, _ = strings.Cut(user, "@")
+	return name, strings.ToUpper(realm)
+}
+
+// ticketFile is the file kinit left its ticket in.
+func ticketFile() (string, error) {
+	path := os.Getenv("KRB5CCNAME")
+	if kind, file, named := strings.Cut(path, ":"); named && len(kind) > 1 {
+		if kind != "FILE" {
+			return "", fmt.Errorf("can't read a Kerberos ticket from %s: set KRB5CCNAME to a file, such as FILE:/tmp/ticket, and run kinit again", path)
+		}
+		path = file
+	}
+	if path == "" {
+		path = fmt.Sprintf("/tmp/krb5cc_%d", os.Getuid())
+	}
+	if _, err := os.Stat(path); err != nil {
+		return "", errors.New("there is no Kerberos ticket: run kinit first, or give --user")
+	}
+	return path, nil
+}
+
+// settings is the file the driver reads the domain's Kerberos settings from,
+// "" for this machine's own, and what to call once it is read. One is written
+// where the machine has none, or --kdc says what they would.
+func (w windowsAccount) settings(user string) (string, func(), error) {
+	keep := func() {}
+	_, err := os.Stat("/etc/krb5.conf")
+	if own := err == nil || os.Getenv("KRB5_CONFIG") != ""; own && w.KDC == "" {
+		return "", keep, nil
+	}
+	_, realm := accountOf(user)
+	text := fmt.Sprintf("[libdefaults]\n  default_realm = %s\n  dns_lookup_kdc = %t\n", realm, w.KDC == "")
+	if w.KDC != "" {
+		text += fmt.Sprintf("[realms]\n  %s = {\n    kdc = %s\n  }\n", realm, w.KDC)
+	}
+	file, err := os.CreateTemp("", "lexega-krb5-*.conf")
+	if err != nil {
+		return "", keep, err
+	}
+	remove := func() { os.Remove(file.Name()) }
+	_, err = file.WriteString(text)
+	return file.Name(), remove, errors.Join(err, file.Close())
+}
+
+// refusals are what a domain says of a sign-in it refuses, in plain words.
+var refusals = []struct{ said, means string }{
+	{"KDC_ERR_PREAUTH_FAILED", "the domain refused the password or the keytab"},
+	{"KDC_ERR_C_PRINCIPAL_UNKNOWN", "the domain has no account by this name"},
+	{"KDC_ERR_S_PRINCIPAL_UNKNOWN", "the domain doesn't know SQL Server by this name: give its full name, or its service name (SPN)"},
+	{"KDC_ERR_CLIENT_REVOKED", "the account is disabled or locked"},
+	{"KDC_ERR_KEY_EXPIRED", "the account's password has expired"},
+	{"failed sending AS_REQ to KDC", "no domain controller answers: check the account's domain, or give the domain controller's address"},
+	{"KRB_AP_ERR_SKEW", "the clock of this machine and the domain's are more than 5 minutes apart"},
+}
+
+// explained puts what err means before it, where that is known.
+func (w windowsAccount) explained(err error) error {
+	for _, refusal := range refusals {
+		if w.Auth == authKerberos && strings.Contains(err.Error(), refusal.said) {
+			return fmt.Errorf("%s: %w", refusal.means, err)
+		}
+	}
+	return err
 }
 
 // buildDSN constructs a sqlserver:// connection URL from the parsed args.
 // When --connection-string-env is set, that env var supplies the full DSN
-// verbatim (enabling Azure AD / integrated auth without new flags).
-func buildDSN(a pullArgs) (string, error) {
+// verbatim. settings is the file of Kerberos settings, "" for the machine's.
+func buildDSN(a pullArgs, settings string) (string, error) {
 	if a.ConnectionStringEnv != "" {
-		dsn := strings.TrimSpace(os.Getenv(a.ConnectionStringEnv))
-		if dsn == "" {
-			return "", fmt.Errorf("--connection-string-env %s is empty or unset", a.ConnectionStringEnv)
-		}
-		return dsn, nil
+		return a.connectionString()
 	}
 
 	password := os.Getenv(a.PasswordEnv)
@@ -351,6 +345,33 @@ func buildDSN(a pullArgs) (string, error) {
 		q.Set("TrustServerCertificate", "true")
 	}
 	q.Set("app name", "lexega-mssql-catalog")
+	if a.Auth == authKerberos {
+		q.Set("authenticator", "krb5")
+		if a.User == "" {
+			ticket, err := ticketFile()
+			if err != nil {
+				return "", err
+			}
+			q.Set("krb5-credcachefile", ticket)
+		} else {
+			name, realm := accountOf(a.User)
+			if a.Keytab == "" && password == "" {
+				return "", fmt.Errorf("put the account's password in %s, or give --keytab", a.PasswordEnv)
+			}
+			u.User = url.UserPassword(name, password)
+			q.Set("krb5-realm", realm)
+		}
+		if a.Keytab != "" {
+			u.User = url.User(u.User.Username())
+			q.Set("krb5-keytabfile", a.Keytab)
+		}
+		if settings != "" {
+			q.Set("krb5-configfile", settings)
+		}
+		if a.SPN != "" {
+			q.Set("ServerSPN", a.SPN)
+		}
+	}
 	u.RawQuery = q.Encode()
 
 	return u.String(), nil
@@ -360,7 +381,16 @@ func runPull(args pullArgs) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
-	dsn, err := buildDSN(args)
+	var settings string
+	if args.Auth == authKerberos {
+		written, remove, err := args.settings(args.User)
+		defer remove()
+		if err != nil {
+			return fmt.Errorf("write the Kerberos settings: %w", err)
+		}
+		settings = written
+	}
+	dsn, err := buildDSN(args, settings)
 	if err != nil {
 		return err
 	}
@@ -373,7 +403,7 @@ func runPull(args pullArgs) error {
 	defer db.Close()
 
 	if err := db.PingContext(ctx); err != nil {
-		return fmt.Errorf("connect: %w", err)
+		return fmt.Errorf("connect: %w", args.explained(err))
 	}
 	progressf("Connected.")
 
@@ -394,6 +424,9 @@ func runPull(args pullArgs) error {
 		if len(args.ExcludeDB) > 0 && matchesAnyCI(candidate, args.ExcludeDB) {
 			continue
 		}
+		if !args.Definitions.schemas.takesDatabase(candidate) {
+			continue
+		}
 		dbNames = append(dbNames, candidate)
 	}
 	if len(args.IncludeDB) > 0 && len(dbNames) == 0 {
@@ -410,6 +443,21 @@ func runPull(args pullArgs) error {
 	source := fmt.Sprintf("mssql server=%s database=%s user=%s", args.Server, args.Database, args.User)
 	snapshot.Source = &source
 
+	found, err := newDefinitions(args.Out, args.Definitions)
+	if err != nil {
+		return err
+	}
+	defer found.abandon()
+	definitions := definitionPuller{db: db, definitionsFound: found}
+	if !definitions.choice.none {
+		snapshot.SchemaVersion = schemaVersionWithDefinitions
+		rows, err := queryRows(ctx, db, "SELECT CONVERT(varchar(33), SYSUTCDATETIME(), 126) + 'Z' AS listed_at")
+		if err != nil {
+			return fmt.Errorf("read the server's clock: %w", err)
+		}
+		snapshot.ListedAt = getField(rows[0], "listed_at")
+	}
+
 	tablesSeen := 0
 	for _, dbName := range dbNames {
 		if args.MaxTables > 0 && tablesSeen >= args.MaxTables {
@@ -417,7 +465,14 @@ func runPull(args pullArgs) error {
 			break
 		}
 		progressf("Pulling %s ...", dbName)
-		dbEntry, count, err := pullDatabase(ctx, db, dbName, args.MaxTables, &tablesSeen)
+		if !definitions.choice.none {
+			before := len(definitions.found)
+			if err := definitions.database(ctx, dbName); err != nil {
+				return fmt.Errorf("pull the definitions of %s: %w", dbName, err)
+			}
+			progressf("  %s: definitions=%d", dbName, len(definitions.found)-before)
+		}
+		dbEntry, count, err := pullDatabase(ctx, db, dbName, args.Definitions.schemas, args.MaxTables, &tablesSeen)
 		if err != nil {
 			return fmt.Errorf("pull database %s: %w", dbName, err)
 		}
@@ -444,28 +499,30 @@ func runPull(args pullArgs) error {
 		return strings.ToUpper(snapshot.Databases[i].Name.Name) < strings.ToUpper(snapshot.Databases[j].Name.Name)
 	})
 
-	return writeSnapshot(args.Out, snapshot)
-}
-
-func writeSnapshot(out string, snapshot CatalogSnapshot) error {
-	data, err := marshalSnapshot(snapshot)
-	if err != nil {
-		return err
-	}
-	if out == "-" {
-		progressf("Writing snapshot to stdout")
-		if _, err := os.Stdout.Write(data); err != nil {
-			return err
+	if !definitions.choice.none {
+		// The jobs of the databases chosen, where some were.
+		var chosen []string
+		if len(args.IncludeDB) > 0 || len(args.ExcludeDB) > 0 || len(args.Definitions.schemas.include) > 0 {
+			chosen = dbNames
 		}
-		os.Stdout.Write([]byte("\n"))
-		return nil
+		if err := definitions.jobs(ctx, chosen); err != nil {
+			return fmt.Errorf("pull the Agent's jobs: %w", err)
+		}
 	}
-	progressf("Writing snapshot: %s", out)
-	if err := os.WriteFile(out, data, 0o644); err != nil {
-		return err
+
+	if err := definitions.finish(); err != nil {
+		return fmt.Errorf("write the definitions: %w", err)
 	}
-	progressf("Wrote catalog snapshot: %s", out)
-	return nil
+	snapshot.Definitions, snapshot.DefinitionsUnread = definitions.found, definitions.unread
+	if err := args.Definitions.writeRights(func(ctx context.Context, rights *loginRights) error {
+		// What it may do elsewhere counts, whatever is pulled.
+		return askRights(ctx, definitions, slices.DeleteFunc(allDBs, func(name string) bool {
+			return systemDatabases[strings.ToLower(name)]
+		}), rights)
+	}); err != nil {
+		return fmt.Errorf("write what the login may do: %w", err)
+	}
+	return writeSnapshot(args.Out, snapshot)
 }
 
 // ---------------------------------------------------------------------------
@@ -493,7 +550,7 @@ ORDER BY name`
 // Every catalog query is qualified with the database name (e.g.
 // `[db].sys.objects`) so we never need to switch the connected database —
 // matching SQL Server's three-part db.schema.object model.
-func pullDatabase(ctx context.Context, db *sql.DB, dbName string, maxTables int, tablesSeen *int) (CatalogDatabase, int, error) {
+func pullDatabase(ctx context.Context, db *sql.DB, dbName string, schemas schemaFilter, maxTables int, tablesSeen *int) (CatalogDatabase, int, error) {
 	dbq := bracketQuote(dbName)
 
 	// 1) Tables + views (sys.objects, object_id-keyed — avoids the
@@ -507,35 +564,17 @@ ORDER BY s.name, o.name`, dbq, dbq))
 	if err != nil {
 		return CatalogDatabase{}, 0, err
 	}
+	tblRows = schemas.of(tblRows, dbName, "table_schema")
 
-	// table lookup keyed by (schema, table) -> *CatalogTable, plus ordered key list.
-	tables := map[tableKey]*CatalogTable{}
-	var order []tableKey
-	truncated := false
+	set := newTableSet(mssqlIdent)
 	for _, r := range tblRows {
 		if maxTables > 0 && *tablesSeen >= maxTables {
-			truncated = true
+			progressf("  %s: reached max-tables cap; remaining tables in this database skipped", dbName)
 			break
 		}
-		schema := getField(r, "table_schema")
-		name := getField(r, "table_name")
-		if schema == "" || name == "" {
-			continue
+		if set.add(r, mapTableKind(getField(r, "object_type"), false)) {
+			*tablesSeen++
 		}
-		k := tableKey{schema, name}
-		if _, dup := tables[k]; dup {
-			continue
-		}
-		t := &CatalogTable{
-			Name: mssqlIdent(name),
-			Kind: mapTableKind(getField(r, "object_type"), false),
-		}
-		tables[k] = t
-		order = append(order, k)
-		*tablesSeen++
-	}
-	if truncated {
-		progressf("  %s: reached max-tables cap; remaining tables in this database skipped", dbName)
 	}
 
 	// 2) External tables (best-effort; feature may be unavailable).
@@ -544,8 +583,7 @@ ORDER BY s.name, o.name`, dbq, dbq))
 FROM %s.sys.external_tables et
 JOIN %s.sys.schemas s ON et.schema_id = s.schema_id`, dbq, dbq)); err == nil {
 		for _, r := range extRows {
-			k := tableKey{getField(r, "table_schema"), getField(r, "table_name")}
-			if t, ok := tables[k]; ok {
+			if t := set.of(r); t != nil {
 				t.Kind = "ExternalTable"
 			}
 		}
@@ -553,6 +591,10 @@ JOIN %s.sys.schemas s ON et.schema_id = s.schema_id`, dbq, dbq)); err == nil {
 
 	// 3) Columns (sys.columns + sys.types; user_type_id resolves user-defined
 	// types to their base type name, ordered by column_id).
+	chosen := schemas.clause("s.name", "N'", tblRows, "table_schema")
+	if chosen != "" {
+		chosen = " AND " + chosen
+	}
 	colRows, err := queryRows(ctx, db, fmt.Sprintf(
 		`SELECT s.name AS table_schema, o.name AS table_name, c.name AS column_name,
        ty.name AS data_type, CAST(c.is_nullable AS int) AS is_nullable
@@ -560,38 +602,21 @@ FROM %s.sys.columns c
 JOIN %s.sys.objects o ON c.object_id = o.object_id
 JOIN %s.sys.schemas s ON o.schema_id = s.schema_id
 JOIN %s.sys.types ty ON c.user_type_id = ty.user_type_id
-WHERE o.type IN ('U', 'V')
-ORDER BY s.name, o.name, c.column_id`, dbq, dbq, dbq, dbq))
+WHERE o.type IN ('U', 'V')%s
+ORDER BY s.name, o.name, c.column_id`, dbq, dbq, dbq, dbq, chosen))
 	if err != nil {
 		return CatalogDatabase{}, 0, err
 	}
-	for _, r := range colRows {
-		k := tableKey{getField(r, "table_schema"), getField(r, "table_name")}
-		t, ok := tables[k]
-		if !ok {
-			continue
-		}
-		dataType := getField(r, "data_type")
-		nullable := getField(r, "is_nullable") == "1"
-		col := CatalogColumn{Name: mssqlIdent(getField(r, "column_name"))}
-		if dataType != "" {
-			dt := dataType
-			col.DataType = &dt
-		}
-		n := nullable
-		col.Nullable = &n
-		// The rows come in column_id order: the order the table declares.
-		t.Columns = append(t.Columns, col)
-		t.ColumnsInOrder = true
-	}
+	// The rows come in column_id order: the order the table declares.
+	set.addColumns(colRows)
 
 	// 4) Primary key / unique constraints.
-	if err := attachKeyConstraints(ctx, db, dbq, tables); err != nil {
+	if err := attachKeyConstraints(ctx, db, dbq, dbName, set); err != nil {
 		return CatalogDatabase{}, 0, err
 	}
 
 	// 5) Foreign keys (sys.* catalog views).
-	if err := attachForeignKeys(ctx, db, dbq, dbName, tables); err != nil {
+	if err := attachForeignKeys(ctx, db, dbq, dbName, set); err != nil {
 		return CatalogDatabase{}, 0, err
 	}
 
@@ -610,20 +635,14 @@ FROM %s.sys.tables t
 JOIN %s.sys.schemas s ON t.schema_id = s.schema_id
 JOIN %s.sys.partitions p ON t.object_id = p.object_id AND p.index_id IN (0, 1)
 GROUP BY s.name, t.name`, dbq, dbq, dbq)); err == nil {
-		for _, r := range rowRows {
-			if t, ok := tables[tableKey{getField(r, "table_schema"), getField(r, "table_name")}]; ok {
-				if rc, ok := parseUint64(getField(r, "row_count")); ok {
-					t.RowCountEstimate = &rc
-				}
-			}
-		}
+		set.addSizes(rowRows)
 	}
 
 	// Byte sizes: total allocated pages across all partitions/indexes
 	// (8 KB/page). au.type 1/3 (in-row / row-overflow) link via hobt_id;
 	// type 2 (LOB) links via partition_id.
 	if byteRows, err := queryRows(ctx, db, fmt.Sprintf(
-		`SELECT s.name AS table_schema, t.name AS table_name, SUM(a.total_pages) AS total_pages
+		`SELECT s.name AS table_schema, t.name AS table_name, SUM(a.total_pages) * 8192 AS bytes
 FROM %s.sys.tables t
 JOIN %s.sys.schemas s ON t.schema_id = s.schema_id
 JOIN %s.sys.partitions p ON t.object_id = p.object_id
@@ -631,49 +650,19 @@ JOIN %s.sys.allocation_units a ON
      (a.type IN (1, 3) AND a.container_id = p.hobt_id)
   OR (a.type = 2 AND a.container_id = p.partition_id)
 GROUP BY s.name, t.name`, dbq, dbq, dbq, dbq)); err == nil {
-		for _, r := range byteRows {
-			if t, ok := tables[tableKey{getField(r, "table_schema"), getField(r, "table_name")}]; ok {
-				if pages, ok := parseUint64(getField(r, "total_pages")); ok {
-					b := pages * 8192
-					t.BytesEstimate = &b
-				}
-			}
-		}
+		set.addSizes(byteRows)
 	}
 
-	// Assemble schemas (grouped from the table key order, then sorted).
-	schemaTables := map[string][]CatalogTable{}
-	var schemaOrder []string
-	seenSchema := map[string]bool{}
-	for _, k := range order {
-		if !seenSchema[k.schema] {
-			seenSchema[k.schema] = true
-			schemaOrder = append(schemaOrder, k.schema)
-		}
-		schemaTables[k.schema] = append(schemaTables[k.schema], *tables[k])
-	}
-	sort.Strings(schemaOrder)
-
-	dbEntry := CatalogDatabase{Name: mssqlIdent(dbName)}
-	for _, schemaName := range schemaOrder {
-		tl := schemaTables[schemaName]
-		sort.Slice(tl, func(i, j int) bool {
-			return strings.ToUpper(tl[i].Name.Name) < strings.ToUpper(tl[j].Name.Name)
-		})
-		dbEntry.Schemas = append(dbEntry.Schemas, CatalogSchema{
-			Name:   mssqlIdent(schemaName),
-			Tables: tl,
-		})
-	}
-	return dbEntry, len(order), nil
+	return CatalogDatabase{Name: mssqlIdent(dbName), Schemas: set.schemas()}, len(set.order), nil
 }
 
-func attachKeyConstraints(ctx context.Context, db *sql.DB, dbq string, tables map[tableKey]*CatalogTable) error {
+func attachKeyConstraints(ctx context.Context, db *sql.DB, dbq, dbName string, set *tableSet) error {
 	// sys.key_constraints carries PK/UQ; its unique_index_id points at the
 	// backing index whose sys.index_columns give the key columns in order.
 	rows, err := queryRows(ctx, db, fmt.Sprintf(
 		`SELECT s.name AS table_schema, o.name AS table_name,
-       kc.name AS constraint_name, kc.type AS constraint_type,
+       kc.name AS constraint_name,
+       CASE kc.type WHEN 'PK' THEN 'PrimaryKey' ELSE 'Unique' END AS constraint_kind,
        col.name AS column_name
 FROM %s.sys.key_constraints kc
 JOIN %s.sys.objects o ON kc.parent_object_id = o.object_id
@@ -686,43 +675,17 @@ ORDER BY s.name, o.name, kc.name, ic.key_ordinal`,
 	if err != nil {
 		return err
 	}
-	type ckey struct{ schema, table, cname string }
-	agg := map[ckey]*CatalogConstraint{}
-	var ckeyOrder []ckey
-	for _, r := range rows {
-		schema := getField(r, "table_schema")
-		table := getField(r, "table_name")
-		cname := getField(r, "constraint_name")
-		col := getField(r, "column_name")
-		k := ckey{schema, table, cname}
-		c, ok := agg[k]
-		if !ok {
-			kind := "Unique"
-			if strings.EqualFold(strings.TrimSpace(getField(r, "constraint_type")), "PK") {
-				kind = "PrimaryKey"
-			}
-			name := cname
-			c = &CatalogConstraint{Kind: kind, Name: &name}
-			agg[k] = c
-			ckeyOrder = append(ckeyOrder, k)
-		}
-		c.Columns = append(c.Columns, mssqlIdent(col))
-	}
-	for _, k := range ckeyOrder {
-		if t, ok := tables[tableKey{k.schema, k.table}]; ok {
-			t.Constraints = append(t.Constraints, *agg[k])
-		}
-	}
+	set.addConstraints(rows, dbName)
 	return nil
 }
 
-func attachForeignKeys(ctx context.Context, db *sql.DB, dbq, dbName string, tables map[tableKey]*CatalogTable) error {
+func attachForeignKeys(ctx context.Context, db *sql.DB, dbq, dbName string, set *tableSet) error {
 	rows, err := queryRows(ctx, db, fmt.Sprintf(
-		`SELECT fk.name AS fk_name,
-       s1.name AS child_schema, t1.name AS child_table, c1.name AS child_column,
-       s2.name AS parent_schema, t2.name AS parent_table, c2.name AS parent_column,
-       CAST(fk.is_disabled AS int) AS is_disabled,
-       CAST(fk.is_not_trusted AS int) AS is_not_trusted
+		`SELECT 'ForeignKey' AS constraint_kind, fk.name AS constraint_name,
+       s1.name AS table_schema, t1.name AS table_name, c1.name AS column_name,
+       s2.name AS ref_schema, t2.name AS ref_table, c2.name AS ref_column,
+       1 - CAST(fk.is_disabled AS int) AS enforced,
+       1 - CAST(fk.is_not_trusted AS int) AS rely
 FROM %s.sys.foreign_keys fk
 JOIN %s.sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id
 JOIN %s.sys.tables t1 ON fkc.parent_object_id = t1.object_id
@@ -737,39 +700,38 @@ ORDER BY fk.name, fkc.constraint_column_id`,
 		return err
 	}
 
-	type fkey struct{ schema, table, name string }
-	agg := map[fkey]*CatalogConstraint{}
-	var order []fkey
-	for _, r := range rows {
-		childSchema := getField(r, "child_schema")
-		childTable := getField(r, "child_table")
-		fkName := getField(r, "fk_name")
-		k := fkey{childSchema, childTable, fkName}
-		c, ok := agg[k]
-		if !ok {
-			name := fkName
-			enforced := getField(r, "is_disabled") != "1"
-			rely := getField(r, "is_not_trusted") != "1"
-			c = &CatalogConstraint{
-				Kind: "ForeignKey",
-				Name: &name,
-				RefTable: &CatalogObjectName{
-					Database: mssqlIdent(dbName),
-					Schema:   mssqlIdent(getField(r, "parent_schema")),
-					Name:     mssqlIdent(getField(r, "parent_table")),
-				},
-				Enforced: &enforced,
-				Rely:     &rely,
-			}
-			agg[k] = c
-			order = append(order, k)
-		}
-		c.Columns = append(c.Columns, mssqlIdent(getField(r, "child_column")))
-		c.RefColumns = append(c.RefColumns, mssqlIdent(getField(r, "parent_column")))
+	set.addConstraints(rows, dbName)
+	return nil
+}
+
+// askRights asks what the login may do on the server and in each of dbNames.
+func askRights(ctx context.Context, definitions definitionPuller, dbNames []string, rights *loginRights) error {
+	// Each of these can do anything, or can give itself the right to.
+	admins, err := queryRows(ctx, definitions.db, `SELECT CASE WHEN IS_SRVROLEMEMBER('sysadmin') = 1 THEN 'sysadmin'
+       WHEN HAS_PERMS_BY_NAME(NULL, NULL, 'CONTROL SERVER') = 1 THEN 'CONTROL SERVER'
+       WHEN IS_SRVROLEMEMBER('securityadmin') = 1 THEN 'securityadmin' END AS admin`)
+	if err != nil {
+		return err
 	}
-	for _, k := range order {
-		if t, ok := tables[tableKey{k.schema, k.table}]; ok {
-			t.Constraints = append(t.Constraints, *agg[k])
+	if rights.Admin = getField(admins[0], "admin"); rights.Admin != "" {
+		return nil
+	}
+	for _, dbName := range dbNames {
+		tables, err := definitions.inDatabase(ctx, dbName, `SELECT t.table_schema, t.table_name
+FROM (SELECT s.name AS table_schema, o.name AS table_name, QUOTENAME(s.name) + '.' + QUOTENAME(o.name) AS at
+      FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id
+      WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0) t
+WHERE HAS_PERMS_BY_NAME(t.at, 'OBJECT', 'INSERT') = 1 OR HAS_PERMS_BY_NAME(t.at, 'OBJECT', 'DELETE') = 1
+   OR HAS_PERMS_BY_NAME(t.at, 'OBJECT', 'ALTER') = 1
+   OR EXISTS (SELECT 1 FROM sys.fn_my_permissions(t.at, 'OBJECT') p WHERE p.permission_name = 'UPDATE')
+ORDER BY t.table_schema, t.table_name`)
+		if err != nil {
+			// What the others say still counts.
+			rights.unchecked(fmt.Errorf("%s: %w", dbName, err))
+			continue
+		}
+		for _, row := range tables {
+			rights.canChange(dbName + "." + getField(row, "table_schema") + "." + getField(row, "table_name"))
 		}
 	}
 	return nil
@@ -843,30 +805,7 @@ JOIN %s.sys.database_principals mp ON drm.member_principal_id = mp.principal_id`
 		}
 	}
 
-	sort.Slice(grants.ObjectPrivileges, func(i, j int) bool {
-		a, b := grants.ObjectPrivileges[i], grants.ObjectPrivileges[j]
-		if a.ObjectFQN != b.ObjectFQN {
-			return a.ObjectFQN < b.ObjectFQN
-		}
-		if a.Role != b.Role {
-			return a.Role < b.Role
-		}
-		return a.Privilege < b.Privilege
-	})
-	sort.Slice(grants.RoleHierarchy, func(i, j int) bool {
-		a, b := grants.RoleHierarchy[i], grants.RoleHierarchy[j]
-		if a.ParentRole != b.ParentRole {
-			return a.ParentRole < b.ParentRole
-		}
-		return a.ChildRole < b.ChildRole
-	})
-	sort.Slice(grants.UserRoles, func(i, j int) bool {
-		a, b := grants.UserRoles[i], grants.UserRoles[j]
-		if a.User != b.User {
-			return a.User < b.User
-		}
-		return a.Role < b.Role
-	})
+	sortGrants(grants)
 	return grants, nil
 }
 
@@ -945,73 +884,4 @@ func isRolePrincipal(typeDesc string) bool {
 // bracketQuote wraps an identifier in [ ] brackets, escaping ] by doubling.
 func bracketQuote(name string) string {
 	return "[" + strings.ReplaceAll(name, "]", "]]") + "]"
-}
-
-// matchesAnyCI reports whether candidate equals any filter case-insensitively.
-func matchesAnyCI(candidate string, filters []string) bool {
-	for _, f := range filters {
-		if strings.EqualFold(candidate, f) {
-			return true
-		}
-	}
-	return false
-}
-
-func parseUint64(s string) (uint64, bool) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, false
-	}
-	v, err := strconv.ParseUint(s, 10, 64)
-	if err != nil {
-		// Some drivers render large counts as floats ("1234.0").
-		if f, ferr := strconv.ParseFloat(s, 64); ferr == nil && f >= 0 {
-			return uint64(f), true
-		}
-		return 0, false
-	}
-	return v, true
-}
-
-func getField(row map[string]string, name string) string {
-	return row[strings.ToLower(name)]
-}
-
-func queryRows(ctx context.Context, db *sql.DB, q string) ([]map[string]string, error) {
-	rows, err := db.QueryContext(ctx, q)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
-
-	out := []map[string]string{}
-	for rows.Next() {
-		values := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range values {
-			ptrs[i] = &values[i]
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return nil, err
-		}
-		r := make(map[string]string, len(cols))
-		for i, c := range cols {
-			key := strings.ToLower(c)
-			switch t := values[i].(type) {
-			case nil:
-				r[key] = ""
-			case []byte:
-				r[key] = string(t)
-			default:
-				r[key] = fmt.Sprint(t)
-			}
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
 }

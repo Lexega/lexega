@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use lexega_core::analyzer::coverage::{CoverageEntry, PartGap, StatementGap};
-use lexega_core::analyzer::{AnalysisDepth, AnalysisReport};
+use lexega_core::analyzer::{AnalysisDepth, AnalysisReport, RiskEvidence};
 use lexega_core::dialect::DialectRef;
 use lexega_core::rules::Rule;
 use lexega_core::template::profile::ProjectReading;
@@ -45,7 +45,7 @@ impl Capability {
             Capability::CrossScript => "cross-script analysis",
             Capability::RuntimeMode => "runtime policy gate for agent-generated SQL",
             Capability::TemplateRendering => "Jinja / dbt template rendering",
-            Capability::Impact => "the columns downstream of a removed column (--impact)",
+            Capability::Impact => "what still needs a removed column or table (--impact)",
         }
     }
 }
@@ -77,6 +77,8 @@ pub struct SessionOptions<'a> {
     pub fail_on_missing_packages: bool,
     pub custom_rules: Option<Vec<Rule>>,
     pub trace_mode: bool,
+    /// What the trace keeps, with `trace_mode`.
+    pub trace_keeps: lexega_core::analyzer::TraceKeeps,
     pub verbose_mode: bool,
     pub catalog_path: Option<&'a str>,
     pub catalog_provider: Option<&'a str>,
@@ -230,10 +232,20 @@ pub enum OrderingHazard {
     MultipleWriters { object: String, files: Vec<usize> },
 }
 
+/// A file read after a later one, `after`, which creates `object`, a
+/// relation the file uses; each an index into the planned batch.
+pub struct ReadAfter {
+    pub file: usize,
+    pub after: usize,
+    pub object: String,
+}
+
 /// The outcome of analyzing a batch as a connected set.
 pub struct ConnectedSet {
-    /// Producer-before-consumer order, as indices into the planned batch.
+    /// The order the files were read in, as indices into the planned batch:
+    /// that of their paths, but for those of `read_after`.
     pub order: Vec<usize>,
+    pub read_after: Vec<ReadAfter>,
     pub hazards: Vec<OrderingHazard>,
 }
 
@@ -366,6 +378,14 @@ pub trait Session {
     /// The connected-set outcome, when the planned batch was analyzed as
     /// one.
     fn connected_set(&self) -> Option<&ConnectedSet> {
+        None
+    }
+
+    /// What to say beside the finding at `place`, one of the evidence of a
+    /// finding on the file reported as `file`, in a Markdown report: a few
+    /// words. `None` where this session has nothing to add.
+    fn place_note(&self, file: &str, place: &RiskEvidence) -> Option<String> {
+        let _ = (file, place);
         None
     }
 
@@ -553,6 +573,8 @@ pub struct FormatRenderOptions<'a> {
     pub dbt_profile: Option<&'a str>,
     pub fail_on_missing_packages: bool,
     pub quiet: bool,
+    /// The dialect the rendered text is read in.
+    pub dialect: &'a DialectRef,
     /// Whether the renderer serves a batch of files or a single source.
     pub batch: bool,
     /// The run's reading of the working tree's dbt projects, by which the

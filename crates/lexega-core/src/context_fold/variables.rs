@@ -30,42 +30,95 @@ pub(super) fn declared_function(
     Some((stmt.span().start, name.trim().to_string(), returns))
 }
 
-/// The scopes `stmt` declares names in for the statements it holds: its
-/// parameters, for a routine's body; a `FOR` loop's variable, for its
-/// body; and what each `DECLARE` and `LET` of a body it holds declares,
-/// for the statements after it to the end of `stmt`.
-pub(super) fn declared_in(stmt: &ast::AstStmt, sql: &str) -> Vec<DeclaredScope> {
+/// The names `stmt` declares for the statements it holds: its parameters,
+/// for a routine's body; a `FOR` loop's variable, for its body; and what
+/// each `DECLARE` and `LET` of a body it holds declares, for the statements
+/// after it to the end of `stmt`.
+fn declared_in(stmt: &ast::AstStmt, sql: &str, out: &mut DeclaredScopes) {
     let span = stmt.span();
-    let mut own: Vec<IdentKey> = routine_parameters(stmt)
-        .iter()
-        .filter_map(|param| declared_name(param.name_span?, sql))
-        .collect();
-    if let ast::AstStmt::For(f) = stmt {
-        own.extend(
-            f.loop_var_span
-                .iter()
-                .chain(&f.more_targets)
-                .filter_map(|&span| declared_name(span, sql)),
+    let function = matches!(
+        stmt,
+        ast::AstStmt::CreateFunction(_) | ast::AstStmt::CreateTableFunction(_)
+    );
+    for name in routine_parameters(stmt).iter().filter_map(|p| p.name_span) {
+        out.add(
+            sql,
+            name,
+            span.start,
+            span,
+            DeclaredName {
+                scope: VariableScope::Routine(span.start),
+                of_function: function,
+            },
         );
     }
-    let own = (!own.is_empty()).then_some(DeclaredScope {
-        from: span.start,
-        to: span.end,
-        names: own,
+    if let ast::AstStmt::For(f) = stmt {
+        for &name in f.loop_var_span.iter().chain(&f.more_targets) {
+            out.add(
+                sql,
+                name,
+                span.start,
+                span,
+                variable_in(VariableScope::Block(span.start)),
+            );
+        }
+    }
+    for held in stmt.bodies().iter().flat_map(|body| body.stmts) {
+        let declaration = held.span();
+        let within = lexer::token::Span {
+            start: declaration.start,
+            end: span.end,
+        };
+        for name in declared_variables(held) {
+            let declared = variable_in(VariableScope::Block(declaration.start));
+            out.add(sql, name, declaration.end, within, declared);
+        }
+    }
+}
+
+/// A variable declared in `scope`.
+fn variable_in(scope: VariableScope) -> DeclaredName {
+    DeclaredName {
+        scope,
+        of_function: false,
+    }
+}
+
+/// Every name the statements of `script`, written in `sql`, declare; a name
+/// declared outside any body is its batch's.
+pub(super) fn declared_names(script: &ast::AstScript, sql: &str) -> DeclaredScopes {
+    let mut out = DeclaredScopes::default();
+    let ends = script.stmts.iter().filter_map(|stmt| {
+        if let ast::AstStmt::GoBatchSeparator { span, .. } = stmt {
+            Some(span.start)
+        } else {
+            None
+        }
     });
-    let bodies = stmt.bodies();
-    let in_bodies = bodies
-        .iter()
-        .flat_map(|body| body.stmts)
-        .filter_map(|held| {
-            let names = declared_variables(held, sql);
-            (!names.is_empty()).then(|| DeclaredScope {
-                from: held.span().start,
-                to: span.end,
-                names,
-            })
-        });
-    own.into_iter().chain(in_bodies).collect()
+    let mut ends = ends.chain([u32::MAX]).peekable();
+    let mut batch = 0;
+    let mut nested = Vec::new();
+    for stmt in &script.stmts {
+        let span = stmt.span();
+        if ends.peek().is_some_and(|end| *end == span.start) {
+            ends.next();
+            batch = span.start;
+        }
+        let within = lexer::token::Span {
+            start: span.start,
+            end: ends.peek().copied().unwrap_or(u32::MAX),
+        };
+        for name in declared_variables(stmt) {
+            let declared = variable_in(VariableScope::Batch(batch));
+            out.add(sql, name, span.end, within, declared);
+        }
+        nested.clear();
+        crate::flatten::flatten_statement_tree(stmt, None, &mut nested);
+        for (inner, _) in &nested {
+            declared_in(inner, sql, &mut out);
+        }
+    }
+    out
 }
 
 /// The parameters a routine `stmt` declares for its body: a procedure's, a
@@ -82,16 +135,13 @@ fn routine_parameters(stmt: &ast::AstStmt) -> &[ast::AstProcedureParam] {
     }
 }
 
-/// The names `stmt` declares as variables: each a `DECLARE` declares, a
-/// `LET`'s.
-pub(super) fn declared_variables(stmt: &ast::AstStmt, sql: &str) -> Vec<IdentKey> {
+/// Where `stmt` writes each name it declares as a variable: each a `DECLARE`
+/// declares, a `LET`'s.
+fn declared_variables(stmt: &ast::AstStmt) -> Vec<lexer::token::Span> {
     if let ast::AstStmt::Declare { variables, .. } = stmt {
-        variables
-            .iter()
-            .filter_map(|variable| declared_name(variable.name.span, sql))
-            .collect()
+        variables.iter().map(|v| v.name.span).collect()
     } else if let ast::AstStmt::Let { name, .. } = stmt {
-        declared_name(name.span, sql).into_iter().collect()
+        vec![name.span]
     } else {
         Vec::new()
     }
@@ -107,6 +157,21 @@ fn declared_name(span: lexer::token::Span, sql: &str) -> Option<IdentKey> {
         named.as_deref().unwrap_or(written),
         ir::normalize::NameKind::Column,
     ))
+}
+
+/// The values `parameters` bind to a text's markers (`:name`), each by its
+/// marker's key: a value is read as the type it is bound as; one that is
+/// not a value of that type is bound to nothing.
+pub fn bound_markers(
+    parameters: &[analyzer::BoundParameter],
+) -> std::collections::BTreeMap<IdentKey, ir::statement_values::BoundValue> {
+    parameters
+        .iter()
+        .filter_map(|parameter| {
+            let value = bound_value(parameter)?;
+            Some((ir::dynamic_sql::variable_key(&parameter.name), value))
+        })
+        .collect()
 }
 
 /// The value `parameter` binds, read as the type it is bound as (a string
@@ -174,49 +239,159 @@ pub(super) fn bound_value(
     }
 }
 
-/// Names a script declares, for the statements that start in `from..to`.
-#[derive(Debug, Clone)]
-pub(crate) struct DeclaredScope {
-    pub(super) from: u32,
-    pub(super) to: u32,
-    pub(super) names: Vec<IdentKey>,
+/// One declaration of a name.
+#[derive(Debug, Clone, Copy)]
+struct Declared {
+    /// Where the name is written.
+    name_at: u32,
+    /// Where a reference first reads it: what the declaration itself reads
+    /// is an outer variable of the name.
+    read_from: u32,
+    /// What it is declared for: from the declaration to the end of its block.
+    within: lexer::token::Span,
+    as_name: DeclaredName,
+}
+
+impl Declared {
+    /// Whether a reference written at `at` may read it.
+    fn is_read_at(&self, at: u32) -> bool {
+        self.read_from <= at && at < self.within.end
+    }
+}
+
+/// The names a script declares, each declaration by where it reaches. A clone
+/// shares them.
+#[derive(Debug, Clone, Default)]
+pub struct DeclaredScopes(std::sync::Arc<DeclaredIn>);
+
+/// The declarations of [`DeclaredScopes`].
+#[derive(Debug, Clone, Default)]
+struct DeclaredIn {
+    by_name: std::collections::BTreeMap<IdentKey, Vec<Declared>>,
+    /// The end of each [`VariableScope::Block`], by its start.
+    block_ends: std::collections::HashMap<u32, u32>,
+}
+
+/// The names declared around the statement that starts at `at`.
+#[derive(Debug)]
+struct DeclaredAround {
+    scopes: DeclaredScopes,
+    at: u32,
+}
+
+impl ir::lower::Declarations for DeclaredAround {
+    fn declared(&self, name: &IdentKey) -> Option<DeclaredName> {
+        self.scopes
+            .0
+            .by_name
+            .get(name)?
+            .iter()
+            .filter(|declared| declared.is_read_at(self.at))
+            .max_by_key(|declared| declared.within.start)
+            .map(|innermost| innermost.as_name)
+    }
+}
+
+impl DeclaredScopes {
+    fn add(
+        &mut self,
+        sql: &str,
+        name: lexer::token::Span,
+        read_from: u32,
+        within: lexer::token::Span,
+        as_name: DeclaredName,
+    ) {
+        if let Some(key) = declared_name(name, sql) {
+            let names = std::sync::Arc::make_mut(&mut self.0);
+            if let VariableScope::Block(start) = as_name.scope {
+                let end = names.block_ends.entry(start).or_default();
+                *end = within.end.max(*end);
+            }
+            names.by_name.entry(key).or_default().push(Declared {
+                name_at: name.start,
+                read_from,
+                within,
+                as_name,
+            });
+        }
+    }
+
+    /// Where the variable a reference to `name` written at `at` reads is
+    /// declared: the innermost declaration that reaches it.
+    pub(super) fn scope_at(&self, name: &IdentKey, at: u32) -> Option<VariableScope> {
+        self.0
+            .by_name
+            .get(name)?
+            .iter()
+            .filter(|declared| declared.name_at == at || declared.is_read_at(at))
+            .max_by_key(|declared| declared.within.start)
+            .map(|declared| declared.as_name.scope)
+    }
+
+    /// Whether a statement at `at` may read a variable of `scope`: not where
+    /// `scope` is a block that ends before it or starts after it.
+    pub(super) fn may_reach(&self, scope: &VariableScope, at: u32) -> bool {
+        let VariableScope::Block(start) = scope else {
+            return true;
+        };
+        let end = self.0.block_ends.get(start);
+        end.is_none_or(|end| (*start..*end).contains(&at))
+    }
+
+    /// The names declared around the statement that starts at `at`, whose own
+    /// scope is `own`, as its lowering reads them.
+    pub fn names_at(
+        &self,
+        at: u32,
+        own: VariableScope,
+        session: ir::dynamic_sql::SessionVariables,
+    ) -> ir::lower::DeclaredNames {
+        let around = DeclaredAround {
+            scopes: self.clone(),
+            at,
+        };
+        ir::lower::DeclaredNames::new(around, own, session)
+    }
+
+    /// Whether `name` is declared for the statement that starts at `at`.
+    pub(super) fn declares(&self, name: &IdentKey, at: u32) -> bool {
+        self.0
+            .by_name
+            .get(name)
+            .is_some_and(|declared| declared.iter().any(|declared| declared.is_read_at(at)))
+    }
 }
 
 /// The variable named at `span`, by its key
 /// ([`ir::dynamic_sql::variable_key`]).
-pub(super) fn variable_key(span: &lexer::token::Span, sql: &str) -> Option<IdentKey> {
+pub fn variable_key(span: &lexer::token::Span, sql: &str) -> Option<IdentKey> {
     sql.get(span.start as usize..span.end as usize)
         .map(ir::dynamic_sql::variable_key)
 }
 
-/// Where the variables a statement names live: the body of the routine
-/// (a procedure, function, trigger, event, task or `DO` block) that holds
-/// the statement, innermost, by its place among the routines; else the
-/// batch of the script it is in (T-SQL's `GO` ends one). A variable's text
-/// reaches only the statements of its scope, but a session variable's
-/// reaches every statement of the script.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum VariableScope {
-    Session,
-    Batch(usize),
-    Routine(usize),
-}
-
-/// A variable as the script's statements read it: its scope and its key.
-pub(super) type FlowVariable = (VariableScope, IdentKey);
+pub use crate::ir::lower::DeclaredName;
+pub use crate::ir::variable::{FlowVariable, VariableScope};
 
 /// The variables a script's statements name, read in its source as its
 /// dialect scopes them.
 #[derive(Clone, Copy)]
-pub(super) struct VariableNames<'s> {
-    pub(super) sql: &'s str,
-    pub(super) session_variables: ir::dynamic_sql::SessionVariables,
+pub struct VariableNames<'s> {
+    pub sql: &'s str,
+    pub session_variables: ir::dynamic_sql::SessionVariables,
+    /// The names the text declares.
+    pub declared: &'s DeclaredScopes,
 }
 
 impl VariableNames<'_> {
+    /// Whether a block or a routine declares the variable written at `name`.
+    pub fn declares(self, name: &lexer::token::Span) -> bool {
+        variable_key(name, self.sql)
+            .is_some_and(|key| self.declared.scope_at(&key, name.start).is_some())
+    }
+
     /// The scope of the variable written at `name` in a statement whose
     /// variables live in `statement`, `marked` where the syntax tree says
-    /// it is a session variable.
+    /// it is a session variable: the block that declares it, where one does.
     pub(super) fn scope(
         self,
         statement: VariableScope,
@@ -227,11 +402,11 @@ impl VariableNames<'_> {
             .sql
             .get(name.start as usize..name.end as usize)
             .unwrap_or_default();
-        if self.session_variables.names_session(written, marked) {
-            VariableScope::Session
-        } else {
-            statement
-        }
+        self.session_variables
+            .scope(written, marked, statement, || {
+                self.declared
+                    .scope_at(&variable_key(name, self.sql)?, name.start)
+            })
     }
 
     /// A variable a statement runs, with its scope in a statement whose
@@ -248,7 +423,7 @@ impl VariableNames<'_> {
     }
 
     /// The variable written at `name`, as above.
-    pub(super) fn variable(
+    pub fn variable(
         self,
         statement: VariableScope,
         name: &lexer::token::Span,

@@ -1,6 +1,7 @@
 // Copyright (c) 2025-2026 Lexega LLC
 // SPDX-License-Identifier: BUSL-1.1
 
+pub mod definitions;
 pub mod provider;
 
 use chrono::{DateTime, Utc};
@@ -14,25 +15,41 @@ use std::sync::Arc;
 
 use crate::context::node_metadata::{IdentKey, TableRef};
 use crate::context_fold::RoutinePlace;
-use crate::ir::ddl_plan::{ColumnPlacement, DdlSchemaMutation};
 use crate::ir::normalize::{keys_read_alike, scoped_folding, NameKind, QuotedHandling};
 use crate::ir::normalize_identifier_as;
+pub use definitions::{
+    AgentJobStep, CatalogDefinition, DefinedParameter, DefinedRoutine, DefinitionKind,
+    DefinitionName, DefinitionPlace, DefinitionStore, DefinitionText, RunsAs, TextForm, TextHeld,
+    UnreadDefinitions, WhyUnavailable,
+};
 pub use provider::{
     builtin_provider_names, default_provider, provider_by_name, CatalogProvider, UnquotedIdentCase,
 };
 
-/// Latest catalog snapshot schema version emitted by official tooling.
-///
-/// Loader is backward compatible with earlier versions.
+/// The schema version of a snapshot that holds no definitions.
 pub const CATALOG_SCHEMA_VERSION: u32 = 2;
+
+/// The schema version of a snapshot that holds object definitions.
+pub const CATALOG_SCHEMA_VERSION_WITH_DEFINITIONS: u32 = 3;
 
 #[derive(Debug)]
 pub enum CatalogError {
     Io(std::io::Error),
     Parse(String),
     Serialize(serde_json::Error),
-    SchemaVersionMismatch { expected: u32, found: u32 },
-    DuplicateEntry { kind: &'static str, key: String },
+    SchemaVersionMismatch {
+        expected: u32,
+        found: u32,
+    },
+    DuplicateEntry {
+        kind: &'static str,
+        key: String,
+    },
+    /// A definition's text is not the one the snapshot refers to.
+    Corrupt {
+        sha256: String,
+        reason: String,
+    },
 }
 
 impl fmt::Display for CatalogError {
@@ -43,8 +60,12 @@ impl fmt::Display for CatalogError {
             CatalogError::Serialize(e) => write!(f, "Serialization error: {e}"),
             CatalogError::SchemaVersionMismatch { expected, found } => write!(
                 f,
-                "Catalog schema version mismatch: expected {expected}, found {found}"
+                "Catalog schema version mismatch: expected {expected} or \
+                 {CATALOG_SCHEMA_VERSION_WITH_DEFINITIONS}, found {found}"
             ),
+            CatalogError::Corrupt { sha256, reason } => {
+                write!(f, "The definition {sha256} cannot be used: {reason}")
+            }
             CatalogError::DuplicateEntry { kind, key } => {
                 write!(f, "Duplicate catalog entry ({kind}): {key}")
             }
@@ -134,14 +155,12 @@ impl<'de> serde::Deserialize<'de> for CatalogIdent {
 
                 let raw_name = name.ok_or_else(|| de::Error::missing_field("name"))?;
 
-                // If case_sensitive is true and the name doesn't already have quotes,
-                // wrap it in quotes so normalize_identifier() will preserve case
-                let final_name =
-                    if case_sensitive && !raw_name.starts_with('"') && !raw_name.ends_with('"') {
-                        format!("\"{}\"", raw_name)
-                    } else {
-                        raw_name
-                    };
+                // A case-sensitive name is held as a statement writes it, in
+                // quotes, unless the catalog wrote it so.
+                let final_name = match case_sensitive && !is_double_quoted(&raw_name) {
+                    true => double_quoted(&raw_name),
+                    false => raw_name,
+                };
 
                 Ok(CatalogIdent { name: final_name })
             }
@@ -149,6 +168,18 @@ impl<'de> serde::Deserialize<'de> for CatalogIdent {
 
         deserializer.deserialize_any(CatalogIdentVisitor)
     }
+}
+
+/// `name` as a statement writes it in double quotes.
+fn double_quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Whether `name` is written in double quotes: every quote between the first
+/// and the last is written twice.
+fn is_double_quoted(name: &str) -> bool {
+    name.starts_with('"')
+        && crate::dialect::quoted_name_text(name).is_some_and(|text| double_quoted(&text) == name)
 }
 
 impl CatalogIdent {
@@ -172,21 +203,23 @@ impl CatalogIdent {
         provider.normalize_column(&self.name)
     }
 
+    /// The relation's, schema's or database's name as the dialect of the
+    /// analysis running on the thread reads it. The double quotes the catalog
+    /// keeps a case-sensitive name in are no part of it where that dialect
+    /// reads them as no quotes (BigQuery, MySQL).
+    #[doc(hidden)]
+    pub fn relation_key(&self) -> IdentKey {
+        let kind = crate::dialect::NameKind::Relation;
+        match crate::dialect::identifier_quoted_inner(self.name.trim()) {
+            Some(_) => IdentKey::new_as(&self.name, kind),
+            None => IdentKey::new_as(&self.display_name(), kind),
+        }
+    }
+
     /// Get the display name (quotes stripped, original case preserved for quoted identifiers).
     /// Use this for finding generation and user-facing output.
-    pub fn display_name(&self) -> &str {
-        let trimmed = self.name.trim();
-        if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('`') && trimmed.ends_with('`'))
-        {
-            if trimmed.len() >= 2 {
-                &trimmed[1..trimmed.len() - 1]
-            } else {
-                trimmed
-            }
-        } else {
-            trimmed
-        }
+    pub fn display_name(&self) -> std::borrow::Cow<'_, str> {
+        provider::strip_quoting(self.name.trim()).0
     }
 
     pub fn from_name(name: impl Into<String>) -> Self {
@@ -243,6 +276,19 @@ pub struct CatalogSnapshot {
     /// Used to compute transitive access impact when analyzing GRANT/REVOKE statements.
     #[serde(default)]
     pub grants: Option<CatalogGrants>,
+
+    /// The definitions of the objects that carry SQL.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub definitions: Vec<CatalogDefinition>,
+
+    /// The kinds of object that could not be listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub definitions_unread: Vec<UnreadDefinitions>,
+
+    /// When the listing of the definitions started, by the database's own
+    /// clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_at: Option<DateTime<Utc>>,
 
     /// What the snapshot lists of the warehouse. Not read from or written
     /// to a catalog file: a snapshot read from one is an inventory.
@@ -359,8 +405,11 @@ impl CatalogSnapshot {
     }
 
     pub fn validate_version(&self) -> Result<(), CatalogError> {
-        // Only the current snapshot schema version loads.
-        if self.schema_version != CATALOG_SCHEMA_VERSION {
+        let read = [
+            CATALOG_SCHEMA_VERSION,
+            CATALOG_SCHEMA_VERSION_WITH_DEFINITIONS,
+        ];
+        if !read.contains(&self.schema_version) {
             return Err(CatalogError::SchemaVersionMismatch {
                 expected: CATALOG_SCHEMA_VERSION,
                 found: self.schema_version,
@@ -524,6 +573,7 @@ impl CatalogSnapshot {
                     databases[db_idx].schemas[schema_idx]
                         .tables
                         .push(CatalogTable {
+                            format: None,
                             name: CatalogIdent::from_name(table_name),
                             kind: CatalogTableKind::Table,
                             columns: Vec::new(),
@@ -550,6 +600,7 @@ impl CatalogSnapshot {
                 Some(i) => i,
                 None => {
                     table.columns.push(CatalogColumn {
+                        declared: Default::default(),
                         name: CatalogIdent::from_name(entry.column.as_str()),
                         data_type: None,
                         nullable: None,
@@ -574,6 +625,9 @@ impl CatalogSnapshot {
         }
 
         CatalogSnapshot {
+            definitions: Vec::new(),
+            definitions_unread: Vec::new(),
+            listed_at: None,
             schema_version: CATALOG_SCHEMA_VERSION,
             generated_at: None,
             source: Some("dbt".to_string()),
@@ -619,7 +673,7 @@ pub enum CatalogTableKind {
     Unknown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogTable {
     pub name: CatalogIdent,
 
@@ -663,6 +717,22 @@ pub struct CatalogTable {
     /// Tags attached to this table from ACCOUNT_USAGE.TAG_REFERENCES.
     #[serde(default)]
     pub tags: Vec<CatalogTag>,
+
+    /// How the table stores its data, where the platform's catalog says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<CatalogTableFormat>,
+}
+
+/// How a table stores its data ([`CatalogTable::format`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogTableFormat {
+    /// Delta Lake: Databricks' `DELTA`, and its Delta tables that also write
+    /// Iceberg or Hudi metadata (`DELTA_UNIFORM_ICEBERG`,
+    /// `DELTA_UNIFORM_HUDI`).
+    Delta,
+    /// Another format, as the catalog names it (`PARQUET`, `CSV`, …).
+    Other(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -674,14 +744,14 @@ pub enum CatalogConstraintKind {
     Unknown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogObjectName {
     pub database: CatalogIdent,
     pub schema: CatalogIdent,
     pub name: CatalogIdent,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogConstraint {
     #[serde(default)]
     pub kind: CatalogConstraintKind,
@@ -709,7 +779,7 @@ pub struct CatalogConstraint {
     pub rely: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CatalogColumn {
     pub name: CatalogIdent,
 
@@ -724,6 +794,18 @@ pub struct CatalogColumn {
     /// Tags attached to this column from ACCOUNT_USAGE.TAG_REFERENCES.
     #[serde(default)]
     pub tags: Vec<CatalogTag>,
+
+    /// What declares the type and the nullability above; a catalog file's
+    /// are the catalog's.
+    #[serde(skip)]
+    pub declared: ColumnDeclaredFrom,
+}
+
+/// What declares the parts of a [`CatalogColumn`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ColumnDeclaredFrom {
+    pub data_type: crate::facts::catalog::DeclaredFrom,
+    pub nullable: crate::facts::catalog::DeclaredFrom,
 }
 
 // Custom deserializer to allow plain strings for columns (just name, no type info)
@@ -748,6 +830,7 @@ impl<'de> serde::Deserialize<'de> for CatalogColumn {
                 E: de::Error,
             {
                 Ok(CatalogColumn {
+                    declared: Default::default(),
                     name: CatalogIdent {
                         name: v.to_string(),
                     },
@@ -762,6 +845,7 @@ impl<'de> serde::Deserialize<'de> for CatalogColumn {
                 E: de::Error,
             {
                 Ok(CatalogColumn {
+                    declared: Default::default(),
                     name: CatalogIdent { name: v },
                     data_type: None,
                     nullable: None,
@@ -788,6 +872,7 @@ impl<'de> serde::Deserialize<'de> for CatalogColumn {
                 let full =
                     CatalogColumnFull::deserialize(de::value::MapAccessDeserializer::new(map))?;
                 Ok(CatalogColumn {
+                    declared: Default::default(),
                     name: full.name,
                     data_type: full.data_type,
                     nullable: full.nullable,
@@ -805,7 +890,7 @@ impl<'de> serde::Deserialize<'de> for CatalogColumn {
 // ============================================================================
 
 /// A tag attached to a Snowflake object (table or column).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogTag {
     /// Database where the tag is defined.
     #[serde(default)]
@@ -834,7 +919,7 @@ impl CatalogTag {
     ///     → `"TAGS.PII"`
     ///   - both `None` → `"PII"`
     ///
-    /// Used by the IR catalog bridge in `src/ir/lower.rs` to build
+    /// Used by the IR catalog bridge in `src/ir/lower/` to build
     /// [`crate::ir::catalog_context::TagRef::qualified_name`] when
     /// seeding scan column metadata from a [`CatalogSnapshot`].
     pub fn qualified_name(&self) -> String {
@@ -1303,7 +1388,8 @@ impl CatalogIndex {
     /// The table `table_ref` names under `session`, and where it is: the
     /// session's defaults fill the parts the reference omits, and the
     /// catalog infers the rest where one table answers.
-    fn catalogued_place(
+    #[doc(hidden)]
+    pub fn catalogued_place(
         &self,
         table_ref: &TableRef,
         session: &crate::ir::SessionContext,
@@ -1320,11 +1406,9 @@ impl CatalogIndex {
         // Where the table is, as the run reads the name: the part as written
         // or given by the session, the catalog's own where it inferred one
         // (never the spelling the catalog was asked with).
-        let key = |written: Option<&str>, found: &CatalogIdent| {
-            IdentKey::new_as(
-                written.unwrap_or(&found.name),
-                crate::dialect::NameKind::Relation,
-            )
+        let key = |written: Option<&str>, found: &CatalogIdent| match written {
+            Some(written) => IdentKey::new_as(written, crate::dialect::NameKind::Relation),
+            None => found.relation_key(),
         };
         let place = RelationPlace {
             database: Some(key(written_db, &db)),
@@ -1334,15 +1418,24 @@ impl CatalogIndex {
         Some((place, table))
     }
 
-    /// Whether a name's table is in the catalog, `found` being what a
-    /// lookup of the name found: `None` where it found none and the
-    /// snapshot lists only named tables, so the table is not known to be
-    /// missing.
-    pub(crate) fn table_presence(&self, found: Option<&CatalogTable>) -> Option<bool> {
-        match found {
-            Some(_) => Some(true),
-            None => self.lists_everything().then_some(false),
+    /// Whether the table `table` names is in the catalog, `found` being what
+    /// a lookup of the name found: `None` where it found none and the
+    /// snapshot cannot say the table is missing, listing only named tables, or
+    /// where the table is the system's own, whose schema no snapshot lists.
+    pub(crate) fn table_presence(
+        &self,
+        table: &TableRef,
+        found: Option<&CatalogTable>,
+    ) -> Option<bool> {
+        if found.is_some() {
+            return Some(true);
         }
+        let is_systems = crate::ir::normalize::dialect_in_force().is_system_relation(
+            table.db.as_deref(),
+            table.schema.as_deref(),
+            &table.name,
+        );
+        (self.lists_everything() && !is_systems).then_some(false)
     }
 
     /// Whether the snapshot says which unique keys its tables have: an
@@ -1362,10 +1455,8 @@ impl CatalogIndex {
     /// The columns of `table`, one of the snapshot's tables, as an
     /// inventory lists them; `None` where the snapshot lists only named
     /// columns, so the table's columns are not known.
-    pub(crate) fn listed_columns<'t>(
-        &self,
-        table: &'t CatalogTable,
-    ) -> Option<&'t [CatalogColumn]> {
+    #[doc(hidden)]
+    pub fn listed_columns<'t>(&self, table: &'t CatalogTable) -> Option<&'t [CatalogColumn]> {
         self.lists_everything().then_some(table.columns.as_slice())
     }
 
@@ -1400,12 +1491,12 @@ fn catalog_spelling(part: &str) -> std::borrow::Cow<'_, str> {
         key(name) == key(&name.to_ascii_uppercase()) && key(name) == key(&name.to_ascii_lowercase())
     };
     match crate::dialect::identifier_quoted_inner(trimmed) {
-        Some(inner) if !inner.is_empty() && key(trimmed) == key(inner) && folds(inner) => {
-            std::borrow::Cow::Owned(inner.to_string())
+        Some(inner) if !inner.is_empty() && key(trimmed) == key(&inner) && folds(&inner) => {
+            std::borrow::Cow::Owned(inner.into_owned())
         }
         Some(_) => std::borrow::Cow::Borrowed(part),
         None if folds(trimmed) => std::borrow::Cow::Borrowed(part),
-        None => std::borrow::Cow::Owned(format!("\"{trimmed}\"")),
+        None => std::borrow::Cow::Owned(double_quoted(trimmed)),
     }
 }
 
@@ -1418,99 +1509,450 @@ fn catalog_spelling(part: &str) -> std::borrow::Cow<'_, str> {
 /// writes none; a table of the catalog renamed is that table under its new
 /// name.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ScriptRelations {
-    /// Each relation as a statement left it.
-    tables: Vec<ScriptTable>,
-    /// By the normalized name, what each statement made of a relation of
-    /// that name, in script order. Those an earlier script left come
-    /// first, holding from the script's start.
-    changes: std::collections::BTreeMap<IdentKey, Vec<RelationChange>>,
-    /// The normalized names of [`Self::changes`] a relation that runs its
-    /// query on each read is ever kept under.
-    rerunning: std::collections::BTreeSet<IdentKey>,
-    /// By the normalized name, where each of this script's own statements
-    /// made, replaced, altered the columns of, renamed or dropped a
-    /// relation of that name, whether or not anything is known of it; and,
-    /// holding from the script's start, those an earlier script left
-    /// ([`Self::left`]).
-    named: std::collections::BTreeMap<IdentKey, Vec<RelationNaming>>,
-    /// By the normalized table name, in script order, each of this script's
-    /// own statements that made, dropped or renamed away a table of that
-    /// name, or dropped or added a column of one: what decides which tables
-    /// and columns a script run after finds removed ([`Self::left`]).
-    removals: std::collections::BTreeMap<IdentKey, Vec<RemovalEvent>>,
+pub struct ScriptRelations {
+    /// The relations the scripts run before leave in force, and where their
+    /// statements named one, as the reading of the last left them.
+    #[doc(hidden)]
+    pub in_force: crate::script_reader::ReadingState,
+    /// [`Self::in_force`] holds a relation a statement changed.
+    #[doc(hidden)]
+    pub changed: bool,
+    /// By the normalized name of a relation, the names a relation whose
+    /// query, run on each read, reads one of that name is ever kept under
+    /// ([`ScriptTable::reruns`]).
+    #[doc(hidden)]
+    pub rerunning: im::OrdMap<IdentKey, std::sync::Arc<std::collections::BTreeSet<IdentKey>>>,
     /// The tables and columns the scripts run before left removed, holding
     /// from the script's start.
-    earlier: crate::facts::reasoning::EarlierRemovals,
+    #[doc(hidden)]
+    pub earlier: crate::facts::reasoning::EarlierRemovals,
+    /// Of SQL text a script runs, what the script holds removed there
+    /// ([`crate::facts::reasoning::ScriptReasoning::removed_at`]).
+    #[doc(hidden)]
+    pub removed_here: Option<crate::script_reader::ReadingState>,
     /// The name a statement may write for the session's own schema of
     /// temporary tables ([`crate::dialect::TemporaryTables::SessionSchema`]).
-    session_schema: Option<&'static str>,
-    /// The spans of this script's statements that drop a temporary table,
-    /// on every path into them, which a table of its name may stand behind.
-    temporary_drops: Vec<crate::lexer::Span>,
+    #[doc(hidden)]
+    pub session_schema: Option<&'static str>,
+    /// What each of this script's statements that drops a table drops, by
+    /// the statement's span.
+    #[doc(hidden)]
+    pub table_drops:
+        std::collections::HashMap<crate::lexer::Span, crate::facts::reasoning::TableDrop>,
     /// The routines this script and the scripts run before define, each
     /// with the relations its body changes.
-    routines: Vec<RoutineChanges>,
+    #[doc(hidden)]
+    pub routines: std::sync::Arc<Vec<RoutineChanges>>,
     /// The names this script's statements, wherever they stand in it, and
     /// those of the scripts run before give a column beyond its own.
-    names: crate::facts::secrets::ColumnNames,
+    #[doc(hidden)]
+    pub names: crate::facts::secrets::ColumnNames,
+    /// Of SQL text a script runs, the values the statement running it binds
+    /// to its placeholders, in order.
+    #[doc(hidden)]
+    pub bound: Vec<BoundValue>,
+    /// The functions the triggers of this script and of the scripts run
+    /// before run at a write.
+    #[doc(hidden)]
+    pub trigger_functions: std::sync::Arc<Vec<TriggerFunction>>,
 }
+
+/// A function a trigger runs at a write into its table (PostgreSQL's
+/// `EXECUTE FUNCTION`).
+#[derive(Debug, Clone, PartialEq)]
+#[doc(hidden)]
+pub struct TriggerFunction {
+    pub function: crate::facts::reasoning::TableIdentity,
+    pub table: TableRef,
+    /// The transition tables `REFERENCING` names, each with whether it is
+    /// the rows as the write leaves them.
+    pub transition: Vec<(IdentKey, bool)>,
+}
+
+/// A name that stands, in a trigger's body, for the rows of the table the
+/// trigger is on: T-SQL's `inserted` and `deleted`, `NEW` and `OLD`, the
+/// transition tables PostgreSQL's `REFERENCING` names; or, in a data metric
+/// function's, for those of the table it is called on.
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub struct RowName {
+    /// The statement whose body reads it.
+    pub within: crate::lexer::Span,
+    /// The name, read in any case where it is the dialect's own.
+    pub name: RowNamed,
+    /// The rows as the write leaves them (`NEW`), else as it found them.
+    pub written: bool,
+    /// The table, or, of a function several triggers run, each one's; none
+    /// where it is not said.
+    pub tables: Vec<TableRef>,
+}
+
+/// How a [`RowName`] is written.
+#[derive(Debug, Clone, PartialEq)]
+#[doc(hidden)]
+pub enum RowNamed {
+    /// By the dialect, in any case.
+    Keyword(&'static str),
+    /// By the statement.
+    Written(IdentKey),
+}
+
+impl RowName {
+    /// Whether a body assigns columns of the row by this name: `NEW`.
+    fn is_the_row_assigned(&self) -> bool {
+        self.written
+            && match self.name {
+                RowNamed::Keyword(_) => true,
+                RowNamed::Written(_) => false,
+            }
+    }
+
+    /// Whether the bare name `written`, read at `at`, is this one.
+    fn is_read_by(&self, written: &str, at: u32) -> bool {
+        let named = match &self.name {
+            RowNamed::Keyword(keyword) => written.eq_ignore_ascii_case(keyword),
+            RowNamed::Written(name) => IdentKey::new_as(written, NameKind::Relation) == *name,
+        };
+        named && self.within.start <= at && at < self.within.end
+    }
+}
+
+/// Every [`RowName`] of a script.
+#[derive(Debug, Clone, Default)]
+#[doc(hidden)]
+pub struct RowNames(pub std::sync::Arc<Vec<RowName>>);
+
+impl RowNames {
+    /// The name `written` reads at `at`: of a body in another's, the inner's.
+    fn read_by(&self, written: &str, at: u32) -> Option<&RowName> {
+        self.0
+            .iter()
+            .filter(|name| name.is_read_by(written, at))
+            .max_by_key(|name| name.within.start)
+    }
+
+    /// The statements whose bodies read the rows of several tables by one
+    /// name.
+    pub fn of_several_tables(&self) -> Vec<crate::lexer::Span> {
+        let several = self.0.iter().filter(|name| name.tables.len() > 1);
+        let mut within: Vec<_> = several.map(|name| name.within).collect();
+        within.dedup();
+        within
+    }
+
+    /// What the name `written`, read at `at`, stands for where the write
+    /// running the body gives `fired`, the row of each table it writes
+    /// (`None` for a body read where it is defined), and the body has
+    /// `assigned` columns of it.
+    pub fn rows_read<'a>(
+        &'a self,
+        written: &str,
+        at: u32,
+        fired: Option<impl Iterator<Item = &'a FiredRow>>,
+        assigned: Option<&'a AssignedRow>,
+    ) -> Option<TriggerRows<'a>> {
+        let name = self.read_by(written, at)?;
+        let is_of = |row: &&FiredRow| {
+            name.tables.iter().any(|table| {
+                row.table
+                    .partial_match(&crate::facts::reasoning::TableIdentity::of(table))
+            })
+        };
+        let read = match fired {
+            None => RowsRead::Any,
+            Some(rows) => {
+                let mut of = rows.filter(is_of);
+                match (of.next(), of.next()) {
+                    (Some(row), None) => RowsRead::Fired(row),
+                    (None, _) | (Some(_), Some(_)) => RowsRead::NotKnown,
+                }
+            }
+        };
+        Some(TriggerRows {
+            name,
+            read,
+            assigned: assigned.filter(|_| name.is_the_row_assigned()),
+        })
+    }
+}
+
+impl PartialEq for RowNames {
+    /// The names of one script.
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || (self.0.is_empty() && other.0.is_empty())
+    }
+}
+
+/// The row a write into a table gives the triggers it fires there, by what
+/// is known of it.
+#[derive(Debug, Clone, PartialEq)]
+#[doc(hidden)]
+pub struct FiredRow {
+    pub table: crate::facts::reasoning::TableIdentity,
+    /// The value the write gives each column it names; `None` where that is
+    /// not known.
+    pub columns: Vec<(IdentKey, Option<MadeValue>)>,
+    pub rest: RestOfRow,
+    /// What the statements before the write left in the table's columns,
+    /// where one did.
+    pub before: Option<std::sync::Arc<ScriptTable>>,
+}
+
+/// What a column a write does not name holds in the row it leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RestOfRow {
+    /// Its default: the row is new.
+    Default,
+    /// What the table held: the row is changed in place.
+    Held,
+    NotKnown,
+}
+
+/// The rows a name of a trigger's body stands for ([`RowName`]).
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
+pub struct TriggerRows<'a> {
+    pub name: &'a RowName,
+    pub read: RowsRead<'a>,
+    /// What the body has assigned of the row so far.
+    pub assigned: Option<&'a AssignedRow>,
+}
+
+/// What a trigger's body has assigned of the row it is given (`NEW`).
+#[derive(Debug, Clone, Default, PartialEq)]
+#[doc(hidden)]
+pub struct AssignedRow {
+    /// Each column assigned, with what it holds since, and what it held
+    /// before the first assignment.
+    pub columns: Vec<AssignedColumn>,
+    /// The row itself was assigned: a column not in `columns` holds a value
+    /// not known.
+    pub whole: bool,
+}
+
+/// A column of [`AssignedRow`].
+#[derive(Debug, Clone, PartialEq)]
+#[doc(hidden)]
+pub struct AssignedColumn {
+    pub name: IdentKey,
+    pub value: MadeValue,
+    pub before: MadeValue,
+}
+
+/// What a column of a trigger's row holds.
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
+pub enum RowValue<'a> {
+    /// What its table's column does.
+    Own,
+    Made(&'a MadeValue),
+    NotKnown,
+}
+
+impl RowValue<'_> {
+    /// It as a value, `None` for the table's own.
+    fn made(self) -> Option<MadeValue> {
+        match self {
+            RowValue::Own => None,
+            RowValue::Made(value) => Some(value.clone()),
+            RowValue::NotKnown => Some(MadeValue::not_known()),
+        }
+    }
+}
+
+impl<'a> TriggerRows<'a> {
+    /// What the column `name` holds.
+    pub(crate) fn column(self, name: &IdentKey) -> Option<MadeValue> {
+        let assigned = self
+            .assigned
+            .and_then(|row| row.columns.iter().find(|column| column.name == *name));
+        match (assigned, self.assigned.is_some_and(|row| row.whole)) {
+            (Some(column), _) => Some(column.value.clone()),
+            (None, true) => Some(MadeValue::not_known()),
+            (None, false) => self.given(name).made(),
+        }
+    }
+
+    /// What the column `name` holds before the body assigns it.
+    #[doc(hidden)]
+    pub fn given(self, name: &IdentKey) -> RowValue<'a> {
+        let row = match self.read {
+            RowsRead::Any => return RowValue::Own,
+            RowsRead::NotKnown => return RowValue::NotKnown,
+            RowsRead::Fired(row) => row,
+        };
+        let before = || row.before.as_ref()?.value(name);
+        let given = row.columns.iter().find(|(given, _)| given == name);
+        match (self.name.written, given, row.rest) {
+            (true, Some((_, value)), _) => {
+                value.as_ref().map_or(RowValue::NotKnown, RowValue::Made)
+            }
+            (true, None, RestOfRow::Default) => RowValue::Own,
+            (true, None, RestOfRow::NotKnown) => RowValue::NotKnown,
+            (true, None, RestOfRow::Held) | (false, _, _) => {
+                before().map_or(RowValue::Own, RowValue::Made)
+            }
+        }
+    }
+
+    /// What the row read whole holds: every value of it a statement gave, or
+    /// the body assigned; `None` where that is its table's own columns.
+    pub(crate) fn whole(self) -> Option<MadeValue> {
+        let mut values: Vec<&MadeValue> = Vec::new();
+        let mut known = !self.assigned.is_some_and(|row| row.whole);
+        let assigned = self.assigned.map_or(&[][..], |row| row.columns.as_slice());
+        values.extend(assigned.iter().map(|column| &column.value));
+        let reassigned = |name: &IdentKey| assigned.iter().any(|column| column.name == *name);
+        match self.read {
+            RowsRead::Any => {}
+            RowsRead::NotKnown => known = false,
+            RowsRead::Fired(row) => {
+                let given = row.columns.as_slice();
+                let held = row.before.iter().flat_map(|table| &table.values);
+                let not_known = row
+                    .before
+                    .as_ref()
+                    .is_some_and(|table| table.rows_not_known);
+                match (self.name.written, row.rest) {
+                    (true, rest) => {
+                        for (_, value) in given.iter().filter(|(name, _)| !reassigned(name)) {
+                            known &= value.is_some();
+                            values.extend(value);
+                        }
+                        match rest {
+                            RestOfRow::Default => {}
+                            RestOfRow::Held => {
+                                known &= !not_known;
+                                values.extend(
+                                    held.filter(|(name, _)| {
+                                        !reassigned(name)
+                                            && !given.iter().any(|(on, _)| on == *name)
+                                    })
+                                    .map(|(_, value)| value),
+                                )
+                            }
+                            RestOfRow::NotKnown => known = false,
+                        }
+                    }
+                    (false, _) => {
+                        known &= !not_known;
+                        values.extend(held.map(|(_, value)| value))
+                    }
+                }
+            }
+        }
+        if values.is_empty() && known {
+            return None;
+        }
+        Some(MadeValue::of_several(&values, known))
+    }
+
+    /// The tables the rows are of: the one written, where a write runs the
+    /// body.
+    pub(crate) fn tables(self) -> impl Iterator<Item = &'a TableRef> {
+        self.name
+            .tables
+            .iter()
+            .filter(move |table| match self.read {
+                RowsRead::Any | RowsRead::NotKnown => true,
+                RowsRead::Fired(row) => row
+                    .table
+                    .partial_match(&crate::facts::reasoning::TableIdentity::of(table)),
+            })
+    }
+}
+
+/// Which rows a trigger's body is read over.
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
+pub enum RowsRead<'a> {
+    /// Any its table is given: the body is read where it is defined.
+    Any,
+    /// Those of a write of the script that runs it.
+    Fired(&'a FiredRow),
+    /// Those of a write that runs it, not known.
+    NotKnown,
+}
+
+/// A value a statement binds to a placeholder of the SQL text it runs: the
+/// name it is bound under, where it writes one, and what it holds; `None`
+/// where that is not known.
+#[doc(hidden)]
+pub type BoundValue = (Option<IdentKey>, Option<HeldVariable>);
 
 /// A routine a script defines, and the relations its body changes, which
 /// a call of it changes; the script's paths say which a call runs.
 #[derive(Debug, Clone)]
-struct RoutineChanges {
+#[doc(hidden)]
+pub struct RoutineChanges {
     /// Where the script's paths hold it.
-    place: RoutinePlace,
+    #[doc(hidden)]
+    pub place: RoutinePlace,
     /// Its parameters in order; `None` where they are not read.
-    params: Option<Vec<RoutineParam>>,
+    #[doc(hidden)]
+    pub params: Option<Vec<RoutineParam>>,
     /// The end of the statement defining it, which its body's statements
-    /// hold to ([`RelationSite::until`]); `None` for one a script run
+    /// hold to; `None` for one a script run
     /// before defines.
-    end: Option<u32>,
+    #[doc(hidden)]
+    pub end: Option<u32>,
     /// Its body is read: one in a language Lexega does not read changes
     /// nothing the run reads.
-    read: bool,
+    #[doc(hidden)]
+    pub read: bool,
     /// Each relation its body changes, named as written, under the
     /// namespace in force there.
-    changes: Vec<RoutineChange>,
+    #[doc(hidden)]
+    pub changes: Vec<RoutineChange>,
     /// The columns of the row a trigger is given its body assigns.
-    row: RowAssigned,
+    #[doc(hidden)]
+    pub row: RowAssigned,
     /// Its body runs SQL text whose read statements change a relation,
-    /// which the relations do not follow ([`BodyChanges::not_followed`]).
-    not_followed: bool,
+    /// which the relations do not follow.
+    #[doc(hidden)]
+    pub not_followed: bool,
     /// What is found, by position, of each column of the rows its body's
     /// queries return to the caller: of the rows of every such query, only
     /// the tags any carries. `None` where no query returns rows.
-    results: Option<Vec<MadeValue>>,
+    #[doc(hidden)]
+    pub results: Option<Vec<MadeValue>>,
 }
 
 /// A parameter of a routine, as a call passes it an argument.
 #[derive(Debug, Clone)]
-pub(crate) struct RoutineParam {
+#[doc(hidden)]
+pub struct RoutineParam {
     /// Its name, normalized; `None` where none is written.
-    pub(crate) name: Option<IdentKey>,
+    #[doc(hidden)]
+    pub name: Option<IdentKey>,
     /// The routine assigns the argument passed to it (`OUT`, `INOUT`).
-    pub(crate) assigns: bool,
+    #[doc(hidden)]
+    pub assigns: bool,
 }
 
-/// A relation a routine's body changes, which a call of it changes
-/// ([`ScriptRelations::called`]).
+/// A relation a routine's body changes, which a call of it changes.
 #[derive(Debug, Clone)]
-pub(crate) struct RoutineChange {
+#[doc(hidden)]
+pub struct RoutineChange {
     /// The relation, named as written.
-    pub(crate) target: TableRef,
+    #[doc(hidden)]
+    pub target: TableRef,
     /// The namespace in force at the statement changing it.
-    pub(crate) session: crate::ir::SessionContext,
+    #[doc(hidden)]
+    pub session: crate::ir::SessionContext,
     /// What the statement does to it.
-    pub(crate) change: RoutineChangeKind,
+    #[doc(hidden)]
+    pub change: RoutineChangeKind,
     /// The columns its update assigns.
-    pub(crate) updated: UpdatedColumns,
+    #[doc(hidden)]
+    pub updated: UpdatedColumns,
 }
 
 /// What a statement of a routine's body does to a relation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RoutineChangeKind {
+#[doc(hidden)]
+pub enum RoutineChangeKind {
     /// Writes rows into it, by the events written.
     Rows(WriteEvents),
     /// Removes rows from it, writing none: what held of every row holds,
@@ -1523,44 +1965,56 @@ pub(crate) enum RoutineChangeKind {
 /// The kinds of write a statement makes into a table, or a trigger runs
 /// at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct WriteEvents {
-    pub(crate) insert: bool,
-    pub(crate) update: bool,
-    pub(crate) delete: bool,
-    pub(crate) truncate: bool,
+#[doc(hidden)]
+pub struct WriteEvents {
+    #[doc(hidden)]
+    pub insert: bool,
+    #[doc(hidden)]
+    pub update: bool,
+    #[doc(hidden)]
+    pub delete: bool,
+    #[doc(hidden)]
+    pub truncate: bool,
 }
 
 impl WriteEvents {
-    pub(crate) const NONE: Self = Self {
+    #[doc(hidden)]
+    pub const NONE: Self = Self {
         insert: false,
         update: false,
         delete: false,
         truncate: false,
     };
-    pub(crate) const ANY: Self = Self {
+    #[doc(hidden)]
+    pub const ANY: Self = Self {
         insert: true,
         update: true,
         delete: true,
         truncate: true,
     };
-    pub(crate) const INSERT: Self = Self {
+    #[doc(hidden)]
+    pub const INSERT: Self = Self {
         insert: true,
         ..Self::NONE
     };
-    pub(crate) const UPDATE: Self = Self {
+    #[doc(hidden)]
+    pub const UPDATE: Self = Self {
         update: true,
         ..Self::NONE
     };
-    pub(crate) const DELETE: Self = Self {
+    #[doc(hidden)]
+    pub const DELETE: Self = Self {
         delete: true,
         ..Self::NONE
     };
-    pub(crate) const TRUNCATE: Self = Self {
+    #[doc(hidden)]
+    pub const TRUNCATE: Self = Self {
         truncate: true,
         ..Self::NONE
     };
 
-    pub(crate) fn union(self, other: Self) -> Self {
+    #[doc(hidden)]
+    pub fn union(self, other: Self) -> Self {
         Self {
             insert: self.insert || other.insert,
             update: self.update || other.update,
@@ -1568,30 +2022,13 @@ impl WriteEvents {
             truncate: self.truncate || other.truncate,
         }
     }
-
-    /// Whether a write of `self` runs a trigger at `at`.
-    pub(crate) fn meets(self, at: Self) -> bool {
-        (self.insert && at.insert)
-            || (self.update && at.update)
-            || (self.delete && at.delete)
-            || (self.truncate && at.truncate)
-    }
-
-    /// The events both raise.
-    pub(crate) fn intersection(self, other: Self) -> Self {
-        Self {
-            insert: self.insert && other.insert,
-            update: self.update && other.update,
-            delete: self.delete && other.delete,
-            truncate: self.truncate && other.truncate,
-        }
-    }
 }
 
 /// The columns an update a write makes assigns: a trigger run only at an
 /// update of some columns runs where one of them is assigned.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum UpdatedColumns {
+#[doc(hidden)]
+pub enum UpdatedColumns {
     /// These columns, by normalized name; none where the write updates
     /// no row.
     Named(Vec<IdentKey>),
@@ -1601,20 +2038,14 @@ pub(crate) enum UpdatedColumns {
 
 impl UpdatedColumns {
     /// No column: of a write that updates no row.
-    pub(crate) const NONE: Self = Self::Named(Vec::new());
-
-    /// Whether one of `columns` may be among these.
-    fn assigns_one_of(&self, columns: &[IdentKey]) -> bool {
-        match self {
-            UpdatedColumns::Named(named) => named.iter().any(|column| columns.contains(column)),
-            UpdatedColumns::Unknown => true,
-        }
-    }
+    #[doc(hidden)]
+    pub const NONE: Self = Self::Named(Vec::new());
 }
 
 /// The kind of write a statement makes into a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WriteKind {
+#[doc(hidden)]
+pub enum WriteKind {
     /// Adds rows.
     Insert,
     /// Adds rows, updating in place each row held that one meets on a key
@@ -1652,138 +2083,22 @@ impl WriteKind {
 /// The columns of the row a trigger is given that a routine's body
 /// assigns.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RowAssigned {
+#[doc(hidden)]
+pub struct RowAssigned {
     /// Each column, by normalized name.
-    pub(crate) columns: Vec<IdentKey>,
+    #[doc(hidden)]
+    pub columns: Vec<IdentKey>,
     /// The row itself is assigned: every column.
-    pub(crate) whole: bool,
+    #[doc(hidden)]
+    pub whole: bool,
 }
 
-impl RowAssigned {
-    /// Whether no column is assigned.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.columns.is_empty() && !self.whole
-    }
-
-    /// Add what `other` assigns.
-    pub(crate) fn join(&mut self, other: &RowAssigned) {
-        self.whole |= other.whole;
-        for column in &other.columns {
-            if !self.columns.contains(column) {
-                self.columns.push(column.clone());
-            }
-        }
-    }
-
-    /// The rows a write that runs the trigger writes in place: the columns
-    /// assigned taking values not known, every column where the row is.
-    pub(crate) fn written(&self) -> WrittenRows {
-        if self.whole {
-            WrittenRows::Unknown
-        } else {
-            WrittenRows::Assigned(self.columns.clone())
-        }
-    }
-}
-
-/// What the bodies of routines change: each relation, and the columns of
-/// the row a trigger running one is given that they assign. What they do to
-/// the triggers in force is the script's paths' ([`HookView`]).
-#[derive(Debug, Clone, Default)]
-pub(crate) struct BodyChanges {
-    pub(crate) changes: Vec<RoutineChange>,
-    /// Columns of the row a trigger is given: a write that runs the
-    /// trigger writes them into the trigger's table.
-    pub(crate) row: RowAssigned,
-    /// A body runs SQL text whose read statements change a relation: what
-    /// it does to relations is not followed, and a run of it is disclosed.
-    pub(crate) not_followed: bool,
-}
-
-impl BodyChanges {
-    fn extend(&mut self, routine: &RoutineChanges) {
-        self.changes.extend(routine.changes.iter().cloned());
-        self.row.join(&routine.row);
-        self.not_followed |= routine.not_followed;
-    }
-}
-
-/// Each relation of the normalized name `name`, whose changes are
-/// `changes`, in force at `at`: by place, the one the last change there in
-/// force at `at` left ([`ScriptRelations::in_force`]).
-fn in_force_of(
-    name: &IdentKey,
-    changes: &[RelationChange],
-    at: u32,
-) -> Vec<(IdentKey, RelationPlace, usize)> {
-    let mut latest: Vec<(&RelationPlace, Option<usize>)> = Vec::new();
-    for change in changes
-        .iter()
-        .filter(|change| (change.from..change.until).contains(&at))
-    {
-        match latest.iter_mut().find(|(place, _)| **place == change.place) {
-            Some(slot) => slot.1 = change.table,
-            None => latest.push((&change.place, change.table)),
-        }
-    }
-    latest
-        .into_iter()
-        .filter_map(|(place, index)| Some((name.clone(), place.clone(), index?)))
-        .collect()
-}
-
-/// A write into a table, as a trigger on the table sees it ([`fires`]).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct WriteSeen<'w> {
-    /// The table written, each part the statement leaves out as its
-    /// session fills it where the session's value is known.
-    pub(crate) table: &'w crate::facts::reasoning::TableIdentity,
-    pub(crate) events: WriteEvents,
-    /// The columns its update assigns.
-    pub(crate) updated: &'w UpdatedColumns,
-    /// It writes the table alone, none of its children (`ONLY`).
-    pub(crate) only: bool,
-}
-
-/// A trigger, a rule or a table's hook, as a write sees it ([`fires`]).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct HookSeen<'h> {
-    /// The table it is on, each part as the session filled it where it was
-    /// put in force.
-    pub(crate) table: &'h crate::facts::reasoning::TableIdentity,
-    pub(crate) hook: Hook,
-    /// The writes it runs at.
-    pub(crate) events: WriteEvents,
-    /// The columns an update runs it at one of; any update where none.
-    pub(crate) update_of: &'h [IdentKey],
-}
-
-/// Whether the write `write` runs `hook`: the table it is on may be the
-/// one written (each part both give agrees), the write raises one of its
-/// events (an update only where it assigns one of the columns it is
-/// restricted to), and a parent's hook, which writes the rows into its
-/// children, is not run by a write into the table alone (`ONLY`). The one
-/// test of a trigger's firing, for the relations and the script's context
-/// alike.
-pub(crate) fn fires(write: WriteSeen<'_>, hook: HookSeen<'_>) -> bool {
-    let others = WriteEvents {
-        update: false,
-        ..hook.events
-    };
-    let at = others.meets(write.events)
-        || (hook.events.update
-            && write.events.update
-            && (hook.update_of.is_empty() || write.updated.assigns_one_of(hook.update_of)));
-    let reaches = match hook.hook {
-        Hook::Parent => !write.only,
-        Hook::Trigger | Hook::Rule | Hook::Child | Hook::Partition => true,
-    };
-    at && reaches && hook.table.partial_match(write.table)
-}
+impl RowAssigned {}
 
 /// What sets a write into a table running something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum Hook {
+#[doc(hidden)]
+pub enum Hook {
     Trigger,
     /// A PostgreSQL rule.
     Rule,
@@ -1801,788 +2116,246 @@ pub(crate) enum Hook {
 /// it, in its place (`INSTEAD OF`), or after it. A rule rewrites the
 /// statement before it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum HookTiming {
+#[doc(hidden)]
+pub enum HookTiming {
     Before,
     InsteadOf,
     After,
 }
 
-/// A write a trigger lookup matches: the events it raises, the columns its
-/// update assigns, and the hooks it may run.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct HookedWrite<'w> {
-    pub(crate) events: WriteEvents,
-    pub(crate) updated: &'w UpdatedColumns,
-    /// It writes the table alone, none of its children (`ONLY`).
-    pub(crate) only: bool,
-    pub(crate) hooks: &'w [Hook],
-}
-
-impl Hook {
-    /// Every hook.
-    pub(crate) const ALL: [Hook; 5] = [
-        Hook::Trigger,
-        Hook::Rule,
-        Hook::Child,
-        Hook::Partition,
-        Hook::Parent,
-    ];
-}
-
-/// A trigger, a rule or a table's hook in force at a statement, on one
-/// table, as the script's paths hold it there: the one store of what runs
-/// at a write, which the relations and the script's context both read
-/// ([`triggers_at`]).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct HookView {
-    pub(crate) hook: Hook,
-    /// The table it is on, each part as the session filled it where it was
-    /// put in force.
-    pub(crate) table: crate::facts::reasoning::TableIdentity,
-    /// The writes it runs at.
-    pub(crate) events: WriteEvents,
-    /// The columns an update runs it at one of; any update where none.
-    pub(crate) update_of: Vec<IdentKey>,
-    /// It runs for each row a write writes (`FOR EACH ROW`).
-    pub(crate) per_row: bool,
-    /// It runs before each row: an assignment to the row it is given writes
-    /// the row.
-    pub(crate) sets_row: bool,
-    pub(crate) timing: HookTiming,
-    pub(crate) runs: HookRuns,
-}
-
-/// What a hook in force runs ([`HookView`]).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum HookRuns {
-    /// A trigger's or a rule's: the routines its body runs, by their places;
-    /// `apart` where it runs in a session of its own, `by_text` where SQL
-    /// text put it in force; `surely` where every path to the write holds it
-    /// in force, else a write runs it on some paths alone.
-    Body {
-        routines: Vec<RoutinePlace>,
-        apart: bool,
-        by_text: bool,
-        surely: bool,
-    },
-    /// A table's hook: rows written into the table it links its own to (a
-    /// child's parent, a parent's child), as the session filled it where
-    /// the link was made.
-    Rows(crate::facts::reasoning::TableIdentity),
-}
-
-impl HookView {
-    /// Where among the triggers a statement runs it runs: a rule's rewrite
-    /// first, then those before the statement, before each row, in its
-    /// place, after each row, after the statement.
-    pub(crate) fn phase(&self) -> u8 {
-        hook_phase(self.hook, self.timing, self.per_row)
-    }
-
-    /// It, as a write sees it ([`fires`]).
-    fn seen(&self) -> HookSeen<'_> {
-        HookSeen {
-            table: &self.table,
-            hook: self.hook,
-            events: self.events,
-            update_of: &self.update_of,
-        }
-    }
-}
-
-/// [`HookView::phase`] of a hook of `hook`, run at `timing`, for each row
-/// where `per_row`.
-pub(crate) fn hook_phase(hook: Hook, timing: HookTiming, per_row: bool) -> u8 {
-    match (hook, timing, per_row) {
-        (Hook::Rule, _, _) => 0,
-        (
-            Hook::Trigger | Hook::Child | Hook::Partition | Hook::Parent,
-            HookTiming::Before,
-            false,
-        ) => 1,
-        (
-            Hook::Trigger | Hook::Child | Hook::Partition | Hook::Parent,
-            HookTiming::Before,
-            true,
-        ) => 2,
-        (
-            Hook::Trigger | Hook::Child | Hook::Partition | Hook::Parent,
-            HookTiming::InsteadOf,
-            _,
-        ) => 3,
-        (Hook::Trigger | Hook::Child | Hook::Partition | Hook::Parent, HookTiming::After, true) => {
-            4
-        }
-        (
-            Hook::Trigger | Hook::Child | Hook::Partition | Hook::Parent,
-            HookTiming::After,
-            false,
-        ) => 5,
-    }
-}
-
-/// Where each hook of `views` a write of `write` into `written` runs is
-/// among them, in order: each of one of `write.hooks` on `written` that the
-/// write runs ([`fires`]); and, where those hooks hold triggers, each row
-/// trigger of each table `written` is a partition of, at any depth, which
-/// runs on the partition's rows (a partitioned table's row triggers are
-/// cloned onto each of its partitions). The one answer to which hooks a
-/// write runs, for the relations and the script's context alike.
-pub(crate) fn triggers_at(
-    views: &HookViews,
-    written: &crate::facts::reasoning::TableIdentity,
-    write: HookedWrite<'_>,
-) -> Vec<usize> {
-    let HookedWrite {
-        events,
-        updated,
-        only,
-        hooks,
-    } = write;
-    let runs = |table: &crate::facts::reasoning::TableIdentity, view: &HookView| {
-        let write = WriteSeen {
-            table,
-            events,
-            updated,
-            only,
-        };
-        fires(write, view.seen())
-    };
-    let mut found: Vec<usize> = views
-        .on(written)
-        .filter(|(_, view)| hooks.contains(&view.hook) && runs(written, view))
-        .map(|(at, _)| at)
-        .collect();
-    if !hooks.contains(&Hook::Trigger) {
-        return found;
-    }
-    for parent in partitioned_by(views, written) {
-        for (at, view) in views.triggers_on(&parent) {
-            if view.per_row && runs(&parent, view) {
-                found.push(at);
-            }
-        }
-    }
-    found.sort_unstable();
-    found.dedup();
-    found
-}
-
-/// The hooks in force at a statement ([`HookView`]), each also found by the
-/// name of the table it is on: a write meets only those on a table of its
-/// name ([`crate::facts::reasoning::TableIdentity::partial_match`] holds
-/// only between equal names).
-#[derive(Debug, Clone, Default)]
-pub(crate) struct HookViews {
-    views: Vec<HookView>,
-    by_name: std::collections::HashMap<IdentKey, Vec<usize>>,
-    /// The triggers among them alone, and the partition links alone, by the
-    /// same name: a partitioned table holds a view of each of its
-    /// partitions besides.
-    triggers_by_name: std::collections::HashMap<IdentKey, Vec<usize>>,
-    partitions_by_name: std::collections::HashMap<IdentKey, Vec<usize>>,
-}
-
-impl HookViews {
-    pub(crate) fn new(views: Vec<HookView>) -> Self {
-        let mut by_name: std::collections::HashMap<IdentKey, Vec<usize>> =
-            std::collections::HashMap::new();
-        let mut triggers_by_name: std::collections::HashMap<IdentKey, Vec<usize>> =
-            std::collections::HashMap::new();
-        let mut partitions_by_name: std::collections::HashMap<IdentKey, Vec<usize>> =
-            std::collections::HashMap::new();
-        for (at, view) in views.iter().enumerate() {
-            by_name.entry(view.table.name.clone()).or_default().push(at);
-            let kind = match view.hook {
-                Hook::Trigger => Some(&mut triggers_by_name),
-                Hook::Partition => Some(&mut partitions_by_name),
-                Hook::Rule | Hook::Child | Hook::Parent => None,
-            };
-            if let Some(kind) = kind {
-                kind.entry(view.table.name.clone()).or_default().push(at);
-            }
-        }
-        HookViews {
-            views,
-            by_name,
-            triggers_by_name,
-            partitions_by_name,
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.views.is_empty()
-    }
-
-    /// The view at `at`, by its place among them.
-    pub(crate) fn get(&self, at: usize) -> Option<&HookView> {
-        self.views.get(at)
-    }
-
-    /// The triggers on a table named as `table` is, each by its place.
-    fn triggers_on<'v>(
-        &'v self,
-        table: &crate::facts::reasoning::TableIdentity,
-    ) -> impl Iterator<Item = (usize, &'v HookView)> + 'v {
-        self.indexed(&self.triggers_by_name, table)
-    }
-
-    /// The partition links of a table named as `table` is, each by its
-    /// place.
-    fn partitions_on<'v>(
-        &'v self,
-        table: &crate::facts::reasoning::TableIdentity,
-    ) -> impl Iterator<Item = (usize, &'v HookView)> + 'v {
-        self.indexed(&self.partitions_by_name, table)
-    }
-
-    /// The views `index` holds of a table named as `table` is.
-    fn indexed<'v>(
-        &'v self,
-        index: &'v std::collections::HashMap<IdentKey, Vec<usize>>,
-        table: &crate::facts::reasoning::TableIdentity,
-    ) -> impl Iterator<Item = (usize, &'v HookView)> + 'v {
-        index
-            .get(&table.name)
-            .into_iter()
-            .flatten()
-            .filter_map(|&at| Some((at, self.views.get(at)?)))
-    }
-
-    /// The views on a table named as `table` is, each by its place.
-    fn on<'v>(
-        &'v self,
-        table: &crate::facts::reasoning::TableIdentity,
-    ) -> impl Iterator<Item = (usize, &'v HookView)> + 'v {
-        self.by_name
-            .get(&table.name)
-            .into_iter()
-            .flatten()
-            .filter_map(|&at| Some((at, self.views.get(at)?)))
-    }
-}
-
-/// Each table `partition` is a partition of, at any depth, as the partition
-/// hooks of `views` link them.
-fn partitioned_by(
-    views: &HookViews,
-    partition: &crate::facts::reasoning::TableIdentity,
-) -> Vec<crate::facts::reasoning::TableIdentity> {
-    let mut parents: Vec<crate::facts::reasoning::TableIdentity> = Vec::new();
-    let mut pending = vec![partition.clone()];
-    while let Some(table) = pending.pop() {
-        for (_, view) in views
-            .partitions_on(&table)
-            .filter(|(_, view)| view.table.partial_match(&table))
-        {
-            let parent = match &view.runs {
-                HookRuns::Rows(parent) => parent,
-                HookRuns::Body { .. } => continue,
-            };
-            if parent != partition && !parents.contains(parent) {
-                parents.push(parent.clone());
-                pending.push(parent.clone());
-            }
-        }
-    }
-    parents
-}
+impl Hook {}
 
 /// The query a relation runs on each read (a view), as its statement
 /// writes it: read again when a relation it reads is written.
 #[derive(Debug)]
-pub(crate) struct RelationQuery {
-    pub(crate) stmt: crate::ast::AstStmt,
+#[doc(hidden)]
+pub struct RelationQuery {
+    #[doc(hidden)]
+    pub stmt: crate::ast::AstStmt,
     /// The text of the script holding the statement, which its spans index.
-    pub(crate) sql: std::sync::Arc<str>,
+    #[doc(hidden)]
+    pub sql: std::sync::Arc<str>,
     /// The namespace in force at the statement.
-    pub(crate) session: crate::ir::SessionContext,
+    #[doc(hidden)]
+    pub session: crate::ir::SessionContext,
 }
 
-/// A relation of the script, by its normalized name and its place.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RelationKey {
-    name: IdentKey,
-    place: RelationPlace,
-}
-
-impl RelationKey {
-    /// The relation `table` names, each part as filled where it was named.
-    pub(crate) fn of_identity(table: &crate::facts::reasoning::TableIdentity) -> Self {
-        Self {
-            name: table.name.clone(),
-            place: RelationPlace {
-                database: table.database.clone(),
-                schema: table.schema.clone(),
-                session_temporary: false,
-            },
-        }
-    }
-
-    /// Its name and place, as a hook on it is matched ([`fires`]).
-    pub(crate) fn identity(&self) -> crate::facts::reasoning::TableIdentity {
-        crate::facts::reasoning::TableIdentity {
-            database: self.place.database.clone(),
-            schema: self.place.schema.clone(),
-            name: self.name.clone(),
-        }
-    }
-}
-
-impl ScriptRelations {
-    /// The table `target` names under `session` at `at`, as a hook on it is
-    /// matched ([`fires`]): through the search path to the relation found
-    /// there, each part the name omits as the session fills it.
-    pub(crate) fn written_identity(
-        &self,
-        target: &TableRef,
-        session: &crate::ir::SessionContext,
-        catalog: Option<&CatalogIndex>,
-        at: u32,
-    ) -> crate::facts::reasoning::TableIdentity {
-        let target = self.at(at).resolved(catalog, target, session);
-        let place = RelationPlace::of(&target, session);
-        crate::facts::reasoning::TableIdentity {
-            database: place.database,
-            schema: place.schema,
-            name: IdentKey::new_as(&target.name, crate::dialect::NameKind::Relation),
-        }
-    }
-}
-
-/// One statement's change that decides what a script run after finds
-/// removed ([`ScriptRelations::removals`]).
-#[derive(Debug, Clone)]
-struct RemovalEvent {
-    place: RelationPlace,
-    /// Where it holds to, as [`RelationChange::until`].
-    until: u32,
-    /// The top-level statement holding it ([`RelationSite::holder`]).
-    holder: u32,
-    /// No body holding the statement may not run, or run again, where it
-    /// is written: it holds on every path after it.
-    settled: bool,
-    /// It concerns a temporary table, which the session that made it holds.
-    temporary: bool,
-    what: Removing,
-}
-
-/// What a [`RemovalEvent`] does.
-#[derive(Debug, Clone)]
-enum Removing {
-    /// Makes a table of the name, or renames one to it.
-    Made,
-    Dropped(crate::facts::query::DroppedObjectKind),
-    /// Renames the table to the name written.
-    RenamedTo(String),
-    /// Drops the column, by its normalized name.
-    ColumnDropped(IdentKey),
-    /// Adds the column, by its normalized name.
-    ColumnAdded(IdentKey),
-}
-
-/// Where one of a script's own statements changed a relation of a name
-/// ([`ScriptRelations::named`]).
-#[derive(Debug, Clone)]
-struct RelationNaming {
-    /// Where it holds from: the end of the statement.
-    from: u32,
-    /// Where it holds to, as [`RelationChange::until`].
-    until: u32,
-    place: RelationPlace,
-}
+impl ScriptRelations {}
 
 /// A script with no relations: what a statement lowered outside a
-/// script's order finds.
-static NO_RELATIONS: ScriptRelations = ScriptRelations {
-    tables: Vec::new(),
-    changes: std::collections::BTreeMap::new(),
-    rerunning: std::collections::BTreeSet::new(),
-    named: std::collections::BTreeMap::new(),
-    removals: std::collections::BTreeMap::new(),
-    earlier: crate::facts::reasoning::EarlierRemovals {
-        tables: Vec::new(),
-        columns: Vec::new(),
-    },
-    session_schema: None,
-    temporary_drops: Vec::new(),
-    routines: Vec::new(),
-    names: crate::facts::secrets::ColumnNames::NONE,
-};
+/// script's order finds, the catalog alone.
+struct NoRelations;
 
 /// A relation as a statement left it.
 #[derive(Debug, Clone)]
-struct ScriptTable {
-    table: CatalogTable,
-    origin: RelationOrigin,
-    listing: ColumnListing,
+#[doc(hidden)]
+pub struct ScriptTable {
+    #[doc(hidden)]
+    pub table: CatalogTable,
+    #[doc(hidden)]
+    pub origin: RelationOrigin,
+    #[doc(hidden)]
+    pub listing: ColumnListing,
     /// By column, what reasoning found of the value a statement made it
     /// with ([`MadeValue`]).
-    values: std::collections::BTreeMap<IdentKey, MadeValue>,
+    #[doc(hidden)]
+    pub values: std::collections::BTreeMap<IdentKey, MadeValue>,
     /// By column, the tags of its own a statement wrote, each part folded
     /// as the statement wrote it; any other tag of the column is as the
     /// catalog records it.
-    written: std::collections::BTreeMap<IdentKey, Vec<CatalogTag>>,
+    #[doc(hidden)]
+    pub written: std::collections::BTreeMap<IdentKey, Vec<CatalogTag>>,
     /// A temporary table, which the session that made it holds and a script
-    /// run after does not find ([`ScriptRelations::left`]).
-    temporary: bool,
+    /// run after does not find.
+    #[doc(hidden)]
+    pub temporary: bool,
     /// Of a relation that runs its query on each read (a view), the
     /// relations its query reads, by normalized name and place: a write
     /// into one of them, or a change of it, changes what is known of its
     /// columns too.
-    reruns: Vec<(IdentKey, RelationPlace)>,
+    #[doc(hidden)]
+    pub reruns: Vec<(IdentKey, RelationPlace)>,
     /// Of such a relation, its query, read again at a write into one of
     /// `reruns`.
-    query: Option<std::sync::Arc<RelationQuery>>,
+    #[doc(hidden)]
+    pub query: Option<std::sync::Arc<RelationQuery>>,
     /// Its rows hold none: a filter of the query that made it contradicted
     /// what its input held. Every column's reading carries it; `values`
     /// keep the claims that query made.
-    holds_no_row: bool,
+    #[doc(hidden)]
+    pub holds_no_row: bool,
+    /// A statement wrote rows not known into it: a column with no value of
+    /// its own in `values` may hold what they do.
+    #[doc(hidden)]
+    pub rows_not_known: bool,
     /// The path its files are at, where a statement made it over one
     /// (`LOCATION '…'`) or moved it there.
-    location: Option<TableLocation>,
+    #[doc(hidden)]
+    pub location: Option<TableLocation>,
+    /// How it holds its columns' values.
+    #[doc(hidden)]
+    pub made_as: crate::ir::made_from::MadeAs,
 }
 
 impl ScriptTable {
-    /// `table`, with nothing found of its columns' values and no tag a
-    /// statement wrote; not temporary, a table.
-    fn new(table: CatalogTable, origin: RelationOrigin, listing: ColumnListing) -> Self {
-        Self {
-            table,
-            origin,
-            listing,
-            values: std::collections::BTreeMap::new(),
-            written: std::collections::BTreeMap::new(),
-            temporary: false,
-            reruns: Vec::new(),
-            query: None,
-            holds_no_row: false,
-            location: None,
-        }
-    }
-
-    /// What is known of `column`'s value, with whether the relation holds
-    /// no row.
-    fn value_of(&self, column: &IdentKey) -> MadeValue {
-        let mut value = self.values.get(column).cloned().unwrap_or_default();
-        value.constraints.holds_no_row = self.holds_no_row;
-        value
-    }
-
-    /// Take off each column value the mark that its rows hold none:
-    /// whether any carried it. Rows that hold none in one column hold none
-    /// in any, so the mark is the relation's.
-    fn settle_no_row(&mut self) -> bool {
-        let mut none = false;
-        for value in self.values.values_mut() {
-            none |= value.constraints.holds_no_row;
-            value.constraints.holds_no_row = false;
-        }
-        self.values.retain(|_, value| value.is_known());
-        none
-    }
-
-    /// The relation a statement makes named `name`, with `columns` as
-    /// [`RelationEdit::Create`] gives them: each keeping the tags of the
-    /// column of its name of `standing`, the catalog's table the statement
-    /// leaves standing, whose table tags it takes too; with the `keys` it
-    /// declares.
-    fn made(
-        name: &str,
-        columns: Option<Vec<MadeColumn>>,
-        every_column: bool,
-        in_order: bool,
-        standing: Option<&CatalogTable>,
-        keys: Vec<CatalogConstraint>,
-    ) -> Self {
-        let mut values = std::collections::BTreeMap::new();
-        let mut written = std::collections::BTreeMap::new();
-        let mut made_columns = Vec::new();
-        for made in columns.unwrap_or_default() {
-            let key = IdentKey::new_as(&made.column.name.name, NameKind::Column);
-            let mut column = made.column;
-            let catalogued_column = standing.and_then(|table| {
-                table.columns.iter().find(|catalogued| {
-                    IdentKey::new_as(&catalogued.name.name, NameKind::Column) == key
-                })
-            });
-            for tag in catalogued_column.into_iter().flat_map(|c| &c.tags) {
-                if !column.tags.iter().any(|held| same_tag(held, tag)) {
-                    column.tags.push(tag.clone());
-                }
-            }
-            if !made.written.is_empty() {
-                written.insert(key.clone(), made.written);
-            }
-            if made.value.is_known() {
-                values.insert(key, made.value);
-            }
-            made_columns.push(column);
-        }
-        let mut table = made_table(name, made_columns);
-        // A statement that names every column of what it makes records
-        // their order where it gives them in it.
-        table.columns_in_order = every_column && in_order;
-        table.constraints = keys;
-        if let Some(standing) = standing {
-            table.tags = standing.tags.clone();
-        }
-        let mut made = Self {
-            table,
-            origin: RelationOrigin::Made,
-            listing: if every_column {
-                ColumnListing::Every
-            } else {
-                ColumnListing::Some
-            },
-            values,
-            written,
-            temporary: false,
-            reruns: Vec::new(),
-            query: None,
-            holds_no_row: false,
-            location: None,
-        };
-        made.holds_no_row = made.settle_no_row();
-        made
-    }
-
-    /// Whether what is known of its rows is what is known of `other`'s.
-    fn reads_as(&self, other: &ScriptTable) -> bool {
-        self.holds_no_row == other.holds_no_row
-            && self.values.len() == other.values.len()
-            && self
-                .values
-                .iter()
-                .zip(&other.values)
-                .all(|((name, value), (held, other))| name == held && value.same_as(other))
-    }
-
-    /// This relation after rows are written into it as `rows` says,
-    /// constraints the rows of either of two relations meet joined by
-    /// `reasoning` ([`crate::facts::reasoning::Reasoning::rows_of_either`]).
-    fn after_write(
-        &self,
-        rows: &WrittenRows,
-        reasoning: &dyn crate::facts::reasoning::Reasoning,
-    ) -> Self {
-        self.after_rows(rows, true, reasoning)
-    }
-
-    /// This relation, as a statement's earlier writes left it, after
-    /// another write of the statement lands `rows` too: rows in place of
-    /// every row are added, as they replace only the rows the statement's
-    /// start held.
-    fn after_more_rows(
-        &self,
-        rows: &WrittenRows,
-        reasoning: &dyn crate::facts::reasoning::Reasoning,
-    ) -> Self {
-        self.after_rows(rows, false, reasoning)
-    }
-
-    /// [`Self::after_write`], rows in place of every row replacing those
-    /// held only where `replacing`.
-    fn after_rows(
-        &self,
-        rows: &WrittenRows,
-        replacing: bool,
-        reasoning: &dyn crate::facts::reasoning::Reasoning,
-    ) -> Self {
-        let mut written = self.clone();
-        let key = |column: &CatalogColumn| IdentKey::new_as(&column.name.name, NameKind::Column);
-        for column in &self.table.columns {
-            let column = key(column);
-            let held = self.value_of(&column);
-            let after = match rows {
-                WrittenRows::Known { columns, replaces } => {
-                    let added = columns
-                        .iter()
-                        .find(|(name, _)| *name == column)
-                        .map(|(_, value)| value);
-                    match (*replaces && replacing, added) {
-                        (true, added) => added.cloned().unwrap_or_default(),
-                        (false, added) => held.with_rows_added(added, reasoning),
-                    }
-                }
-                WrittenRows::Assigned(assigned) if assigned.contains(&column) => {
-                    held.with_rows_added(None, reasoning)
-                }
-                WrittenRows::Assigned(_) => held,
-                WrittenRows::Unknown => held.with_rows_added(None, reasoning),
-            };
-            if after.is_known() {
-                written.values.insert(column, after);
-            } else {
-                written.values.remove(&column);
-            }
-        }
-        // Rows added hold none where the rows written hold none; rows
-        // changed in place are the rows there were.
-        let holds_no_row = match rows {
-            WrittenRows::Known { columns, replaces } => {
-                let added_none = columns
-                    .iter()
-                    .any(|(_, value)| value.constraints.holds_no_row);
-                added_none && ((*replaces && replacing) || self.holds_no_row)
-            }
-            WrittenRows::Assigned(_) => self.holds_no_row,
-            WrittenRows::Unknown => false,
-        };
-        written.settle_no_row();
-        written.holds_no_row = holds_no_row;
-        written
-    }
-
-    /// This relation after a statement that changed it in a way not read:
-    /// rows not known are written, and of a relation the script made, no
-    /// key or `NOT NULL` is known; what the catalog records of its table
-    /// stands.
-    fn after_unread(&self, reasoning: &dyn crate::facts::reasoning::Reasoning) -> Self {
-        let mut unread = self.after_write(&WrittenRows::Unknown, reasoning);
-        match unread.origin {
-            RelationOrigin::Made => {
-                unread.table.constraints.clear();
-                for column in &mut unread.table.columns {
-                    column.nullable = None;
-                }
-            }
-            RelationOrigin::Catalogued => {}
-        }
-        unread
+    /// What the statements before left in `column`; `None` where they left
+    /// what was there.
+    #[doc(hidden)]
+    pub fn value(&self, column: &IdentKey) -> Option<&MadeValue> {
+        static NOT_KNOWN: std::sync::OnceLock<MadeValue> = std::sync::OnceLock::new();
+        self.values.get(column).or_else(|| {
+            self.rows_not_known
+                .then(|| NOT_KNOWN.get_or_init(MadeValue::not_known))
+        })
     }
 }
 
-/// The rows a statement writes into a relation ([`RelationEdit::Write`]).
-/// A statement that only removes rows writes none: what held of every row
-/// holds of those left.
-#[derive(Debug)]
-pub(crate) enum WrittenRows {
-    /// Rows added, or in place of every row where `replaces`, whose
-    /// values are known by column, a column not listed holding values not
-    /// known.
-    Known {
-        columns: Vec<(IdentKey, MadeValue)>,
-        replaces: bool,
-    },
-    /// Rows changed in place, the columns listed taking values not known
-    /// and the others keeping theirs.
-    Assigned(Vec<IdentKey>),
-    /// Rows added whose values are not known.
-    Unknown,
+impl PartialEq for ScriptTable {
+    /// The same relation: each field equal, the query the same one.
+    fn eq(&self, other: &Self) -> bool {
+        let same_query = match (&self.query, &other.query) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+        same_query
+            && self.table == other.table
+            && self.origin == other.origin
+            && self.listing == other.listing
+            && self.values == other.values
+            && self.written == other.written
+            && self.temporary == other.temporary
+            && self.reruns == other.reruns
+            && self.holds_no_row == other.holds_no_row
+            && self.rows_not_known == other.rows_not_known
+            && self.location == other.location
+            && self.made_as == other.made_as
+    }
 }
 
 /// What reasoning found of the value a statement gave a column of a
 /// relation it made, beside the column's own tags. Nothing with
 /// recognition alone.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct MadeValue {
+#[derive(Debug, Clone, Default, PartialEq)]
+#[doc(hidden)]
+pub struct MadeValue {
     /// The tags reaching the value: those reasoning finds along the
     /// query's lineage.
-    pub(crate) tags: Vec<CatalogTag>,
+    #[doc(hidden)]
+    pub tags: Vec<CatalogTag>,
     /// How much of the tagged value the column holds, where that is not
     /// the value itself: of a count of a tagged column, the count.
-    pub(crate) exposure: Option<crate::facts::catalog::ValueExposure>,
+    #[doc(hidden)]
+    pub exposure: Option<crate::facts::catalog::ValueExposure>,
     /// What the query's rows meet in the column.
-    pub(crate) constraints: crate::ir::constraint_types::IrColumnConstraints,
+    #[doc(hidden)]
+    pub constraints: crate::ir::constraint_types::IrColumnConstraints,
     /// Whether the column may be NULL; `None` where reasoning cannot say.
-    pub(crate) nullable: Option<bool>,
+    #[doc(hidden)]
+    pub nullable: Option<bool>,
     /// No two of the query's rows hold one value in the column.
-    pub(crate) unique: bool,
+    #[doc(hidden)]
+    pub unique: bool,
+    /// Where the value comes from; `None` where reasoning cannot say, and
+    /// for a column whose values are its own.
+    #[doc(hidden)]
+    pub from: Option<crate::ir::made_from::MadeFrom>,
 }
 
 impl MadeValue {
-    /// The tags reaching the value, and how much of it the column holds;
-    /// nothing else.
-    fn tags_only(&self) -> MadeValue {
-        MadeValue {
-            tags: self.tags.clone(),
-            exposure: self.exposure,
-            ..MadeValue::default()
+    /// A value not known, beside the column's own.
+    #[doc(hidden)]
+    pub fn not_known() -> Self {
+        Self {
+            from: Some(crate::ir::made_from::MadeFrom::beside_unknown(None)),
+            ..Self::default()
         }
     }
 
-    /// Whether this says of the value what `other` does.
-    fn same_as(&self, other: &MadeValue) -> bool {
-        self.tags.len() == other.tags.len()
-            && self
-                .tags
-                .iter()
-                .zip(&other.tags)
-                .all(|(a, b)| same_tag(a, b))
-            && self.exposure == other.exposure
-            && self.constraints == other.constraints
-            && self.nullable == other.nullable
-            && self.unique == other.unique
-    }
-
-    /// Whether reasoning found anything of the value.
-    pub(crate) fn is_known(&self) -> bool {
-        !self.tags.is_empty()
-            || self.exposure.is_some()
-            || self.constraints != crate::ir::constraint_types::IrColumnConstraints::default()
-            || self.nullable.is_some()
-            || self.unique
-    }
-
-    /// What holds of the column's values once rows holding `added` join
-    /// the rows holding this; `added` is `None` where what they hold is not
-    /// known. A tag of either may reach the value; a constraint, a
-    /// NULL-ability or a key holds only where it holds of both, and no
-    /// value is known to be held once where rows are added.
-    fn with_rows_added(
-        &self,
-        added: Option<&MadeValue>,
-        reasoning: &dyn crate::facts::reasoning::Reasoning,
-    ) -> MadeValue {
-        let Some(added) = added else {
-            return MadeValue {
-                tags: self.tags.clone(),
-                exposure: self.exposure,
-                ..MadeValue::default()
-            };
-        };
-        let mut tags = self.tags.clone();
-        for tag in &added.tags {
-            if !tags.iter().any(|held| same_tag(held, tag)) {
+    /// One value holding each of `values`, and no other where `every`.
+    fn of_several(values: &[&Self], every: bool) -> Self {
+        use crate::ir::made_from::MadeFrom;
+        let mut tags: Vec<CatalogTag> = Vec::new();
+        for tag in values.iter().flat_map(|value| &value.tags) {
+            if !tags.contains(tag) {
                 tags.push(tag.clone());
             }
         }
-        // How much of a tagged value the column holds: that of the rows
-        // that carry a tag, the whole value where both do and differ.
-        let exposure = match (self.tags.is_empty(), added.tags.is_empty()) {
-            (true, _) => added.exposure,
-            (false, true) => self.exposure,
-            (false, false) if self.exposure == added.exposure => self.exposure,
-            (false, false) => None,
-        };
-        MadeValue {
+        let from = values.iter().fold(None, |held, value| {
+            MadeFrom::both(held.as_ref(), value.from.as_ref())
+        });
+        Self {
             tags,
-            exposure,
-            constraints: reasoning.rows_of_either(&self.constraints, &added.constraints),
-            nullable: match (self.nullable, added.nullable) {
-                (Some(held), Some(added)) => Some(held || added),
-                (Some(_), None) | (None, Some(_)) | (None, None) => None,
+            from: match every {
+                true => from,
+                false => Some(MadeFrom::beside_unknown(from.as_ref())),
             },
-            unique: false,
+            ..Self::default()
         }
     }
 }
 
-/// A column a statement gives a relation it makes.
-#[derive(Debug)]
-pub(crate) struct MadeColumn {
-    /// The column, carrying its own tags: those the statement writes on it
-    /// and those of the column it copies.
-    pub(crate) column: CatalogColumn,
-    /// Of its own tags, those the statement writes on it.
-    pub(crate) written: Vec<CatalogTag>,
-    pub(crate) value: MadeValue,
+/// What the statements before a point left in a variable, each way a
+/// statement may read it; `None` where what that reading gives is not known.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[doc(hidden)]
+pub struct HeldVariable {
+    /// Read as one value.
+    #[doc(hidden)]
+    pub value: Option<MadeValue>,
+    /// Read field by field, as a row (a loop's, a record's, a cursor's), or
+    /// as the rows of a query (a `RESULTSET`).
+    #[doc(hidden)]
+    pub row: Option<HeldRow>,
+    /// Of a cursor, the query it runs where it is opened.
+    #[doc(hidden)]
+    pub cursor: Option<CursorQuery>,
+}
+
+/// The query a cursor runs.
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub struct CursorQuery(#[doc(hidden)] pub std::sync::Arc<crate::ast::AstStmt>);
+
+impl PartialEq for CursorQuery {
+    /// The one query.
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// The columns of a query's rows, in its order.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[doc(hidden)]
+pub struct HeldRow {
+    /// Each with its name, where it has one.
+    #[doc(hidden)]
+    pub fields: Vec<(Option<IdentKey>, MadeValue)>,
+    /// Whether they are every one it has, in order.
+    #[doc(hidden)]
+    pub every: bool,
+}
+
+impl HeldVariable {
+    /// The value a read of the variable gives, or of its `field`.
+    pub(crate) fn read(&self, field: Option<&IdentKey>) -> Option<&MadeValue> {
+        match field {
+            None => self.value.as_ref(),
+            Some(field) => self
+                .row
+                .as_ref()?
+                .fields
+                .iter()
+                .find(|(name, _)| name.as_ref() == Some(field))
+                .map(|(_, value)| value),
+        }
+    }
 }
 
 /// Whether a relation's listed columns are all it has.
-#[derive(Debug, Clone, Copy)]
-enum ColumnListing {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ColumnListing {
     /// They are, where the catalog lists every column.
     Every,
     /// A statement changed the columns in a way not read: the listed
@@ -2591,57 +2364,25 @@ enum ColumnListing {
 }
 
 /// What a relation of the script stands for.
-#[derive(Debug, Clone, Copy)]
-enum RelationOrigin {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RelationOrigin {
     /// A relation a statement made, or a table renamed to its name. One
     /// made at the catalog's place of its name stands for that table.
     Made,
     /// The catalog's table of its name and place, with the columns
     /// statements added, renamed and dropped.
     Catalogued,
+    /// A table statements write rows into that neither the script makes nor
+    /// the catalog has, with the columns they name: what its columns hold is
+    /// known, never that it exists or what else it has.
+    Written,
 }
 
-/// What one statement made of a relation of a name.
+/// What a statement does to the relations a schema or database holds.
 #[derive(Debug, Clone)]
-struct RelationChange {
-    /// Where it holds from: the end of the statement.
-    from: u32,
-    /// Where it holds to: the end of the routine whose body holds the
-    /// statement, the script's end for any other.
-    until: u32,
-    place: RelationPlace,
-    /// The relation there from then on, by its index in
-    /// [`ScriptRelations::tables`]; `None` where the statement dropped it
-    /// or renamed it away.
-    table: Option<usize>,
-    /// The bodies holding the statement that may not run where they are
-    /// written ([`RelationSite::unsettled`]), outermost first: the change
-    /// holds on every path into a point only where each of them holds that
-    /// point too, or a body beside it on every other path changes it too.
-    unsettled: Vec<crate::statement_runs::UnsettledRange>,
-    /// Of the change a write makes, the relation the write read: the one
-    /// there at the statement's start, by its index in
-    /// [`ScriptRelations::tables`].
-    read: Option<usize>,
-}
-
-impl RelationChange {
-    /// The bodies holding it that do not hold the point `at` after it,
-    /// outermost first: those that may not run on a path into `at`.
-    fn unsettled_before(&self, at: u32) -> &[crate::statement_runs::UnsettledRange] {
-        let held = self
-            .unsettled
-            .iter()
-            .take_while(|body| body.range.contains(&at))
-            .count();
-        &self.unsettled[held..]
-    }
-}
-
-/// What a statement does to the relations a schema or database holds
-/// ([`ScriptRelations::namespace_changed`]).
-#[derive(Debug, Clone)]
-pub(crate) enum NamespaceChange {
+#[doc(hidden)]
+pub enum NamespaceChange {
     /// They go: a drop that takes what it holds, a replacement.
     Dropped(NamespaceName),
     /// They move with it to its new name.
@@ -2656,78 +2397,30 @@ pub(crate) enum NamespaceChange {
 /// A schema, or a whole database where `schema` is `None`, its parts as
 /// the session fills them, normalized.
 #[derive(Debug, Clone)]
-pub(crate) struct NamespaceName {
-    pub(crate) database: Option<IdentKey>,
-    pub(crate) schema: Option<IdentKey>,
+pub struct NamespaceName {
+    pub database: Option<IdentKey>,
+    pub schema: Option<IdentKey>,
 }
 
-impl NamespaceName {
-    /// Whether a relation at `place` is surely in it: each part it names
-    /// is the place's, and a database it names is one the place does not
-    /// leave unfilled where the place's schema is named.
-    fn holds(&self, place: &RelationPlace) -> bool {
-        if place.session_temporary {
-            return false;
-        }
-        let database = match (&self.database, &place.database) {
-            (Some(named), Some(held)) => named == held,
-            (Some(_), None) => self.schema.is_some(),
-            (None, Some(_) | None) => true,
-        };
-        let schema = match &self.schema {
-            Some(named) => place.schema.as_ref() == Some(named),
-            None => self.database.is_some(),
-        };
-        database && schema
-    }
-
-    /// Whether the table `table` names, each part as filled, is surely in
-    /// it ([`Self::holds`]).
-    pub(crate) fn holds_table(&self, table: &crate::facts::reasoning::TableIdentity) -> bool {
-        self.holds(&RelationKey::of_identity(table).place)
-    }
-
-    /// The table `table` names, held in another namespace, once moved to
-    /// this name ([`Self::place_of`]).
-    pub(crate) fn moved_table(
-        &self,
-        table: &crate::facts::reasoning::TableIdentity,
-    ) -> crate::facts::reasoning::TableIdentity {
-        let place = self.place_of(&RelationKey::of_identity(table).place);
-        crate::facts::reasoning::TableIdentity {
-            database: place.database,
-            schema: place.schema,
-            name: table.name.clone(),
-        }
-    }
-
-    /// Where a relation at `place` it holds is once moved to this name.
-    fn place_of(&self, place: &RelationPlace) -> RelationPlace {
-        RelationPlace {
-            database: self.database.clone().or_else(|| place.database.clone()),
-            schema: self.schema.clone().or_else(|| place.schema.clone()),
-            session_temporary: false,
-        }
-    }
-}
+impl NamespaceName {}
 
 /// A relation's database and schema, as the session fills the parts its
 /// name omits, normalized.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RelationPlace {
-    database: Option<IdentKey>,
-    schema: Option<IdentKey>,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RelationPlace {
+    pub database: Option<IdentKey>,
+    pub schema: Option<IdentKey>,
     /// The session's own schema of temporary tables
     /// ([`crate::dialect::TemporaryTables::SessionSchema`]), which only a
     /// name written without a database or schema reaches, before any
     /// other.
-    session_temporary: bool,
+    pub session_temporary: bool,
 }
 
 impl RelationPlace {
     /// Where `table` stands under `session`: a schema the name omits and
     /// the session's search path gives is the path's first.
-    fn of(table: &TableRef, session: &crate::ir::SessionContext) -> Self {
+    pub fn of(table: &TableRef, session: &crate::ir::SessionContext) -> Self {
         let (database, schema) = crate::ir::span_extract::session_default_parts(table, session);
         let first = searched(table, session).and_then(<[String]>::first);
         Self {
@@ -2738,61 +2431,16 @@ impl RelationPlace {
             session_temporary: false,
         }
     }
-
-    /// Where `table`, a foreign key's referenced table placed by
-    /// [`placed_references`], stands.
-    fn referenced(table: &CatalogObjectName) -> Self {
-        let part = |ident: &CatalogIdent| {
-            (!ident.name.is_empty())
-                .then(|| IdentKey::new_as(&ident.name, crate::dialect::NameKind::Relation))
-        };
-        Self {
-            database: part(&table.database),
-            schema: part(&table.schema),
-            session_temporary: false,
-        }
-    }
-
-    /// The session's own schema of temporary tables.
-    fn session_temporary() -> Self {
-        Self {
-            database: None,
-            schema: None,
-            session_temporary: true,
-        }
-    }
-}
-
-/// `keys`, with each part of the table a foreign key references that its
-/// name leaves out filled as `session` fills it ([`RelationPlace::of`]).
-fn placed_references(
-    mut keys: Vec<CatalogConstraint>,
-    session: &crate::ir::SessionContext,
-) -> Vec<CatalogConstraint> {
-    for referenced in keys.iter_mut().filter_map(|key| key.ref_table.as_mut()) {
-        let written = |ident: &CatalogIdent| (!ident.name.is_empty()).then(|| ident.name.clone());
-        let table = TableRef {
-            server: None,
-            db: written(&referenced.database),
-            schema: written(&referenced.schema),
-            name: referenced.name.name.clone(),
-            span: None,
-            unknown: None,
-        };
-        let (database, schema) = crate::ir::span_extract::session_default_parts(&table, session);
-        let first = searched(&table, session).and_then(<[String]>::first);
-        let filled = |part: Option<&str>| CatalogIdent::from_name(part.unwrap_or_default());
-        referenced.database = filled(database);
-        referenced.schema = filled(schema.or(first.map(String::as_str)));
-    }
-    keys
 }
 
 /// The schemas `table` is looked for in under `session`, in order: the
 /// session's search path, where neither the name nor the session's schema
 /// places it ([`crate::ir::SessionContext::search_path`]); `None` where one
 /// does, or the path is not known.
-fn searched<'s>(table: &TableRef, session: &'s crate::ir::SessionContext) -> Option<&'s [String]> {
+pub fn searched<'s>(
+    table: &TableRef,
+    session: &'s crate::ir::SessionContext,
+) -> Option<&'s [String]> {
     let (_, schema) = crate::ir::span_extract::session_default_parts(table, session);
     (schema.is_none() && !session.search_path.is_empty()).then_some(session.search_path.as_slice())
 }
@@ -2822,7 +2470,7 @@ pub(crate) fn searched_names(
 /// `table` with its schema written `schema`.
 /// The tables a name may be ([`RelationsAt::resolution`]).
 #[derive(Debug, Clone)]
-pub(crate) enum Resolution {
+pub enum Resolution {
     /// The one table it names.
     One(TableRef),
     /// One of these, the run cannot tell which.
@@ -2831,449 +2479,580 @@ pub(crate) enum Resolution {
     Any(TableRef),
 }
 
-fn in_schema(table: &TableRef, schema: &str) -> TableRef {
+pub fn in_schema(table: &TableRef, schema: &str) -> TableRef {
     TableRef {
         schema: Some(schema.to_string()),
         ..table.clone()
     }
 }
 
-/// What a statement does to a relation it names ([`ScriptRelations::record`]).
-pub(crate) enum RelationEdit<'a> {
-    /// Creates it, with the columns the statement names, each carrying the
-    /// tags the statement gives it or its query's value carries: every
-    /// column a reader can name where `every_column`, else some of them
-    /// and others not known, in the relation's order where `in_order`;
-    /// columns not known where `None`. A clone of
-    /// a table the script or the catalog has (`clone_of`) is that table,
-    /// columns, tags and values. Under `if_not_exists`, a relation that
-    /// exists is left as it is.
-    Create {
-        columns: Option<Vec<MadeColumn>>,
-        every_column: bool,
-        in_order: bool,
-        /// A temporary table, wherever it stands.
-        temporary: bool,
-        /// A temporary table in the session's own schema
-        /// ([`crate::dialect::TemporaryTables::SessionSchema`]).
-        session_temporary: bool,
-        if_not_exists: bool,
-        clone_of: Option<&'a TableRef>,
-        /// The path its files are at, where the statement writes one
-        /// (`LOCATION '…'`).
-        location: Option<TableLocation>,
-        /// A table its statement names the columns of, with neither a
-        /// query nor `OR REPLACE`. Where the catalog has a table at the
-        /// place of its name that no statement before changed, the
-        /// statement would fail against that table as it stands; the
-        /// catalog is read as recording the table the statement makes:
-        /// the declared columns, each keeping the catalog's tags of the
-        /// column of its name, and the catalog's table tags.
-        fails_where_it_exists: bool,
-        /// Of a relation that runs its query on each read (a view), the
-        /// tables its query reads, and the query.
-        reruns: &'a [TableRef],
-        query: Option<std::sync::Arc<RelationQuery>>,
-        /// The keys it declares, which hold whatever is written into it.
-        keys: Vec<CatalogConstraint>,
-    },
-    /// Drops it, a table or a view; `temporary` where its name is a
-    /// temporary table's whatever the script made of it.
-    Drop {
-        kind: crate::facts::query::DroppedObjectKind,
-        temporary: bool,
-    },
-    /// Renames it to the name `to` writes, and changes its columns as
-    /// `mutations` add, rename and drop them.
-    RenameTo {
-        to: &'a TableRef,
-        mutations: &'a [DdlSchemaMutation],
-    },
-    /// Changes its columns as `mutations` add, rename and drop them, drops
-    /// what `dropped` names it declares, and declares the keys `added`,
-    /// each unnamed unique key named after its first column where
-    /// `column_names`; any other change leaves them as they are.
-    Alter {
-        mutations: &'a [DdlSchemaMutation],
-        dropped: &'a [DroppedDeclaration],
-        added: &'a [CatalogConstraint],
-        column_names: bool,
-        /// The path its files move to (`SET LOCATION '…'`).
-        location: Option<TableLocation>,
-    },
-    /// Exchanges it with the table `other` names: each name holds what the
-    /// other held, a table not known by either name holding columns not
-    /// known.
-    SwapWith { other: &'a TableRef },
-}
-
-/// The path a table's files are at ([`RelationEdit::Create`]).
+/// The path a table's files are at.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TableLocation {
+pub struct TableLocation {
     /// The path, its string's value.
-    pub(crate) text: String,
+    pub text: String,
     /// Where the text being read writes it, its string's quotes included;
     /// `None` for one a text run before left.
-    pub(crate) at: Option<crate::lexer::Span>,
+    pub at: Option<crate::lexer::Span>,
 }
 
-impl TableLocation {
-    /// The location as a text run after this one finds it: written in no
-    /// span of that text, each secret its own text writes masked.
-    fn left(self) -> Self {
-        let mut text = String::with_capacity(self.text.len());
-        let mut from = 0;
-        for secret in lexega_syntax::secrets::written_secret_ranges(&self.text) {
-            if secret.start < from {
-                continue;
-            }
-            text.push_str(self.text.get(from..secret.start).unwrap_or_default());
-            text.push_str(crate::facts::MASKED_VALUE);
-            from = secret.end;
-        }
-        text.push_str(self.text.get(from..).unwrap_or_default());
-        Self { text, at: None }
-    }
-}
-
-/// A declaration an `ALTER` drops from a table ([`RelationEdit::Alter`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DroppedDeclaration {
-    /// Its primary key.
-    PrimaryKey,
-    /// The constraint of the name, normalized; `None` where the action
-    /// names none that is read.
-    Constraint(Option<IdentKey>),
-    /// The index or key of the name, normalized (`DROP INDEX`): the unique
-    /// key of the name, the primary key under `PRIMARY`; `None` where the
-    /// action names none that is read.
-    Index(Option<IdentKey>),
-    /// The `NOT NULL` of the column of the name, normalized.
-    NotNull(IdentKey),
-    /// Any it declares: an action that is not read.
-    Every,
-}
-
-/// Name each unnamed unique key of `keys` after its first column as
-/// written, `_2`, `_3`, â¦ added where `taken`, or a key before it, has the
-/// name.
-pub(crate) fn name_unnamed_keys(keys: &mut [CatalogConstraint], taken: &[CatalogConstraint]) {
-    let mut names: Vec<IdentKey> = taken
-        .iter()
-        .chain(keys.iter())
-        .filter_map(|key| key.name.as_deref())
-        .map(|name| IdentKey::new_as(name, NameKind::Relation))
-        .collect();
-    for key in keys.iter_mut() {
-        let unique = match key.kind {
-            CatalogConstraintKind::Unique => true,
-            CatalogConstraintKind::PrimaryKey
-            | CatalogConstraintKind::ForeignKey
-            | CatalogConstraintKind::Unknown => false,
-        };
-        if key.name.is_some() || !unique {
-            continue;
-        }
-        // The column's name, unquoted.
-        let Some(first) = key
-            .columns
-            .first()
-            .map(|column| column.name.trim_matches(['`', '"']).to_string())
-        else {
-            continue;
-        };
-        let mut name = first.clone();
-        let mut suffix = 2;
-        while names.contains(&IdentKey::new_as(&name, NameKind::Relation)) {
-            name = format!("{first}_{suffix}");
-            suffix += 1;
-        }
-        names.push(IdentKey::new_as(&name, NameKind::Relation));
-        key.name = Some(name);
-    }
-}
-
-/// Drop from `table` the declarations `dropped` names. A constraint is
-/// met by its name, whatever its kind: a name no constraint the table
-/// declares has is one the database gave a constraint declared unnamed,
-/// so each unnamed one goes; one not named, any. An index is met by its
-/// name among the unique keys, `PRIMARY` naming the primary key: a name no
-/// unique key has is one the database gave an unnamed one, so each goes.
-fn drop_declarations(table: &mut CatalogTable, dropped: &[DroppedDeclaration]) {
-    let named = |key: &CatalogConstraint, name: &IdentKey| {
-        key.name
-            .as_deref()
-            .is_some_and(|held| IdentKey::new_as(held, NameKind::Relation) == *name)
-    };
-    let unique = |key: &CatalogConstraint| matches!(key.kind, CatalogConstraintKind::Unique);
-    for declaration in dropped {
-        match declaration {
-            DroppedDeclaration::PrimaryKey => table
-                .constraints
-                .retain(|key| !matches!(key.kind, CatalogConstraintKind::PrimaryKey)),
-            DroppedDeclaration::Constraint(Some(name)) => {
-                if table.constraints.iter().any(|key| named(key, name)) {
-                    table.constraints.retain(|key| !named(key, name));
-                } else {
-                    table.constraints.retain(|key| key.name.is_some());
-                }
-            }
-            DroppedDeclaration::Constraint(None) => table.constraints.clear(),
-            DroppedDeclaration::Index(Some(name)) => {
-                if IdentKey::new_as("PRIMARY", NameKind::Relation) == *name {
-                    table
-                        .constraints
-                        .retain(|key| !matches!(key.kind, CatalogConstraintKind::PrimaryKey));
-                } else if table
-                    .constraints
-                    .iter()
-                    .any(|key| unique(key) && named(key, name))
-                {
-                    table
-                        .constraints
-                        .retain(|key| !(unique(key) && named(key, name)));
-                } else {
-                    table
-                        .constraints
-                        .retain(|key| !(unique(key) && key.name.is_none()));
-                }
-            }
-            DroppedDeclaration::Index(None) => table.constraints.retain(|key| !unique(key)),
-            DroppedDeclaration::NotNull(column) => {
-                for held in &mut table.columns {
-                    if IdentKey::new_as(&held.name.name, NameKind::Column) == *column {
-                        held.nullable = None;
-                    }
-                }
-            }
-            DroppedDeclaration::Every => {
-                table.constraints.clear();
-                for held in &mut table.columns {
-                    held.nullable = None;
-                }
-            }
-        }
-    }
-}
-
-/// Where a statement that changes a relation stands in its script.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RelationSite<'a> {
-    pub(crate) statement: crate::lexer::Span,
-    /// The 0-indexed position, among the script's top-level statements,
-    /// of the statement or of the one holding it.
-    pub(crate) holder: u32,
-    /// The end of the routine whose body holds the statement, `u32::MAX`
-    /// for any other.
-    pub(crate) until: u32,
-    /// The bodies holding the statement that may not run, or may run
-    /// again, where they are written ([`crate::statement_runs::StatementRun::unsettled`]).
-    pub(crate) unsettled: &'a [crate::statement_runs::UnsettledRange],
-    /// The namespace in force at the statement.
-    pub(crate) session: &'a crate::ir::SessionContext,
-}
+impl TableLocation {}
 
 impl ScriptRelations {
-    /// The relations as a statement starting at `at` finds them.
-    pub(crate) fn at(&self, at: u32) -> RelationsAt<'_> {
-        RelationsAt {
-            relations: self,
-            at,
-        }
-    }
-
-    /// Whether a statement of this text changed a relation: a change that
-    /// holds from its own end, not from the text's start as one an earlier
-    /// text left does.
-    pub(crate) fn changed_here(&self) -> bool {
-        self.changes
-            .values()
-            .flatten()
-            .any(|change| change.from > 0)
-    }
-
     /// Whether no statement changed a relation, none removed a table or a
     /// column, and none defined a routine.
     pub(crate) fn is_empty(&self) -> bool {
-        self.changes.is_empty()
+        !self.changed
             && self.earlier == crate::facts::reasoning::EarlierRemovals::default()
             && self.routines.is_empty()
     }
 
-    /// The tables and columns the scripts run before left removed.
-    pub(crate) fn earlier(&self) -> &crate::facts::reasoning::EarlierRemovals {
-        &self.earlier
+    /// The names the statements of this script and of the scripts run
+    /// before give a column beyond its own.
+    pub(crate) fn column_names(&self) -> &crate::facts::secrets::ColumnNames {
+        &self.names
     }
+}
 
-    /// The spans of this script's statements that drop a temporary table,
-    /// on every path into them, which a table of its name may stand behind.
-    pub(crate) fn temporary_drops(&self) -> &[crate::lexer::Span] {
-        &self.temporary_drops
+/// A script's relations as the statement starting at a point finds them.
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct RelationsAt<'a> {
+    #[doc(hidden)]
+    pub state: &'a dyn RelationState,
+    #[doc(hidden)]
+    pub at: u32,
+}
+
+impl std::fmt::Debug for RelationsAt<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelationsAt").field("at", &self.at).finish()
     }
+}
 
-    /// The tables and columns removed after this script's statements, the
-    /// script being the file `file`: those the scripts before left, each
-    /// cancelled by a statement that makes the table again or adds the
-    /// column again on every path after, and those the statements outside
-    /// a routine's body remove, as they remove them in order. What a
-    /// statement does to a temporary table is not read.
-    fn removals_left(&self, file: Option<&str>) -> crate::facts::reasoning::EarlierRemovals {
-        use crate::facts::reasoning::{
-            EarlierStatement, RemovedColumn, RemovedTable, TableIdentity, TableRemoval,
-        };
-        let mut left = self.earlier.clone();
-        for (name, events) in &self.removals {
-            for event in events
-                .iter()
-                .filter(|event| event.until == u32::MAX && !event.temporary)
-            {
-                let table = TableIdentity {
-                    database: event.place.database.clone(),
-                    schema: event.place.schema.clone(),
-                    name: name.clone(),
-                };
-                let at = EarlierStatement {
-                    index: event.holder,
-                    file: file.map(str::to_string),
-                };
-                let mut remove = |removal: TableRemoval| {
-                    left.tables
-                        .retain(|removed| !removed.table.partial_match(&table));
-                    left.tables.push(RemovedTable {
-                        table: table.clone(),
-                        removal,
-                        at: at.clone(),
-                    });
-                };
-                match &event.what {
-                    Removing::Dropped(kind) => remove(TableRemoval::Dropped(*kind)),
-                    Removing::RenamedTo(to) => remove(TableRemoval::RenamedTo(to.clone())),
-                    Removing::Made => {
-                        if event.settled {
-                            left.tables
-                                .retain(|removed| !removed.table.partial_match(&table));
-                            left.columns
-                                .retain(|removed| !removed.table.partial_match(&table));
-                        }
-                    }
-                    Removing::ColumnDropped(column) => {
-                        left.columns.retain(|removed| {
-                            !(removed.column == *column && removed.table.partial_match(&table))
-                        });
-                        left.columns.push(RemovedColumn {
-                            table: table.clone(),
-                            column: column.clone(),
-                            at: at.clone(),
-                        });
-                    }
-                    Removing::ColumnAdded(column) => {
-                        if event.settled {
-                            left.columns.retain(|removed| {
-                                !(removed.column == *column && removed.table.partial_match(&table))
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        left
-    }
-
-    /// The statement at `site` does `what` to the relation `name` names at
-    /// `place` ([`RemovalEvent`]).
-    fn removal(
-        &mut self,
-        name: &str,
-        place: &RelationPlace,
-        site: RelationSite<'_>,
-        temporary: bool,
-        what: Removing,
-    ) {
-        // A table made in a body that runs only where it is absent is made
-        // on every path.
-        let made = crate::facts::reasoning::TableIdentity {
-            database: place.database.clone(),
-            schema: place.schema.clone(),
-            name: IdentKey::new_as(name, crate::dialect::NameKind::Relation),
-        };
-        let settled = match what {
-            Removing::Made => site.unsettled.iter().all(|body| {
-                body.absent
-                    .as_ref()
-                    .is_some_and(|absent| absent.partial_match(&made))
-            }),
-            Removing::Dropped(_)
-            | Removing::RenamedTo(_)
-            | Removing::ColumnDropped(_)
-            | Removing::ColumnAdded(_) => site.unsettled.is_empty(),
-        };
-        self.removals
-            .entry(IdentKey::new_as(name, crate::dialect::NameKind::Relation))
-            .or_default()
-            .push(RemovalEvent {
-                place: place.clone(),
-                until: site.until,
-                holder: site.holder,
-                settled,
-                temporary,
-                what,
-            });
-    }
-
-    /// The column drops and additions of `mutations` the statement at
-    /// `site` makes to the table `name` names at `place`.
-    fn column_removals(
-        &mut self,
-        name: &str,
-        place: &RelationPlace,
-        site: RelationSite<'_>,
-        temporary: bool,
-        mutations: &[DdlSchemaMutation],
-    ) {
-        for mutation in mutations {
-            let what = match mutation {
-                DdlSchemaMutation::DropColumn { column_name } => {
-                    Removing::ColumnDropped(IdentKey::new_as(column_name, NameKind::Column))
-                }
-                DdlSchemaMutation::AddColumn { column_name, .. } => {
-                    Removing::ColumnAdded(IdentKey::new_as(column_name, NameKind::Column))
-                }
-                DdlSchemaMutation::RenameTo { .. }
-                | DdlSchemaMutation::RenameColumn { .. }
-                | DdlSchemaMutation::PlaceColumn { .. }
-                | DdlSchemaMutation::SwapWith { .. }
-                | DdlSchemaMutation::SetColumnTags { .. }
-                | DdlSchemaMutation::UnsetColumnTags { .. }
-                | DdlSchemaMutation::SetColumnType { .. }
-                | DdlSchemaMutation::ColumnsUnread
-                | DdlSchemaMutation::NamesUnread => continue,
-            };
-            self.removal(name, place, site, temporary, what);
+impl RelationsAt<'static> {
+    /// No relation.
+    pub(crate) fn none() -> Self {
+        RelationsAt {
+            state: &NoRelations,
+            at: 0,
         }
     }
+}
 
-    /// Whether the relation held at `index` is a temporary table.
-    fn held_temporary(&self, index: usize) -> bool {
-        self.tables.get(index).is_some_and(|table| table.temporary)
+impl<'a> RelationsAt<'a> {
+    /// The relations of `state` as the statement starting at `at` finds
+    /// them.
+    #[doc(hidden)]
+    pub fn of(state: &'a dyn RelationState, at: u32) -> Self {
+        RelationsAt { state, at }
     }
 
-    /// These relations, a temporary table placed as `temporary` says.
-    pub(crate) fn placing_temporary_tables(
-        mut self,
-        temporary: crate::dialect::TemporaryTables,
-    ) -> Self {
-        self.session_schema = match temporary {
-            crate::dialect::TemporaryTables::SessionSchema { name } => name,
-            crate::dialect::TemporaryTables::InSchema
-            | crate::dialect::TemporaryTables::NotStated => None,
-        };
-        self
+    /// [`RelationState::location`].
+    pub(crate) fn location(
+        self,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<&'a TableLocation> {
+        self.state.location(self.at, table_ref, session)
+    }
+
+    /// [`RelationState::catalogued_table`].
+    #[doc(hidden)]
+    pub fn catalogued_table(
+        self,
+        catalog: Option<&'a CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<&'a CatalogTable> {
+        self.state
+            .catalogued_table(self.at, catalog, table_ref, session)
+    }
+
+    /// [`RelationState::names`].
+    pub(crate) fn names(
+        self,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> bool {
+        self.state.names(self.at, catalog, table_ref, session)
+    }
+
+    /// [`RelationState::temporary`].
+    #[doc(hidden)]
+    pub fn temporary(self, table_ref: &TableRef, session: &crate::ir::SessionContext) -> bool {
+        self.state.temporary(self.at, table_ref, session)
+    }
+
+    /// [`RelationState::place`].
+    pub(crate) fn place(
+        self,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<&'a RelationPlace> {
+        self.state.place(self.at, table_ref, session)
+    }
+
+    /// [`RelationState::trigger_rows`].
+    pub(crate) fn trigger_rows(self, written: &str) -> Option<TriggerRows<'a>> {
+        self.state.trigger_rows(self.at, written)
+    }
+
+    /// [`RelationState::written_table`].
+    pub(crate) fn written_table(
+        self,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<&'a CatalogTable> {
+        self.state
+            .written_table(self.at, catalog, table_ref, session)
+    }
+
+    /// [`RelationState::lists_every_column`].
+    #[doc(hidden)]
+    pub fn lists_every_column(self, table: &CatalogTable) -> bool {
+        self.state.lists_every_column(self.at, table)
+    }
+
+    /// [`RelationState::column_value`].
+    pub(crate) fn column_value(
+        self,
+        table: &CatalogTable,
+        column: &IdentKey,
+    ) -> Option<&'a MadeValue> {
+        self.state.column_value(self.at, table, column)
+    }
+
+    /// [`RelationState::variable`].
+    #[doc(hidden)]
+    pub fn variable(
+        self,
+        variable: &crate::ir::variable::FlowVariable,
+    ) -> Option<&'a HeldVariable> {
+        self.state.variable(self.at, variable)
+    }
+
+    /// [`RelationState::holds_no_row`].
+    pub(crate) fn holds_no_row(self, table: &CatalogTable) -> bool {
+        self.state.holds_no_row(self.at, table)
+    }
+
+    /// [`RelationState::made_as`].
+    pub(crate) fn made_as(self, table: &CatalogTable) -> crate::ir::made_from::MadeAs {
+        self.state.made_as(self.at, table)
+    }
+
+    /// [`RelationState::table_presence`].
+    pub(crate) fn table_presence(
+        self,
+        catalog: &CatalogIndex,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<bool> {
+        self.state
+            .table_presence(self.at, catalog, table_ref, session)
+    }
+
+    /// [`RelationState::resolved`].
+    #[doc(hidden)]
+    pub fn resolved(
+        self,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> TableRef {
+        self.state.resolved(self.at, catalog, table_ref, session)
+    }
+
+    /// [`RelationState::found_on_path`].
+    pub(crate) fn found_on_path(
+        self,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<TableRef> {
+        self.state
+            .found_on_path(self.at, catalog, table_ref, session)
+    }
+
+    /// [`RelationState::resolution`].
+    #[doc(hidden)]
+    pub fn resolution(
+        self,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Resolution {
+        self.state.resolution(self.at, catalog, table_ref, session)
+    }
+}
+
+/// A script's relations as its statements leave them, each question asked
+/// at the statement starting at `at` ([`RelationsAt`]).
+#[doc(hidden)]
+pub trait RelationState {
+    /// The path the files of the table `table_ref` names under `session`
+    /// are at, where an earlier statement made it over one or moved it
+    /// there and none dropped it since.
+    fn location<'s>(
+        &'s self,
+        at: u32,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<&'s TableLocation>;
+    /// The table `table_ref` names under `session`: one an earlier
+    /// statement made or changed, else `catalog`'s.
+    fn catalogued_table<'s>(
+        &'s self,
+        at: u32,
+        catalog: Option<&'s CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<&'s CatalogTable>;
+    /// What the bare name `written` stands for of the rows of a trigger's
+    /// table, read in the trigger's body.
+    fn trigger_rows<'s>(&'s self, at: u32, written: &str) -> Option<TriggerRows<'s>>;
+    /// The table `table_ref` names under `session` where only the rows
+    /// earlier statements wrote into it are known
+    /// ([`RelationOrigin::Written`]).
+    fn written_table<'s>(
+        &'s self,
+        at: u32,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<&'s CatalogTable>;
+    /// Whether the name `table_ref` names a relation an earlier statement
+    /// made, changed or dropped.
+    fn names(
+        &self,
+        at: u32,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> bool;
+    /// Where the relation `table_ref` names under `session` stands, one an
+    /// earlier statement made or changed.
+    fn place<'s>(
+        &'s self,
+        at: u32,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<&'s RelationPlace>;
+    /// Whether `table_ref` names a temporary table an earlier statement
+    /// made.
+    fn temporary(&self, at: u32, table_ref: &TableRef, session: &crate::ir::SessionContext)
+        -> bool;
+    /// Whether `table`'s columns are every column it has.
+    fn lists_every_column(&self, at: u32, table: &CatalogTable) -> bool;
+    /// The value an earlier statement left in `table`'s `column`.
+    fn column_value<'s>(
+        &'s self,
+        at: u32,
+        table: &CatalogTable,
+        column: &IdentKey,
+    ) -> Option<&'s MadeValue>;
+    /// What the statements before left in `variable`; `None` where that is
+    /// not known.
+    fn variable<'s>(
+        &'s self,
+        at: u32,
+        variable: &crate::ir::variable::FlowVariable,
+    ) -> Option<&'s HeldVariable>;
+    /// Whether `table` holds no row.
+    fn holds_no_row(&self, at: u32, table: &CatalogTable) -> bool;
+    /// How `table` holds its columns' values.
+    fn made_as(&self, at: u32, table: &CatalogTable) -> crate::ir::made_from::MadeAs;
+    /// Whether the table `table_ref` names is in `catalog` or made by an
+    /// earlier statement.
+    fn table_presence(
+        &self,
+        at: u32,
+        catalog: &CatalogIndex,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<bool>;
+    /// `table_ref` resolved to the relation it names.
+    fn resolved(
+        &self,
+        at: u32,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> TableRef;
+    /// `table_ref` in the schema of the session's search path the run knows it
+    /// in ([`ScriptRelationsAt::found_on_path`]).
+    fn found_on_path(
+        &self,
+        at: u32,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<TableRef>;
+    /// The tables `table_ref` may be.
+    fn resolution(
+        &self,
+        at: u32,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Resolution;
+}
+
+/// What gives a [`RelationsInForce`] view of itself: it answers each
+/// question of [`RelationState`] through that view, whatever the point.
+#[doc(hidden)]
+pub trait InForceView {
+    type View<'a>: RelationsInForce<'a>
+    where
+        Self: 'a;
+    /// The relations in force, as [`ScriptRelationsAt`] reads them.
+    fn view(&self) -> Self::View<'_>;
+}
+
+impl InForceView for NoRelations {
+    type View<'a> = NoChanges<'a>;
+
+    fn view(&self) -> NoChanges<'_> {
+        NoChanges { names: None }
+    }
+}
+
+/// A script whose relations are not read, by the names its triggers' bodies
+/// read rows by.
+impl InForceView for RowNames {
+    type View<'a> = NoChanges<'a>;
+
+    fn view(&self) -> NoChanges<'_> {
+        NoChanges { names: Some(self) }
+    }
+}
+
+impl<T: InForceView> RelationState for T {
+    fn location<'s>(
+        &'s self,
+        _at: u32,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<&'s TableLocation> {
+        ScriptRelationsAt::new(self.view()).location(table_ref, session)
+    }
+
+    fn catalogued_table<'s>(
+        &'s self,
+        _at: u32,
+        catalog: Option<&'s CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<&'s CatalogTable> {
+        ScriptRelationsAt::new(self.view()).catalogued_table(catalog, table_ref, session)
+    }
+
+    fn trigger_rows<'s>(&'s self, at: u32, written: &str) -> Option<TriggerRows<'s>> {
+        self.view().trigger_rows(at, written)
+    }
+
+    fn written_table<'s>(
+        &'s self,
+        _at: u32,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<&'s CatalogTable> {
+        let relations = ScriptRelationsAt::new(self.view());
+        let table_ref = relations.resolved(catalog, table_ref, session);
+        let (_, held) = relations.find_written(&table_ref, session)?;
+        Some(&held.table)
+    }
+
+    fn names(
+        &self,
+        _at: u32,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> bool {
+        ScriptRelationsAt::new(self.view()).names(catalog, table_ref, session)
+    }
+
+    fn temporary(
+        &self,
+        _at: u32,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> bool {
+        ScriptRelationsAt::new(self.view()).temporary(table_ref, session)
+    }
+
+    fn place<'s>(
+        &'s self,
+        _at: u32,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<&'s RelationPlace> {
+        let found = ScriptRelationsAt::new(self.view()).find(table_ref, session);
+        found.map(|(place, _)| place)
+    }
+
+    fn lists_every_column(&self, _at: u32, table: &CatalogTable) -> bool {
+        ScriptRelationsAt::new(self.view()).lists_every_column(table)
+    }
+
+    fn column_value<'s>(
+        &'s self,
+        _at: u32,
+        table: &CatalogTable,
+        column: &IdentKey,
+    ) -> Option<&'s MadeValue> {
+        ScriptRelationsAt::new(self.view()).column_value(table, column)
+    }
+
+    fn variable<'s>(
+        &'s self,
+        _at: u32,
+        variable: &crate::ir::variable::FlowVariable,
+    ) -> Option<&'s HeldVariable> {
+        self.view().variable(variable)
+    }
+
+    fn holds_no_row(&self, _at: u32, table: &CatalogTable) -> bool {
+        ScriptRelationsAt::new(self.view()).holds_no_row(table)
+    }
+
+    fn made_as(&self, _at: u32, table: &CatalogTable) -> crate::ir::made_from::MadeAs {
+        ScriptRelationsAt::new(self.view()).made_as(table)
+    }
+
+    fn table_presence(
+        &self,
+        _at: u32,
+        catalog: &CatalogIndex,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<bool> {
+        ScriptRelationsAt::new(self.view()).table_presence(catalog, table_ref, session)
+    }
+
+    fn resolved(
+        &self,
+        _at: u32,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> TableRef {
+        ScriptRelationsAt::new(self.view()).resolved(catalog, table_ref, session)
+    }
+
+    fn found_on_path(
+        &self,
+        _at: u32,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<TableRef> {
+        ScriptRelationsAt::new(self.view()).found_on_path(catalog, table_ref, session)
+    }
+
+    fn resolution(
+        &self,
+        _at: u32,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Resolution {
+        ScriptRelationsAt::new(self.view()).resolution(catalog, table_ref, session)
+    }
+}
+
+/// What a script's relations are where a statement reads them, place by
+/// place: what [`ScriptRelationsAt`] reads.
+#[doc(hidden)]
+pub trait RelationsInForce<'a>: Copy {
+    /// At each place where a change of a relation of the normalized name
+    /// `name` reaches this point, what it left there: `None` where it
+    /// dropped the relation or renamed it away.
+    fn in_force(self, name: &IdentKey) -> Vec<(&'a RelationPlace, Option<&'a ScriptTable>)>;
+    /// Each place a statement before this point, or a script run before,
+    /// named a relation of the normalized name `name` at
+    /// ([`ScriptRelationsAt::names`]).
+    fn named(self, name: &IdentKey) -> Vec<&'a RelationPlace>;
+    /// The relation in force here that `table` is the catalog table of.
+    fn holding(self, table: &CatalogTable) -> Option<&'a ScriptTable>;
+    /// What the bare name `written`, read at `at`, stands for of the rows of
+    /// a trigger's table.
+    fn trigger_rows(self, at: u32, written: &str) -> Option<TriggerRows<'a>>;
+    /// Each table of the normalized name `name` known here only by the rows
+    /// statements write into it ([`RelationOrigin::Written`]); none of them
+    /// is among [`Self::in_force`].
+    fn written(self, name: &IdentKey) -> Vec<(&'a RelationPlace, &'a ScriptTable)>;
+    /// The name a statement may write for the session's own schema of
+    /// temporary tables ([`crate::dialect::TemporaryTables::SessionSchema`]).
+    fn session_schema(self) -> Option<&'static str>;
+    /// [`RelationState::variable`].
+    fn variable(self, variable: &crate::ir::variable::FlowVariable) -> Option<&'a HeldVariable>;
+}
+
+/// No statement changed a relation: the catalog alone.
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
+pub struct NoChanges<'a> {
+    /// The names the script's triggers read rows by.
+    names: Option<&'a RowNames>,
+}
+
+impl<'a> RelationsInForce<'a> for NoChanges<'a> {
+    fn in_force(self, _name: &IdentKey) -> Vec<(&'a RelationPlace, Option<&'a ScriptTable>)> {
+        Vec::new()
+    }
+
+    fn named(self, _name: &IdentKey) -> Vec<&'a RelationPlace> {
+        Vec::new()
+    }
+
+    fn holding(self, _table: &CatalogTable) -> Option<&'a ScriptTable> {
+        None
+    }
+
+    fn written(self, _name: &IdentKey) -> Vec<(&'a RelationPlace, &'a ScriptTable)> {
+        Vec::new()
+    }
+
+    fn trigger_rows(self, at: u32, written: &str) -> Option<TriggerRows<'a>> {
+        self.names?
+            .rows_read(written, at, None::<std::iter::Empty<_>>, None)
+    }
+
+    fn session_schema(self) -> Option<&'static str> {
+        None
+    }
+
+    fn variable(self, _variable: &crate::ir::variable::FlowVariable) -> Option<&'a HeldVariable> {
+        None
+    }
+}
+
+/// A script's relations as a statement finds them, read through `V`
+/// ([`RelationsInForce`]).
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
+pub struct ScriptRelationsAt<V> {
+    view: V,
+}
+
+impl<'a, V: RelationsInForce<'a>> ScriptRelationsAt<V> {
+    /// The relations `view` gives.
+    #[doc(hidden)]
+    pub fn new(view: V) -> Self {
+        ScriptRelationsAt { view }
     }
 
     /// Whether `table` is named in the session's own schema of temporary
     /// tables by the name a statement may write for it.
-    fn in_session_schema(&self, table: &TableRef) -> bool {
-        match (self.session_schema, &table.db, &table.schema) {
+    #[doc(hidden)]
+    pub fn in_session_schema(self, table: &TableRef) -> bool {
+        match (self.view.session_schema(), &table.db, &table.schema) {
             (Some(session), None, Some(schema)) => {
                 IdentKey::new_as(schema, crate::dialect::NameKind::Relation)
                     == IdentKey::new_as(session, crate::dialect::NameKind::Relation)
@@ -3282,1192 +3061,37 @@ impl ScriptRelations {
         }
     }
 
-    /// The names the statements of this script and of the scripts run
-    /// before give a column beyond its own.
-    pub(crate) fn column_names(&self) -> &crate::facts::secrets::ColumnNames {
-        &self.names
+    /// What the change in force here to a relation of the normalized name
+    /// `name` at `place` left there: `Some(None)` where it dropped it or
+    /// renamed it away, `None` where no statement changed one there.
+    #[doc(hidden)]
+    pub fn latest(self, name: &IdentKey, place: &RelationPlace) -> Option<Option<&'a ScriptTable>> {
+        self.view
+            .in_force(name)
+            .into_iter()
+            .find(|(at, _)| *at == place)
+            .map(|(_, held)| held)
     }
 
-    /// [`Self::column_names`], to record the names a statement gives in.
-    pub(crate) fn column_names_mut(&mut self) -> &mut crate::facts::secrets::ColumnNames {
-        &mut self.names
-    }
-
-    /// The relations as the script leaves them, for a script that runs
-    /// after it in a session of its own: at each place of each name, what
-    /// the last statement outside a routine's body left there, holding from
-    /// the start. A temporary table is the session's: what it hid is left
-    /// there, and a statement that drops it or renames it away leaves that.
-    /// The names the scripts so far changed outside a routine's body are
-    /// the run's to say ([`RelationsAt::names`]), these relations holding
-    /// what is known of them. The tables and columns removed are those
-    /// [`Self::removals_left`] gives, the script being the file `file`. The
-    /// routines left are those at `carried`, the places the script's paths
-    /// hold in force where it ends, each carried at its index there.
-    pub(crate) fn left(&self, file: Option<&str>, carried: &[RoutinePlace]) -> ScriptRelations {
-        let mut left = ScriptRelations {
-            session_schema: self.session_schema,
-            earlier: self.removals_left(file),
-            routines: carried
-                .iter()
-                .enumerate()
-                .filter_map(|(at, place)| {
-                    let routine = self.routine_at(*place)?;
-                    Some(RoutineChanges {
-                        place: RoutinePlace::Carried(at),
-                        end: None,
-                        ..routine.clone()
-                    })
-                })
-                .collect(),
-            names: self.names.clone(),
-            ..ScriptRelations::default()
-        };
-        for (name, changes) in &self.changes {
-            // At each place: what a statement left there for a script run
-            // after, if any did, and whether a temporary table holds it.
-            let mut latest: Vec<(&RelationPlace, Option<&RelationChange>, bool)> = Vec::new();
-            for change in changes.iter().filter(|change| change.until == u32::MAX) {
-                let slot = match latest
-                    .iter()
-                    .position(|(place, ..)| **place == change.place)
-                {
-                    Some(slot) => slot,
-                    None => {
-                        latest.push((&change.place, None, false));
-                        latest.len() - 1
-                    }
-                };
-                let (_, persistent, temporary) = &mut latest[slot];
-                let made = change.table.and_then(|index| self.tables.get(index));
-                match made {
-                    Some(table) if table.temporary => *temporary = true,
-                    Some(_) => {
-                        *persistent = Some(change);
-                        *temporary = false;
-                    }
-                    None if *temporary => *temporary = false,
-                    None => *persistent = Some(change),
-                }
-            }
-            for (place, change) in latest
-                .into_iter()
-                .filter_map(|(place, persistent, _)| Some((place, persistent?)))
-            {
-                let table = change
-                    .table
-                    .and_then(|index| self.tables.get(index))
-                    .map(|table| {
-                        if !table.reruns.is_empty() {
-                            left.rerunning.insert(name.clone());
-                        }
-                        let mut table = table.clone();
-                        table.location = table.location.map(TableLocation::left);
-                        left.tables.push(table);
-                        left.tables.len() - 1
-                    });
-                left.changes
-                    .entry(name.clone())
-                    .or_default()
-                    .push(RelationChange {
-                        from: 0,
-                        until: u32::MAX,
-                        place: place.clone(),
-                        table,
-                        unsettled: Vec::new(),
-                        read: None,
-                    });
-            }
-        }
-        for (name, namings) in &self.named {
-            let mut places: Vec<RelationPlace> = Vec::new();
-            for naming in namings
-                .iter()
-                .filter(|naming| naming.until == u32::MAX && !naming.place.session_temporary)
-            {
-                if !places.contains(&naming.place) {
-                    places.push(naming.place.clone());
-                }
-            }
-            if places.is_empty() {
-                continue;
-            }
-            left.named.insert(
-                name.clone(),
-                places
-                    .into_iter()
-                    .map(|place| RelationNaming {
-                        from: 0,
-                        until: u32::MAX,
-                        place,
-                    })
-                    .collect(),
-            );
-        }
-        left
-    }
-
-    /// Record what the statement at `site` does to `target`, the relation
-    /// it names; `catalog`, where one is attached, holds what a renamed or
-    /// altered table that no statement before made is. The relations it
-    /// changes.
-    pub(crate) fn record(
-        &mut self,
-        target: &TableRef,
-        edit: RelationEdit<'_>,
-        site: RelationSite<'_>,
-        catalog: Option<&CatalogIndex>,
-    ) -> Vec<RelationKey> {
-        let mut changed = Vec::new();
-        // A name the session leaves to its search path: one a statement
-        // makes is the path's first schema's, any other the first schema's
-        // holding it.
-        let target = &match &edit {
-            RelationEdit::Create { .. } => match searched(target, site.session) {
-                Some([first, ..]) => in_schema(target, first),
-                Some([]) | None => target.clone(),
-            },
-            RelationEdit::Drop { .. }
-            | RelationEdit::RenameTo { .. }
-            | RelationEdit::Alter { .. }
-            | RelationEdit::SwapWith { .. } => {
-                self.at(site.statement.start)
-                    .resolved(catalog, target, site.session)
-            }
-        };
-        let catalogued_place = |table: &TableRef| {
-            catalog.and_then(|catalog| catalog.catalogued_place(table, site.session))
-        };
-        let held = self
-            .find(target, site.session, site.statement.start)
-            .map(|(place, index)| (place.clone(), index));
-        match edit {
-            RelationEdit::Create {
-                columns,
-                every_column,
-                in_order,
-                temporary,
-                session_temporary,
-                if_not_exists,
-                clone_of,
-                location,
-                fails_where_it_exists,
-                reruns,
-                query,
-                keys,
-            } => {
-                // The relations its query reads, where it runs it on each
-                // read: each where the script, else the catalog, has it.
-                let reruns: Vec<(IdentKey, RelationPlace)> = reruns
-                    .iter()
-                    .map(|read| {
-                        let read =
-                            self.at(site.statement.start)
-                                .resolved(catalog, read, site.session);
-                        let place = self
-                            .find(&read, site.session, site.statement.start)
-                            .map(|(place, _)| place.clone())
-                            .or_else(|| catalogued_place(&read).map(|(place, _)| place))
-                            .unwrap_or_else(|| RelationPlace::of(&read, site.session));
-                        (
-                            IdentKey::new_as(&read.name, crate::dialect::NameKind::Relation),
-                            place,
-                        )
-                    })
-                    .collect();
-                let session_temporary = session_temporary || self.in_session_schema(target);
-                let temporary = temporary || session_temporary;
-                let catalogued = catalogued_place(target);
-                // A table made under a name the catalog has, at its place,
-                // stands at the catalog's place.
-                let place = if session_temporary {
-                    RelationPlace::session_temporary()
-                } else {
-                    catalogued.as_ref().map_or_else(
-                        || RelationPlace::of(target, site.session),
-                        |(p, _)| p.clone(),
-                    )
-                };
-                // A body that runs only where the table is absent makes it
-                // only where it does not exist, as `IF NOT EXISTS` does.
-                let made = crate::facts::reasoning::TableIdentity {
-                    database: place.database.clone(),
-                    schema: place.schema.clone(),
-                    name: IdentKey::new_as(&target.name, crate::dialect::NameKind::Relation),
-                };
-                let guarded = site.unsettled.iter().any(|body| {
-                    body.absent
-                        .as_ref()
-                        .is_some_and(|absent| absent.partial_match(&made))
-                });
-                if if_not_exists || guarded {
-                    // What the latest change at the place left there, a
-                    // drop included; with none, what any other place holds
-                    // and the catalog has.
-                    let exists = match self.latest_at(&target.name, &place, site.statement.start) {
-                        Some(table) => table.is_some(),
-                        None => match &held {
-                            Some((place, _)) => place.session_temporary == session_temporary,
-                            None => !session_temporary && catalogued.is_some(),
-                        },
-                    };
-                    // The relation that exists stands: the name is the
-                    // script's to say, and nothing is made.
-                    if exists {
-                        self.name(&target.name, place, site);
-                        return changed;
-                    }
-                }
-                // The catalog's table, where the statement leaves it standing.
-                let standing = catalogued
-                    .as_ref()
-                    .filter(|(catalog_place, _)| {
-                        fails_where_it_exists
-                            && !temporary
-                            && *catalog_place == place
-                            && self
-                                .latest_at(&target.name, &place, site.statement.start)
-                                .is_none()
-                    })
-                    .map(|(_, table)| *table);
-                let at = self.at(site.statement.start);
-                // A clone is the table it clones, columns, tags and values,
-                // under its own name.
-                let cloned = clone_of.and_then(|source| {
-                    let source = at.catalogued_table(catalog, source, site.session)?;
-                    let (values, written) = at.made_of(source);
-                    let mut table = source.clone();
-                    table.name = CatalogIdent::from_name(target.name.clone());
-                    Some(ScriptTable {
-                        table,
-                        origin: RelationOrigin::Made,
-                        listing: if at.lists_every_column(source) {
-                            ColumnListing::Every
-                        } else {
-                            ColumnListing::Some
-                        },
-                        values,
-                        written,
-                        temporary,
-                        reruns: Vec::new(),
-                        query: None,
-                        holds_no_row: at.holds_no_row(source),
-                        location: location.clone(),
-                    })
-                });
-                let table = cloned.unwrap_or_else(|| {
-                    let query = query.filter(|_| !reruns.is_empty());
-                    ScriptTable {
-                        temporary,
-                        reruns,
-                        query,
-                        location,
-                        ..ScriptTable::made(
-                            &target.name,
-                            columns,
-                            every_column,
-                            in_order,
-                            standing,
-                            placed_references(keys, site.session),
-                        )
-                    }
-                });
-                self.name(&target.name, place.clone(), site);
-                self.removal(&target.name, &place, site, temporary, Removing::Made);
-                changed.push(self.change(&target.name, place, site, Some(table)));
-            }
-            RelationEdit::Drop { kind, temporary } => {
-                // A temporary table on every path into the drop ends there:
-                // its place holds what it hid.
-                let ends_temporary = held
-                    .as_ref()
-                    .is_some_and(|(_, index)| self.held_temporary(*index))
-                    && self
-                        .at(site.statement.start)
-                        .temporary(target, site.session);
-                let temporary_name = temporary;
-                let temporary = temporary
-                    || held
-                        .as_ref()
-                        .is_some_and(|(_, index)| self.held_temporary(*index));
-                // A catalogued table dropped does not exist at its place
-                // for a `CREATE … IF NOT EXISTS` after.
-                let place = held
-                    .map(|(place, _)| place)
-                    .or_else(|| catalogued_place(target).map(|(p, _)| p));
-                let named = place
-                    .clone()
-                    .unwrap_or_else(|| RelationPlace::of(target, site.session));
-                self.removal(
-                    &target.name,
-                    &named,
-                    site,
-                    temporary,
-                    Removing::Dropped(kind),
-                );
-                self.name(&target.name, named, site);
-                match place {
-                    Some(place) if ends_temporary => {
-                        self.end_temporary(&target.name, &place, site.statement);
-                        // Ended, the temporary table leaves what it hid
-                        // where a table stands behind it; else its name
-                        // names a dropped table. A T-SQL `#t` stands before
-                        // no table of its name.
-                        let behind = !temporary_name
-                            && self
-                                .at(site.statement.end)
-                                .catalogued_table(catalog, target, site.session)
-                                .is_some();
-                        if behind {
-                            self.temporary_drops.push(site.statement);
-                        } else {
-                            changed.push(self.change(&target.name, place, site, None));
-                        }
-                    }
-                    Some(place) => changed.push(self.change(&target.name, place, site, None)),
-                    None => {}
-                }
-            }
-            RelationEdit::RenameTo { to, mutations } => {
-                let from_place = held
-                    .as_ref()
-                    .map(|(place, _)| place.clone())
-                    .or_else(|| catalogued_place(target).map(|(place, _)| place))
-                    .unwrap_or_else(|| RelationPlace::of(target, site.session));
-                let temporary = held
-                    .as_ref()
-                    .is_some_and(|(_, index)| self.held_temporary(*index));
-                self.column_removals(&target.name, &from_place, site, temporary, mutations);
-                self.removal(
-                    &target.name,
-                    &from_place,
-                    site,
-                    temporary,
-                    Removing::RenamedTo(to.name.clone()),
-                );
-                self.name(&target.name, from_place, site);
-                let renamed = match held {
-                    Some((place, index)) => {
-                        let table = self.tables.get(index).cloned();
-                        changed.push(self.change(&target.name, place.clone(), site, None));
-                        table.map(|table| (Some(place), table))
-                    }
-                    None => {
-                        let found = catalogued_place(target);
-                        // The catalog's table is no longer there by its old name.
-                        if let Some((place, _)) = &found {
-                            changed.push(self.change(&target.name, place.clone(), site, None));
-                        }
-                        found.map(|(place, table)| {
-                            let table = ScriptTable::new(
-                                table.clone(),
-                                RelationOrigin::Made,
-                                ColumnListing::Every,
-                            );
-                            (Some(place), table)
-                        })
-                    }
-                };
-                let (from, mut renamed) = renamed.unwrap_or_else(|| {
-                    let table = ScriptTable::new(
-                        made_table(&to.name, Vec::new()),
-                        RelationOrigin::Made,
-                        ColumnListing::Every,
-                    );
-                    (None, table)
-                });
-                renamed.table.name = CatalogIdent::from_name(to.name.clone());
-                renamed.origin = RelationOrigin::Made;
-                edit_columns(&mut renamed, mutations, site.session);
-                let place = renamed_place(to, from.as_ref(), site.session);
-                self.name(&to.name, place.clone(), site);
-                self.removal(&to.name, &place, site, temporary, Removing::Made);
-                changed.push(self.change(&to.name, place, site, Some(renamed)));
-            }
-            RelationEdit::SwapWith { other } => {
-                let other = &self
-                    .at(site.statement.start)
-                    .resolved(catalog, other, site.session);
-                // Each side as it stands, and where.
-                let side = |table: &TableRef| -> (RelationPlace, ScriptTable) {
-                    let held = self
-                        .find(table, site.session, site.statement.start)
-                        .and_then(|(place, index)| Some((place.clone(), self.tables.get(index)?)));
-                    if let Some((place, held)) = held {
-                        return (place, held.clone());
-                    }
-                    match catalogued_place(table) {
-                        Some((place, found)) => (
-                            place,
-                            ScriptTable::new(
-                                found.clone(),
-                                RelationOrigin::Made,
-                                ColumnListing::Every,
-                            ),
-                        ),
-                        None => (
-                            RelationPlace::of(table, site.session),
-                            ScriptTable::new(
-                                made_table(&table.name, Vec::new()),
-                                RelationOrigin::Made,
-                                ColumnListing::Every,
-                            ),
-                        ),
-                    }
-                };
-                let (mine_place, mine) = side(target);
-                let (theirs_place, theirs) = side(other);
-                let renamed = |mut held: ScriptTable, name: &str| {
-                    held.table.name = CatalogIdent::from_name(name);
-                    held.origin = RelationOrigin::Made;
-                    held
-                };
-                let mine = renamed(mine, &other.name);
-                let theirs = renamed(theirs, &target.name);
-                self.name(&target.name, mine_place.clone(), site);
-                self.name(&other.name, theirs_place.clone(), site);
-                changed.push(self.change(&target.name, mine_place, site, Some(theirs)));
-                changed.push(self.change(&other.name, theirs_place, site, Some(mine)));
-            }
-            RelationEdit::Alter {
-                mutations,
-                dropped,
-                added,
-                column_names,
-                location,
-            } => {
-                if !mutations.iter().any(changes_columns)
-                    && dropped.is_empty()
-                    && added.is_empty()
-                    && location.is_none()
-                {
-                    return changed;
-                }
-                let named_place = held
-                    .as_ref()
-                    .map(|(place, _)| place.clone())
-                    .or_else(|| catalogued_place(target).map(|(place, _)| place))
-                    .unwrap_or_else(|| RelationPlace::of(target, site.session));
-                let temporary = held
-                    .as_ref()
-                    .is_some_and(|(_, index)| self.held_temporary(*index));
-                self.column_removals(&target.name, &named_place, site, temporary, mutations);
-                self.name(&target.name, named_place, site);
-                let altered = match held {
-                    Some((place, index)) => self.tables.get(index).cloned().map(|t| (place, t)),
-                    None => catalogued_place(target).map(|(place, table)| {
-                        let table = ScriptTable::new(
-                            table.clone(),
-                            RelationOrigin::Catalogued,
-                            ColumnListing::Every,
-                        );
-                        (place, table)
-                    }),
-                };
-                if let Some((place, mut altered)) = altered {
-                    if location.is_some() {
-                        altered.location = location;
-                    }
-                    edit_columns(&mut altered, mutations, site.session);
-                    drop_declarations(&mut altered.table, dropped);
-                    let mut added = placed_references(added.to_vec(), site.session);
-                    if column_names {
-                        name_unnamed_keys(&mut added, &altered.table.constraints);
-                    }
-                    altered.table.constraints.extend(added);
-                    changed.push(self.change(&target.name, place, site, Some(altered)));
-                }
-            }
-        }
-        changed
-    }
-
-    /// Record that the statement at `site` writes rows into `target`, the
-    /// relation it names, as `rows` says, `reasoning` joining what the rows
-    /// written and those held meet ([`Self::write_keyed`]); the relations
-    /// written, where the script holds one of the name.
-    pub(crate) fn write(
-        &mut self,
-        target: &TableRef,
-        rows: &WrittenRows,
-        reasoning: &dyn crate::facts::reasoning::Reasoning,
-        site: RelationSite<'_>,
-        catalog: Option<&CatalogIndex>,
-    ) -> Vec<RelationKey> {
-        let target = self
-            .at(site.statement.start)
-            .resolved(catalog, target, site.session);
-        let Some((place, _)) = self
-            .find(&target, site.session, site.statement.start)
-            .map(|(place, index)| (place.clone(), index))
-        else {
-            return Vec::new();
-        };
-        let mut written = Vec::new();
-        self.write_keyed(
-            RelationKey {
-                name: IdentKey::new_as(&target.name, crate::dialect::NameKind::Relation),
-                place,
-            },
-            rows,
-            reasoning,
-            site,
-            &mut Vec::new(),
-            &mut written,
-        );
-        written
-    }
-
-    /// The relation `table` names at `site`, a table a hook links as the
-    /// script's context names it: found as a write's target is
-    /// ([`Self::write`]), each part its name leaves out filled by the
-    /// session's path; else as named.
-    pub(crate) fn key_named(
-        &self,
-        table: &crate::facts::reasoning::TableIdentity,
-        site: RelationSite<'_>,
-        catalog: Option<&CatalogIndex>,
-    ) -> RelationKey {
-        let named = TableRef {
-            server: None,
-            db: table
-                .database
-                .as_ref()
-                .map(|part| part.as_str().to_string()),
-            schema: table.schema.as_ref().map(|part| part.as_str().to_string()),
-            name: table.name.as_str().to_string(),
-            span: None,
-            unknown: None,
-        };
-        let resolved = self
-            .at(site.statement.start)
-            .resolved(catalog, &named, site.session);
-        match self.find(&resolved, site.session, site.statement.start) {
-            Some((place, _)) => RelationKey {
-                name: table.name.clone(),
-                place: place.clone(),
-            },
-            None => RelationKey::of_identity(table),
-        }
-    }
-
-    /// [`Self::write`] into the relation `key` names.
-    pub(crate) fn write_key(
-        &mut self,
-        key: &RelationKey,
-        rows: &WrittenRows,
-        reasoning: &dyn crate::facts::reasoning::Reasoning,
-        site: RelationSite<'_>,
-    ) -> Vec<RelationKey> {
-        let mut written = Vec::new();
-        self.write_keyed(
-            key.clone(),
-            rows,
-            reasoning,
-            site,
-            &mut Vec::new(),
-            &mut written,
-        );
-        written
-    }
-
-    /// [`Self::write`] of the relation `key` names, each relation written
-    /// added to `written`, each one met added to `met`. A relation that
-    /// runs its query on each read (a view) holds no rows of its own: the
-    /// rows go into the relations its query reads, whose values are not
-    /// known there.
-    fn write_keyed(
-        &mut self,
-        key: RelationKey,
-        rows: &WrittenRows,
-        reasoning: &dyn crate::facts::reasoning::Reasoning,
-        site: RelationSite<'_>,
-        met: &mut Vec<RelationKey>,
-        written: &mut Vec<RelationKey>,
-    ) {
-        if met.contains(&key) {
-            return;
-        }
-        met.push(key.clone());
-        let Some((read, table)) = self
-            .latest_keyed(&key.name, &key.place, site.statement.start)
-            .flatten()
-            .and_then(|index| Some((index, self.tables.get(index)?)))
-        else {
-            return;
-        };
-        if table.query.is_some() {
-            for (name, place) in table.reruns.clone() {
-                let key = RelationKey { name, place };
-                self.write_keyed(key, &WrittenRows::Unknown, reasoning, site, met, written);
-            }
-            return;
-        }
-        let after = table.after_write(rows, reasoning);
-        // Each write of a statement reads the relation as the statement's
-        // start held it, and every one lands: a write after the statement's
-        // earlier ones adds its rows to what they left. A write leaving the
-        // relation as it was, or as the statement's writes so far left it,
-        // changes nothing to record: a write repeated, or one through a
-        // chain of triggers, is read once per state of the relation.
-        let recorded = match self.statement_written(&key, read, site) {
-            Some(held) if held.reads_as(&after) => None,
-            Some(held) => {
-                Some(held.after_more_rows(rows, reasoning)).filter(|all| !all.reads_as(held))
-            }
-            None => Some(after).filter(|after| !after.reads_as(table)),
-        };
-        if let Some(recorded) = recorded {
-            self.record_change(
-                key.name.clone(),
-                key.place.clone(),
-                site,
-                Some(recorded),
-                Some(read),
-            );
-        }
-        written.push(key);
-    }
-
-    /// What the writes of the statement at `site` so far left of the
-    /// relation `key` names, each writing the relation `read` holds at the
-    /// statement's start: the last change there, where it is one of them.
-    fn statement_written(
-        &self,
-        key: &RelationKey,
-        read: usize,
-        site: RelationSite<'_>,
-    ) -> Option<&ScriptTable> {
-        self.changes
-            .get(&key.name)
-            .and_then(|changes| {
-                changes
-                    .iter()
-                    .rev()
-                    .find(|change| change.place == key.place)
-            })
-            .filter(|change| {
-                change.read == Some(read)
-                    && change.from == site.statement.end
-                    && change.until == site.until
-                    && change.unsettled == site.unsettled
-            })
-            .and_then(|change| change.table)
-            .and_then(|index| self.tables.get(index))
-    }
-
-    /// Record that the statement at `site` changes `target`, the relation
-    /// it names, in a way not read ([`ScriptTable::after_unread`]); the
-    /// relation changed, where the script holds one of the name.
-    pub(crate) fn unread_relation(
-        &mut self,
-        target: &TableRef,
-        reasoning: &dyn crate::facts::reasoning::Reasoning,
-        site: RelationSite<'_>,
-        catalog: Option<&CatalogIndex>,
-    ) -> Option<RelationKey> {
-        let target = self
-            .at(site.statement.start)
-            .resolved(catalog, target, site.session);
-        let (place, index) = self
-            .find(&target, site.session, site.statement.start)
-            .map(|(place, index)| (place.clone(), index))?;
-        let after = self.tables.get(index)?.after_unread(reasoning);
-        let name = IdentKey::new_as(&target.name, crate::dialect::NameKind::Relation);
-        self.change_keyed(name.clone(), place.clone(), site, Some(after));
-        Some(RelationKey { name, place })
-    }
-
-    /// Record that the statement at `site` writes rows not known into the
-    /// relation `key` names.
-    pub(crate) fn write_unknown(
-        &mut self,
-        key: &RelationKey,
-        reasoning: &dyn crate::facts::reasoning::Reasoning,
-        site: RelationSite<'_>,
-    ) {
-        let after = self
-            .latest_keyed(&key.name, &key.place, site.statement.end)
-            .flatten()
-            .and_then(|index| self.tables.get(index))
-            .map(|table| table.after_write(&WrittenRows::Unknown, reasoning));
-        if let Some(after) = after {
-            self.change_keyed(key.name.clone(), key.place.clone(), site, Some(after));
-        }
-    }
-
-    /// Record what the statement at `site` does to the relations in force
-    /// there that a schema or database holds ([`NamespaceChange`]); the
-    /// relations changed. A relation of a part the session did not fill is
-    /// none the change surely names, and stays.
-    pub(crate) fn namespace_changed(
-        &mut self,
-        site: RelationSite<'_>,
-        change: &NamespaceChange,
-    ) -> Vec<RelationKey> {
-        let in_force: Vec<(IdentKey, RelationPlace, usize)> = self
-            .changes
-            .iter()
-            .flat_map(|(name, changes)| in_force_of(name, changes, site.statement.start))
-            .collect();
-        // Each relation it holds leaves its place; one it moves, after
-        // every one has left, is at its new place.
-        let mut changed = Vec::new();
-        let mut arrived = Vec::new();
-        for (name, place, index) in in_force {
-            let moved_to = match change {
-                NamespaceChange::Dropped(namespace) => match namespace.holds(&place) {
-                    true => None,
-                    false => continue,
-                },
-                NamespaceChange::Moved { from, to } => match from.holds(&place) {
-                    true => Some(to.place_of(&place)),
-                    false => continue,
-                },
-                NamespaceChange::Swapped(a, b) => match (a.holds(&place), b.holds(&place)) {
-                    (true, false | true) => Some(b.place_of(&place)),
-                    (false, true) => Some(a.place_of(&place)),
-                    (false, false) => continue,
-                },
-            };
-            if let Some(table) = moved_to
-                .as_ref()
-                .and_then(|_| self.tables.get(index).cloned())
-            {
-                arrived.extend(moved_to.map(|to| (name.clone(), to, table)));
-            }
-            self.change_keyed(name.clone(), place.clone(), site, None);
-            changed.push(RelationKey { name, place });
-        }
-        for (name, place, table) in arrived {
-            self.change_keyed(name.clone(), place.clone(), site, Some(table));
-            changed.push(RelationKey { name, place });
-        }
-        changed
-    }
-
-    /// Whether a foreign key of a relation in force at `at` references a
-    /// table `namespace` holds.
-    pub(crate) fn referenced_in(&self, namespace: &NamespaceName, at: u32) -> bool {
-        self.changes
-            .iter()
-            .flat_map(|(name, changes)| in_force_of(name, changes, at))
-            .filter_map(|(_, _, index)| self.tables.get(index))
-            .flat_map(|table| &table.table.constraints)
-            .filter_map(|key| key.ref_table.as_ref())
-            .any(|referenced| namespace.holds(&RelationPlace::referenced(referenced)))
-    }
-
-    /// The relations in force at `at` that run their query over one of
-    /// `written`, at any depth, each after those of them it reads: with its
-    /// query, `None` where none is kept.
-    pub(crate) fn reruns_over(
-        &self,
-        written: &[RelationKey],
-        at: u32,
-    ) -> Vec<(RelationKey, Option<std::sync::Arc<RelationQuery>>)> {
-        let views: Vec<(RelationKey, &ScriptTable)> = self
-            .rerunning
-            .iter()
-            .filter_map(|name| Some((name, self.changes.get(name)?)))
-            .flat_map(|(name, changes)| in_force_of(name, changes, at))
-            .filter_map(|(name, place, index)| {
-                let table = self.tables.get(index)?;
-                (!table.reruns.is_empty()).then_some((RelationKey { name, place }, table))
-            })
-            .collect();
-        let reads = |table: &ScriptTable, key: &RelationKey| {
-            table
-                .reruns
-                .iter()
-                .any(|(name, place)| *name == key.name && *place == key.place)
-        };
-        // Every relation reading a written one, at any depth.
-        let mut changed: Vec<RelationKey> = written.to_vec();
-        let mut pending: Vec<usize> = Vec::new();
-        loop {
-            let before = pending.len();
-            for (slot, (key, table)) in views.iter().enumerate() {
-                if !pending.contains(&slot)
-                    && !written.contains(key)
-                    && changed.iter().any(|read| reads(table, read))
-                {
-                    pending.push(slot);
-                    changed.push(key.clone());
-                }
-            }
-            if pending.len() == before {
-                break;
-            }
-        }
-        // Each after the pending ones it reads.
-        let mut ordered = Vec::with_capacity(pending.len());
-        while !pending.is_empty() {
-            let ready = pending
-                .iter()
-                .position(|slot| {
-                    !pending
-                        .iter()
-                        .any(|other| other != slot && reads(views[*slot].1, &views[*other].0))
-                })
-                .unwrap_or(0);
-            let slot = pending.remove(ready);
-            let (key, table) = &views[slot];
-            ordered.push((key.clone(), table.query.clone()));
-        }
-        ordered
-    }
-
-    /// Record that the statement at `site` changes the rows of the
-    /// relation `key` names, one that runs its query on each read, to
-    /// those its query now gives: `columns` as [`RelationEdit::Create`]
-    /// gives them; what else is known of the relation stands.
-    pub(crate) fn requery(
-        &mut self,
-        key: &RelationKey,
-        columns: Option<Vec<MadeColumn>>,
-        every_column: bool,
-        in_order: bool,
-        site: RelationSite<'_>,
-    ) {
-        let Some(held) = self
-            .latest_keyed(&key.name, &key.place, site.statement.end)
-            .flatten()
-            .and_then(|index| self.tables.get(index))
-        else {
-            return;
-        };
-        let made = ScriptTable::made(
-            &held.table.name.name,
-            columns,
-            every_column,
-            in_order,
-            None,
-            held.table.constraints.clone(),
-        );
-        let mut table = made.table;
-        table.tags = held.table.tags.clone();
-        // A query that comes to hold no row here was raised at no
-        // statement: its own claims stand for the read that contradicts
-        // them.
-        let requeried = ScriptTable {
-            table,
-            values: made.values,
-            written: made.written,
-            listing: made.listing,
-            holds_no_row: made.holds_no_row && held.holds_no_row,
-            ..held.clone()
-        };
-        self.change_keyed(key.name.clone(), key.place.clone(), site, Some(requeried));
-    }
-
-    /// Record that the statement ending at `end` defines the routine the
-    /// script's paths hold at `place`, its parameters `params` where read,
-    /// its body read where `read`.
-    pub(crate) fn define_routine(
-        &mut self,
-        place: RoutinePlace,
-        params: Option<Vec<RoutineParam>>,
-        end: u32,
-        read: bool,
-    ) {
-        self.routines.push(RoutineChanges {
-            place,
-            params,
-            end: Some(end),
-            read,
-            changes: Vec::new(),
-            row: RowAssigned::default(),
-            not_followed: false,
-            results: None,
-        });
-    }
-
-    /// The routine the script's paths hold at `place`.
-    fn routine_at(&self, place: RoutinePlace) -> Option<&RoutineChanges> {
-        self.routines.iter().find(|routine| routine.place == place)
-    }
-
-    /// The routines whose defining statement ends at `end`.
-    fn defined_at(&mut self, end: u32) -> impl Iterator<Item = &mut RoutineChanges> {
-        self.routines
-            .iter_mut()
-            .filter(move |routine| routine.end == Some(end))
-    }
-
-    /// Record that a query of the body of the routine whose statement ends
-    /// at `routine` returns rows to its caller, each column holding
-    /// `values` by position.
-    pub(crate) fn routine_result(&mut self, routine: u32, values: Vec<MadeValue>) {
-        for defined in self.defined_at(routine) {
-            let joined = match defined.results.take() {
-                None => values.iter().map(MadeValue::tags_only).collect(),
-                Some(held) => {
-                    let width = held.len().max(values.len());
-                    (0..width)
-                        .map(|at| {
-                            let mut value = held.get(at).cloned().unwrap_or_default();
-                            for tag in values.get(at).into_iter().flat_map(|v| &v.tags) {
-                                if !value.tags.iter().any(|t| same_tag(t, tag)) {
-                                    value.tags.push(tag.clone());
-                                }
-                            }
-                            value.exposure = None;
-                            value
-                        })
-                        .collect()
-                }
-            };
-            defined.results = Some(joined);
-        }
-    }
-
-    /// What a call that runs the routines at `places` returns
-    /// ([`RoutineChanges::results`]): `None` unless, of those whose bodies
-    /// are read, it runs one, which returns rows. A body not read runs
-    /// nothing the run reads.
-    pub(crate) fn results_of_called(
-        &self,
-        places: &std::collections::BTreeSet<RoutinePlace>,
-    ) -> Option<Vec<MadeValue>> {
-        let mut called = places
-            .iter()
-            .filter_map(|place| self.routine_at(*place))
-            .filter(|routine| routine.read);
-        let routine = called.next()?;
-        if called.next().is_some() {
-            return None;
-        }
-        routine.results.clone()
-    }
-
-    /// Record that a statement of the body of the routine whose statement
-    /// ends at `routine` changes the relation `target` names under
-    /// `session` as `change` says, its update assigning `updated`.
-    pub(crate) fn routine_changes(
-        &mut self,
-        routine: u32,
-        target: &TableRef,
-        session: &crate::ir::SessionContext,
-        change: RoutineChangeKind,
-        updated: &UpdatedColumns,
-    ) {
-        for defined in self.defined_at(routine) {
-            defined.changes.push(RoutineChange {
-                target: target.clone(),
-                session: session.clone(),
-                change,
-                updated: updated.clone(),
-            });
-        }
-    }
-
-    /// Record that a statement of the body of the routine whose statement
-    /// ends at `routine` assigns what `row` says of the row a trigger is
-    /// given.
-    pub(crate) fn routine_assigns_row(&mut self, routine: u32, row: &RowAssigned) {
-        for defined in self.defined_at(routine) {
-            defined.row.join(row);
-        }
-    }
-
-    /// Record that a statement of the body of the routine whose statement
-    /// ends at `routine` runs SQL text, or calls a routine, whose read
-    /// statements change a relation in a way the relations do not follow.
-    pub(crate) fn routine_not_followed(&mut self, routine: u32) {
-        for defined in self.defined_at(routine) {
-            defined.not_followed = true;
-        }
-    }
-
-    /// What a call that runs the routines at `places` changes: the
-    /// relations the body of each changes, each named as written under the
-    /// namespace in force there, joined. One whose body is not read, or one
-    /// the relations do not hold, changes nothing the run reads.
-    pub(crate) fn called(&self, places: &std::collections::BTreeSet<RoutinePlace>) -> BodyChanges {
-        let mut changes = BodyChanges::default();
-        for routine in places
-            .iter()
-            .filter_map(|place| self.routine_at(*place))
-            .filter(|routine| routine.read)
-        {
-            changes.extend(routine);
-        }
-        changes
-    }
-
-    /// Whether a call that runs the routines at `places` may assign the
-    /// argument it passes at `position`, or to the parameter `named`: one
-    /// of them takes it as `OUT` or `INOUT`, or its parameters are not
-    /// read or not held. A call that runs none assigns nothing.
-    pub(crate) fn call_assigns(
-        &self,
-        places: &std::collections::BTreeSet<RoutinePlace>,
-        position: usize,
-        named: Option<&IdentKey>,
-    ) -> bool {
-        places.iter().any(|place| {
-            let Some(params) = self
-                .routine_at(*place)
-                .and_then(|routine| routine.params.as_ref())
-            else {
-                return true;
-            };
-            let param = match named {
-                Some(named) => params.iter().find(|p| p.name.as_ref() == Some(named)),
-                None => params.get(position),
-            };
-            param.is_none_or(|param| param.assigns)
-        })
-    }
-
-    /// The statement at `site`, one of this script's own, changes the
-    /// relation `name` names at `place`.
-    fn name(&mut self, name: &str, place: RelationPlace, site: RelationSite<'_>) {
-        self.named
-            .entry(IdentKey::new_as(name, crate::dialect::NameKind::Relation))
-            .or_default()
-            .push(RelationNaming {
-                from: site.statement.end,
-                until: site.until,
-                place,
-            });
-    }
-
-    /// From the end of the statement at `site`, the relation `name` names
-    /// at `place` is `table`, or none.
-    fn change(
-        &mut self,
-        name: &str,
-        place: RelationPlace,
-        site: RelationSite<'_>,
-        table: Option<ScriptTable>,
-    ) -> RelationKey {
-        let name = IdentKey::new_as(name, crate::dialect::NameKind::Relation);
-        self.change_keyed(name.clone(), place.clone(), site, table);
-        RelationKey { name, place }
-    }
-
-    /// [`Self::change`] of the relation of the normalized name `name`.
-    fn change_keyed(
-        &mut self,
-        name: IdentKey,
-        place: RelationPlace,
-        site: RelationSite<'_>,
-        table: Option<ScriptTable>,
-    ) {
-        self.record_change(name, place, site, table, None);
-    }
-
-    /// [`Self::change_keyed`], of a write that read the relation `read`
-    /// holds where given ([`RelationChange::read`]).
-    fn record_change(
-        &mut self,
-        name: IdentKey,
-        place: RelationPlace,
-        site: RelationSite<'_>,
-        table: Option<ScriptTable>,
-        read: Option<usize>,
-    ) {
-        let table = table.map(|table| {
-            if !table.reruns.is_empty() {
-                self.rerunning.insert(name.clone());
-            }
-            self.tables.push(table);
-            self.tables.len() - 1
-        });
-        self.changes.entry(name).or_default().push(RelationChange {
-            from: site.statement.end,
-            until: site.until,
-            place,
-            table,
-            unsettled: site.unsettled.to_vec(),
-            read,
-        });
-    }
-
-    /// The temporary table `name` names at `place`, which the statement at
-    /// `statement` drops, holds to that statement's end: each change there
-    /// in force at its start, from the last back to the first that leaves
-    /// no temporary table.
-    fn end_temporary(&mut self, name: &str, place: &RelationPlace, statement: crate::lexer::Span) {
-        let tables = &self.tables;
-        let Some(changes) = self
-            .changes
-            .get_mut(&IdentKey::new_as(name, crate::dialect::NameKind::Relation))
-        else {
-            return;
-        };
-        for change in changes.iter_mut().rev().filter(|change| {
-            (change.from..change.until).contains(&statement.start) && change.place == *place
-        }) {
-            let temporary = change
-                .table
-                .and_then(|index| tables.get(index))
-                .is_some_and(|table| table.temporary);
-            if !temporary {
-                break;
-            }
-            change.until = change.until.min(statement.end);
-        }
-    }
-
-    /// What the last change in force at `at` to a relation `name` names at
-    /// `place` left there: `Some(None)` where it dropped it or renamed it
-    /// away, `None` where no statement changed one there.
-    fn latest_at(&self, name: &str, place: &RelationPlace, at: u32) -> Option<Option<usize>> {
-        self.latest_keyed(
-            &IdentKey::new_as(name, crate::dialect::NameKind::Relation),
-            place,
-            at,
-        )
-    }
-
-    /// [`Self::latest_at`] of the relation of the normalized name `name`.
-    fn latest_keyed(
-        &self,
-        name: &IdentKey,
-        place: &RelationPlace,
-        at: u32,
-    ) -> Option<Option<usize>> {
-        self.changes
-            .get(name)?
-            .iter()
-            .rev()
-            .find(|change| (change.from..change.until).contains(&at) && change.place == *place)
-            .map(|change| change.table)
-    }
-
-    /// The relation `table` names under `session` at `at`, where an
-    /// earlier statement made one, and where it is: of the relations of
-    /// the name at that point, the one every part the name writes agrees
-    /// with, as the catalog infers a location.
-    /// A name the session leaves to its search path is looked for in each
-    /// schema of it in turn.
-    fn find(
-        &self,
+    /// The relation `table` names under `session` here, where an earlier
+    /// statement made one, and where it is: of the relations of the name
+    /// here, the one every part the name writes agrees with, as the catalog
+    /// infers a location. A name the session leaves to its search path is
+    /// looked for in each schema of it in turn.
+    #[doc(hidden)]
+    pub fn find(
+        self,
         table: &TableRef,
         session: &crate::ir::SessionContext,
-        at: u32,
-    ) -> Option<(&RelationPlace, usize)> {
+    ) -> Option<(&'a RelationPlace, &'a ScriptTable)> {
         if table.server.is_some() {
             return None;
         }
-        let changes = self.changes.get(&IdentKey::new_as(
+        // What the change in force at each place left.
+        let latest = self.view.in_force(&IdentKey::new_as(
             &table.name,
             crate::dialect::NameKind::Relation,
-        ))?;
-        // The last change at each place, of those in force at `at`.
-        let mut latest: Vec<(&RelationPlace, Option<usize>)> = Vec::new();
-        for change in changes
-            .iter()
-            .filter(|change| (change.from..change.until).contains(&at))
-        {
-            match latest.iter_mut().find(|(place, _)| **place == change.place) {
-                Some(slot) => slot.1 = change.table,
-                None => latest.push((&change.place, change.table)),
-            }
-        }
+        ));
         // A name written without a database or schema reaches the
         // session's temporary table of the name first; one written in the
         // session's schema reaches no other.
@@ -4475,9 +3099,9 @@ impl ScriptRelations {
         if (table.db.is_none() && table.schema.is_none()) || in_session_schema {
             let temporary = latest
                 .iter()
-                .find_map(|(place, index)| place.session_temporary.then_some((*place, *index)));
-            if let Some((place, Some(index))) = temporary {
-                return Some((place, index));
+                .find_map(|(place, held)| place.session_temporary.then_some((*place, *held)));
+            if let Some((place, Some(held))) = temporary {
+                return Some((place, held));
             }
         }
         if in_session_schema {
@@ -4486,453 +3110,57 @@ impl ScriptRelations {
         if let Some(path) = searched(table, session) {
             return path
                 .iter()
-                .find_map(|schema| self.find(&in_schema(table, schema), session, at));
+                .find_map(|schema| self.find(&in_schema(table, schema), session));
         }
         let written = RelationPlace::of(table, session);
         unique_location_named_by(
             written.database.as_ref(),
             written.schema.as_ref(),
-            latest.into_iter().filter_map(|(place, index)| {
+            latest.into_iter().filter_map(|(place, held)| {
                 if place.session_temporary {
                     return None;
                 }
                 Some((
-                    (place, index?),
+                    (place, held?),
                     place.database.as_ref(),
                     place.schema.as_ref(),
                 ))
             }),
         )
     }
-}
 
-impl ScriptRelations {
-    /// Whether, past `changes` (in source order, each `depth` bodies deep
-    /// among the bodies that do not hold `at`), the relation is temporary
-    /// on every path into `at`, where it is (`before`) before them. A
-    /// change at that depth sets it; the changes in the bodies of one
-    /// statement leave it temporary where every body that may run does,
-    /// the statement's skipping them included unless it runs exactly one
-    /// of its bodies and each of them is among those bodies.
-    fn temporary_after(
-        &self,
-        changes: &[&RelationChange],
-        depth: usize,
-        before: bool,
-        at: u32,
-    ) -> bool {
-        let mut temporary = before;
-        let mut rest = changes;
-        while let Some((first, _)) = rest.split_first() {
-            let Some(body) = first.unsettled_before(at).get(depth) else {
-                temporary = first
-                    .table
-                    .and_then(|index| self.tables.get(index))
-                    .is_some_and(|held| held.temporary);
-                rest = &rest[1..];
-                continue;
-            };
-            // The changes in the bodies of the statement holding `body`.
-            let owner = body.owner;
-            let held = rest
-                .iter()
-                .take_while(|change| {
-                    change
-                        .unsettled_before(at)
-                        .get(depth)
-                        .is_some_and(|body| body.owner == owner)
-                })
-                .count();
-            let (within, after) = rest.split_at(held);
-            let mut bodies: Vec<std::ops::Range<u32>> = Vec::new();
-            let mut every_body = true;
-            let mut start = 0;
-            while start < within.len() {
-                let range = within[start].unsettled_before(at)[depth].range.clone();
-                let end = start
-                    + within[start..]
-                        .iter()
-                        .take_while(|change| change.unsettled_before(at)[depth].range == range)
-                        .count();
-                every_body &= self.temporary_after(&within[start..end], depth + 1, temporary, at);
-                bodies.push(range);
-                start = end;
-            }
-            let all_alternatives = body
-                .alternatives
-                .is_some_and(|alternatives| bodies.len() == alternatives);
-            temporary = every_body && (all_alternatives || temporary);
-            rest = after;
+    /// The table `table` names under `session` here, and where it is, where
+    /// only the rows statements before wrote into it are known.
+    #[doc(hidden)]
+    pub fn find_written(
+        self,
+        table: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<(&'a RelationPlace, &'a ScriptTable)> {
+        if table.server.is_some() {
+            return None;
         }
-        temporary
+        let named = RelationPlace::of(table, session);
+        let name = IdentKey::new_as(&table.name, crate::dialect::NameKind::Relation);
+        unique_location_named_by(
+            named.database.as_ref(),
+            named.schema.as_ref(),
+            self.view.written(&name).into_iter().map(|(place, held)| {
+                (
+                    (place, held),
+                    place.database.as_ref(),
+                    place.schema.as_ref(),
+                )
+            }),
+        )
     }
-}
 
-/// Where a table renamed to the name `to` writes stands: at the parts that
-/// name writes, and for those it omits, at the renamed table's place
-/// (`from`), where it is known; else where the session puts the name.
-fn renamed_place(
-    to: &TableRef,
-    from: Option<&RelationPlace>,
-    session: &crate::ir::SessionContext,
-) -> RelationPlace {
-    let Some(from) = from else {
-        return RelationPlace::of(to, session);
-    };
-    if to.db.is_none() && to.schema.is_none() {
-        return from.clone();
+    /// The relation in force here that `table` is the catalog table of.
+    #[doc(hidden)]
+    pub fn holding(self, table: &CatalogTable) -> Option<&'a ScriptTable> {
+        self.view.holding(table)
     }
-    RelationPlace {
-        database: to
-            .db
-            .as_deref()
-            .map(|s| IdentKey::new_as(s, crate::dialect::NameKind::Relation))
-            .or_else(|| from.database.clone()),
-        schema: to
-            .schema
-            .as_deref()
-            .map(|s| IdentKey::new_as(s, crate::dialect::NameKind::Relation))
-            .or_else(|| from.schema.clone()),
-        session_temporary: false,
-    }
-}
 
-/// Whether `mutation` changes a table's columns or their tags, or may.
-fn changes_columns(mutation: &DdlSchemaMutation) -> bool {
-    match mutation {
-        DdlSchemaMutation::AddColumn { .. }
-        | DdlSchemaMutation::DropColumn { .. }
-        | DdlSchemaMutation::RenameColumn { .. }
-        | DdlSchemaMutation::PlaceColumn { .. }
-        | DdlSchemaMutation::SwapWith { .. }
-        | DdlSchemaMutation::SetColumnTags { .. }
-        | DdlSchemaMutation::UnsetColumnTags { .. }
-        | DdlSchemaMutation::SetColumnType { .. }
-        | DdlSchemaMutation::ColumnsUnread => true,
-        DdlSchemaMutation::RenameTo { .. } | DdlSchemaMutation::NamesUnread => false,
-    }
-}
-
-/// `tag`, a tag a statement names, at the database and schema `session`
-/// fills the parts its name omits with, as a table's name is placed;
-/// a part neither gives stays unknown.
-pub(crate) fn tag_in_session(tag: &CatalogTag, session: &crate::ir::SessionContext) -> CatalogTag {
-    let named = TableRef {
-        server: None,
-        db: tag.tag_database.clone(),
-        schema: tag.tag_schema.clone(),
-        name: tag.tag_name.clone(),
-        span: None,
-        unknown: None,
-    };
-    let (database, schema) = crate::ir::span_extract::session_default_parts(&named, session);
-    // A part the name writes is folded already; one the session gives is
-    // folded here.
-    let placed = |written: &Option<String>, given: Option<&str>| {
-        written.clone().or_else(|| {
-            given.map(|s| {
-                crate::ir::normalize::normalize_identifier_as(s, crate::dialect::NameKind::Relation)
-            })
-        })
-    };
-    CatalogTag {
-        tag_database: placed(&tag.tag_database, database),
-        tag_schema: placed(&tag.tag_schema, schema),
-        tag_name: tag.tag_name.clone(),
-        tag_value: tag.tag_value.clone(),
-    }
-}
-
-/// Whether the tags `a` and `b` are the same, part for part and value.
-fn same_tag(a: &CatalogTag, b: &CatalogTag) -> bool {
-    a.tag_database == b.tag_database
-        && a.tag_schema == b.tag_schema
-        && a.tag_name == b.tag_name
-        && a.tag_value == b.tag_value
-}
-
-/// Whether the tag `held` is the one `named`, placed by its session
-/// ([`tag_in_session`]), names: the same name, database and schema, a part
-/// unknown on one side and known on the other being no match. `named`'s
-/// parts are folded as written. `held`'s are as recorded: where a
-/// statement wrote it (`written`), folded as written and compared as they
-/// are; where the catalog recorded it, folded once.
-fn tag_named(held: &CatalogTag, named: &CatalogTag, written: bool) -> bool {
-    let part = |held: &str, named: &str| {
-        held == named
-            || (!written
-                && IdentKey::new_as(held, crate::dialect::NameKind::Relation).as_str() == named)
-    };
-    let same = |held: Option<&str>, named: Option<&str>| match (held, named) {
-        (Some(held), Some(named)) => part(held, named),
-        (None, None) => true,
-        (Some(_), None) | (None, Some(_)) => false,
-    };
-    part(&held.tag_name, &named.tag_name)
-        && same(held.tag_schema.as_deref(), named.tag_schema.as_deref())
-        && same(held.tag_database.as_deref(), named.tag_database.as_deref())
-}
-
-/// Change `relation`'s columns, and the keys that name them, as
-/// `mutations` add, rename, move and drop them, in order, each added or
-/// moved column put where its placement says, and the tags of each column
-/// as they set and unset them, each tag placed by `session`. A swap leaves
-/// no column known; a change not read leaves the listed columns known, any
-/// other name undecided and their order not known. A table that lists no
-/// column has columns not known, and no change makes them known.
-fn edit_columns(
-    relation: &mut ScriptTable,
-    mutations: &[DdlSchemaMutation],
-    session: &crate::ir::SessionContext,
-) {
-    let table = &mut relation.table;
-    if table.columns.is_empty() {
-        return;
-    }
-    let values = &mut relation.values;
-    let written = &mut relation.written;
-    let key = |name: &str| IdentKey::new_as(name, NameKind::Column);
-    // Whether `held`, a tag of the column `column`, is one a statement wrote.
-    let wrote = |written: &std::collections::BTreeMap<IdentKey, Vec<CatalogTag>>,
-                 column: &IdentKey,
-                 held: &CatalogTag| {
-        written
-            .get(column)
-            .is_some_and(|tags| tags.iter().any(|tag| same_tag(tag, held)))
-    };
-    for mutation in mutations {
-        match mutation {
-            DdlSchemaMutation::RenameTo { .. } | DdlSchemaMutation::NamesUnread => {}
-            DdlSchemaMutation::SwapWith { .. } => {
-                table.columns.clear();
-                table.constraints.clear();
-                return;
-            }
-            // A change not read may give any column another type, or put
-            // one at another place.
-            DdlSchemaMutation::ColumnsUnread => {
-                relation.listing = ColumnListing::Some;
-                table.columns_in_order = false;
-                for column in &mut table.columns {
-                    column.data_type = None;
-                }
-            }
-            DdlSchemaMutation::AddColumn {
-                column_name,
-                placement,
-            } => {
-                let added = key(column_name);
-                if !table
-                    .columns
-                    .iter()
-                    .any(|column| key(&column.name.name) == added)
-                {
-                    let column = made_column(column_name, Vec::new());
-                    match placed_at(&table.columns, placement) {
-                        Some(at) => table.columns.insert(at, column),
-                        // After a column the table is not known to have: at
-                        // a place not known.
-                        None => {
-                            table.columns.push(column);
-                            table.columns_in_order = false;
-                        }
-                    }
-                }
-            }
-            DdlSchemaMutation::PlaceColumn {
-                column_name,
-                placement,
-            } => {
-                let moved = key(column_name);
-                match table
-                    .columns
-                    .iter()
-                    .position(|column| key(&column.name.name) == moved)
-                {
-                    Some(at) => {
-                        let column = table.columns.remove(at);
-                        match placed_at(&table.columns, placement) {
-                            Some(to) => table.columns.insert(to, column),
-                            // After a column the table is not known to have:
-                            // at a place not known.
-                            None => {
-                                table.columns.insert(at, column);
-                                table.columns_in_order = false;
-                            }
-                        }
-                    }
-                    // A column the table is not known to have is one it has,
-                    // at a place not known.
-                    None => {
-                        table.columns.push(made_column(column_name, Vec::new()));
-                        table.columns_in_order = false;
-                    }
-                }
-            }
-            DdlSchemaMutation::DropColumn { column_name } => {
-                let dropped = key(column_name);
-                table
-                    .columns
-                    .retain(|column| key(&column.name.name) != dropped);
-                table.constraints.retain(|constraint| {
-                    !constraint.columns.iter().any(|c| key(&c.name) == dropped)
-                });
-                values.remove(&dropped);
-                written.remove(&dropped);
-            }
-            DdlSchemaMutation::RenameColumn { from, to } => {
-                let old = key(from);
-                if let Some(value) = values.remove(&old) {
-                    values.insert(key(to), value);
-                }
-                if let Some(tags) = written.remove(&old) {
-                    written.insert(key(to), tags);
-                }
-                let renamed = CatalogIdent::from_name(to.clone());
-                let mut found = false;
-                for column in &mut table.columns {
-                    if key(&column.name.name) == old {
-                        column.name = renamed.clone();
-                        found = true;
-                    }
-                }
-                // A column the table is not known to have is one it has
-                // under its new name from then on, at a place not known.
-                if !found {
-                    table.columns.push(made_column(to, Vec::new()));
-                    table.columns_in_order = false;
-                }
-                for constraint in &mut table.constraints {
-                    for column in &mut constraint.columns {
-                        if key(&column.name) == old {
-                            *column = renamed.clone();
-                        }
-                    }
-                }
-            }
-            DdlSchemaMutation::SetColumnTags { column_name, tags } => {
-                let tagged = key(column_name);
-                let tags: Vec<CatalogTag> = tags
-                    .iter()
-                    .map(|tag| tag_in_session(tag, session))
-                    .collect();
-                for column in &mut table.columns {
-                    if key(&column.name.name) == tagged {
-                        column.tags.retain(|held| {
-                            let by_statement = wrote(written, &tagged, held);
-                            !tags.iter().any(|tag| tag_named(held, tag, by_statement))
-                        });
-                        column.tags.extend(tags.iter().cloned());
-                    }
-                }
-                let recorded = written.entry(tagged.clone()).or_default();
-                recorded.retain(|held| !tags.iter().any(|tag| tag_named(held, tag, true)));
-                recorded.extend(tags.iter().cloned());
-                // A tag the script sets labels the column's value itself, in
-                // place of one of its name the value carried.
-                if let Some(value) = values.get_mut(&tagged) {
-                    value.exposure = None;
-                    value
-                        .tags
-                        .retain(|held| !tags.iter().any(|tag| tag_named(held, tag, false)));
-                }
-            }
-            DdlSchemaMutation::SetColumnType {
-                column_name,
-                data_type,
-            } => {
-                let retyped = key(column_name);
-                for column in &mut table.columns {
-                    if key(&column.name.name) == retyped {
-                        column.data_type = data_type.clone();
-                    }
-                }
-            }
-            DdlSchemaMutation::UnsetColumnTags { column_name, tags } => {
-                let untagged = key(column_name);
-                let tags: Vec<CatalogTag> = tags
-                    .iter()
-                    .map(|tag| tag_in_session(tag, session))
-                    .collect();
-                for column in &mut table.columns {
-                    if key(&column.name.name) == untagged {
-                        column.tags.retain(|held| {
-                            let by_statement = wrote(written, &untagged, held);
-                            !tags.iter().any(|tag| tag_named(held, tag, by_statement))
-                        });
-                    }
-                }
-                if let Some(recorded) = written.get_mut(&untagged) {
-                    recorded.retain(|held| !tags.iter().any(|tag| tag_named(held, tag, true)));
-                }
-                if let Some(value) = values.get_mut(&untagged) {
-                    value
-                        .tags
-                        .retain(|held| !tags.iter().any(|tag| tag_named(held, tag, false)));
-                }
-            }
-        }
-    }
-}
-
-/// The index among `columns` that `placement` puts a column at; `None`
-/// after a column not among them.
-fn placed_at(columns: &[CatalogColumn], placement: &ColumnPlacement) -> Option<usize> {
-    match placement {
-        ColumnPlacement::Last => Some(columns.len()),
-        ColumnPlacement::First => Some(0),
-        ColumnPlacement::After(name) => {
-            let follows = IdentKey::new_as(name, NameKind::Column);
-            columns
-                .iter()
-                .position(|held| IdentKey::new_as(&held.name.name, NameKind::Column) == follows)
-                .map(|at| at + 1)
-        }
-    }
-}
-
-/// A column a statement makes, named `name` as written, carrying `tags`.
-pub(crate) fn made_column(name: &str, tags: Vec<CatalogTag>) -> CatalogColumn {
-    CatalogColumn {
-        name: CatalogIdent::from_name(name),
-        data_type: None,
-        nullable: None,
-        tags,
-    }
-}
-
-/// A relation a statement makes, named `name` as written, with `columns`.
-fn made_table(name: &str, columns: Vec<CatalogColumn>) -> CatalogTable {
-    CatalogTable {
-        name: CatalogIdent::from_name(name),
-        kind: CatalogTableKind::Unknown,
-        columns,
-        row_count_estimate: None,
-        row_count_estimate_as_of: None,
-        bytes_estimate: None,
-        bytes_estimate_as_of: None,
-        constraints: Vec::new(),
-        comment: None,
-        tags: Vec::new(),
-        columns_in_order: false,
-    }
-}
-
-/// A script's relations as the statement starting at a point finds them.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RelationsAt<'a> {
-    relations: &'a ScriptRelations,
-    at: u32,
-}
-
-impl RelationsAt<'static> {
-    /// No relation.
-    pub(crate) fn none() -> Self {
-        NO_RELATIONS.at(0)
-    }
-}
-
-impl<'a> RelationsAt<'a> {
     /// The path the files of the table
     /// `table_ref` names under `session` are at, where an earlier statement
     /// made it over one or moved it there and none dropped it since.
@@ -4942,9 +3170,8 @@ impl<'a> RelationsAt<'a> {
         session: &crate::ir::SessionContext,
     ) -> Option<&'a TableLocation> {
         let table_ref = &self.resolved(None, table_ref, session);
-        self.relations
-            .find(table_ref, session, self.at)
-            .and_then(|(_, index)| self.relations.tables.get(index)?.location.as_ref())
+        self.find(table_ref, session)
+            .and_then(|(_, held)| held.location.as_ref())
     }
 
     /// The table `table_ref` names under `session`: one an earlier
@@ -4953,17 +3180,15 @@ impl<'a> RelationsAt<'a> {
     /// else the one `catalog`, where one is attached, has, as the script's
     /// column changes leave it, unless a statement dropped it or renamed it
     /// away; else one an earlier statement made ([`ScriptRelations`]).
-    pub(crate) fn catalogued_table(
+    #[doc(hidden)]
+    pub fn catalogued_table(
         self,
         catalog: Option<&'a CatalogIndex>,
         table_ref: &TableRef,
         session: &crate::ir::SessionContext,
     ) -> Option<&'a CatalogTable> {
         let table_ref = &self.resolved(catalog, table_ref, session);
-        let held = self
-            .relations
-            .find(table_ref, session, self.at)
-            .and_then(|(place, index)| Some((place, self.relations.tables.get(index)?)));
+        let held = self.find(table_ref, session);
         let catalogued = catalog.and_then(|catalog| catalog.catalogued_place(table_ref, session));
         match (catalogued, held) {
             (
@@ -4977,7 +3202,17 @@ impl<'a> RelationsAt<'a> {
                     },
                 )),
             )
-            | (None, Some((_, ScriptTable { table, .. }))) => Some(table),
+            | (
+                None,
+                Some((
+                    _,
+                    ScriptTable {
+                        table,
+                        origin: RelationOrigin::Made | RelationOrigin::Catalogued,
+                        ..
+                    },
+                )),
+            ) => Some(table),
             (
                 Some((place, catalogued)),
                 Some((
@@ -4993,15 +3228,35 @@ impl<'a> RelationsAt<'a> {
             } else {
                 catalogued
             }),
-            (Some((place, table)), None) => (!self.removed(table_ref, &place)).then_some(table),
-            (None, None) => None,
+            (
+                Some((place, table)),
+                None
+                | Some((
+                    _,
+                    ScriptTable {
+                        origin: RelationOrigin::Written,
+                        ..
+                    },
+                )),
+            ) => (!self.removed(table_ref, &place)).then_some(table),
+            (
+                None,
+                None
+                | Some((
+                    _,
+                    ScriptTable {
+                        origin: RelationOrigin::Written,
+                        ..
+                    },
+                )),
+            ) => None,
         }
     }
 
     /// Whether one of the script's own statements before this point made,
     /// replaced, altered the columns of, renamed or dropped the relation
     /// `table_ref` names under `session`, whatever is known of it, or a
-    /// script run before it left the name to the run ([`ScriptRelations::left`]):
+    /// script run before it left the name to the run:
     /// what the name denotes here is the run's to say, not that of another
     /// script that makes a relation of the name.
     pub(crate) fn names(
@@ -5014,12 +3269,10 @@ impl<'a> RelationsAt<'a> {
             return false;
         }
         let table_ref = &self.resolved(catalog, table_ref, session);
-        let Some(named) = self.relations.named.get(&IdentKey::new_as(
+        let named = self.view.named(&IdentKey::new_as(
             &table_ref.name,
             crate::dialect::NameKind::Relation,
-        )) else {
-            return false;
-        };
+        ));
         let bare = table_ref.db.is_none() && table_ref.schema.is_none();
         let written = RelationPlace::of(table_ref, session);
         let agrees = |written: &Option<IdentKey>, part: &Option<IdentKey>| match (written, part) {
@@ -5027,63 +3280,34 @@ impl<'a> RelationsAt<'a> {
             (Some(_), None) | (None, Some(_)) | (None, None) => true,
         };
         named
-            .iter()
-            .filter(|naming| (naming.from..naming.until).contains(&self.at))
-            .any(|naming| match naming.place.session_temporary {
+            .into_iter()
+            .any(|place| match place.session_temporary {
                 true => bare,
                 false => {
-                    agrees(&written.database, &naming.place.database)
-                        && agrees(&written.schema, &naming.place.schema)
+                    agrees(&written.database, &place.database)
+                        && agrees(&written.schema, &place.schema)
                 }
             })
     }
 
-    /// Whether `table_ref` names, under `session`, a relation a statement
-    /// of the script before this point made or changed.
-    pub(crate) fn holds(
-        self,
-        catalog: Option<&CatalogIndex>,
-        table_ref: &TableRef,
-        session: &crate::ir::SessionContext,
-    ) -> bool {
-        let table_ref = self.resolved(catalog, table_ref, session);
-        self.relations.find(&table_ref, session, self.at).is_some()
-    }
-
     /// Whether the relation `table_ref` names under `session` here is a
     /// temporary table an earlier statement of the script made, on every
-    /// path into this point: on each, the last change at its place leaves
-    /// a temporary table.
-    pub(crate) fn temporary(
-        self,
-        table_ref: &TableRef,
-        session: &crate::ir::SessionContext,
-    ) -> bool {
-        let relations = self.relations;
-        let at = self.at;
-        let Some((place, _)) = relations.find(table_ref, session, at) else {
-            return false;
-        };
-        let Some(changes) = relations.changes.get(&IdentKey::new_as(
-            &table_ref.name,
-            crate::dialect::NameKind::Relation,
-        )) else {
-            return false;
-        };
-        let in_force: Vec<&RelationChange> = changes
-            .iter()
-            .filter(|change| (change.from..change.until).contains(&at) && change.place == *place)
-            .collect();
-        relations.temporary_after(&in_force, 0, false, at)
+    /// path into this point.
+    #[doc(hidden)]
+    pub fn temporary(self, table_ref: &TableRef, session: &crate::ir::SessionContext) -> bool {
+        self.find(table_ref, session)
+            .is_some_and(|(_, held)| held.temporary)
     }
 
     /// Whether `table`, as [`Self::catalogued_table`] answered it, has no
     /// column but those it lists, as far as the script's statements say:
     /// false where one changed its columns in a way not read.
-    pub(crate) fn lists_every_column(self, table: &CatalogTable) -> bool {
-        !self.relations.tables.iter().any(|held| {
-            std::ptr::eq(&held.table, table) && matches!(held.listing, ColumnListing::Some)
-        })
+    #[doc(hidden)]
+    pub fn lists_every_column(self, table: &CatalogTable) -> bool {
+        !self
+            .view
+            .holding(table)
+            .is_some_and(|held| matches!(held.listing, ColumnListing::Some))
     }
 
     /// What reasoning found of the value of the column `column` (a
@@ -5094,39 +3318,25 @@ impl<'a> RelationsAt<'a> {
         table: &CatalogTable,
         column: &IdentKey,
     ) -> Option<&'a MadeValue> {
-        self.relations
-            .tables
-            .iter()
-            .find(|held| std::ptr::eq(&held.table, table))
-            .and_then(|held| held.values.get(column))
+        self.view.holding(table).and_then(|held| held.value(column))
     }
 
     /// Whether the rows of `table`, as [`Self::catalogued_table`] answered
     /// it, hold none: a filter of the query a statement made it from
     /// contradicted what its input held ([`ScriptTable::holds_no_row`]).
-    pub(crate) fn holds_no_row(self, table: &CatalogTable) -> bool {
-        self.relations
-            .tables
-            .iter()
-            .find(|held| std::ptr::eq(&held.table, table))
+    #[doc(hidden)]
+    pub fn holds_no_row(self, table: &CatalogTable) -> bool {
+        self.view
+            .holding(table)
             .is_some_and(|held| held.holds_no_row)
     }
 
-    /// The values of the columns of `table`, as [`Self::column_value`]
-    /// gives them, and the tags statements wrote on them.
-    #[allow(clippy::type_complexity)] // the two per-column maps a held table keeps
-    fn made_of(
-        self,
-        table: &CatalogTable,
-    ) -> (
-        std::collections::BTreeMap<IdentKey, MadeValue>,
-        std::collections::BTreeMap<IdentKey, Vec<CatalogTag>>,
-    ) {
-        self.relations
-            .tables
-            .iter()
-            .find(|held| std::ptr::eq(&held.table, table))
-            .map(|held| (held.values.clone(), held.written.clone()))
+    /// How `table`, as [`Self::catalogued_table`] answered it, holds its
+    /// columns' values: a table of the catalog as a table does.
+    pub(crate) fn made_as(self, table: &CatalogTable) -> crate::ir::made_from::MadeAs {
+        self.view
+            .holding(table)
+            .map(|held| held.made_as)
             .unwrap_or_default()
     }
 
@@ -5140,13 +3350,13 @@ impl<'a> RelationsAt<'a> {
         session: &crate::ir::SessionContext,
     ) -> Option<bool> {
         let table_ref = &self.resolved(Some(catalog), table_ref, session);
-        if self.relations.find(table_ref, session, self.at).is_some() {
+        if self.find(table_ref, session).is_some() {
             return Some(true);
         }
         match catalog.catalogued_place(table_ref, session) {
             Some((place, _)) if self.removed(table_ref, &place) => Some(false),
-            Some((_, table)) => catalog.table_presence(Some(table)),
-            None => catalog.table_presence(None),
+            Some((_, table)) => catalog.table_presence(table_ref, Some(table)),
+            None => catalog.table_presence(table_ref, None),
         }
     }
 
@@ -5155,36 +3365,51 @@ impl<'a> RelationsAt<'a> {
     /// path where a statement before made the name or `catalog` has it and
     /// no statement dropped it, else in the path's first; as written where
     /// it names a temporary table of the session's own.
-    pub(crate) fn resolved(
+    #[doc(hidden)]
+    pub fn resolved(
         self,
         catalog: Option<&CatalogIndex>,
         table_ref: &TableRef,
         session: &crate::ir::SessionContext,
     ) -> TableRef {
-        let Some(path) = searched(table_ref, session) else {
+        let first = searched(table_ref, session).and_then(<[String]>::first);
+        let temporary = self
+            .find(table_ref, session)
+            .is_some_and(|(place, _)| place.session_temporary);
+        let Some(first) = first.filter(|_| !temporary) else {
             return table_ref.clone();
         };
+        self.found_on_path(catalog, table_ref, session)
+            .unwrap_or_else(|| in_schema(table_ref, first))
+    }
+
+    /// `table_ref` in the first schema of the session's search path where a
+    /// statement before made the name or `catalog` has it and no statement
+    /// dropped it; `None` where the session does not leave its schema to the
+    /// path, or the run knows it in none of them.
+    #[doc(hidden)]
+    pub fn found_on_path(
+        self,
+        catalog: Option<&CatalogIndex>,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<TableRef> {
+        let path = searched(table_ref, session)?;
         let temporary = self
-            .relations
-            .find(table_ref, session, self.at)
+            .find(table_ref, session)
             .is_some_and(|(place, _)| place.session_temporary);
         if temporary {
-            return table_ref.clone();
+            return None;
         }
         let holds = |candidate: &TableRef| {
-            self.relations.find(candidate, session, self.at).is_some()
+            self.find(candidate, session).is_some()
                 || catalog
                     .and_then(|catalog| catalog.catalogued_place(candidate, session))
                     .is_some_and(|(place, _)| !self.removed(candidate, &place))
         };
-        let mut candidates = path.iter().map(|schema| in_schema(table_ref, schema));
-        let first = candidates.next();
-        first
-            .clone()
-            .filter(|candidate| holds(candidate))
-            .or_else(|| candidates.find(|candidate| holds(candidate)))
-            .or(first)
-            .unwrap_or_else(|| table_ref.clone())
+        path.iter()
+            .map(|schema| in_schema(table_ref, schema))
+            .find(|candidate| holds(candidate))
     }
 
     /// Where the name `table_ref` may resolve under `session`
@@ -5193,7 +3418,8 @@ impl<'a> RelationsAt<'a> {
     /// to hold it, the one schema where that is the first; any schema
     /// where the path names none, or names the session's user (`$user`),
     /// whose schema the run does not know.
-    pub(crate) fn resolution(
+    #[doc(hidden)]
+    pub fn resolution(
         self,
         catalog: Option<&CatalogIndex>,
         table_ref: &TableRef,
@@ -5203,14 +3429,13 @@ impl<'a> RelationsAt<'a> {
             return Resolution::One(table_ref.clone());
         };
         let temporary = self
-            .relations
-            .find(table_ref, session, self.at)
+            .find(table_ref, session)
             .is_some_and(|(place, _)| place.session_temporary);
         if temporary {
             return Resolution::One(table_ref.clone());
         }
         let holds = |candidate: &TableRef| {
-            self.relations.find(candidate, session, self.at).is_some()
+            self.find(candidate, session).is_some()
                 || catalog
                     .and_then(|catalog| catalog.catalogued_place(candidate, session))
                     .is_some_and(|(place, _)| !self.removed(candidate, &place))
@@ -5239,7 +3464,10 @@ impl<'a> RelationsAt<'a> {
     /// relation `table_ref` names at `place` dropped it or renamed it away.
     fn removed(self, table_ref: &TableRef, place: &RelationPlace) -> bool {
         matches!(
-            self.relations.latest_at(&table_ref.name, place, self.at),
+            self.latest(
+                &IdentKey::new_as(&table_ref.name, crate::dialect::NameKind::Relation),
+                place
+            ),
             Some(None)
         )
     }
@@ -5657,6 +3885,7 @@ fn extract_tables_from_function_arg(
         AstFunctionArg::Unparsed { .. }
         | AstFunctionArg::DataType { .. }
         | AstFunctionArg::NonValue { .. }
+        | AstFunctionArg::Stage { .. }
         | AstFunctionArg::Introduced {
             value:
                 crate::ast::AstIntroducedValue::DataType { .. }

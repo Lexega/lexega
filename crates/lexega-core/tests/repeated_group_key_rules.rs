@@ -92,6 +92,7 @@ fn a_volatile_subquery_item_named_by_a_group_key_is_non_deterministic() {
 
 fn column(name: &str, tags: Vec<CatalogTag>) -> CatalogColumn {
     CatalogColumn {
+        declared: Default::default(),
         name: CatalogIdent {
             name: name.to_string(),
         },
@@ -104,6 +105,9 @@ fn column(name: &str, tags: Vec<CatalogTag>) -> CatalogColumn {
 /// `ANALYTICS.PUBLIC.CUSTOMERS(ID, SSN)`, `SSN` tagged `PII=SSN`.
 fn catalog_with_tagged_ssn() -> CatalogIndex {
     let snapshot = CatalogSnapshot {
+        definitions: Vec::new(),
+        definitions_unread: Vec::new(),
+        listed_at: None,
         schema_version: CATALOG_SCHEMA_VERSION,
         listing: lexega_core::catalog::CatalogListing::Inventory,
         generated_at: None,
@@ -121,6 +125,7 @@ fn catalog_with_tagged_ssn() -> CatalogIndex {
                     name: "PUBLIC".to_string(),
                 },
                 tables: vec![CatalogTable {
+                    format: None,
                     name: CatalogIdent {
                         name: "CUSTOMERS".to_string(),
                     },

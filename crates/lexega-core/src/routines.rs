@@ -6,11 +6,11 @@
 
 use crate::flatten::flatten_stmts_for_rules;
 use crate::statement_runs::{holding_body, runs_as_routine};
-use crate::{ast, catalog, dialect, facts, ir, lexer, IdentKey};
+use crate::{ast, dialect, facts, ir, lexer, IdentKey};
 
 /// The routine the dialect documents that the name written at `name` of
 /// `sql` calls ([`dialect::Dialect::system_routine`]), where it is one.
-pub(crate) fn documented_routine(
+pub fn documented_routine(
     sql: &str,
     name: Option<lexer::token::Span>,
 ) -> Option<&'static dialect::SystemRoutine> {
@@ -30,7 +30,7 @@ pub(crate) fn documented_routine(
 /// ..." (CREATE FUNCTION, Notes). The other dialects do not state it: two
 /// types that differ only in them may or may not be one. `None` where a
 /// type is not written.
-pub(crate) fn param_types(
+pub fn param_types(
     params: &[ast::AstProcedureParam],
     sql: &str,
     dialect: &dyn dialect::Dialect,
@@ -46,7 +46,7 @@ pub(crate) fn param_types(
 /// The types of every one of `params`, an `OUT` one's included
 /// ([`param_types`]): a `DROP PROCEDURE` that writes no mode may list them
 /// ([`dialect::Dialect::unmarked_procedure_drop`]).
-pub(crate) fn every_param_type(
+pub fn every_param_type(
     params: &[ast::AstProcedureParam],
     sql: &str,
     dialect: &dyn dialect::Dialect,
@@ -89,16 +89,10 @@ fn types_of(
 /// [`type_key`] reads it: without the length, precision or scale written in
 /// parentheses after its name, and with them where the dialect does not
 /// state that they are discarded.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct ParamType {
-    name: String,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ParamType {
+    pub name: String,
     with_modifiers: Option<String>,
-}
-
-/// Whether the signatures `a` and `b` may be one: each type of one name
-/// with the other's, whatever modifiers they write.
-pub(crate) fn signatures_may_match(a: &[ParamType], b: &[ParamType]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.name == b.name)
 }
 
 /// The type `written` names, as a routine's signature or a comparison of
@@ -121,9 +115,49 @@ enum Modifiers {
     Dropped,
 }
 
+/// `written`, a type as a statement or a catalog writes it, with its name
+/// written bare where that names the same type: without the quotes around a
+/// part ([`dialect::Dialect::quoted_type_reads_bare`]), and without the
+/// schema of the dialect's own types
+/// ([`dialect::Dialect::builtin_type_schema`]). T-SQL `[sys].[nvarchar](50)`
+/// is `nvarchar(50)`, `[dbo].[Flag]` is `dbo.Flag`.
+pub(crate) fn plain_type<'a>(
+    written: &'a str,
+    dialect: &dyn dialect::Dialect,
+) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    if !written.contains(['.', '"', '[', '`']) {
+        return Cow::Borrowed(written);
+    }
+    let name = match written.trim_end().ends_with(')') {
+        true => ir::utils::name_before_argument_list(written).unwrap_or(written),
+        false => written,
+    };
+    let segments = ir::utils::dotted_name_segments(name, 0);
+    let parts: Vec<Cow<'_, str>> = segments
+        .iter()
+        .filter_map(|&segment| ir::utils::slice_span(name, segment))
+        .map(|part| {
+            dialect::identifier_quoted_inner(part.trim())
+                .filter(|inner| dialect.quoted_type_reads_bare(inner))
+                .unwrap_or(Cow::Borrowed(part))
+        })
+        .collect();
+    let in_own_schema = |schema: &str| {
+        dialect
+            .builtin_type_schema()
+            .is_some_and(|own| own.eq_ignore_ascii_case(schema.trim()))
+    };
+    let named = match parts.as_slice() {
+        [schema, own] if in_own_schema(schema) => std::slice::from_ref(own),
+        all => all,
+    };
+    Cow::Owned(named.join(".") + &written[name.len()..])
+}
+
 /// [`type_key`], with the modifiers written as `modifiers` says.
 fn written_type_key(written: &str, dialect: &dyn dialect::Dialect, modifiers: Modifiers) -> String {
-    let folded = written.to_ascii_lowercase();
+    let folded = plain_type(written, dialect).to_ascii_lowercase();
     // The words of the name, apart from what `(…)` and `[…]` hold.
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
@@ -191,28 +225,9 @@ fn written_type_key(written: &str, dialect: &dyn dialect::Dialect, modifiers: Mo
     }
 }
 
-/// The parameters of the routine `stmt` defines, in order, `sql` the
-/// script's text; `None` for a statement that defines none.
-pub(crate) fn routine_params(stmt: &ast::AstStmt, sql: &str) -> Option<Vec<catalog::RoutineParam>> {
-    let created = ir::dynamic_sql::created_routine_parts(stmt)?;
-    Some(
-        created
-            .params
-            .iter()
-            .map(|param| catalog::RoutineParam {
-                name: param
-                    .name_span
-                    .and_then(|span| ir::utils::slice_span(sql, span))
-                    .map(|name| IdentKey::new_as(name, ir::normalize::NameKind::Column)),
-                assigns: passes_back(param.mode),
-            })
-            .collect(),
-    )
-}
-
 /// Whether a parameter of `mode` gives the caller's argument the value it
 /// holds where the routine returns (`OUT`, `INOUT`, T-SQL `OUTPUT`).
-pub(crate) fn passes_back(mode: ast::ProcedureParamMode) -> bool {
+pub fn passes_back(mode: ast::ProcedureParamMode) -> bool {
     match mode {
         ast::ProcedureParamMode::Out | ast::ProcedureParamMode::InOut => true,
         ast::ProcedureParamMode::In | ast::ProcedureParamMode::Variadic => false,
@@ -231,7 +246,7 @@ pub(crate) fn routine_own_name(span: lexer::token::Span, sql: &str) -> facts::Id
 }
 
 /// The parts of the routine name written at `span` ([`ir::lower::routine_name`]).
-pub(crate) fn routine_name(span: lexer::token::Span, sql: &str) -> Vec<IdentKey> {
+pub fn routine_name(span: lexer::token::Span, sql: &str) -> Vec<IdentKey> {
     sql.get(span.start as usize..span.end as usize)
         .map(ir::lower::routine_name)
         .unwrap_or_default()
@@ -239,9 +254,7 @@ pub(crate) fn routine_name(span: lexer::token::Span, sql: &str) -> Vec<IdentKey>
 
 /// The identity the parts of a routine's name write: its own name last,
 /// then its schema and its database where they are written.
-pub(crate) fn routine_parts_identity(
-    parts: &[IdentKey],
-) -> Option<facts::reasoning::TableIdentity> {
+pub fn routine_parts_identity(parts: &[IdentKey]) -> Option<facts::reasoning::TableIdentity> {
     let (name, qualifiers) = parts.split_last()?;
     let mut qualifiers = qualifiers
         .iter()

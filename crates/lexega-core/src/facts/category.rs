@@ -550,11 +550,10 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::DropTrigger
         | K::PgCreateTrigger
         | K::PgAlterTrigger
-        | K::PgDropTrigger
         | K::PgCreateEventTrigger
+        | K::PgAlterEventTrigger
         | K::PgAlterTableTriggerState
         | K::CreateMysqlTrigger
-        | K::MssqlDropTrigger
         | K::MssqlTriggerState
         | K::PgCreateRule
         | K::PgAlterRule
@@ -589,6 +588,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::AlterNotebook
         | K::DropNotebook
         | K::CreateSnapshot
+        | K::CreateClassInstance
         | K::AlterSnapshot
         | K::DropSnapshot
         | K::DropObject

@@ -32,6 +32,13 @@ use crate::ir::scalar::ScalarExpr;
 use crate::ir::visitor::{walk_rel_plan, walk_scalar_expr, RelPlanVisitor};
 use crate::lexer::token::Span;
 
+mod values;
+
+pub use values::{
+    function_gives_plain_value, gives_plain_value, keeps_plain_values, with_plain_values, TextCut,
+    ValueOf,
+};
+
 /// Structural projection of a single dynamic-SQL call site.
 #[derive(Debug, Clone)]
 pub struct DynamicSqlCallIr {
@@ -290,7 +297,7 @@ pub enum DynamicSqlParameterizationIr {
 
 /// Sanitizer applied to an unresolved operand at the point it is spliced
 /// into a dynamic query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HoleQuoting {
     /// No quoting function — the value is concatenated directly.
     Raw,
@@ -298,6 +305,17 @@ pub enum HoleQuoting {
     IdentQuoter,
     /// A string-literal quoter (`quote_literal` / `QUOTE` / `%L`).
     LitQuoter,
+    /// None needed: the value is a number, a date or an id, which breaks out of
+    /// no slot.
+    Number,
+    /// Each `'` of the value written twice (`REPLACE(v, '\'', '\'\'')`), or
+    /// twice for each of so many strings one inside the other (four times for
+    /// two), under a dialect whose `'…'` strings read no other escape: it
+    /// breaks out of no such string, and is raw anywhere else.
+    QuotesDoubled(u8),
+    /// None needed: whichever of several texts it is, the script itself
+    /// writes it.
+    OwnText,
 }
 
 /// Where an unresolved operand lands in the assembled dynamic-SQL string.
@@ -335,6 +353,11 @@ pub struct SpliceClass {
 pub trait ShapeRefiner {
     /// Shape of a `||` / `+` / `CONCAT(...)` argument.
     fn concat_shape(&self, expr: &AstExpr, source: &str) -> DynamicSqlArgIr;
+    /// Shape of a `REPLACE(...)` argument, or one computed from others
+    /// ([`ValueOf`]).
+    fn computed_shape(&self, _expr: &AstExpr, _source: &str) -> DynamicSqlArgIr {
+        DynamicSqlArgIr::Unknown
+    }
     /// Shape of a `FORMAT(template, ...)` argument in a dialect whose
     /// `FORMAT` builds SQL.
     fn format_shape(
@@ -402,8 +425,33 @@ pub fn rank(x: DynamicSqlArgIr) -> u8 {
     }
 }
 
+/// `shape`, a build of safe parts read as one of parts not known to be.
+pub fn raw_shape(shape: DynamicSqlArgIr) -> DynamicSqlArgIr {
+    match shape {
+        DynamicSqlArgIr::ConcatQuoted => DynamicSqlArgIr::Concat,
+        DynamicSqlArgIr::FormatQuoted => DynamicSqlArgIr::Format,
+        DynamicSqlArgIr::Literal
+        | DynamicSqlArgIr::Variable
+        | DynamicSqlArgIr::Concat
+        | DynamicSqlArgIr::Format
+        | DynamicSqlArgIr::Unknown => shape,
+    }
+}
+
+/// The shape of a value converted to a type that keeps its text, `shape` the
+/// value's own; where the type `cuts` the text short, no build of safe parts
+/// is known to be whole.
+fn converted_shape(shape: DynamicSqlArgIr, cuts: bool) -> DynamicSqlArgIr {
+    if cuts {
+        raw_shape(shape)
+    } else {
+        shape
+    }
+}
+
 /// Classify the structural shape of an `EXECUTE IMMEDIATE` argument
-/// expression. Walks through `Parenthesized` wrappers; recognizes
+/// expression. Walks through `Parenthesized` wrappers and conversions that
+/// keep the text (`CAST(… AS nvarchar(max))`); recognizes
 /// the `||` and `+` concat operators and the `CONCAT` / `CONCAT_WS` /
 /// `FORMAT` function call surfaces, as [`text_pieces`] reads them;
 /// treats anything more complex as `Unknown` (degrade-gracefully —
@@ -451,24 +499,43 @@ fn classify_arg_in(
     // exceedingly rare), as are `CONCAT(...)` and `CONCAT_WS(...)`. The
     // refiner decides whether a concatenation is injection-clean
     // (`ConcatQuoted`) or the dangerous `Concat`. The value `REPLACE`
-    // rewrites is not known.
+    // rewrites, and a sum's, is not known.
     let kind = concatenation_kind(expr.text_node(source), dialect);
     match kind {
         Some(
             ConcatenationKind::Operator | ConcatenationKind::Concat | ConcatenationKind::ConcatWs,
         ) => return refine.concat_shape(expr, source),
-        Some(ConcatenationKind::Replace) => return DynamicSqlArgIr::Unknown,
+        Some(ConcatenationKind::Replace) => return refine.computed_shape(expr, source),
+        Some(ConcatenationKind::Sum) => return DynamicSqlArgIr::Unknown,
         Some(ConcatenationKind::Format) | None => {}
+    }
+    match chosen_node(expr.text_node(source), dialect_catalog(dialect)) {
+        TextNode::Converted(value, cuts) => {
+            return converted_shape(classify_arg_in(value, source, refine, dialect), cuts);
+        }
+        TextNode::Call { .. } | TextNode::Other
+            if !matches!(expr, AstExpr::Literal { .. })
+                && expr
+                    .value_of(source, dialect)
+                    .is_some_and(|of| !matches!(of, ValueOf::Column(_))) =>
+        {
+            return refine.computed_shape(expr, source);
+        }
+        TextNode::String(_)
+        | TextNode::Fixed(_)
+        | TextNode::Grouped(_)
+        | TextNode::Joined { .. }
+        | TextNode::Number(_)
+        | TextNode::Call { .. }
+        | TextNode::Choice(_)
+        | TextNode::Variable { .. }
+        | TextNode::Other => {}
     }
     match expr {
         AstExpr::Literal { literal, .. } => match literal {
-            // A StringWithJinja executed as dynamic SQL carries a dynamic hole:
-            // an unrendered `{{ … }}`, or a rendered-placeholder splice the
-            // parser promoted here (see promote_placeholder_dynamic_sql_arg).
-            // Either way the injected value splices into the executed statement —
-            // recognize it as Concat, not a clean Literal. Other literals
-            // (String/Number/bool/null) carry no runtime input.
-            crate::ast::AstLiteral::StringWithJinja { .. } => DynamicSqlArgIr::Concat,
+            // What a template writes in it is there before the script runs: the
+            // text is the script's own.
+            crate::ast::AstLiteral::StringWithJinja { .. } => DynamicSqlArgIr::Literal,
             // Strings joined as written: a literal text.
             crate::ast::AstLiteral::Adjacent { .. } => DynamicSqlArgIr::Literal,
             crate::ast::AstLiteral::Number { .. }
@@ -482,13 +549,8 @@ fn classify_arg_in(
         AstExpr::Ident { .. } => DynamicSqlArgIr::Variable,
         AstExpr::ScriptingVarRef { .. } => DynamicSqlArgIr::Variable,
         AstExpr::SessionVarRef { .. } => DynamicSqlArgIr::Variable,
-        // The prefix `+` gives its operand's value.
-        AstExpr::BinaryOp {
-            operator: BinaryOperator::Positive,
-            right,
-            ..
-        } => classify_arg_in(right, source, refine, dialect),
-        // A concatenation returned above; any other operator.
+        // A concatenation, and the prefix `+`, returned above; any other
+        // operator.
         AstExpr::BinaryOp { .. } | AstExpr::OperatorChain { .. } => DynamicSqlArgIr::Unknown,
         AstExpr::LogicalChain { .. } => DynamicSqlArgIr::Unknown,
         AstExpr::FunctionCall {
@@ -1190,12 +1252,15 @@ pub fn first_written_variable<T>(
             name: Some(name),
             session: false,
         } => found(source.get(name.start as usize..name.end as usize)?),
-        TextNode::Grouped(inner) | TextNode::Converted(inner) => {
+        TextNode::Grouped(inner) | TextNode::Converted(inner, _) => {
             first_written_variable(inner, source, found)
         }
-        TextNode::Joined { operands, .. } => operands
-            .into_iter()
-            .find_map(|operand| first_written_variable(operand, source, found)),
+        TextNode::Joined { operands, .. } => {
+            operands.into_iter().find_map(|operand| match operand {
+                Part::One(operand) => first_written_variable(operand, source, found),
+                Part::Sum(_) => None,
+            })
+        }
         TextNode::Call { values, .. } => values
             .into_iter()
             .find_map(|value| first_written_variable(value, source, found)),
@@ -1206,6 +1271,7 @@ pub fn first_written_variable<T>(
         | TextNode::Fixed(_)
         | TextNode::Variable { name: None, .. }
         | TextNode::Variable { session: true, .. }
+        | TextNode::Number(_)
         | TextNode::Other => None,
     }
 }
@@ -1225,7 +1291,8 @@ pub(crate) fn parameter_keys(
 }
 
 /// `expr` with the parentheses around it removed.
-pub(crate) fn unparenthesized(mut expr: &AstExpr) -> &AstExpr {
+#[doc(hidden)]
+pub fn unparenthesized(mut expr: &AstExpr) -> &AstExpr {
     while let AstExpr::Parenthesized { expr: inner, .. } = expr {
         expr = inner;
     }
@@ -1242,13 +1309,17 @@ enum TextNode<'a, E: ?Sized> {
     Fixed(Span),
     /// An expression in parentheses.
     Grouped(&'a E),
-    /// `||` or `+` (T-SQL's concatenation): the operands, in order. A run
-    /// of operators that starts with operators joining no text (`a - b +
-    /// c`) is that start's value, at `head`, then the operands joined to it.
+    /// `||` or `+` (T-SQL's concatenation) joining text: the operands, in
+    /// order. A run of operators that starts with operators joining no text
+    /// (`a - b + c`) is that start's value, at `head`, then the operands
+    /// joined to it.
     Joined {
         head: Option<Span>,
-        operands: Vec<&'a E>,
+        operands: Vec<Part<'a, E>>,
     },
+    /// A value that is a number, at the span: a `+` run that adds numbers, a
+    /// product, a value converted to a number's type.
+    Number(Span),
     /// A call of the function `name`, at `span`: its arguments in order,
     /// `None` for one not written by position; `values` the value of every
     /// argument, however written.
@@ -1263,13 +1334,20 @@ enum TextNode<'a, E: ?Sized> {
     /// argument a function whose value is one of its arguments may give.
     Choice(Vec<&'a E>),
     /// A value converted to another type (`CAST`, `::`, `COLLATE`): its
-    /// text is the operand's.
-    Converted(&'a E),
+    /// text is the operand's, or, where `true`, may be only its start.
+    Converted(&'a E, bool),
     /// A variable, `name` the span naming it where the expression names
     /// one; `session` for a Snowflake session variable `$q`.
     Variable { name: Option<Span>, session: bool },
     /// Any other expression.
     Other,
+}
+
+/// An operand of joined text ([`TextNode::Joined`]).
+enum Part<'a, E: ?Sized> {
+    One(&'a E),
+    /// The sum written at the span.
+    Sum(Span),
 }
 
 /// An expression tree [`text_pieces`] reads.
@@ -1278,8 +1356,14 @@ trait TextExpr {
     /// does not hold them.
     fn text_node<'a>(&'a self, source: &'a str) -> TextNode<'a, Self>;
 
+    /// This node where it is a literal or an expression in parentheses.
+    fn leaf(&self) -> Option<TextNode<'_, Self>>;
+
     /// Where the expression is written.
     fn text_span(&self) -> Span;
+
+    /// What the text of its value is computed from ([`ValueOf`]).
+    fn value_of(&self, source: &str, dialect: &dyn crate::dialect::Dialect) -> Option<ValueOf>;
 }
 
 impl TextExpr for AstExpr {
@@ -1287,37 +1371,45 @@ impl TextExpr for AstExpr {
         self.span()
     }
 
+    fn value_of(&self, source: &str, dialect: &dyn crate::dialect::Dialect) -> Option<ValueOf> {
+        values::value_of(self, source, dialect)
+    }
+
+    fn leaf(&self) -> Option<TextNode<'_, Self>> {
+        if let AstExpr::Literal { literal, .. } = self {
+            Some(literal_node(literal))
+        } else if let AstExpr::Parenthesized { expr, .. } = self {
+            Some(TextNode::Grouped(expr))
+        } else {
+            None
+        }
+    }
+
     fn text_node<'a>(&'a self, source: &'a str) -> TextNode<'a, Self> {
         match self {
-            AstExpr::Literal { literal, .. } => match literal {
-                crate::ast::AstLiteral::String { span } => TextNode::String(*span),
-                // Several strings joined: a value of its own.
-                crate::ast::AstLiteral::Adjacent { .. } => TextNode::Other,
-                // An unrendered template expression is a value of its own.
-                crate::ast::AstLiteral::StringWithJinja { .. } => TextNode::Other,
-                // An interval is a value written as text, no string.
-                crate::ast::AstLiteral::Number { .. }
-                | crate::ast::AstLiteral::Money { .. }
-                | crate::ast::AstLiteral::Boolean { .. }
-                | crate::ast::AstLiteral::Null { .. }
-                | crate::ast::AstLiteral::Interval { .. } => TextNode::Fixed(literal.span()),
-            },
+            AstExpr::Literal { literal, .. } => literal_node(literal),
             AstExpr::Parenthesized { expr, .. } => TextNode::Grouped(expr),
             AstExpr::BinaryOp {
                 left,
-                operator: BinaryOperator::Concat | BinaryOperator::Plus,
+                operator: operator @ (BinaryOperator::Concat | BinaryOperator::Plus),
                 right,
+                span,
                 ..
-            } => TextNode::Joined {
-                head: None,
-                operands: vec![left, right],
-            },
+            } => run_text_node(vec![left, right], [joining(*operator)].into_iter(), *span),
             // The prefix `+` gives its operand's value: its text.
             AstExpr::BinaryOp {
                 operator: BinaryOperator::Positive,
                 right,
                 ..
-            } => TextNode::Converted(right),
+            } => TextNode::Converted(right, false),
+            AstExpr::OperatorChain {
+                operators, span, ..
+            } if operators
+                .iter()
+                .all(|operator| makes_a_number(operator.operator)) =>
+            {
+                TextNode::Number(*span)
+            }
             AstExpr::OperatorChain {
                 operands,
                 operators,
@@ -1325,24 +1417,35 @@ impl TextExpr for AstExpr {
                 ..
             } => run_text_node(
                 operands.iter().map(AsRef::as_ref).collect(),
-                operators.iter().map(|operator| {
-                    matches!(
-                        operator.operator,
-                        BinaryOperator::Concat | BinaryOperator::Plus
-                    )
-                }),
-                span.start,
+                operators.iter().map(|operator| joining(operator.operator)),
+                *span,
             ),
             AstExpr::FunctionCall {
                 func_name, args, ..
-            } => TextNode::Call {
-                name: source
+            } => {
+                let name = source
                     .get(func_name.span.start as usize..func_name.span.end as usize)
-                    .unwrap_or(""),
-                args: args.iter().map(|arg| positional_argument(arg)).collect(),
-                values: args.iter().filter_map(|arg| argument_value(arg)).collect(),
-                span: self.span(),
-            },
+                    .unwrap_or("");
+                match converting_call(name, args, source) {
+                    Some((value, None)) => TextNode::Converted(value, false),
+                    Some((value, Some(written))) => converted(value, self.span(), written),
+                    None => TextNode::Call {
+                        name,
+                        args: args.iter().map(|arg| positional_argument(arg)).collect(),
+                        values: args.iter().filter_map(|arg| argument_value(arg)).collect(),
+                        span: self.span(),
+                    },
+                }
+            }
+            AstExpr::BinaryOp {
+                operator:
+                    BinaryOperator::Multiply
+                    | BinaryOperator::Divide
+                    | BinaryOperator::Modulo
+                    | BinaryOperator::IntegerDivide,
+                span,
+                ..
+            } => TextNode::Number(*span),
             AstExpr::Case {
                 whens, else_expr, ..
             } => TextNode::Choice(
@@ -1352,11 +1455,19 @@ impl TextExpr for AstExpr {
                     .chain(else_expr.as_deref())
                     .collect(),
             ),
-            AstExpr::Cast { expr, .. }
-            | AstExpr::TryCast { expr, .. }
-            | AstExpr::SafeCast { expr, .. }
-            | AstExpr::TypeCast { expr, .. }
-            | AstExpr::Collate { expr, .. } => TextNode::Converted(expr),
+            AstExpr::Cast {
+                expr, target_type, ..
+            }
+            | AstExpr::TryCast {
+                expr, target_type, ..
+            }
+            | AstExpr::SafeCast {
+                expr, target_type, ..
+            }
+            | AstExpr::TypeCast {
+                expr, target_type, ..
+            } => converted(expr, self.span(), type_written(target_type, source)),
+            AstExpr::Collate { expr, .. } => TextNode::Converted(expr, false),
             // `:q` names `q`.
             AstExpr::ScriptingVarRef { name_span, .. } => TextNode::Variable {
                 name: Some(*name_span),
@@ -1439,6 +1550,22 @@ impl TextExpr for AstExpr {
     }
 }
 
+fn literal_node(literal: &crate::ast::AstLiteral) -> TextNode<'_, AstExpr> {
+    match literal {
+        // What a template writes in it is there before the script runs.
+        crate::ast::AstLiteral::String { span }
+        | crate::ast::AstLiteral::StringWithJinja { span } => TextNode::String(*span),
+        // Several strings joined: a value of its own.
+        crate::ast::AstLiteral::Adjacent { .. } => TextNode::Other,
+        // An interval is a value written as text, no string.
+        crate::ast::AstLiteral::Number { .. }
+        | crate::ast::AstLiteral::Money { .. }
+        | crate::ast::AstLiteral::Boolean { .. }
+        | crate::ast::AstLiteral::Null { .. }
+        | crate::ast::AstLiteral::Interval { .. } => TextNode::Fixed(literal.span()),
+    }
+}
+
 /// The one value `query` selects where it reads no table (`SELECT 'x'`).
 fn selected_value(query: &crate::ast::AstStmt) -> Option<&AstExpr> {
     use crate::ast::{AstProjectionKind, ProjectionItemKind};
@@ -1466,45 +1593,61 @@ impl TextExpr for ScalarExpr {
         scalar_text_node(self)
     }
 
+    fn leaf(&self) -> Option<TextNode<'_, Self>> {
+        if let ScalarExpr::Lit { value, span } = self {
+            Some(lit_node(value, *span))
+        } else {
+            None
+        }
+    }
+
     fn text_span(&self) -> Span {
         scalar_expr_span(self)
+    }
+
+    fn value_of(&self, _source: &str, _dialect: &dyn crate::dialect::Dialect) -> Option<ValueOf> {
+        if let ScalarExpr::Column { span, .. } = self {
+            Some(ValueOf::Column(*span))
+        } else {
+            None
+        }
+    }
+}
+
+fn lit_node(value: &super::scalar::Lit, span: Span) -> TextNode<'_, ScalarExpr> {
+    use crate::ir::scalar::Lit;
+    match value {
+        Lit::Str(_) | Lit::Interval { .. } => TextNode::String(span),
+        Lit::Integer(_) | Lit::Float(_) | Lit::Bool(_) | Lit::Null => TextNode::Fixed(span),
+        Lit::Default
+        | Lit::Bytes { .. }
+        | Lit::Typed { .. }
+        | Lit::Variant(_)
+        | Lit::Variable { .. } => TextNode::Other,
     }
 }
 
 fn scalar_text_node(expr: &ScalarExpr) -> TextNode<'_, ScalarExpr> {
-    use crate::ir::scalar::Lit;
     match expr {
-        ScalarExpr::Lit { value, span } => match value {
-            Lit::Str(_) => TextNode::String(*span),
-            Lit::Integer(_) | Lit::Float(_) | Lit::Bool(_) | Lit::Null => TextNode::Fixed(*span),
-            Lit::Default
-            | Lit::Bytes { .. }
-            | Lit::Typed { .. }
-            | Lit::Variant(_)
-            | Lit::Variable { .. } => TextNode::Other,
-        },
+        ScalarExpr::Lit { value, span } => lit_node(value, *span),
         ScalarExpr::BinOp {
-            op: super::scalar::BinOpKind::Concat | super::scalar::BinOpKind::Add,
+            op: op @ (super::scalar::BinOpKind::Concat | super::scalar::BinOpKind::Add),
             left,
             right,
             ..
-        } => TextNode::Joined {
-            head: None,
-            operands: vec![left, right],
-        },
+        } => run_text_node(
+            vec![left, right],
+            [scalar_joining(*op)].into_iter(),
+            scalar_expr_span(expr),
+        ),
         ScalarExpr::OperatorChain {
             operands,
             operators,
             span,
         } => run_text_node(
             operands.iter().collect(),
-            operators.iter().map(|op| {
-                matches!(
-                    op,
-                    super::scalar::BinOpKind::Concat | super::scalar::BinOpKind::Add
-                )
-            }),
-            span.start,
+            operators.iter().map(|op| scalar_joining(*op)),
+            *span,
         ),
         ScalarExpr::FuncCall {
             func: ResolvedFunc::Unresolved { raw_name, .. },
@@ -1526,7 +1669,15 @@ fn scalar_text_node(expr: &ScalarExpr) -> TextNode<'_, ScalarExpr> {
                 .chain(else_.as_deref())
                 .collect(),
         ),
-        ScalarExpr::Cast { expr, .. } => TextNode::Converted(expr),
+        ScalarExpr::Cast {
+            expr,
+            target_type,
+            span,
+            ..
+        } => {
+            let written = format!("{}{}", target_type.repr, target_type.params);
+            converted(expr, *span, &written)
+        }
         // A column of a query is a value the statement reads.
         ScalarExpr::Column { .. } | ScalarExpr::OuterRef { .. } => TextNode::Variable {
             name: None,
@@ -1552,29 +1703,277 @@ fn scalar_text_node(expr: &ScalarExpr) -> TextNode<'_, ScalarExpr> {
     }
 }
 
-/// The text node of a run of operators: `operands`, `joins` whether each
-/// operator joins text, the run written from `start`. The run is joined
-/// text where its last operator joins: the operands after the last
-/// operator that does not, joined to the value of the run up to it.
+/// The length a character type must have for a value quoted as a name
+/// ([`HoleQuoting::IdentQuoter`]) to be kept whole in it: T-SQL's `QUOTENAME`
+/// gives an `nvarchar(258)`, a name of 128 characters each written twice
+/// between two brackets.
+const QUOTED_NAME_LENGTH: u32 = 258;
+
+/// `expr` converted at `span` to the type `written`, as the dialect in force
+/// reads it: a number where it is a number's type, else its text, or only
+/// the start of it where the type is too short for a quoted name.
+fn converted<'a, E: ?Sized>(expr: &'a E, span: Span, written: &str) -> TextNode<'a, E> {
+    let dialect = crate::ir::normalize::dialect_in_force();
+    if is_numeric_type(written, dialect.as_ref()) {
+        return TextNode::Number(span);
+    }
+    TextNode::Converted(expr, cuts_text(written, dialect.as_ref()))
+}
+
+/// Whether the character type `written` is too short for a quoted name.
+fn cuts_text(written: &str, dialect: &dyn crate::dialect::Dialect) -> bool {
+    let length = written
+        .split_once('(')
+        .map(|(_, rest)| rest.trim_end().trim_end_matches(')').trim());
+    match length {
+        // `nvarchar(max)` holds any text.
+        Some(length) => length
+            .parse::<u32>()
+            .is_ok_and(|length| length < QUOTED_NAME_LENGTH),
+        None => dialect.conversion_cuts_text_of_no_length(),
+    }
+}
+
+/// Whether the character type `written`, a variable's, is shorter than a name
+/// may be, so that a quoted one assigned to it may lose its closing quote.
+pub fn cuts_a_quoted_name(written: &str, dialect: &dyn crate::dialect::Dialect) -> bool {
+    const NAME_LENGTH: u32 = 128;
+    let (name, length) = match written.trim().split_once('(') {
+        Some((name, rest)) => (name, Some(rest.trim_end().trim_end_matches(')').trim())),
+        None => (written.trim(), None),
+    };
+    let name = crate::routines::plain_type(name, dialect);
+    let characters = ["char", "nchar", "varchar", "nvarchar"]
+        .iter()
+        .any(|one| name.trim().eq_ignore_ascii_case(one));
+    let short = match length {
+        Some(length) => length
+            .parse::<u32>()
+            .is_ok_and(|length| length < NAME_LENGTH),
+        // One character.
+        None => true,
+    };
+    dialect.assignment_cuts_text() && characters && short
+}
+
+/// Whether every value of the type `written` is a number, a date, a time or an
+/// id: its text holds no quote.
+pub fn is_plain_type(written: &str, dialect: &dyn crate::dialect::Dialect) -> bool {
+    let named = written.trim();
+    let named = match named.split_once(char::is_whitespace) {
+        Some((word, rest)) if word.eq_ignore_ascii_case("as") => rest.trim_start(),
+        Some(_) | None => named,
+    };
+    let name = crate::routines::plain_type(named, dialect);
+    is_numeric_type(named, dialect)
+        || crate::ir::catalog::is_temporal_data_type(named)
+        || ["uniqueidentifier", "uuid"]
+            .iter()
+            .any(|id| name.eq_ignore_ascii_case(id))
+}
+
+/// Whether `written`, a type as a conversion or a declaration writes it (T-SQL's
+/// `AS` before it), is a number's ([`crate::dialect::Dialect::numeric_types`]).
+pub fn is_numeric_type(written: &str, dialect: &dyn crate::dialect::Dialect) -> bool {
+    let written = written.trim();
+    let named = match written.split_once(char::is_whitespace) {
+        Some((word, named)) if word.eq_ignore_ascii_case("as") => named.trim_start(),
+        Some(_) | None => written,
+    };
+    let mut depth = 0usize;
+    let outside: String = crate::routines::plain_type(named, dialect)
+        .chars()
+        .filter(|c| {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    return false;
+                }
+                _ => {}
+            }
+            depth == 0
+        })
+        .collect();
+    let folded = outside.to_ascii_lowercase();
+    let words: Vec<&str> = folded.split_whitespace().collect();
+    dialect.numeric_types().contains(&words.join(" ").as_str())
+}
+
+/// The type `data_type` as `source` writes it.
+fn type_written<'a>(data_type: &crate::ast::AstDataType, source: &'a str) -> &'a str {
+    let at = data_type.span();
+    source.get(at.start as usize..at.end as usize).unwrap_or("")
+}
+
+/// The value the call of `name` gives where it is one of `args` converted,
+/// with the type written for it: T-SQL's `CONVERT(type, value)`. No type
+/// where the call only takes blanks off its ends (`RTRIM(value)`): what is
+/// written quoted holds none there.
+fn converting_call<'a>(
+    name: &str,
+    args: &'a [Box<crate::ast::AstFunctionArg>],
+    source: &'a str,
+) -> Option<(&'a AstExpr, Option<&'a str>)> {
+    use crate::ast::AstFunctionArg;
+    let named = |names: &[&str]| names.iter().any(|known| name.eq_ignore_ascii_case(known));
+    match args {
+        [only] if named(&["RTRIM", "LTRIM", "TRIM"]) => {
+            positional_argument(only).map(|value| (value, None))
+        }
+        [first, value, ..] if named(&["CONVERT", "TRY_CONVERT"]) => {
+            let AstFunctionArg::DataType { data_type, .. } = first.as_ref() else {
+                return None;
+            };
+            positional_argument(value).map(|value| (value, Some(type_written(data_type, source))))
+        }
+        [..] => None,
+    }
+}
+
+/// Whether what `operator` makes of its sides is a number, whatever they are.
+fn makes_a_number(operator: BinaryOperator) -> bool {
+    [
+        BinaryOperator::Multiply,
+        BinaryOperator::Divide,
+        BinaryOperator::Modulo,
+        BinaryOperator::IntegerDivide,
+    ]
+    .contains(&operator)
+}
+
+/// What an operator makes of its two sides.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Joining {
+    /// `||`: text.
+    Text,
+    /// `+`: text (T-SQL's concatenation), or a sum.
+    Added,
+    /// A `+` that is a sum.
+    Sum,
+    /// Any other: a value that is no text.
+    Other,
+}
+
+fn joining(operator: BinaryOperator) -> Joining {
+    if operator == BinaryOperator::Concat {
+        Joining::Text
+    } else if operator == BinaryOperator::Plus {
+        Joining::Added
+    } else {
+        Joining::Other
+    }
+}
+
+fn scalar_joining(op: super::scalar::BinOpKind) -> Joining {
+    use super::scalar::BinOpKind;
+    if op == BinOpKind::Concat {
+        Joining::Text
+    } else if op == BinOpKind::Add {
+        Joining::Added
+    } else {
+        Joining::Other
+    }
+}
+
+/// What an operand is written as, parentheses around it aside.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WrittenAs {
+    String,
+    /// A number, a boolean or `NULL`.
+    Fixed,
+    Other,
+}
+
+fn written_as<E: TextExpr + ?Sized>(mut expr: &E) -> WrittenAs {
+    loop {
+        match expr.leaf() {
+            Some(TextNode::Grouped(inner)) => expr = inner,
+            Some(TextNode::String(_)) => return WrittenAs::String,
+            Some(TextNode::Fixed(_)) => return WrittenAs::Fixed,
+            Some(
+                TextNode::Joined { .. }
+                | TextNode::Number(_)
+                | TextNode::Call { .. }
+                | TextNode::Choice(_)
+                | TextNode::Converted(..)
+                | TextNode::Variable { .. }
+                | TextNode::Other,
+            )
+            | None => return WrittenAs::Other,
+        }
+    }
+}
+
+/// What each operator of a run makes of its sides. A stretch of `+` that adds
+/// a number and no string is a sum; any other joins text.
+fn joined_in_run<E: TextExpr + ?Sized>(
+    operands: &[&E],
+    operators: impl Iterator<Item = Joining>,
+) -> Vec<Joining> {
+    let mut operators: Vec<Joining> = operators.collect();
+    let mut at = 0;
+    for stretch in operators.chunk_by_mut(|one, next| one == next) {
+        let end = at + stretch.len();
+        if stretch.first() == Some(&Joining::Added) {
+            let added = operands.get(at..=end).unwrap_or_default();
+            let adds = |what: WrittenAs| added.iter().any(|e| written_as(*e) == what);
+            stretch.fill(match adds(WrittenAs::Fixed) && !adds(WrittenAs::String) {
+                true => Joining::Sum,
+                false => Joining::Text,
+            });
+        }
+        at = end;
+    }
+    operators
+}
+
+/// The text node of a run of operators: `operands`, `operators` what each
+/// makes of its sides, the run written at `span`. The run is joined text
+/// where its last operator joins: the operands after the last operator that
+/// does not, joined to the value of the run up to it. A sum is one operand.
 fn run_text_node<'a, E: TextExpr + ?Sized>(
     operands: Vec<&'a E>,
-    mut joins: impl DoubleEndedIterator<Item = bool> + ExactSizeIterator,
-    start: u32,
+    operators: impl Iterator<Item = Joining>,
+    span: Span,
 ) -> TextNode<'a, E> {
-    // Operator `i` joins the run up to operand `i` to operand `i + 1`.
-    let operators = joins.len();
-    match joins.rposition(|joins| !joins) {
-        None => TextNode::Joined {
-            head: None,
-            operands,
-        },
-        Some(last) if last + 1 == operators => TextNode::Other,
-        Some(last) => TextNode::Joined {
-            head: operands.get(last + 1).map(|end| Span {
-                start,
-                end: end.text_span().end,
-            }),
-            operands: operands.get(last + 2..).unwrap_or_default().to_vec(),
+    let joined = joined_in_run(&operands, operators);
+    let mut head = None;
+    let mut parts: Vec<Part<'a, E>> = Vec::with_capacity(operands.len());
+    let mut operands = operands.into_iter();
+    parts.extend(operands.next().map(Part::One));
+    for (joining, operand) in joined.into_iter().zip(operands) {
+        match (joining, parts.pop()) {
+            (Joining::Sum, Some(first)) => {
+                let first = match first {
+                    Part::One(first) => first.text_span(),
+                    Part::Sum(sum) => sum,
+                };
+                parts.push(Part::Sum(Span {
+                    start: first.start,
+                    end: operand.text_span().end,
+                }));
+            }
+            (Joining::Text | Joining::Added, last) => {
+                parts.extend(last);
+                parts.push(Part::One(operand));
+            }
+            // The value of the run up to `operand`.
+            (Joining::Sum, None) | (Joining::Other, _) => {
+                parts.clear();
+                head = Some(Span {
+                    start: span.start,
+                    end: operand.text_span().end,
+                });
+            }
+        }
+    }
+    match (head, parts.as_slice()) {
+        (Some(_), []) => TextNode::Other,
+        (None, [Part::Sum(sum)]) => TextNode::Number(*sum),
+        (_, _) => TextNode::Joined {
+            head,
+            operands: parts,
         },
     }
 }
@@ -1592,6 +1991,8 @@ enum ConcatenationKind {
     Format,
     /// `REPLACE(template, pattern, replacement)`.
     Replace,
+    /// A `+` that is a sum ([`TextNode::Number`]).
+    Sum,
 }
 
 /// One operand of a concatenation, in the order its text is written.
@@ -1610,14 +2011,21 @@ enum Operand<'a, E: ?Sized> {
         within: Span,
         text: Option<String>,
     },
-    /// A call that rewrites the text of its operands (`REPLACE`), at `span`.
+    /// A call that rewrites the text of its operands (`REPLACE`), at `span`,
+    /// its value written as `quoting` says.
     Rewritten {
         span: Span,
+        quoting: HoleQuoting,
         operands: Vec<Operand<'a, E>>,
+        /// The text it replaces, where it is written, and what it writes for
+        /// it: the operands are then the text rewritten, a break, and that.
+        fill: Option<(String, &'a E)>,
     },
     /// The value of the start of a run of operators that joins no text,
     /// written at the span.
     Value(Span),
+    /// The value of a sum, written at the span.
+    Number(Span),
     /// Text not written here: the operands on its two sides do not join.
     Break,
 }
@@ -1661,6 +2069,7 @@ fn concatenation_kind<E: ?Sized>(
 ) -> Option<ConcatenationKind> {
     match node {
         TextNode::Joined { .. } => Some(ConcatenationKind::Operator),
+        TextNode::Number(_) => Some(ConcatenationKind::Sum),
         TextNode::Call { name, args, .. } => match text_call(name, dialect) {
             // `CONCAT_WS`, `FORMAT` and `REPLACE` are read from their first
             // argument.
@@ -1672,7 +2081,7 @@ fn concatenation_kind<E: ?Sized>(
         | TextNode::Fixed(_)
         | TextNode::Grouped(_)
         | TextNode::Choice(_)
-        | TextNode::Converted(_)
+        | TextNode::Converted(..)
         | TextNode::Variable { .. }
         | TextNode::Other => None,
     }
@@ -1684,8 +2093,9 @@ fn concatenation_kind<E: ?Sized>(
 /// `CONCAT_WS(…)` after the first, the separator written between each two;
 /// the text of a `FORMAT` template literal with each placeholder's argument
 /// in its place (each argument apart where the template is no literal);
-/// and the template and the replacement of `REPLACE(…)`, apart, the call's
-/// value written in its place. `None` for any other expression.
+/// the template and the replacement of `REPLACE(…)`, apart, the call's
+/// value written in its place; and the value of a sum. `None` for any other
+/// expression.
 fn concatenation_operands<'a, E: TextExpr + ?Sized>(
     expr: &'a E,
     source: &'a str,
@@ -1696,10 +2106,14 @@ fn concatenation_operands<'a, E: TextExpr + ?Sized>(
             return Some(
                 head.map(Operand::Value)
                     .into_iter()
-                    .chain(operands.into_iter().map(|e| operand(e, source, dialect)))
+                    .chain(operands.into_iter().map(|part| match part {
+                        Part::One(e) => operand(e, source, dialect),
+                        Part::Sum(sum) => Operand::Number(sum),
+                    }))
                     .collect(),
             );
         }
+        TextNode::Number(sum) => return Some(vec![Operand::Number(sum)]),
         TextNode::Call {
             name, args, span, ..
         } => (name, args, span),
@@ -1707,7 +2121,7 @@ fn concatenation_operands<'a, E: TextExpr + ?Sized>(
         | TextNode::Fixed(_)
         | TextNode::Grouped(_)
         | TextNode::Choice(_)
-        | TextNode::Converted(_)
+        | TextNode::Converted(..)
         | TextNode::Variable { .. }
         | TextNode::Other => return None,
     };
@@ -1720,7 +2134,7 @@ fn concatenation_operands<'a, E: TextExpr + ?Sized>(
         None => Operand::Break,
     };
     let operands = match kind {
-        ConcatenationKind::Operator | ConcatenationKind::Concat => {
+        ConcatenationKind::Operator | ConcatenationKind::Sum | ConcatenationKind::Concat => {
             args.into_iter().map(written).collect()
         }
         ConcatenationKind::ConcatWs => {
@@ -1739,6 +2153,7 @@ fn concatenation_operands<'a, E: TextExpr + ?Sized>(
             let mut operands = vec![written(*args.first()?)];
             // Where in the template the replacement lands is not read: it
             // is written as a quoted value, which may be inside a string.
+            // With none written, what it removes is not read either.
             match args.get(2).copied() {
                 Some(Some(replacement)) => operands.extend([
                     Operand::Break,
@@ -1748,10 +2163,24 @@ fn concatenation_operands<'a, E: TextExpr + ?Sized>(
                         at: None,
                     },
                 ]),
-                Some(None) => operands.push(Operand::Break),
-                None => {}
+                Some(None) | None => operands.push(Operand::Break),
             }
-            vec![Operand::Rewritten { span, operands }]
+            let quoting = match doubles_quotes(&args, source, dialect) {
+                Some(strings) => HoleQuoting::QuotesDoubled(strings),
+                None => HoleQuoting::Raw,
+            };
+            let fill = match args.as_slice() {
+                [Some(_), Some(found), Some(replacement)] => {
+                    written_text(*found, source, dialect).map(|found| (found, *replacement))
+                }
+                [..] => None,
+            };
+            vec![Operand::Rewritten {
+                span,
+                quoting,
+                operands,
+                fill,
+            }]
         }
     };
     Some(operands)
@@ -1804,7 +2233,11 @@ fn format_operands<'a, E: TextExpr + ?Sized>(
                     match values.get(argument).copied().flatten() {
                         Some(value) => match quoting {
                             HoleQuoting::Raw => operand(value, source, dialect),
-                            HoleQuoting::IdentQuoter | HoleQuoting::LitQuoter => Operand::Expr {
+                            HoleQuoting::IdentQuoter
+                            | HoleQuoting::LitQuoter
+                            | HoleQuoting::QuotesDoubled(_)
+                            | HoleQuoting::OwnText
+                            | HoleQuoting::Number => Operand::Expr {
                                 expr: value,
                                 quoting,
                                 at: None,
@@ -1853,7 +2286,8 @@ pub struct LiteralPlace {
 impl LiteralPlace {
     /// The source span this literal writes its part of the built text's
     /// `start..end` in; `None` where it writes none of it.
-    fn written(&self, start: usize, end: usize) -> Option<Span> {
+    #[doc(hidden)]
+    pub fn written(&self, start: usize, end: usize) -> Option<Span> {
         let len = self.sources.len().checked_sub(1)?;
         let from = start.max(self.at);
         let to = end.min(self.at + len);
@@ -1885,6 +2319,22 @@ impl LiteralPlaces {
             }],
             spliced: Vec::new(),
         }
+    }
+
+    /// Place what `from` places in the bytes `range` of a text, which are
+    /// written at the offset `at` of this one.
+    pub fn place_part(&mut self, from: &Self, range: std::ops::Range<usize>, at: usize) {
+        let part = |place: &LiteralPlace| {
+            let length = place.sources.len().checked_sub(1)?;
+            let start = range.start.max(place.at);
+            let end = range.end.min(place.at + length);
+            (start < end).then(|| LiteralPlace {
+                at: at + (start - range.start),
+                sources: place.sources[start - place.at..=end - place.at].to_vec(),
+            })
+        };
+        self.own.extend(from.own.iter().filter_map(part));
+        self.spliced.extend(from.spliced.iter().filter_map(part));
     }
 
     /// Append the bytes `range` of `decoded`, the value of the literal at
@@ -2013,8 +2463,9 @@ fn string_literal_span<E: TextExpr + ?Sized>(expr: &E, source: &str) -> Option<S
         TextNode::Fixed(_)
         | TextNode::Grouped(_)
         | TextNode::Choice(_)
-        | TextNode::Converted(_)
+        | TextNode::Converted(..)
         | TextNode::Joined { .. }
+        | TextNode::Number(_)
         | TextNode::Call { .. }
         | TextNode::Variable { .. }
         | TextNode::Other => None,
@@ -2119,10 +2570,14 @@ pub(crate) enum ExecutedLiteral {
 /// `literal`, its text whole, or the part of it whose source is `within`;
 /// or, `quoted`, the literal as written, its quotes included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct RunPart {
-    pub(crate) literal: Span,
-    pub(crate) within: Option<Span>,
-    pub(crate) quoted: bool,
+#[doc(hidden)]
+pub struct RunPart {
+    #[doc(hidden)]
+    pub literal: Span,
+    #[doc(hidden)]
+    pub within: Option<Span>,
+    #[doc(hidden)]
+    pub quoting: HoleQuoting,
 }
 
 /// The start of a [`hole_marker`].
@@ -2135,18 +2590,35 @@ pub fn hole_marker(index: usize) -> String {
     format!("{HOLE_MARKER_PREFIX}{index}__")
 }
 
+/// What a call that rewrites a text writes in it ([`TextPiece::Rewritten`]):
+/// `REPLACE('SELECT 1 FROM {t}', '{t}', QUOTENAME(@t))`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TextFill {
+    /// How many of its pieces, from the first, are the text it rewrites.
+    pub template: usize,
+    /// The text it replaces, each time that text holds it.
+    pub found: String,
+    /// The pieces of the text it writes for it.
+    pub written: Vec<TextPiece>,
+}
+
 /// A piece of the text an expression builds ([`text_pieces`]), in the
 /// order its text is written.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TextPiece {
     /// The text of the string literal at the span.
     Literal(Span),
     /// The string literal at the span written as a quoted literal, its
     /// quotes included: `quote_literal('x')`, `FORMAT`'s `%L` of a literal.
     QuotedLiteral(Span),
+    /// The text of the string literal at the span written as a quoted
+    /// identifier: `QUOTENAME('x')`, `quote_ident('x')`, `FORMAT`'s `%I` of a
+    /// literal ([`quoted_name`]).
+    QuotedName(Span),
     /// The part `within` of the `FORMAT` template literal at `literal`:
     /// `text` is the text it writes (`%%` writes `%`), where the literal
-    /// decodes.
+    /// decodes. Of a call that repeats a text (`REPLICATE('A', 10)`), both
+    /// spans are the call's.
     TemplateText {
         literal: Span,
         within: Span,
@@ -2155,6 +2627,9 @@ pub enum TextPiece {
     /// The number, boolean or NULL literal at the span, written as the
     /// source writes it.
     Verbatim(Span),
+    /// The character the call at `at` gives, whose code is written
+    /// (`NCHAR(10)`, `CHR(39)`).
+    Character { at: Span, character: char },
     /// The value of a variable written here: `name` is the span naming it
     /// (`q` of `:q` and of `$q`, `@s`), `at` the expression written here
     /// (the variable, or the call that quotes it), `quoting` how its value
@@ -2165,14 +2640,29 @@ pub enum TextPiece {
         quoting: HoleQuoting,
         /// A Snowflake session variable `$q`, which `SET q = …` sets.
         session: bool,
+        /// Whether only the start of its value may be written: a conversion
+        /// to a short type cuts it.
+        cut: bool,
     },
     /// A value written here whose text is not known: the expression at
-    /// `at` (or the call that quotes it), written as `quoting` writes it.
-    Value { at: Span, quoting: HoleQuoting },
+    /// `at` (or the call that quotes it), written as `quoting` writes it;
+    /// `of` is what the text is computed from, where the expression says so.
+    Value {
+        at: Span,
+        quoting: HoleQuoting,
+        of: Option<Box<ValueOf>>,
+    },
     /// The value of the call at `at` that rewrites the text of `pieces`
-    /// (`REPLACE`), written here: its text is not known, and `pieces` are
-    /// its template and its replacement, apart.
-    Rewritten { at: Span, pieces: Vec<TextPiece> },
+    /// (`REPLACE`), written here as `quoting` says: its text is not known,
+    /// and `pieces` are its template and its replacement, apart.
+    Rewritten {
+        at: Span,
+        quoting: HoleQuoting,
+        pieces: Vec<TextPiece>,
+        /// How it fills the text it rewrites, where the text it replaces is
+        /// written.
+        fill: Option<Box<TextFill>>,
+    },
     /// The value at `at` that is one of several texts, each of `choices`
     /// (a `CASE`'s results, `COALESCE`'s arguments), written here.
     Choice {
@@ -2190,8 +2680,10 @@ impl TextPiece {
             TextPiece::Value { .. } => true,
             TextPiece::Literal(_)
             | TextPiece::QuotedLiteral(_)
+            | TextPiece::QuotedName(_)
             | TextPiece::TemplateText { .. }
             | TextPiece::Verbatim(_)
+            | TextPiece::Character { .. }
             | TextPiece::Variable { .. }
             | TextPiece::Rewritten { .. }
             | TextPiece::Choice { .. }
@@ -2254,7 +2746,7 @@ fn format_pieces<E: TextExpr + ?Sized>(
         return Vec::new();
     }
     format_operands(args, source, dialect)
-        .map(|operands| read_pieces(operands, source, dialect))
+        .map(|operands| read_pieces(operands, source, dialect, false))
         .unwrap_or_default()
 }
 
@@ -2270,6 +2762,7 @@ fn positional_argument(arg: &crate::ast::AstFunctionArg) -> Option<&AstExpr> {
         | crate::ast::AstFunctionArg::Table { .. }
         | crate::ast::AstFunctionArg::DataType { .. }
         | crate::ast::AstFunctionArg::NonValue { .. }
+        | crate::ast::AstFunctionArg::Stage { .. }
         | crate::ast::AstFunctionArg::Introduced { .. } => None,
     }
 }
@@ -2292,6 +2785,7 @@ fn argument_value(arg: &crate::ast::AstFunctionArg) -> Option<&AstExpr> {
         | A::Table { .. }
         | A::DataType { .. }
         | A::NonValue { .. }
+        | A::Stage { .. }
         | A::Introduced {
             value: AstIntroducedValue::DataType { .. } | AstIntroducedValue::Name(_),
             ..
@@ -2304,30 +2798,210 @@ fn pieces_of<E: TextExpr + ?Sized>(
     source: &str,
     dialect: &dyn crate::dialect::Dialect,
 ) -> Vec<TextPiece> {
-    read_pieces(vec![operand(expr, source, dialect)], source, dialect)
+    read_pieces(vec![operand(expr, source, dialect)], source, dialect, false)
 }
 
-/// The pieces of the text `operands` write, in order.
+/// How many `'…'` strings, one inside the other, hold the text of the `REPLACE`
+/// of `args`: each `'` of it is written twice for each of them, under a dialect
+/// where that holds a text in a string
+/// ([`crate::dialect::Dialect::quote_doubling_escapes_strings`]). `None` where
+/// it holds in none.
+fn doubles_quotes<E: TextExpr + ?Sized>(
+    args: &[Option<&E>],
+    source: &str,
+    dialect: &dyn crate::dialect::Dialect,
+) -> Option<u8> {
+    let [Some(_), Some(found), Some(replacement)] = args else {
+        return None;
+    };
+    if !dialect.quote_doubling_escapes_strings()
+        || written_text(*found, source, dialect).as_deref() != Some("'")
+    {
+        return None;
+    }
+    let written = written_text(*replacement, source, dialect)?;
+    if written.is_empty() || !written.bytes().all(|byte| byte == b'\'') {
+        return None;
+    }
+    u8::try_from(written.len().trailing_zeros())
+        .ok()
+        .filter(|strings| *strings > 0)
+}
+
+/// The text `expr` writes where it is a string, a character written by its
+/// code, one of those repeated, or a concatenation of those.
+fn written_text<E: TextExpr + ?Sized>(
+    expr: &E,
+    source: &str,
+    dialect: &dyn crate::dialect::Dialect,
+) -> Option<String> {
+    let one = |expr: &E| {
+        let expr = unparenthesized_text(expr, source);
+        if let TextNode::String(at) = expr.text_node(source) {
+            let written = source.get(at.start as usize..at.end as usize)?;
+            return Some(
+                crate::ir::span_extract::decode_string_literal_text_with_map_in(written, dialect)?
+                    .0,
+            );
+        }
+        known_character(expr, source).map(String::from).or_else(|| {
+            // An expression nested deeper than the stack lets the analyzer walk
+            // is not read.
+            let _frame = crate::ir::lower::enter_nested()?;
+            match repeated_text(expr, expr.text_span(), source, dialect)? {
+                TextPiece::TemplateText { text, .. } => text,
+                TextPiece::Literal(_)
+                | TextPiece::QuotedLiteral(_)
+                | TextPiece::QuotedName(_)
+                | TextPiece::Verbatim(_)
+                | TextPiece::Character { .. }
+                | TextPiece::Variable { .. }
+                | TextPiece::Value { .. }
+                | TextPiece::Rewritten { .. }
+                | TextPiece::Choice { .. }
+                | TextPiece::Break => None,
+            }
+        })
+    };
+    if let TextNode::Joined {
+        head: None,
+        operands,
+    } = unparenthesized_text(expr, source).text_node(source)
+    {
+        return operands
+            .into_iter()
+            .map(|operand| match operand {
+                Part::One(operand) => one(operand),
+                Part::Sum(_) => None,
+            })
+            .collect();
+    }
+    one(expr)
+}
+
+/// The character `expr` gives where it is a call for the one of a code
+/// written as a number: `CHAR(13)`, `NCHAR(10)`, `CHR(39)`. A code past ASCII
+/// gives another character under another code page, and is not read.
+fn known_character<E: TextExpr + ?Sized>(expr: &E, source: &str) -> Option<char> {
+    let TextNode::Call { name, args, .. } = expr.text_node(source) else {
+        return None;
+    };
+    let gives_one = ["CHAR", "NCHAR", "CHR"]
+        .iter()
+        .any(|function| name.eq_ignore_ascii_case(function));
+    let [Some(code)] = args.as_slice() else {
+        return None;
+    };
+    let TextNode::Fixed(code) = unparenthesized_text(*code, source).text_node(source) else {
+        return None;
+    };
+    let code = source.get(code.start as usize..code.end as usize)?;
+    let code: u8 = code.trim().parse().ok()?;
+    (gives_one && code.is_ascii() && code != 0).then_some(char::from(code))
+}
+
+/// The longest text a call repeats that is written out.
+const REPEATED_TEXT_CAP: usize = 8 * 1024;
+
+/// The text `expr`, at `at`, gives where it is a call that repeats a text the
+/// script writes: `REPLICATE('A', 10)`, `REPEAT(' ', 4)`, `SPACE(4)`. Where
+/// the number of times is not written, or gives more than is kept, the text
+/// once or not at all, if that reads as any number of them does.
+fn repeated_text<E: TextExpr + ?Sized>(
+    expr: &E,
+    at: Span,
+    source: &str,
+    dialect: &dyn crate::dialect::Dialect,
+) -> Option<TextPiece> {
+    let TextNode::Call { name, args, .. } = expr.text_node(source) else {
+        return None;
+    };
+    let is = |names: &[&str]| names.iter().any(|one| name.eq_ignore_ascii_case(one));
+    let (text, times) = match args.as_slice() {
+        [Some(text), Some(times)] if is(&["REPLICATE", "REPEAT"]) => {
+            (written_text(*text, source, dialect)?, *times)
+        }
+        [Some(times)] if is(&["SPACE"]) => (" ".to_string(), *times),
+        [..] => return None,
+    };
+    let written_times = match unparenthesized_text(times, source).text_node(source) {
+        TextNode::Fixed(times) => source
+            .get(times.start as usize..times.end as usize)
+            .and_then(|times| times.trim().parse::<usize>().ok()),
+        TextNode::String(_)
+        | TextNode::Grouped(_)
+        | TextNode::Joined { .. }
+        | TextNode::Number(_)
+        | TextNode::Call { .. }
+        | TextNode::Choice(_)
+        | TextNode::Converted(..)
+        | TextNode::Variable { .. }
+        | TextNode::Other => None,
+    };
+    let given = |text: String| TextPiece::TemplateText {
+        literal: at,
+        within: at,
+        text: Some(text),
+    };
+    match written_times {
+        Some(times) if text.len().saturating_mul(times) <= REPEATED_TEXT_CAP => {
+            Some(given(text.repeat(times)))
+        }
+        Some(_) | None => text
+            .chars()
+            .all(|c| c.is_alphanumeric() || c.is_whitespace() || c == '_')
+            .then(|| TextPiece::Choice {
+                at,
+                choices: vec![vec![given(text)], vec![given(String::new())]],
+            }),
+    }
+}
+
+/// The pieces of the text `operands` write, in order, or, where `cut`, of
+/// what may be only its start.
 fn read_pieces<E: TextExpr + ?Sized>(
     operands: Vec<Operand<'_, E>>,
     source: &str,
     dialect: &dyn crate::dialect::Dialect,
+    cut: bool,
 ) -> Vec<TextPiece> {
     enum Work<'a, E: ?Sized> {
-        Read(Operand<'a, E>),
+        /// An operand, and whether only the start of its text may be written.
+        Read(Operand<'a, E>, bool),
         /// The pieces read since the matching `Rewritten` began are its own.
-        EndRewritten(Span),
+        EndRewritten(Span, HoleQuoting, Option<(String, &'a E)>),
     }
     // The pieces of each `Rewritten` being read, innermost last.
     let mut out: Vec<Vec<TextPiece>> = vec![Vec::new()];
-    let mut pending: Vec<Work<'_, E>> = operands.into_iter().rev().map(Work::Read).collect();
+    let mut pending: Vec<Work<'_, E>> = operands
+        .into_iter()
+        .rev()
+        .map(|operand| Work::Read(operand, cut))
+        .collect();
     while let Some(work) = pending.pop() {
-        let next = match work {
-            Work::Read(next) => next,
-            Work::EndRewritten(at) => {
+        let (next, cut) = match work {
+            Work::Read(next, cut) => (next, cut),
+            Work::EndRewritten(at, quoting, fill) => {
                 let pieces = out.pop().unwrap_or_default();
+                // A call nested deeper than the stack lets the analyzer walk
+                // is read as one value.
+                let fill = fill.and_then(|(found, replacement)| {
+                    let _frame = crate::ir::lower::enter_nested()?;
+                    let written = vec![operand(replacement, source, dialect)];
+                    Some(Box::new(TextFill {
+                        // A break and the text written, as one value, follow.
+                        template: pieces.len().checked_sub(2)?,
+                        found,
+                        written: read_pieces(written, source, dialect, false),
+                    }))
+                });
                 if let Some(outer) = out.last_mut() {
-                    outer.push(TextPiece::Rewritten { at, pieces });
+                    outer.push(TextPiece::Rewritten {
+                        at,
+                        quoting,
+                        pieces,
+                        fill,
+                    });
                 }
                 continue;
             }
@@ -2346,11 +3020,27 @@ fn read_pieces<E: TextExpr + ?Sized>(
             Operand::Value(at) => TextPiece::Value {
                 at,
                 quoting: HoleQuoting::Raw,
+                of: None,
             },
-            Operand::Rewritten { span, operands } => {
+            Operand::Number(at) => TextPiece::Value {
+                at,
+                quoting: HoleQuoting::Number,
+                of: None,
+            },
+            Operand::Rewritten {
+                span,
+                quoting,
+                operands,
+                fill,
+            } => {
                 out.push(Vec::new());
-                pending.push(Work::EndRewritten(span));
-                pending.extend(operands.into_iter().rev().map(Work::Read));
+                let (quoting, fill) = if cut {
+                    (HoleQuoting::Raw, None)
+                } else {
+                    (quoting, fill)
+                };
+                pending.push(Work::EndRewritten(span, quoting, fill));
+                pending.extend(operands.into_iter().rev().map(|read| Work::Read(read, cut)));
                 continue;
             }
             Operand::Expr { expr, quoting, at } => {
@@ -2358,18 +3048,34 @@ fn read_pieces<E: TextExpr + ?Sized>(
                 let at = at.unwrap_or_else(|| expr.text_span());
                 if quoting == HoleQuoting::Raw {
                     if let Some(operands) = concatenation_operands(expr, source, dialect) {
-                        pending.extend(operands.into_iter().rev().map(Work::Read));
+                        pending
+                            .extend(operands.into_iter().rev().map(|read| Work::Read(read, cut)));
                         continue;
                     }
                 }
                 match chosen_node(expr.text_node(source), dialect_catalog(dialect)) {
                     // A converted value writes its operand's text.
-                    TextNode::Converted(inner) => {
-                        pending.push(Work::Read(Operand::Expr {
-                            expr: inner,
+                    TextNode::Converted(inner, cuts) => {
+                        // What a quoter writes around the start of a value is
+                        // whole.
+                        let quoted_around = quoting != HoleQuoting::Raw;
+                        let (expr, quoting) = match quoted_argument(
+                            unparenthesized_text(inner, source),
+                            source,
+                            dialect,
+                        ) {
+                            Some((argument, by_call, _)) if quoting == HoleQuoting::Raw => {
+                                (argument, by_call)
+                            }
+                            Some(_) | None => (inner, quoting),
+                        };
+                        let inner = Operand::Expr {
+                            expr,
                             quoting,
                             at: Some(at),
-                        }));
+                        };
+                        let cut = cut || cuts && !quoted_around;
+                        pending.push(Work::Read(inner, cut));
                         continue;
                     }
                     TextNode::Choice(choices) => {
@@ -2379,19 +3085,27 @@ fn read_pieces<E: TextExpr + ?Sized>(
                                 choices: choices
                                     .into_iter()
                                     .map(|choice| {
-                                        read_pieces(
-                                            vec![Operand::Expr {
+                                        let choice = match quoting {
+                                            HoleQuoting::Raw => operand(choice, source, dialect),
+                                            HoleQuoting::IdentQuoter
+                                            | HoleQuoting::LitQuoter
+                                            | HoleQuoting::Number
+                                            | HoleQuoting::QuotesDoubled(_)
+                                            | HoleQuoting::OwnText => Operand::Expr {
                                                 expr: choice,
                                                 quoting,
                                                 at: None,
-                                            }],
-                                            source,
-                                            dialect,
-                                        )
+                                            },
+                                        };
+                                        read_pieces(vec![choice], source, dialect, cut)
                                     })
                                     .collect(),
                             },
-                            None => TextPiece::Value { at, quoting },
+                            None => TextPiece::Value {
+                                at,
+                                quoting,
+                                of: None,
+                            },
                         };
                         if let Some(pieces) = out.last_mut() {
                             pieces.push(piece);
@@ -2402,15 +3116,43 @@ fn read_pieces<E: TextExpr + ?Sized>(
                     | TextNode::Fixed(_)
                     | TextNode::Grouped(_)
                     | TextNode::Joined { .. }
+                    | TextNode::Number(_)
                     | TextNode::Call { .. }
                     | TextNode::Variable { .. }
                     | TextNode::Other => {}
+                }
+                if quoting == HoleQuoting::Raw {
+                    if let Some(character) = known_character(expr, source) {
+                        if let Some(pieces) = out.last_mut() {
+                            pieces.push(TextPiece::Character { at, character });
+                        }
+                        continue;
+                    }
+                    if let Some(repeated) = repeated_text(expr, at, source, dialect) {
+                        if let Some(pieces) = out.last_mut() {
+                            pieces.push(repeated);
+                        }
+                        continue;
+                    }
                 }
                 match (expr.text_node(source), quoting) {
                     (TextNode::String(literal), HoleQuoting::Raw) => TextPiece::Literal(literal),
                     (TextNode::String(literal), HoleQuoting::LitQuoter) => {
                         TextPiece::QuotedLiteral(literal)
                     }
+                    (TextNode::String(literal), HoleQuoting::IdentQuoter) => {
+                        TextPiece::QuotedName(literal)
+                    }
+                    (
+                        TextNode::String(_),
+                        quoting @ (HoleQuoting::Number
+                        | HoleQuoting::QuotesDoubled(_)
+                        | HoleQuoting::OwnText),
+                    ) => TextPiece::Value {
+                        at,
+                        quoting,
+                        of: None,
+                    },
                     (TextNode::Fixed(literal), HoleQuoting::Raw) => TextPiece::Verbatim(literal),
                     (
                         TextNode::Variable {
@@ -2423,21 +3165,52 @@ fn read_pieces<E: TextExpr + ?Sized>(
                         at,
                         quoting,
                         session,
+                        cut,
                     },
                     (
-                        TextNode::String(_)
-                        | TextNode::Fixed(_)
+                        TextNode::Fixed(_)
                         | TextNode::Grouped(_)
                         | TextNode::Joined { .. }
+                        | TextNode::Number(_)
                         | TextNode::Call { .. }
                         | TextNode::Choice(_)
-                        | TextNode::Converted(_)
+                        | TextNode::Converted(..)
                         | TextNode::Variable { name: None, .. }
                         | TextNode::Other,
                         quoting,
-                    ) => TextPiece::Value { at, quoting },
+                    ) => TextPiece::Value {
+                        at,
+                        quoting,
+                        of: match quoting {
+                            HoleQuoting::Raw => expr
+                                .value_of(source, dialect)
+                                .map(|of| match cut {
+                                    true => of.start(at),
+                                    false => of,
+                                })
+                                .map(Box::new),
+                            HoleQuoting::IdentQuoter | HoleQuoting::LitQuoter => expr
+                                .value_of(source, dialect)
+                                .filter(|of| *of == ValueOf::Plain)
+                                .map(Box::new),
+                            HoleQuoting::Number
+                            | HoleQuoting::QuotesDoubled(_)
+                            | HoleQuoting::OwnText => None,
+                        },
+                    },
                 }
             }
+        };
+        // The start of a value written quoted may lack its closing quote.
+        let piece = match piece {
+            TextPiece::Value { at, quoting, of } if cut && quoting != HoleQuoting::Number => {
+                TextPiece::Value {
+                    at,
+                    quoting: HoleQuoting::Raw,
+                    of,
+                }
+            }
+            whole => whole,
         };
         if let Some(pieces) = out.last_mut() {
             pieces.push(piece);
@@ -2446,9 +3219,55 @@ fn read_pieces<E: TextExpr + ?Sized>(
     out.pop().unwrap_or_default()
 }
 
+/// Whether `pieces` name a variable, at any depth.
+pub fn names_variable(pieces: &[TextPiece]) -> bool {
+    flattened(pieces).into_iter().any(|piece| match piece {
+        TextPiece::Variable { .. } => true,
+        TextPiece::Literal(_)
+        | TextPiece::QuotedLiteral(_)
+        | TextPiece::QuotedName(_)
+        | TextPiece::TemplateText { .. }
+        | TextPiece::Verbatim(_)
+        | TextPiece::Character { .. }
+        | TextPiece::Value { .. }
+        | TextPiece::Rewritten { .. }
+        | TextPiece::Choice { .. }
+        | TextPiece::Break => false,
+    })
+}
+
+/// The variable `pieces` run whole, written raw and alone: the span naming
+/// it, and whether it is a session variable (`$q`).
+#[doc(hidden)]
+pub fn whole_variable<P: std::borrow::Borrow<TextPiece>>(pieces: &[P]) -> Option<(Span, bool)> {
+    let [piece] = pieces else {
+        return None;
+    };
+    match piece.borrow() {
+        TextPiece::Variable {
+            name,
+            quoting: HoleQuoting::Raw,
+            session,
+            ..
+        } => Some((*name, *session)),
+        TextPiece::Variable { .. }
+        | TextPiece::Literal(_)
+        | TextPiece::QuotedLiteral(_)
+        | TextPiece::QuotedName(_)
+        | TextPiece::TemplateText { .. }
+        | TextPiece::Verbatim(_)
+        | TextPiece::Character { .. }
+        | TextPiece::Value { .. }
+        | TextPiece::Rewritten { .. }
+        | TextPiece::Choice { .. }
+        | TextPiece::Break => None,
+    }
+}
+
 /// `pieces` with the pieces of each [`TextPiece::Rewritten`] in its place,
 /// at any nesting: the pieces a reader of the literals a text holds reads.
-pub(crate) fn flattened(pieces: &[TextPiece]) -> Vec<&TextPiece> {
+#[doc(hidden)]
+pub fn flattened(pieces: &[TextPiece]) -> Vec<&TextPiece> {
     // The text of one choice does not join another's or what is around it.
     static APART: TextPiece = TextPiece::Break;
     let mut out = Vec::with_capacity(pieces.len());
@@ -2496,7 +3315,8 @@ pub(crate) fn flattened(pieces: &[TextPiece]) -> Vec<&TextPiece> {
 /// The texts `pieces` may each be where they are one choice of several
 /// ([`TextPiece::Choice`]) written alone, at any nesting; `pieces` alone
 /// otherwise.
-pub(crate) fn alternatives(pieces: &[TextPiece]) -> Vec<&[TextPiece]> {
+#[doc(hidden)]
+pub fn alternatives(pieces: &[TextPiece]) -> Vec<&[TextPiece]> {
     let mut out = Vec::new();
     let mut pending = vec![pieces];
     while let Some(pieces) = pending.pop() {
@@ -2510,27 +3330,50 @@ pub(crate) fn alternatives(pieces: &[TextPiece]) -> Vec<&[TextPiece]> {
     out
 }
 
+/// The text of the string literal at `literal`, of `source`, written as a
+/// quoted identifier of `dialect`; `None` where the literal does not decode.
+#[doc(hidden)]
+pub fn quoted_name(
+    literal: Span,
+    source: &str,
+    dialect: &dyn crate::dialect::Dialect,
+) -> Option<String> {
+    let name = crate::ir::span_extract::decode_string_literal_text_with_map_in(
+        crate::ir::utils::slice_span(source, literal)?,
+        dialect,
+    )?
+    .0;
+    Some(crate::dialect::NormalizationConfig::from_dialect(dialect.name()).quoted(&name))
+}
+
 /// The literal operand of a run a piece is ([`RunPart`]), where it is one.
-pub(crate) fn run_part(piece: &TextPiece) -> Option<RunPart> {
+#[doc(hidden)]
+pub fn run_part(piece: &TextPiece) -> Option<RunPart> {
     match piece {
         TextPiece::Literal(literal) => Some(RunPart {
             literal: *literal,
             within: None,
-            quoted: false,
+            quoting: HoleQuoting::Raw,
         }),
         TextPiece::QuotedLiteral(literal) => Some(RunPart {
             literal: *literal,
             within: None,
-            quoted: true,
+            quoting: HoleQuoting::LitQuoter,
+        }),
+        TextPiece::QuotedName(literal) => Some(RunPart {
+            literal: *literal,
+            within: None,
+            quoting: HoleQuoting::IdentQuoter,
         }),
         TextPiece::TemplateText {
             literal, within, ..
         } => Some(RunPart {
             literal: *literal,
             within: Some(*within),
-            quoted: false,
+            quoting: HoleQuoting::Raw,
         }),
         TextPiece::Verbatim(_)
+        | TextPiece::Character { .. }
         | TextPiece::Variable { .. }
         | TextPiece::Value { .. }
         | TextPiece::Rewritten { .. }
@@ -2602,8 +3445,10 @@ fn written_variables(pieces: &[TextPiece], whole: bool) -> Vec<ExecutedVariable>
             }),
             TextPiece::Literal(_)
             | TextPiece::QuotedLiteral(_)
+            | TextPiece::QuotedName(_)
             | TextPiece::TemplateText { .. }
             | TextPiece::Verbatim(_)
+            | TextPiece::Character { .. }
             | TextPiece::Value { .. }
             | TextPiece::Rewritten { .. }
             | TextPiece::Choice { .. }
@@ -2686,6 +3531,27 @@ impl SessionVariables {
             }
     }
 
+    /// Where the variable written `written` lives in a statement whose own
+    /// scope is `own`, `marked` as [`Self::names_session`] says; `declared`
+    /// is where the innermost declaration of the name around it puts it. A
+    /// T-SQL variable is its batch's or its routine's wherever in it a block
+    /// declares it.
+    pub fn scope(
+        self,
+        written: &str,
+        marked: bool,
+        own: crate::ir::variable::VariableScope,
+        declared: impl FnOnce() -> Option<crate::ir::variable::VariableScope>,
+    ) -> crate::ir::variable::VariableScope {
+        if self.names_session(written, marked) {
+            return crate::ir::variable::VariableScope::Session;
+        }
+        match written.starts_with('@') {
+            true => own,
+            false => declared().unwrap_or(own),
+        }
+    }
+
     /// Whether the syntax tree marks each variable `stmt` assigns a session
     /// variable: Snowflake's `SET v = …`.
     pub fn marks_assigned(self, stmt: &crate::ast::AstStmt) -> bool {
@@ -2728,6 +3594,9 @@ pub(crate) struct AssignedText {
     /// Whether the text is one of several the value may be
     /// ([`value_choices`]), each assigned beside the others.
     pub(crate) choice: bool,
+    /// On the first text of a value that is one of several, the pieces of
+    /// the whole value ([`text_pieces`]): their choice.
+    pub(crate) whole: Option<Vec<TextPiece>>,
     /// Where the value comes from where the statement does not write its
     /// text: a row of data, a routine called, part of the variable.
     pub(crate) read: Option<ValueRead>,
@@ -2736,6 +3605,54 @@ pub(crate) struct AssignedText {
     pub(crate) selected: bool,
     /// How many times the statement assigns it.
     pub(crate) rows: SelectedRows,
+    /// On the first text of a value, what the whole value is made of.
+    pub(crate) made_of: ValueParts,
+}
+
+/// What a value is made of ([`value_parts`]).
+#[derive(Debug, Default)]
+pub(crate) struct ValueParts {
+    /// The string literals it is, joins or may be.
+    pub(crate) literals: Vec<Span>,
+    /// The variables it is computed from, each by its name, with whether it is
+    /// a session variable.
+    pub(crate) variables: Vec<(Span, bool)>,
+}
+
+/// What `value`, of `source` read under `dialect`, is made of, at any depth: a
+/// function's value is made of its argument where it has one (`UPPER(@v)`);
+/// of several, they say how it is computed (`REPLACE(@v, 'a', 'b')`).
+fn value_parts(value: &AstExpr, source: &str, dialect: &dyn crate::dialect::Dialect) -> ValueParts {
+    let catalog = dialect_catalog(dialect);
+    let mut out = ValueParts::default();
+    let mut pending = vec![value];
+    while let Some(expr) = pending.pop() {
+        match chosen_node(expr.text_node(source), catalog) {
+            TextNode::String(literal) => out.literals.push(literal),
+            TextNode::Grouped(inner) | TextNode::Converted(inner, _) => pending.push(inner),
+            TextNode::Joined { operands, .. } => {
+                pending.extend(operands.into_iter().filter_map(|operand| match operand {
+                    Part::One(operand) => Some(operand),
+                    Part::Sum(_) => None,
+                }));
+            }
+            TextNode::Choice(each) => pending.extend(each),
+            TextNode::Call { values, .. } => {
+                if let [argument] = values.as_slice() {
+                    pending.push(argument);
+                }
+            }
+            TextNode::Variable {
+                name: Some(name),
+                session,
+            } => out.variables.push((name, session)),
+            TextNode::Fixed(_)
+            | TextNode::Number(_)
+            | TextNode::Variable { name: None, .. }
+            | TextNode::Other => {}
+        }
+    }
+    out
 }
 
 /// How a call of the function `name`, as written, evaluates its arguments
@@ -2745,10 +3662,15 @@ pub(crate) fn call_evaluation(
     name: &str,
     catalog: &crate::ir::FunctionCatalog,
 ) -> Option<crate::ir::catalog::ArgumentEvaluation> {
-    match crate::ir::lower::routine_name(name).as_slice() {
-        [function] => catalog.evaluation(function),
-        [] | [_, _, ..] => None,
-    }
+    catalog.evaluation(&call_name(name)?)
+}
+
+/// The one name `written`, the function a call names, is; `None` for one
+/// named with a schema.
+fn call_name(written: &str) -> Option<IdentKey> {
+    <[IdentKey; 1]>::try_from(crate::ir::lower::routine_name(written))
+        .ok()
+        .map(|[name]| name)
 }
 
 /// The catalog of the functions `dialect` defines.
@@ -2786,8 +3708,9 @@ fn chosen_node<'a, E: ?Sized>(
         | TextNode::Fixed(_)
         | TextNode::Grouped(_)
         | TextNode::Joined { .. }
+        | TextNode::Number(_)
         | TextNode::Choice(_)
-        | TextNode::Converted(_)
+        | TextNode::Converted(..)
         | TextNode::Variable { .. }
         | TextNode::Other) => node,
     }
@@ -2813,8 +3736,9 @@ pub fn value_choices<'a>(
             | TextNode::Fixed(_)
             | TextNode::Grouped(_)
             | TextNode::Joined { .. }
+            | TextNode::Number(_)
             | TextNode::Call { .. }
-            | TextNode::Converted(_)
+            | TextNode::Converted(..)
             | TextNode::Variable { .. }
             | TextNode::Other => out.push(expr),
         }
@@ -2859,6 +3783,14 @@ pub(crate) fn assigned_texts(
                 .expr()
                 .map(|value| value_choices(value, source, dialect));
             let choice = choices.as_ref().is_some_and(|choices| choices.len() > 1);
+            let mut whole = value
+                .expr()
+                .filter(|_| choice)
+                .map(|value| text_pieces(value, source, dialect));
+            let mut made_of = value
+                .expr()
+                .map(|value| value_parts(value, source, dialect))
+                .unwrap_or_default();
             // A value not known here holds nothing written in the statement.
             let texts: Vec<Vec<TextPiece>> = match choices {
                 Some(choices) => choices
@@ -2868,6 +3800,7 @@ pub(crate) fn assigned_texts(
                 None => vec![vec![TextPiece::Value {
                     at: name,
                     quoting: HoleQuoting::Raw,
+                    of: None,
                 }]],
             };
             texts.into_iter().map(move |pieces| {
@@ -2890,6 +3823,8 @@ pub(crate) fn assigned_texts(
                     session: set_is_session,
                     pieces,
                     choice,
+                    whole: whole.take(),
+                    made_of: std::mem::take(&mut made_of),
                     read,
                     selected: match value {
                         AssignedValue::Selected(..) => true,
@@ -2909,7 +3844,8 @@ pub(crate) fn assigned_texts(
 /// IMMEDIATE …` (and PL/pgSQL's `EXECUTE …`), T-SQL's `EXEC (…)` and `EXEC
 /// sp_executesql …`, and MySQL's `PREPARE name FROM …`; a variable executed
 /// whole a piece of its own.
-pub(crate) fn executed_pieces(
+#[doc(hidden)]
+pub fn executed_pieces(
     stmt: &crate::ast::AstStmt,
     source: &str,
     synonyms: &ScriptSynonyms,
@@ -3014,7 +3950,8 @@ pub(crate) fn run_pieces(
 
 /// A routine a statement creates: the span of its name, and the span of
 /// each parameter's name in order, `None` for a parameter with none.
-pub(crate) fn created_routine(stmt: &crate::ast::AstStmt) -> Option<(Span, Vec<Option<Span>>)> {
+#[doc(hidden)]
+pub fn created_routine(stmt: &crate::ast::AstStmt) -> Option<(Span, Vec<Option<Span>>)> {
     let created = created_routine_parts(stmt)?;
     Some((
         created.name,
@@ -3023,11 +3960,13 @@ pub(crate) fn created_routine(stmt: &crate::ast::AstStmt) -> Option<(Span, Vec<O
 }
 
 /// A routine a statement creates ([`created_routine_parts`]).
-pub(crate) struct CreatedRoutine<'a> {
+#[doc(hidden)]
+pub struct CreatedRoutine<'a> {
     /// The span of its name.
     pub(crate) name: Span,
     /// Its parameters, in order.
-    pub(crate) params: &'a [crate::ast::AstProcedureParam],
+    #[doc(hidden)]
+    pub params: &'a [crate::ast::AstProcedureParam],
     /// The statement defining it.
     pub(crate) verb: crate::ast::AstDefinitionVerb,
     /// Its `OR <word>` clause, where written.
@@ -3036,7 +3975,8 @@ pub(crate) struct CreatedRoutine<'a> {
 
 /// The routine a statement creates, where it is a procedure's or a
 /// function's definition.
-pub(crate) fn created_routine_parts(stmt: &crate::ast::AstStmt) -> Option<CreatedRoutine<'_>> {
+#[doc(hidden)]
+pub fn created_routine_parts(stmt: &crate::ast::AstStmt) -> Option<CreatedRoutine<'_>> {
     use crate::ast::AstStmt;
     if let AstStmt::CreateProcedure(p) = stmt {
         Some(CreatedRoutine {
@@ -3058,22 +3998,28 @@ pub(crate) fn created_routine_parts(stmt: &crate::ast::AstStmt) -> Option<Create
 }
 
 /// A call of a named routine ([`routine_calls`]).
-pub(crate) struct RoutineCall<'a> {
+#[doc(hidden)]
+pub struct RoutineCall<'a> {
     /// The node of the call: the statement, or the function call.
-    pub(crate) node: NodeId,
+    #[doc(hidden)]
+    pub node: NodeId,
     /// The span of the name called.
-    pub(crate) name: Span,
+    #[doc(hidden)]
+    pub name: Span,
     /// Each argument in order: the span of the parameter name it is
     /// written to, where written by name, and its value, where it is an
     /// expression.
-    pub(crate) arguments: Vec<(Option<Span>, Option<&'a AstExpr>)>,
+    #[doc(hidden)]
+    pub arguments: Vec<(Option<Span>, Option<&'a AstExpr>)>,
     /// Whether a `FROM` reads the call as a table.
-    pub(crate) table: bool,
+    #[doc(hidden)]
+    pub table: bool,
     /// The call's span: the statement's, for its own `CALL` or `EXEC`. A
     /// call's arguments hold the calls whose spans its span holds.
-    pub(crate) span: Span,
+    #[doc(hidden)]
+    pub span: Span,
     /// How many times it runs in one run of the statement.
-    pub(crate) runs: crate::driver::SiteRuns,
+    pub(crate) runs: crate::statement_runs::SiteRuns,
     /// How it evaluates its arguments, where it calls a function of the
     /// dialect's whose value is one of them ([`call_evaluation`]).
     evaluation: Option<crate::ir::catalog::ArgumentEvaluation>,
@@ -3092,8 +4038,8 @@ fn site_runs(
     operand: bool,
     once: bool,
     dialect: &dyn crate::dialect::Dialect,
-) -> crate::driver::SiteRuns {
-    use crate::driver::SiteRuns;
+) -> crate::statement_runs::SiteRuns {
+    use crate::statement_runs::SiteRuns;
     let runs = match (nested, rows) {
         (true, _) => SiteRuns::PerRow,
         (false, _) if once => SiteRuns::Once,
@@ -3116,10 +4062,10 @@ fn site_runs(
 /// ([`crate::ir::catalog::ArgumentEvaluation::runs`]).
 fn held_runs<'b, 'a: 'b>(
     span: Span,
-    runs: crate::driver::SiteRuns,
+    runs: crate::statement_runs::SiteRuns,
     holders: impl IntoIterator<Item = &'b RoutineCall<'a>>,
-) -> crate::driver::SiteRuns {
-    use crate::driver::SiteRuns;
+) -> crate::statement_runs::SiteRuns {
+    use crate::statement_runs::SiteRuns;
     let holds = |outer: Span, inner: Span| outer.start <= inner.start && inner.end <= outer.end;
     holders
         .into_iter()
@@ -3163,6 +4109,10 @@ fn expression_calls<'a>(
             else {
                 return None;
             };
+            let name = crate::ir::utils::slice_span(source, func_name.span);
+            if name.is_some_and(|name| crate::ir::lower::makes_array_of_rows(name, args, dialect)) {
+                return None;
+            }
             let span = found.call.span();
             Some(RoutineCall {
                 node: found.call.node_id(),
@@ -3177,8 +4127,7 @@ fn expression_calls<'a>(
                     once.iter().any(|within| holds(*within, span)),
                     dialect,
                 ),
-                evaluation: crate::ir::utils::slice_span(source, func_name.span)
-                    .and_then(|name| call_evaluation(name, catalog)),
+                evaluation: name.and_then(|name| call_evaluation(name, catalog)),
                 arguments: args
                     .iter()
                     .map(|arg| match arg.as_ref() {
@@ -3193,6 +4142,7 @@ fn expression_calls<'a>(
                         | AstFunctionArg::Table { .. }
                         | AstFunctionArg::DataType { .. }
                         | AstFunctionArg::NonValue { .. }
+                        | AstFunctionArg::Stage { .. }
                         | AstFunctionArg::Introduced { .. } => (None, None),
                     })
                     .collect(),
@@ -3235,7 +4185,8 @@ fn with_held_runs(mut calls: Vec<RoutineCall<'_>>) -> Vec<RoutineCall<'_>> {
 /// that runs SQL text, [`sql_run`]), `CALL p(…)`, and every function call
 /// in the expressions it evaluates, at any depth ([`statement_sites`]),
 /// each with how many times it runs under `dialect`.
-pub(crate) fn routine_calls<'a>(
+#[doc(hidden)]
+pub fn routine_calls<'a>(
     stmt: &'a crate::ast::AstStmt,
     source: &str,
     synonyms: &ScriptSynonyms,
@@ -3250,7 +4201,7 @@ pub(crate) fn routine_calls<'a>(
             .map(|arg| (arg.name.as_ref().map(|name| name.span), Some(&arg.value)))
             .collect()
     };
-    use crate::driver::SiteRuns;
+    use crate::statement_runs::SiteRuns;
     let mut out = Vec::new();
     // The `EXEC` the statement runs: itself, or the one whose rows a T-SQL
     // `INSERT … EXEC` inserts.
@@ -3353,7 +4304,7 @@ pub fn session_variables_called(
     writes: &dyn Fn(&str) -> Vec<IdentKey>,
 ) -> Vec<IdentKey> {
     let set_by_functions = SessionVariables::of(dialect).set_by_functions();
-    let computed = crate::context_fold::text_flows::called_by_value(stmt).is_some();
+    let computed = called_by_value(stmt).is_some();
     let mut set: Vec<IdentKey> = Vec::new();
     for call in routine_calls(stmt, sql, synonyms, dialect) {
         let own = call.node == stmt.node_id();
@@ -3511,7 +4462,7 @@ pub fn assigned_values<'a>(
     source: &str,
     dialect: &dyn crate::dialect::Dialect,
 ) -> VariableWrites<'a> {
-    use crate::driver::SiteRuns;
+    use crate::statement_runs::SiteRuns;
     let mut writes = statement_writes(stmt, source);
     // MySQL's `@v := value` in an expression assigns `@v` each time it is
     // evaluated: once where the statement evaluates it once, else none,
@@ -3629,10 +4580,8 @@ fn statement_writes<'a>(stmt: &'a crate::ast::AstStmt, source: &str) -> Variable
         )),
         // Each branch's `INTO`.
         AstStmt::SetSelect(set) => VariableWrites::named(
-            statement_writes(&set.left, source)
-                .named
-                .into_iter()
-                .chain(statement_writes(&set.right, source).named)
+            set.queries()
+                .flat_map(|query| statement_writes(query, source).named)
                 .collect(),
         ),
         // The `INTO` targets read.
@@ -3657,7 +4606,7 @@ fn statement_writes<'a>(stmt: &'a crate::ast::AstStmt, source: &str) -> Variable
                 exec.return_var_span
                     .into_iter()
                     .chain(args.iter().filter_map(|arg| {
-                        if arg.span.end <= arg.value.span().end {
+                        if !arg.is_passed_back() {
                             return None;
                         }
                         named_variable(&arg.value, source)
@@ -3818,7 +4767,7 @@ fn statement_writes<'a>(stmt: &'a crate::ast::AstStmt, source: &str) -> Variable
         | AstStmt::MssqlGoto(_)
         | AstStmt::MssqlLabel(_)
         | AstStmt::CreateMssqlTrigger(_)
-        | AstStmt::DropMssqlTrigger(_)
+        | AstStmt::DropTrigger(_)
         | AstStmt::MssqlTriggerState(_)
         | AstStmt::Savepoint(_)
         | AstStmt::MssqlBulkInsert(_)
@@ -3932,6 +4881,7 @@ fn statement_writes<'a>(stmt: &'a crate::ast::AstStmt, source: &str) -> Variable
         | AstStmt::AlterService(_)
         | AstStmt::CreateNotebook(_)
         | AstStmt::CreateSnapshot(_)
+        | AstStmt::CreateClassInstance(_)
         | AstStmt::AlterSnapshot(_)
         | AstStmt::CreateContact(_)
         | AstStmt::AlterContact(_)
@@ -3997,8 +4947,8 @@ fn statement_writes<'a>(stmt: &'a crate::ast::AstStmt, source: &str) -> Variable
         | AstStmt::AlterSequence(_)
         | AstStmt::CreatePgTrigger(_)
         | AstStmt::PgCreateEventTrigger(_)
+        | AstStmt::PgAlterEventTrigger(_)
         | AstStmt::AlterPgTrigger(_)
-        | AstStmt::DropPgTrigger(_)
         | AstStmt::CreateDomain(_)
         | AstStmt::AlterDomain(_)
         | AstStmt::DropDomain(_)
@@ -4138,7 +5088,7 @@ fn statement_writes<'a>(stmt: &'a crate::ast::AstStmt, source: &str) -> Variable
 /// The variable `expr` is, written alone (`@v`, `:v`, `v`), by the span of
 /// its name; `None` for any other expression and a session variable.
 /// The span of the variable `expr`, of `source`, is, where it is one.
-pub(crate) fn named_variable(expr: &AstExpr, source: &str) -> Option<Span> {
+pub fn named_variable(expr: &AstExpr, source: &str) -> Option<Span> {
     match expr.text_node(source) {
         TextNode::Variable {
             name: Some(name),
@@ -4148,8 +5098,9 @@ pub(crate) fn named_variable(expr: &AstExpr, source: &str) -> Option<Span> {
         | TextNode::Fixed(_)
         | TextNode::Grouped(_)
         | TextNode::Choice(_)
-        | TextNode::Converted(_)
+        | TextNode::Converted(..)
         | TextNode::Joined { .. }
+        | TextNode::Number(_)
         | TextNode::Call { .. }
         | TextNode::Variable { name: None, .. }
         | TextNode::Variable { session: true, .. }
@@ -4170,8 +5121,9 @@ pub(crate) fn written_variable(expr: &AstExpr, source: &str) -> Option<(Span, bo
         | TextNode::Fixed(_)
         | TextNode::Grouped(_)
         | TextNode::Choice(_)
-        | TextNode::Converted(_)
+        | TextNode::Converted(..)
         | TextNode::Joined { .. }
+        | TextNode::Number(_)
         | TextNode::Call { .. }
         | TextNode::Variable { name: None, .. }
         | TextNode::Other => None,
@@ -4239,7 +5191,7 @@ fn select_assigned_values(select: &crate::ast::AstSelect) -> Vec<(Span, Assigned
 }
 
 /// The items of a select list, `None` for a template block; none for `*`.
-fn projection_items(
+pub fn projection_items(
     projection: &crate::ast::AstProjection,
 ) -> Vec<Option<&crate::ast::AstSelectItem>> {
     use crate::ast::{AstProjectionKind, ProjectionItemKind};
@@ -4275,9 +5227,8 @@ fn projection_assigned_values(
 }
 
 /// Each variable a `SELECT` assigns a selected value to, by the span of
-/// its name, with the place of that value in the select list
-/// ([`select_assigned_values`]).
-pub(crate) fn selected_into(stmt: &crate::ast::AstStmt) -> Vec<(Span, usize)> {
+/// its name, with the place of that value in the select list.
+pub fn selected_into(stmt: &crate::ast::AstStmt) -> Vec<(Span, usize)> {
     use crate::ast::AstSelectIntoTarget;
     let crate::ast::AstStmt::Select(select) = stmt else {
         return Vec::new();
@@ -4323,6 +5274,47 @@ pub fn collect_inner_stmts_from_expr<'a>(expr: &'a AstExpr) -> Vec<&'a crate::as
         | ExprPart::Assigned { .. } => {}
     });
     out
+}
+
+/// The values `stmt`, a statement of control flow or a call, tests, counts
+/// between or passes, where one of them holds a query or calls a function;
+/// none where they read nothing beside variables and literals.
+pub(crate) fn values_that_read(stmt: &crate::ast::AstStmt) -> Vec<&AstExpr> {
+    use crate::ast::{AstForIterable, AstStmt};
+    let values: Vec<&AstExpr> = if let AstStmt::For(s) = stmt {
+        match &s.iterates {
+            AstForIterable::Range {
+                low, high, step, ..
+            } => [Some(low), Some(high), step.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|bound| bound.as_ref())
+                .collect(),
+            // The loop's query is a statement of its own.
+            AstForIterable::Query(_) | AstForIterable::Expr(_) => Vec::new(),
+        }
+    } else {
+        crate::facts::secrets::script_values(stmt)
+            .iter()
+            .flat_map(|value| value.exprs())
+            .collect()
+    };
+    let mut reads = false;
+    for value in &values {
+        walk_expr_parts(value, &mut |part| match part {
+            ExprPart::Statement(_) | ExprPart::Call(_) => reads = true,
+            ExprPart::Column(_)
+            | ExprPart::Unread(_)
+            | ExprPart::Identifier(_)
+            | ExprPart::Conditional(_)
+            | ExprPart::Operand(_)
+            | ExprPart::Assigned { .. } => {}
+        });
+    }
+    match reads {
+        true => values,
+        false => Vec::new(),
+    }
 }
 
 /// Every column `expr` reads by name, in written order, the columns the
@@ -4412,7 +5404,7 @@ pub(crate) fn statement_unread_expressions(
 
 /// Every column the expressions of `stmt` and of the queries it runs read
 /// by name, in written order.
-fn statement_column_reads<'a>(
+pub(crate) fn statement_column_reads<'a>(
     stmt: &'a crate::ast::AstStmt,
     meet: &mut dyn FnMut(&'a crate::ast::AstColumnRef),
 ) {
@@ -4826,6 +5818,7 @@ fn walk_function_args<'a>(
             A::Unparsed { .. }
             | A::DataType { .. }
             | A::NonValue { .. }
+            | A::Stage { .. }
             | A::Introduced {
                 value:
                     crate::ast::AstIntroducedValue::DataType { .. }
@@ -4882,8 +5875,9 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
         // The query's parts are the statement's own.
         S::Perform(perform) => statement_parts(&perform.query, meet),
         S::SetSelect(set) => {
-            meet(StatementPart::Query(&set.left));
-            meet(StatementPart::Query(&set.right));
+            for query in set.queries() {
+                meet(StatementPart::Query(query));
+            }
             order_by_parts(set.order_by.as_deref(), meet);
             for expr in [&set.limit, &set.offset].into_iter().flatten() {
                 meet(StatementPart::Expr(expr));
@@ -5561,6 +6555,7 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
         | S::AlterPasswordPolicy(_)
         | S::AlterPgTrigger(_)
         | S::PgCreateEventTrigger(_)
+        | S::PgAlterEventTrigger(_)
         | S::AlterPipe(_)
         | S::AlterProcedure(_)
         | S::AlterSchema(_)
@@ -5679,12 +6674,11 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
         | S::DropExternalAccessIntegration(_)
         | S::DropExternalLocation(_)
         | S::DropMaskingPolicy(_)
-        | S::DropMssqlTrigger(_)
+        | S::DropTrigger(_)
         | S::MssqlTriggerState(_)
         | S::DropNetworkPolicy(_)
         | S::DropPasswordPolicy(_)
         | S::DropPgPolicy(_)
-        | S::DropPgTrigger(_)
         | S::DropPipe(_)
         | S::DropProjectionPolicy(_)
         | S::DropJoinPolicy(_)
@@ -5788,6 +6782,7 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
         | S::AlterService(_)
         | S::CreateNotebook(_)
         | S::CreateSnapshot(_)
+        | S::CreateClassInstance(_)
         | S::AlterSnapshot(_)
         | S::CreateContact(_)
         | S::AlterContact(_)
@@ -5893,7 +6888,10 @@ fn alter_table_action_parts<'a>(
         }
 
         K::AlterColumnSetDefault { expr, .. } => expr_parts(expr.as_deref(), meet),
-        K::AttachPartition { .. } | K::GovernanceSpan { .. } | K::Unknown { .. } => {}
+        K::AttachPartition { .. }
+        | K::TriggerState { .. }
+        | K::GovernanceSpan { .. }
+        | K::Unknown { .. } => {}
         K::NamedAction { kind, .. } => match kind {
             N::AddCheck
             | N::AddDefault
@@ -6914,7 +7912,7 @@ impl<'a> RelPlanVisitor<'a> for RemoteSourceCallCollector {
     }
 }
 
-fn scalar_expr_span(expr: &ScalarExpr) -> Span {
+pub fn scalar_expr_span(expr: &ScalarExpr) -> Span {
     match expr {
         ScalarExpr::Column { span, .. } => *span,
         ScalarExpr::OuterRef { span, .. } => *span,
@@ -6961,20 +7959,69 @@ pub fn classify_scalar_expr_argument(
                 return refine.scalar_format_shape(args);
             }
         }
-        Some(ConcatenationKind::Replace) | None => {}
+        Some(ConcatenationKind::Replace | ConcatenationKind::Sum) | None => {}
     }
     if let ScalarExpr::Lit { .. } = expr {
         return DynamicSqlArgIr::Literal;
     }
-    match scalar_text_node(expr) {
+    // An argument nested deeper than the stack lets the analyzer walk is
+    // not read.
+    let Some(_frame) = crate::ir::lower::enter_nested() else {
+        return DynamicSqlArgIr::Unknown;
+    };
+    match chosen_node(scalar_text_node(expr), dialect_catalog(dialect.as_ref())) {
         TextNode::Variable { .. } => DynamicSqlArgIr::Variable,
+        TextNode::Grouped(inner) => classify_scalar_expr_argument(inner, refine),
+        TextNode::Converted(value, cuts) => {
+            converted_shape(classify_scalar_expr_argument(value, refine), cuts)
+        }
+        TextNode::Choice(choices) => choices
+            .into_iter()
+            .map(|choice| classify_scalar_expr_argument(choice, refine))
+            .reduce(lattice_join)
+            .unwrap_or(DynamicSqlArgIr::Unknown),
         TextNode::String(_)
         | TextNode::Fixed(_)
-        | TextNode::Grouped(_)
-        | TextNode::Choice(_)
-        | TextNode::Converted(_)
         | TextNode::Joined { .. }
+        | TextNode::Number(_)
         | TextNode::Call { .. }
         | TextNode::Other => DynamicSqlArgIr::Unknown,
     }
+}
+
+/// What names the routine `stmt` calls where a value may: the variable of
+/// `EXEC @proc`, or the `IDENTIFIER(…)` name of `CALL IDENTIFIER(…)`;
+/// `None` for a routine named as written.
+pub(crate) fn called_by_value(stmt: &crate::ast::AstStmt) -> Option<CalledByValue<'_>> {
+    if let crate::ast::AstStmt::MssqlExec(e) = stmt {
+        return match e.target {
+            crate::ast::AstExecTarget::Variable { span } => {
+                Some(CalledByValue::Variable { exec: e, span })
+            }
+            crate::ast::AstExecTarget::Text | crate::ast::AstExecTarget::Procedure { .. } => None,
+        };
+    }
+    if let crate::ast::AstStmt::Call {
+        procedure_name_span,
+        procedure_name,
+        ..
+    } = stmt
+    {
+        return procedure_name
+            .as_deref()
+            .map(|name| CalledByValue::Identifier(*procedure_name_span, name));
+    }
+    None
+}
+
+/// What names a routine a statement calls ([`called_by_value`]).
+pub(crate) enum CalledByValue<'s> {
+    /// A variable, at this span, in T-SQL's `EXEC @p …`.
+    Variable {
+        exec: &'s crate::ast::AstMssqlExec,
+        span: Span,
+    },
+    /// A name written with `IDENTIFIER(…)`, at this span, as the parser
+    /// read its parts.
+    Identifier(Span, &'s crate::ast::AstIdentifierName),
 }

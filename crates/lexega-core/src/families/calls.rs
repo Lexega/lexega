@@ -3,7 +3,7 @@
 
 //! The dynamic-SQL calls, and the calls of named routines, a statement makes.
 
-use crate::context_fold::ScriptContextFold;
+use crate::facts::reasoning::ScriptFold;
 use crate::families::ddl_facts::DdlReading;
 use crate::flatten::flat_stmts_for_rules;
 use crate::{ast, facts, ir, IdentKey};
@@ -92,7 +92,7 @@ fn statement_calls(
 pub(super) fn routine_calls(
     script: &ast::AstScript,
     sql: &str,
-    fold: &ScriptContextFold,
+    fold: &dyn ScriptFold,
     script_reasoning: &dyn facts::reasoning::ScriptReasoning,
 ) -> std::collections::HashMap<(u32, u32), StatementCalls> {
     use crate::error::ExpectInvariant;

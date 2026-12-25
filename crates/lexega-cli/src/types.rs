@@ -104,6 +104,7 @@ pub(crate) struct BatchProcessingConfig<'a> {
 
     // Debug/diagnostic options
     pub trace_mode: bool,
+    pub trace_keeps: lexega_core::analyzer::TraceKeeps,
     pub verbose_mode: bool,
     pub render_diagnostics: RenderDiagnosticsLevel,
 
@@ -124,6 +125,9 @@ pub(crate) struct BatchProcessingConfig<'a> {
     /// The files named outright on the command line, by the path each is
     /// reported by: one of these that cannot be read fails the run.
     pub named_files: &'a [String],
+
+    /// The files the run reads and checks none of.
+    pub left_out: &'a crate::io::LeftOut,
 
     /// The run's reading of the working tree's dbt projects.
     pub projects: &'a lexega_core::template::ProjectsOnDisk,

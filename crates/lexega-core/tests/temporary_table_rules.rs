@@ -4,12 +4,14 @@
 //! Dropping, truncating or emptying a temporary table deletes nothing that
 //! outlives the session: a table named as a temporary one (T-SQL `#t`,
 //! `##t`) or a table variable (`@t`), or one an earlier statement of the
-//! script created temporary.
+//! script created temporary. An engine that reads a script in plain order
+//! reads no table an earlier statement makes: there a table the script
+//! made temporary is dropped, truncated or emptied as any other.
 
 use std::collections::BTreeSet;
 
 use lexega_core::analyzer::{AnalysisConfig, RuleMatch};
-use lexega_core::api::analyze_risk_with_policy_config;
+use lexega_core::api::{analyze_risk_with_policy_config, reads_paths};
 use lexega_core::dialect::DialectRef;
 
 fn rule_ids(sql: &str, dialect: DialectRef) -> BTreeSet<String> {
@@ -34,6 +36,19 @@ fn assert_silent(sql: &str, dialect: DialectRef) {
     }
 }
 
+/// `sql` drops or empties a table an earlier statement of it made
+/// temporary: silent where the engine reads that statement, firing `rule`
+/// where it reads the script in plain order.
+fn assert_made_temporary(sql: &str, dialect: DialectRef, rule: &str) {
+    match reads_paths() {
+        true => assert_silent(sql, dialect),
+        false => {
+            let ids = rule_ids(sql, dialect);
+            assert!(ids.contains(rule), "{sql}: {ids:?}");
+        }
+    }
+}
+
 #[test]
 fn a_tsql_temporary_table_name_is_never_a_permanent_drop() {
     for sql in [
@@ -52,34 +67,39 @@ fn a_tsql_temporary_table_name_is_never_a_permanent_drop() {
 
 #[test]
 fn a_table_the_script_created_temporary_is_never_a_permanent_drop() {
-    for (sql, dialect) in [
+    for (sql, dialect, rule) in [
         (
             "CREATE TEMPORARY TABLE work (id INT); DROP TABLE work;",
             lexega_core::dialect::snowflake(),
+            "TBL-DROP",
         ),
         (
             "CREATE TEMP TABLE work (id INT); TRUNCATE TABLE work;",
             lexega_core::dialect::snowflake(),
+            "TBL-TRUNCATE",
         ),
         (
             "CREATE TEMP TABLE work (id INT); DROP TABLE IF EXISTS work;",
             lexega_core::dialect::postgres(),
+            "TBL-DROP",
         ),
         (
             "CREATE TEMPORARY TABLE work AS SELECT 1 AS id; DROP TABLE work;",
             lexega_core::dialect::postgres(),
+            "TBL-DROP",
         ),
     ] {
-        assert_silent(sql, dialect);
+        assert_made_temporary(sql, dialect, rule);
     }
 }
 
 #[test]
 fn each_table_a_truncate_lists_is_truncated_as_one_alone() {
     let postgres = lexega_core::dialect::postgres;
-    assert_silent(
+    assert_made_temporary(
         "CREATE TEMP TABLE wa (id INT); CREATE TEMP TABLE wb (id INT); TRUNCATE wa, wb;",
         postgres(),
+        "TBL-TRUNCATE",
     );
     for sql in [
         "CREATE TEMP TABLE wa (id INT); TRUNCATE wa, orders;",
@@ -152,22 +172,22 @@ fn a_table_made_temporary_on_some_paths_only_is_not_temporary() {
         // Made temporary before the branch, and altered in it.
         "BEGIN CREATE TEMP TABLE wg (id INT); IF (x = 1) THEN ALTER TABLE wg ADD COLUMN c INT; END IF; DROP TABLE wg; END;",
     ] {
-        assert_silent(sql, lexega_core::dialect::snowflake());
+        assert_made_temporary(sql, lexega_core::dialect::snowflake(), "TBL-DROP");
     }
 }
 
 #[test]
 fn a_table_made_temporary_on_every_path_is_temporary() {
-    for sql in [
+    for (sql, rule) in [
         // Every branch, the ELSE included, makes it temporary.
-        "BEGIN IF (x = 1) THEN CREATE TEMP TABLE wh (id INT); ELSE CREATE TEMP TABLE wh (id INT); END IF; DROP TABLE wh; END;",
-        "BEGIN IF (x = 1) THEN CREATE TEMP TABLE wi (id INT); ELSEIF (x = 2) THEN CREATE TEMP TABLE wi (id INT); ELSE CREATE TEMP TABLE wi (id INT); END IF; TRUNCATE TABLE wi; END;",
-        "BEGIN IF (x = 1) THEN IF (y = 1) THEN CREATE TEMP TABLE wj (id INT); ELSE CREATE TEMP TABLE wj (id INT); END IF; ELSE CREATE TEMP TABLE wj (id INT); END IF; DROP TABLE wj; END;",
-        "BEGIN CASE WHEN x = 1 THEN CREATE TEMP TABLE wk (id INT); ELSE CREATE TEMP TABLE wk (id INT); END CASE; DROP TABLE wk; END;",
+        ("BEGIN IF (x = 1) THEN CREATE TEMP TABLE wh (id INT); ELSE CREATE TEMP TABLE wh (id INT); END IF; DROP TABLE wh; END;", "TBL-DROP"),
+        ("BEGIN IF (x = 1) THEN CREATE TEMP TABLE wi (id INT); ELSEIF (x = 2) THEN CREATE TEMP TABLE wi (id INT); ELSE CREATE TEMP TABLE wi (id INT); END IF; TRUNCATE TABLE wi; END;", "TBL-TRUNCATE"),
+        ("BEGIN IF (x = 1) THEN IF (y = 1) THEN CREATE TEMP TABLE wj (id INT); ELSE CREATE TEMP TABLE wj (id INT); END IF; ELSE CREATE TEMP TABLE wj (id INT); END IF; DROP TABLE wj; END;", "TBL-DROP"),
+        ("BEGIN CASE WHEN x = 1 THEN CREATE TEMP TABLE wk (id INT); ELSE CREATE TEMP TABLE wk (id INT); END CASE; DROP TABLE wk; END;", "TBL-DROP"),
         // A branch that leaves the earlier temporary table as it was.
-        "BEGIN CREATE TEMP TABLE wl (id INT); IF (x = 1) THEN CREATE OR REPLACE TEMP TABLE wl (id INT); ELSE INSERT INTO wl VALUES (1); END IF; DROP TABLE wl; END;",
+        ("BEGIN CREATE TEMP TABLE wl (id INT); IF (x = 1) THEN CREATE OR REPLACE TEMP TABLE wl (id INT); ELSE INSERT INTO wl VALUES (1); END IF; DROP TABLE wl; END;", "TBL-DROP"),
     ] {
-        assert_silent(sql, lexega_core::dialect::snowflake());
+        assert_made_temporary(sql, lexega_core::dialect::snowflake(), rule);
     }
     for sql in [
         // No ELSE: the path past every branch reaches the permanent table.
@@ -220,14 +240,19 @@ fn an_unbounded_write_to_a_session_table_is_no_unbounded_write() {
             "DECLARE @v TABLE (id INT); DELETE FROM @v;",
             lexega_core::dialect::mssql(),
         ),
-        (
-            "CREATE TEMP TABLE s (id INT); DELETE FROM s; UPDATE s SET id = 1;",
-            lexega_core::dialect::postgres(),
-        ),
     ] {
         let ids = rule_ids(sql, dialect);
         assert!(!ids.contains("DML-WRITE-UNBOUNDED"), "{sql}: {ids:?}");
     }
+    // A table an earlier statement made temporary: the engine that reads
+    // the script in plain order does not know it is.
+    let sql = "CREATE TEMP TABLE s (id INT); DELETE FROM s; UPDATE s SET id = 1;";
+    let ids = rule_ids(sql, lexega_core::dialect::postgres());
+    assert_eq!(
+        ids.contains("DML-WRITE-UNBOUNDED"),
+        !reads_paths(),
+        "{sql}: {ids:?}"
+    );
     for (sql, dialect) in [
         ("DELETE FROM dbo.orders;", lexega_core::dialect::mssql()),
         (

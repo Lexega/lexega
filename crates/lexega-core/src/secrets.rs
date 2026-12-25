@@ -5,11 +5,12 @@
 //! binds, and in the SQL text it runs as literals, and the text as every
 //! source display quotes it.
 
-use crate::context_fold::ScriptContextFold;
 use crate::dynamic_bodies::{bound_values, BindKey, DynamicBodies};
+use crate::facts::reasoning::ScriptFold;
 use crate::flatten::flat_stmts_for_rules;
 use crate::pipeline::analyze_for_comparison;
-use crate::{analyzer, ast, dialect, facts, ir, lexer, parse_sql_with_dialect, template};
+use crate::{analyzer, ast, dialect, facts, ir, lexer, parse_to_read, template};
+use lexega_syntax::secrets::{Naming, SecretPlace};
 
 /// `sql`, read under `dialect`, as every source-display surface quotes it:
 /// what a recognition analysis of `sql` in `dialect` masks in its report,
@@ -24,7 +25,7 @@ pub fn redact_secrets_for_display(
     let every_literal = |script: Option<&ast::AstScript>| {
         text_secrets(script, sql, dialect.as_ref(), None, withheld).quote_fixed(sql)
     };
-    let Ok(script) = parse_sql_with_dialect(sql, dialect.as_ref()) else {
+    let Ok(script) = parse_to_read(sql, dialect.as_ref(), &[]) else {
         return every_literal(None);
     };
     let config = analyzer::AnalysisConfig {
@@ -56,7 +57,7 @@ pub fn redact_secrets_for_display(
 /// of the SQL text a statement runs that `runs` read, and of the query an
 /// `UNLOAD` writes as a string; each value of `withheld` where `src` uses
 /// it as a value, inside a string or as a number, never as a name.
-pub(crate) fn text_secrets(
+pub fn text_secrets(
     script: Option<&ast::AstScript>,
     src: &str,
     dialect: &dyn dialect::Dialect,
@@ -64,6 +65,7 @@ pub(crate) fn text_secrets(
     withheld: &template::WithheldTexts,
 ) -> facts::secrets::Secrets {
     use lexer::{LiteralKind, TokenKind};
+    let src = script.map_or(src, |script| script.text(src));
     let lexed = crate::ir::normalize::tokenize_in_force(src, dialect);
     let read_bodies: &[lexer::token::Span] = script.map_or(&[], |script| &script.read_bodies);
     // Where the text holds a value: a string's text, a dollar-quoted
@@ -153,6 +155,7 @@ pub(crate) fn text_secrets(
     }));
     facts::secrets::Secrets::new(
         src,
+        script.and_then(|script| script.as_read.clone()),
         lexed.tokens.iter().map(|tok| tok.span).collect(),
         &spans,
     )
@@ -160,7 +163,7 @@ pub(crate) fn text_secrets(
 
 /// The text of each string literal, and each number, written in `src`,
 /// read under `dialect`, at `at`.
-pub(crate) fn literals_written(
+pub fn literals_written(
     src: &str,
     dialect: &dyn dialect::Dialect,
     at: lexer::token::Span,
@@ -193,9 +196,32 @@ pub(crate) fn literals_written(
     out
 }
 
+/// The secrets `script`, parsed from `src` and read under `dialect`, gives
+/// evidence of, with those of the SQL text it runs as `bodies` read it
+/// ([`text_secrets`]), and those the variables written where a secret's
+/// value goes hold as `fold` reads them ([`reference_secrets`]).
+pub fn script_secrets(
+    script: &ast::AstScript,
+    src: &str,
+    dialect: &dyn dialect::Dialect,
+    bodies: &DynamicBodies,
+    fold: &dyn ScriptFold,
+    withheld: &template::WithheldTexts,
+) -> std::rc::Rc<facts::secrets::Secrets> {
+    let secrets = std::rc::Rc::new(text_secrets(
+        Some(script),
+        src,
+        dialect,
+        Some(bodies),
+        withheld,
+    ));
+    secrets.add(&reference_secrets(script, src, dialect, bodies, fold));
+    secrets
+}
+
 /// The secrets held where `script`, the parse of `src` read under
 /// `dialect`, writes a variable or a placeholder in a secret's place: what
-/// a variable the parser reads there holds ([`ScriptContextFold::literals_held_at`]),
+/// a variable the parser reads there holds ([`ScriptFold::literals_held_at`]),
 /// and the value a statement binds where the SQL text it runs takes one
 /// ([`DynamicBodies::run_binds`]): each literal of it, or what the variable
 /// it names holds.
@@ -204,20 +230,106 @@ pub(crate) fn reference_secrets(
     src: &str,
     dialect: &dyn dialect::Dialect,
     runs: &DynamicBodies,
-    fold: &ScriptContextFold,
+    fold: &dyn ScriptFold,
 ) -> Vec<lexer::token::Span> {
     let mut out: Vec<lexer::token::Span> = script
         .secret_places
         .iter()
-        .flat_map(|place| fold.literals_held_at(src, dialect, *place))
+        .copied()
+        .chain(command_password_places(fold))
+        .flat_map(|place| secrets_held_at(fold, src, dialect, place))
         .collect();
+    out.extend(
+        fold.command_passwords()
+            .all()
+            .flat_map(|password| &password.literals),
+    );
     // An argument bound to a parameter that takes a secret.
     out.extend(fold.secret_parameter_arguments(src, dialect));
     for value in bound_secret_values(script, src, runs, fold) {
-        out.extend(literals_written(src, dialect, value));
-        out.extend(fold.literals_held_at(src, dialect, value));
+        out.extend(
+            literals_written(src, dialect, value.at)
+                .into_iter()
+                .filter(|literal| facts::secrets::holds_secret(value.naming, src, *literal)),
+        );
+        out.extend(secrets_held_at(fold, src, dialect, value));
     }
     out
+}
+
+/// A password an operating-system command writes
+/// ([`lexega_syntax::secrets::command_passwords`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandPassword {
+    /// What literals write of it, where they write any.
+    pub(crate) value: Option<String>,
+    /// Where the source writes that.
+    pub(crate) literals: Vec<lexer::token::Span>,
+    /// Each variable written in it whose text is not known.
+    pub(crate) variables: Vec<lexer::token::Span>,
+}
+
+/// The passwords the operating-system commands of a script write.
+#[derive(Debug, Clone, Default)]
+pub struct CommandPasswords {
+    /// Those of each argument run as one, by where it is written.
+    of_arguments: std::collections::BTreeMap<(u32, u32), Vec<CommandPassword>>,
+    /// Those of every value of the variables commands are built from.
+    of_values: Vec<CommandPassword>,
+}
+
+impl CommandPasswords {
+    /// Adds `password` to the argument at `argument`, once, or to the
+    /// variables' values.
+    pub(crate) fn push(&mut self, argument: Option<lexer::token::Span>, password: CommandPassword) {
+        let Some(at) = argument else {
+            self.of_values.push(password);
+            return;
+        };
+        let found = self.of_arguments.entry((at.start, at.end)).or_default();
+        if !found.contains(&password) {
+            found.push(password);
+        }
+    }
+
+    /// The passwords of the argument written at `at`.
+    pub(crate) fn of_argument(&self, at: lexer::token::Span) -> &[CommandPassword] {
+        self.of_arguments
+            .get(&(at.start, at.end))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn all(&self) -> impl Iterator<Item = &CommandPassword> {
+        self.of_arguments.values().flatten().chain(&self.of_values)
+    }
+}
+
+/// Where a variable is written in a password of an operating-system command
+/// the script runs ([`ScriptFold::command_passwords`]).
+pub(crate) fn command_password_places(
+    fold: &dyn ScriptFold,
+) -> impl Iterator<Item = SecretPlace> + '_ {
+    fold.command_passwords()
+        .all()
+        .flat_map(|password| &password.variables)
+        .map(|at| SecretPlace {
+            at: *at,
+            naming: Naming::Secret,
+        })
+}
+
+/// The literals the variable written at `place` of `src` holds there that
+/// are secrets as the value of what the place names
+/// ([`ScriptFold::literals_held_at`]).
+pub(crate) fn secrets_held_at(
+    fold: &dyn ScriptFold,
+    src: &str,
+    dialect: &dyn dialect::Dialect,
+    place: SecretPlace,
+) -> Vec<lexer::token::Span> {
+    let mut held = fold.literals_held_at(src, dialect, place.at);
+    held.retain(|literal| facts::secrets::holds_secret(place.naming, src, *literal));
+    held
 }
 
 /// Where each value a statement of `script`, the parse of `src`, binds is
@@ -227,8 +339,8 @@ pub(crate) fn bound_secret_values(
     script: &ast::AstScript,
     src: &str,
     runs: &DynamicBodies,
-    fold: &ScriptContextFold,
-) -> Vec<lexer::token::Span> {
+    fold: &dyn ScriptFold,
+) -> Vec<SecretPlace> {
     let mut out = Vec::new();
     if runs.run_binds.is_empty() {
         return out;
@@ -250,7 +362,12 @@ pub(crate) fn bound_secret_values(
             vec![bound_values(stmt, src)]
         };
         for values in &bindings {
-            out.extend(binds.iter().filter_map(|bind| bind.bound(values)));
+            out.extend(binds.iter().filter_map(|(bind, naming)| {
+                bind.bound(values).map(|at| SecretPlace {
+                    at,
+                    naming: *naming,
+                })
+            }));
         }
     }
     out
@@ -289,7 +406,7 @@ pub(crate) fn statements_literal_masked(
     let (text, map) = src
         .get(literal.start as usize..literal.end as usize)
         .and_then(|raw| ir::span_extract::decode_string_literal_text_with_map_in(raw, dialect))?;
-    let script = parse_sql_with_dialect(&text, dialect).ok()?;
+    let script = parse_to_read(&text, dialect, &[]).ok()?;
     masked_in_literal(&script, &text, &map, literal, dialect, None, withheld).0
 }
 
@@ -300,7 +417,7 @@ pub(crate) fn statements_literal_masked(
 /// through `map` (an offset of `text` to one of the literal's); `None`
 /// where a span does not map. With them, the placeholders `text` writes
 /// where its statements take a secret's value.
-pub(crate) fn masked_in_literal(
+pub fn masked_in_literal(
     script: &ast::AstScript,
     text: &str,
     map: &[u32],
@@ -308,11 +425,12 @@ pub(crate) fn masked_in_literal(
     dialect: &dyn dialect::Dialect,
     runs: Option<&DynamicBodies>,
     withheld: &template::WithheldTexts,
-) -> (Option<Vec<lexer::token::Span>>, Vec<BindKey>) {
+) -> (Option<Vec<lexer::token::Span>>, Vec<(BindKey, Naming)>) {
+    let text = script.text(text);
     let secrets = text_secrets(Some(script), text, dialect, runs, withheld);
     let found = standalone_plan_secrets(script, text, dialect);
     secrets.add(&found.secrets);
-    let references: Vec<lexer::token::Span> = script
+    let references: Vec<SecretPlace> = script
         .secret_places
         .iter()
         .copied()
@@ -322,9 +440,9 @@ pub(crate) fn masked_in_literal(
         Vec::new()
     } else {
         let tokens = crate::ir::normalize::tokenize_in_force(text, dialect).tokens;
-        let mut binds: Vec<BindKey> = references
+        let mut binds: Vec<(BindKey, Naming)> = references
             .into_iter()
-            .filter_map(|at| BindKey::at(text, &tokens, at))
+            .filter_map(|place| Some((BindKey::at(text, &tokens, place.at)?, place.naming)))
             .collect();
         binds.dedup();
         binds
@@ -370,11 +488,12 @@ pub(crate) fn parsed_secrets(
 /// ([`statement_secrets`]): each statement lowered with no relation an
 /// earlier statement made, no name declared around it and no catalog,
 /// under the dialect's own session.
-pub(crate) fn standalone_plan_secrets(
+pub fn standalone_plan_secrets(
     script: &ast::AstScript,
     text: &str,
     dialect: &dyn dialect::Dialect,
 ) -> facts::secrets::Found {
+    let text = script.text(text);
     let functions =
         ir::FunctionCatalog::dialect_defined(ir::CatalogDialect::from_dialect_name(dialect.name()));
     let session = ir::SessionContext::default();

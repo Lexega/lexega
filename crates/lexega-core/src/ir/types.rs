@@ -24,6 +24,10 @@ pub struct SessionContext {
     /// run knows. A part left `None` and not listed here is unnamed, the
     /// server's own default.
     pub unknown: Vec<SessionPart>,
+    /// The session a relation the statement makes, alters or drops is named
+    /// in, where its query's names are looked for elsewhere: T-SQL's `SELECT
+    /// … INTO` in a module's body.
+    pub making: Option<std::sync::Arc<SessionContext>>,
 }
 
 /// A part of the namespace a relation's name may leave to the session.
@@ -39,6 +43,76 @@ pub enum SessionPart {
 }
 
 impl SessionContext {
+    /// The session a relation the statement makes is named in.
+    pub fn making(&self) -> &SessionContext {
+        self.making.as_deref().unwrap_or(self)
+    }
+
+    /// The session the query of the view `view` looks for its names in, where
+    /// the dialect puts it, as `names` says, in one that is not this.
+    pub fn in_view(
+        &self,
+        view: &crate::context::node_metadata::TableRef,
+        names: crate::dialect::ViewQueryNamespace,
+    ) -> Option<Self> {
+        use crate::dialect::ViewQueryNamespace;
+        let then = match names {
+            ViewQueryNamespace::Session => return None,
+            ViewQueryNamespace::ViewSchema => None,
+            ViewQueryNamespace::ViewSchemaThen(then) => Some(then),
+        };
+        let schema = view.schema.clone().filter(|_| !view.is_unknown())?;
+        Some(self.of_object(view.db.clone(), schema, then))
+    }
+
+    /// This session where a query held by an object in the schema `schema` of
+    /// `db` looks for its names: there alone, or, where `then`, in that
+    /// schema where the object's own has none of the name.
+    pub fn of_object(&self, db: Option<String>, schema: String, then: Option<&str>) -> Self {
+        let in_then = then.is_some_and(|then| Self::is_schema(&schema, then));
+        // The dialect's own schema, which the run does not state: named so
+        // nowhere else.
+        if in_then && self.schema.is_none() && self.unknown.is_empty() {
+            return Self {
+                db: db.or_else(|| self.db.clone()),
+                ..self.clone()
+            };
+        }
+        let (schema, search_path) = match then {
+            Some(then) if !in_then => (None, vec![schema, then.to_string()]),
+            Some(_) | None => (Some(schema), Vec::new()),
+        };
+        Self {
+            unknown: self
+                .unknown
+                .iter()
+                .copied()
+                .filter(|part| matches!(part, SessionPart::Database) && db.is_none())
+                .collect(),
+            db: db.or_else(|| self.db.clone()),
+            schema,
+            search_path,
+            making: Some(std::sync::Arc::new(self.clone())),
+        }
+    }
+
+    /// Whether `a` and `b` name one schema.
+    fn is_schema(a: &str, b: &str) -> bool {
+        let key = |name| crate::IdentKey::new_as(name, crate::dialect::NameKind::Relation);
+        key(a) == key(b)
+    }
+
+    /// Whether a name found in `schema`, where the statement's object looks
+    /// for it, is written with it: not in the last schema of its path where
+    /// the run states no schema, as such a name is written nowhere else.
+    pub fn names_schema(&self, schema: &str) -> bool {
+        let Some(making) = self.making.as_deref() else {
+            return false;
+        };
+        let last = self.search_path.last();
+        making.schema.is_some() || !last.is_some_and(|last| Self::is_schema(schema, last))
+    }
+
     /// Read an env var with trimming, returning None if empty or unset.
     fn read_env(name: &str) -> Option<String> {
         std::env::var(name)
@@ -62,6 +136,7 @@ impl SessionContext {
             schema,
             search_path: Vec::new(),
             unknown: Vec::new(),
+            making: None,
         }
     }
 
@@ -85,6 +160,7 @@ impl SessionContext {
             schema: Some(schema),
             search_path: Vec::new(),
             unknown: Vec::new(),
+            making: None,
         })
     }
 

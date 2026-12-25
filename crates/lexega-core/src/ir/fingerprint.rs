@@ -32,7 +32,10 @@ pub trait Fingerprint {
 
 use super::plan::{JoinKind, SetOpKind, SymbolId};
 use super::scalar::{ComparisonOp, Lit, NonValue, NonValueArg, Quantifier, SqlType, UnaryOpKind};
-use crate::ast::{ArgKeyword, AstTextSearchModifierKind, DatePart, NormalForm, TrimSide, Weekday};
+use crate::ast::{
+    ArgKeyword, AstTextSearchModifierKind, DatePart, NormalForm, StageOwner, TrimSide, Weekday,
+};
+use crate::facts::reasoning::TableIdentity;
 
 impl Fingerprint for JoinKind {
     fn fingerprint_into(&self, out: &mut String) {
@@ -122,7 +125,7 @@ impl Fingerprint for Lit {
                 out.push_str("3:");
                 out.push_str(s);
             }
-            Lit::Str(s) => {
+            Lit::Str(s) | Lit::Interval { written: s, .. } => {
                 out.push_str("4:");
                 push_len_prefixed(out, s);
             }
@@ -164,6 +167,19 @@ impl Fingerprint for NonValueArg {
             NonValue::Name(name) => {
                 out.push_str("3:");
                 push_len_prefixed(out, name.as_str());
+            }
+            NonValue::Stage { stage, owner, path } => {
+                out.push_str(match owner {
+                    StageOwner::Named => "4:",
+                    StageOwner::Table => "5:",
+                    StageOwner::User => "6:",
+                });
+                let stage = TableIdentity::of(stage);
+                for part in [&stage.database, &stage.schema] {
+                    push_len_prefixed(out, part.as_ref().map_or("", |part| part.as_str()));
+                }
+                push_len_prefixed(out, stage.name.as_str());
+                push_len_prefixed(out, path.as_deref().unwrap_or(""));
             }
         }
     }

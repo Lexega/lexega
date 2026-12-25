@@ -53,6 +53,7 @@ pub const FULL_BUILD_COMMANDS: &[(&str, &str)] = &[
     ),
     ("policy-lint", "Policy file validation"),
     ("dashboard", "The local results dashboard"),
+    ("serve", "The self-hosted server for a team"),
     (
         "decisions",
         "Verifying, signing and summarizing decision records",
@@ -172,6 +173,7 @@ pub struct RecognitionSession {
     /// The dialects' function catalogs every analysis of the run reads.
     function_catalogs: DialectCatalogs,
     trace_mode: bool,
+    trace_keeps: lexega_core::analyzer::TraceKeeps,
     verbose_mode: bool,
     catalog: Option<SessionCatalogs>,
     /// Where a table named without a database or schema is looked for,
@@ -223,6 +225,7 @@ impl RecognitionSession {
             custom_rules: options.custom_rules.map(Arc::from),
             function_catalogs: DialectCatalogs::default(),
             trace_mode: options.trace_mode,
+            trace_keeps: options.trace_keeps,
             verbose_mode: options.verbose_mode,
             catalog,
             default_schema: options.default_schema.cloned(),
@@ -383,6 +386,7 @@ impl Session for RecognitionSession {
             custom_rules: self.custom_rules.clone(),
             function_catalogs: self.function_catalogs.clone(),
             trace_mode: self.trace_mode,
+            trace_keeps: self.trace_keeps,
             verbose_mode: self.verbose_mode,
             session_db,
             session_schema,

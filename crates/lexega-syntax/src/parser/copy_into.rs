@@ -400,49 +400,9 @@ fn load_source_in_place(
             identifier: None,
         };
         (tok.span, crate::ast::AstTableSource::Named(Box::new(name)))
-    } else if let Some((next, mut name)) = p
-        .tokens
-        .get(at + 1)
-        .filter(|t| t.kind == TokenKind::Operator(Operator::Percent))
-        .and_then(|_| p.object_ref_at(at + 2, p.id_gen.next()))
-    {
-        // A table's own stage, `@%t[/path]`.
-        name.name_kind = crate::ast::AstTableNameKind::TableStage;
-        let past = p.gapless_run_end(next, name.span.end);
-        let span = p.tokens_span(at, past).unwrap_or(name.span);
-        (span, crate::ast::AstTableSource::Named(Box::new(name)))
-    } else if let Some(stage) = p.stage_ref_at(at) {
-        let span = crate::lexer::Span {
-            start: tok.span.start,
-            end: stage.path.map_or(stage.name.span.end, |path| path.end),
-        };
-        let name = crate::ast::AstObjectRef {
-            name_kind: crate::ast::AstTableNameKind::Stage,
-            node_id: p.id_gen.next(),
-            span,
-            // A stage path: no parts; the stage's name is `stage.name`.
-            parts: None,
-            identifier: None,
-        };
-        let source = crate::ast::AstTableSource::Stage(Box::new(crate::ast::AstStageSource {
-            name,
-            stage,
-            options: None,
-        }));
-        (span, source)
-    } else if tok.kind == TokenKind::Unknown && tok.lexeme(p.source) == "@" {
-        // The user's own stage, `@~[/path]`.
-        let past = p.gapless_run_end(at + 1, tok.span.end);
-        let span = p.tokens_span(at, past).unwrap_or(tok.span);
-        let name = crate::ast::AstObjectRef {
-            name_kind: crate::ast::AstTableNameKind::UserStage,
-            node_id: p.id_gen.next(),
-            span,
-            // The user's stage: no name of its own.
-            parts: None,
-            identifier: None,
-        };
-        (span, crate::ast::AstTableSource::Named(Box::new(name)))
+    } else if let Some((_, stage)) = p.stage_source_at(at) {
+        let span = stage.name.span;
+        (span, crate::ast::AstTableSource::Stage(Box::new(stage)))
     } else {
         let past = p.object_name_end(at).unwrap_or(at + 1);
         return Err(unread(p.tokens_span(at, past)));

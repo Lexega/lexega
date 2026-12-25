@@ -7,6 +7,13 @@ lists:
     patterns: ["<*>"]
   credential_references:
     patterns: ["${*}", "{{*}}", "$(*)", "vault:*", "arn:aws:secretsmanager:*", "arn:aws:ssm:*"]
+  # The schemas and tables whose rows a team's own jobs delete and write again,
+  # such as staging. Each list ships with one value that names nothing: extend
+  # them with yours.
+  rebuilt_schemas:
+    values: ["<none>"]
+  rebuilt_tables:
+    values: ["<none>"]
 
 rules:
 
@@ -279,7 +286,7 @@ rules:
 
   - id: PRIV-ON-FUTURE
     risk_level: medium
-    message: "ON FUTURE grant expands to objects not yet created."
+    message: "Grant expands to objects not yet created: ON FUTURE, or a database-level grant such as MySQL's ON shop.*."
     triggers:
       privilege.on_future: true
 
@@ -932,6 +939,16 @@ rules:
                         exists: true
                     - value_literal:
                         not_in_list: [credential_dummies, credential_references]
+        # A password on a command line (`EXEC xp_cmdshell 'sqlcmd … -P …'`, a
+        # CmdExec job step's).
+        - all_of:
+            - kind: mssql_exec
+            - mssql_exec.args:
+                exists:
+                  command_password_literals:
+                    exists:
+                      value:
+                        not_in_list: [credential_dummies, credential_references]
   - id: CRED-APIKEY-LEAK
     risk_level: critical
     message: "Hardcoded API key, token, or cloud secret detected (API key, access token, OAuth client secret, or cloud-storage secret key). Store secrets in a secrets manager or storage integration, not in SQL code."
@@ -1342,6 +1359,14 @@ rules:
                     - key.normalized:
                         in: [PASSWORD, SECRET_STRING, OAUTH_REFRESH_TOKEN]
                     - value_literal:
+                        in_list: credential_dummies
+        - all_of:
+            - kind: mssql_exec
+            - mssql_exec.args:
+                exists:
+                  command_password_literals:
+                    exists:
+                      value:
                         in_list: credential_dummies
   - id: CRED-INLINE-AUTH
     risk_level: low
@@ -3825,6 +3850,10 @@ rules:
         - query.reads_table:
             count:
               eq: 1
+        - query.reads_table:
+            exists:
+              not:
+                given_rows: true
 
   - id: Q-WIN-NOPART
     risk_level: low
@@ -5617,6 +5646,12 @@ rules:
         - kind: drop_table
         - not:
             ddl.table.temporary: true
+        - not:
+            ddl.targets:
+              all:
+                any_of:
+                  - name.schema.normalized: { in_list: rebuilt_schemas }
+                  - name.canonical: { in_list: rebuilt_tables }
 
   - id: TBL-TRUNCATE
     risk_level: critical
@@ -5626,6 +5661,12 @@ rules:
         - kind: truncate
         - not:
             ddl.table.temporary: true
+        - not:
+            ddl.targets:
+              all:
+                any_of:
+                  - name.schema.normalized: { in_list: rebuilt_schemas }
+                  - name.canonical: { in_list: rebuilt_tables }
 
   - id: TBL-OVERWRITE
     risk_level: critical
@@ -5634,6 +5675,12 @@ rules:
       all_of:
         - kind: { in: [insert, multi_insert] }
         - query.overwrite: table
+        - not:
+            query.writes_table:
+              all:
+                any_of:
+                  - table.schema.normalized: { in_list: rebuilt_schemas }
+                  - table.canonical: { in_list: rebuilt_tables }
 
   - id: DBX-LOAD-OVERWRITE
     risk_level: critical
@@ -5642,6 +5689,12 @@ rules:
       all_of:
         - kind: dbx_load_data
         - ddl.options.overwrite: true
+        - not:
+            ddl.targets:
+              all:
+                any_of:
+                  - name.schema.normalized: { in_list: rebuilt_schemas }
+                  - name.canonical: { in_list: rebuilt_tables }
 
   - id: TBL-OVERWRITE-PARTITION
     risk_level: high
@@ -5650,6 +5703,12 @@ rules:
       all_of:
         - kind: insert
         - query.overwrite: partitions
+        - not:
+            query.writes_table:
+              all:
+                any_of:
+                  - table.schema.normalized: { in_list: rebuilt_schemas }
+                  - table.canonical: { in_list: rebuilt_tables }
 
   - id: TBL-OVERWRITE-WHERE
     risk_level: high
@@ -5658,6 +5717,12 @@ rules:
       all_of:
         - kind: insert
         - query.overwrite: matching_rows
+        - not:
+            query.writes_table:
+              all:
+                any_of:
+                  - table.schema.normalized: { in_list: rebuilt_schemas }
+                  - table.canonical: { in_list: rebuilt_tables }
 
   - id: TBL-REPLACE
     risk_level: high
@@ -5668,13 +5733,19 @@ rules:
         - ddl.options.or_replace: true
         - not:
             ddl.options.temporary: true
+        - not:
+            ddl.targets:
+              all:
+                any_of:
+                  - name.schema.normalized: { in_list: rebuilt_schemas }
+                  - name.canonical: { in_list: rebuilt_tables }
 
   - id: TBL-RENAME
     risk_level: low
-    message: "ALTER TABLE RENAME detected. Downstream references (queries, views, jobs) may break if not updated."
+    message: "Table renamed. Downstream references (queries, views, jobs) may break if not updated."
     triggers:
       all_of:
-        - kind: alter_table
+        - kind: { in: [alter_table, rename_table, mssql_exec] }
         - ddl.table.renamed: true
 
   - id: TBL-COL-ADD
@@ -6369,6 +6440,13 @@ rules:
                                 all_of:
                                   - unique_key_backing_known: true
                                   - unique_key_backed: false
+        # An aggregate over a table function's rows (INFER_SCHEMA, GENERATOR),
+        # over VALUES or over rows its body is given (`inserted`, a data
+        # metric function's argument) reads no table.
+        - query.reads_table:
+            exists:
+              not:
+                given_rows: true
 
   - id: Q-SUBQ-CORR-SEL
     risk_level: low
@@ -6687,7 +6765,7 @@ rules:
 
   - id: Q-NULL-COUNT-CENH
     risk_level: low
-    message: "COUNT on a confirmed nullable column excludes NULL values. This column is nullable per catalog metadata. If counting all rows including NULLs, use COUNT(*) instead. [Catalog-enhanced]"
+    message: "COUNT on a confirmed nullable column excludes NULL values. The catalog or the table's definition declares this column nullable. If counting all rows including NULLs, use COUNT(*) instead. [Catalog-enhanced]"
     triggers:
       all_of:
         - query.scopes:
@@ -6838,10 +6916,11 @@ rules:
       all_of:
         - query.temporal_join_tables:
             count: { gte: 1 }
-        # Two or more temporal tables are Q-MULTI-TEMPORAL-CENH's.
+        # Two temporal tables joined are Q-MULTI-TEMPORAL-CENH's.
         - not:
             query.temporal_join_tables:
-              count: { gte: 2 }
+              exists:
+                joined: true
         - query.scopes:
             each:
               all_of:
@@ -6859,6 +6938,11 @@ rules:
                               origin: user
         - query.temporal_gating_expressions:
             count: { eq: 0 }
+        # A temporary table holds what the script itself put there.
+        - not:
+            query.temporal_join_tables:
+              all:
+                temporary: true
 
   - id: INFO-Q-PRED-TEMPORAL
     risk_level: info
@@ -6876,7 +6960,12 @@ rules:
     triggers:
       all_of:
         - query.temporal_join_tables:
-            count: { gte: 2 }
+            exists:
+              all_of:
+                - joined: true
+                # A temporary table holds what the script itself put there.
+                - not:
+                    temporary: true
         - query.temporal_gating_expressions:
             count: { eq: 0 }
 
@@ -7068,6 +7157,15 @@ rules:
             query.writes_table:
               all:
                 temporary: true
+        # Emptying a table that is filled again, as TRUNCATE does.
+        - not:
+            all_of:
+              - kind: delete
+              - query.writes_table:
+                  all:
+                    any_of:
+                      - table.schema.normalized: { in_list: rebuilt_schemas }
+                      - table.canonical: { in_list: rebuilt_tables }
 
   - id: DML-MERGE-DELETE
     risk_level: medium
@@ -7944,15 +8042,16 @@ rules:
     message: "Trigger renamed. Update any references to this trigger."
     triggers:
       all_of:
-        - kind: pg_alter_trigger
+        - kind:
+            in: [pg_alter_trigger, pg_alter_event_trigger]
         - ddl.trigger.action.kind: rename_to
 
   - id: PG-TRIG-CASCADE-DROP
     risk_level: high
-    message: "Trigger dropped with CASCADE. The table no longer runs the trigger's function on its events, and any object that depends on the trigger is dropped too."
+    message: "Trigger dropped with CASCADE. Its function no longer runs on its events, and any object that depends on the trigger is dropped too."
     triggers:
       all_of:
-        - kind: pg_drop_trigger
+        - kind: drop_trigger
         - ddl.options.cascade: true
 
 
@@ -7992,19 +8091,32 @@ rules:
     risk_level: high
     message: "DISABLE TRIGGER disables a trigger. Audit triggers, referential integrity triggers, and security enforcement triggers will stop firing. This is a common attack vector."
     triggers:
-      all_of:
-        - kind:
-            in: [pg_alter_table_trigger_state, mssql_trigger_state]
-        - ddl.trigger_state.action.kind: disable
+      any_of:
+        - all_of:
+            - kind:
+                in: [pg_alter_table_trigger_state, pg_alter_event_trigger, mssql_trigger_state]
+            - ddl.trigger_state.action.kind: disable
+        # Among the other actions of an ALTER TABLE.
+        - all_of:
+            - kind: alter_table
+            - ddl.table.trigger_states:
+                exists:
+                  action.kind: disable
 
   - id: INFO-PG-TRIG-ON
     risk_level: info
     message: "ENABLE TRIGGER restores trigger firing: security/audit enforcement re-activated."
     triggers:
-      all_of:
-        - kind:
-            in: [pg_alter_table_trigger_state, mssql_trigger_state]
-        - ddl.trigger_state.action.kind: enable
+      any_of:
+        - all_of:
+            - kind:
+                in: [pg_alter_table_trigger_state, pg_alter_event_trigger, mssql_trigger_state]
+            - ddl.trigger_state.action.kind: enable
+        - all_of:
+            - kind: alter_table
+            - ddl.table.trigger_states:
+                exists:
+                  action.kind: enable
 
 
   # Dialect-neutral principal lifecycle (fires on Snowflake/PG/MSSQL/…
@@ -8945,15 +9057,15 @@ rules:
     message: "Trigger altered. Review the updated trigger configuration."
     triggers:
       all_of:
-        - kind: pg_alter_trigger
+        - kind:
+            in: [pg_alter_trigger, pg_alter_event_trigger]
         - ddl.trigger.action.kind: other
 
   - id: TRIG-DROP
     risk_level: high
     message: "Trigger dropped. Automated logic previously enforced by this trigger will no longer execute. Verify data integrity."
     triggers:
-      kind:
-        in: [pg_drop_trigger, mssql_drop_trigger, drop_trigger]
+      kind: drop_trigger
 
 
   - id: SCHEMA-CLONE
@@ -9066,7 +9178,7 @@ rules:
 
   - id: DYNSQL-PARAM-CLEAN
     risk_level: info
-    message: "Dynamic SQL recognized as injection-clean: every interpolated value is quoted into an identifier or literal slot it cannot break out of. Informational — verify no untrusted value reaches an unquoted slot."
+    message: "Dynamic SQL recognized as injection-clean: every value written into it is a number, a date or an id, or is quoted into an identifier or literal slot it cannot break out of. Informational — verify no untrusted value reaches an unquoted slot."
     triggers:
       dynamic_sql_calls:
         exists:
@@ -10633,6 +10745,26 @@ rules:
       diff.events:
         each:
           kind: column_unprojected
+
+  - id: DIFF-COL-TYPE-CHG
+    risk_level: medium
+    message: "Column {witness.column} changed type from {witness.baseline.raw} to {witness.head.raw}. A value may no longer fit or convert, and a query comparing or computing with the column may fail or give another result."
+    triggers:
+      diff.events:
+        each:
+          all_of:
+            - kind: column_type_changed
+            - widens: false
+
+  - id: DIFF-COL-TYPE-WIDER
+    risk_level: info
+    message: "Column {witness.column} changed type from {witness.baseline.raw} to {witness.head.raw}, which holds every value the old type did."
+    triggers:
+      diff.events:
+        each:
+          all_of:
+            - kind: column_type_changed
+            - widens: true
 
   - id: DIFF-COL-RENAME
     risk_level: low

@@ -301,7 +301,8 @@ fn conversion_arguments(sql: &str, dialect: &str) -> Vec<String> {
             | AstFunctionArg::AliasedArg { .. }
             | AstFunctionArg::BulkArg { .. }
             | AstFunctionArg::Unparsed { .. }
-            | AstFunctionArg::Table { .. }) => format!("other {other:?}"),
+            | AstFunctionArg::Table { .. }
+            | AstFunctionArg::Stage { .. }) => format!("other {other:?}"),
         })
         .collect()
 }

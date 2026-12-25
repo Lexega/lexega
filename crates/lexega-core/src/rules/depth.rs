@@ -1,57 +1,67 @@
 // Copyright (c) 2025-2026 Lexega LLC
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Whether a rule's predicate reads a fact a reasoning provider supplies.
-//! Computed once at compile time (see [`super::compile::compile`]) and
-//! stored on the compiled rule; never authored on the rule itself.
+//! Whether a rule's predicate reads a fact a reasoning provider supplies,
+//! or one a build that reads a script along its paths supplies. Computed
+//! once at compile time (see [`super::compile::compile`]) and stored on the
+//! compiled rule; never authored on the rule itself.
 
 use super::predicate::{FieldName, FieldPath, Predicate, Quantifier};
-use crate::facts::reasoning::is_reasoning_field;
+use crate::facts::reasoning::{is_path_field, is_reasoning_field};
+
+/// Which fields a reading of a predicate looks for.
+type FieldsOf = fn(&str, &str) -> bool;
 
 /// True iff any path in `p` names one of
 /// [`crate::facts::reasoning::REASONING_FIELDS`].
 pub(crate) fn reads_reasoning(p: &Predicate) -> bool {
-    reads(p, "")
+    reads(p, "", is_reasoning_field)
+}
+
+/// True iff any path in `p` names one of
+/// [`crate::facts::reasoning::PATH_FIELDS`].
+pub(crate) fn reads_path_facts(p: &Predicate) -> bool {
+    reads(p, "", is_path_field)
 }
 
 /// `enclosing` is the fact key the predicate's paths are relative to:
 /// empty at the statement root, the relation's own key inside a
 /// quantifier body.
-fn reads(p: &Predicate, enclosing: &str) -> bool {
+fn reads(p: &Predicate, enclosing: &str, fields: FieldsOf) -> bool {
     match p {
         Predicate::AllOf(parts) | Predicate::AnyOf(parts) => {
-            parts.iter().any(|c| reads(c, enclosing))
+            parts.iter().any(|c| reads(c, enclosing, fields))
         }
-        Predicate::Not(inner) => reads(inner, enclosing),
+        Predicate::Not(inner) => reads(inner, enclosing, fields),
         // The field an operator compares with is read beside its path.
         Predicate::Scalar(s) => {
-            path_reads(&s.path, enclosing).0
+            path_reads(&s.path, enclosing, fields).0
                 || s.op
                     .compared_field()
-                    .is_some_and(|field| path_reads(field, enclosing).0)
+                    .is_some_and(|field| path_reads(field, enclosing, fields).0)
         }
         Predicate::Relational(r) => {
-            let (hit, element_key) = path_reads(&r.path, enclosing);
+            let (hit, element_key) = path_reads(&r.path, enclosing, fields);
             hit || match &r.quantifier {
                 Quantifier::Exists(body)
                 | Quantifier::All(body)
                 | Quantifier::None(body)
-                | Quantifier::Each(body) => reads(body, element_key),
+                | Quantifier::Each(body) => reads(body, element_key, fields),
                 Quantifier::Count(_) => false,
             }
         }
     }
 }
 
-/// Whether `path` names a reasoning field, and the key its last named
+/// Whether `path` names one of `fields`, and the key its last named
 /// segment leaves enclosing whatever follows.
-fn path_reads<'a>(path: &'a FieldPath, enclosing: &'a str) -> (bool, &'a str) {
+fn path_reads<'a>(path: &'a FieldPath, enclosing: &'a str, fields: FieldsOf) -> (bool, &'a str) {
     let mut key = enclosing;
     let mut hit = false;
     for segment in &path.segments {
         match segment {
             FieldName::Named(name) => {
-                hit |= is_reasoning_field(key, name);
+                hit |= fields(key, name);
                 key = name;
             }
             FieldName::Index(_) => {}

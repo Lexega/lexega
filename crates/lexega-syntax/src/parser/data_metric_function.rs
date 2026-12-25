@@ -1,7 +1,7 @@
 // Copyright (c) 2025-2026 Lexega LLC
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Parser for Snowflake CREATE DATA METRIC FUNCTION (span-only).
+//! Parser for Snowflake CREATE DATA METRIC FUNCTION.
 //!
 //! Syntax:
 //! ```text
@@ -11,8 +11,8 @@
 //! ```
 //!
 //! `DATA` / `METRIC` lex as Identifiers, `FUNCTION` / `SECURE` as Keywords.
-//! The argument list and the string-literal body are captured as spans;
-//! DROP DATA METRIC FUNCTION routes through the generic `Drop` path.
+//! The body is read as a SQL function's is; DROP DATA METRIC FUNCTION routes
+//! through the generic `Drop` path.
 
 use crate::ast::types::AstCreateDataMetricFunction;
 use crate::ast::AstOrWord;
@@ -110,20 +110,9 @@ impl<'a> Parser<'a> {
             end = t.span.end;
         }
 
-        // Body: everything after AS up to the statement terminator.
-        let mut body_span: Option<Span> = None;
-        if saw_as {
-            let body_start = self.peek_non_trivia().map(|t| t.span.start);
-            let body_end = self.consume_to_statement_end(end).end;
-            if let Some(start) = body_start {
-                body_span = Some(Span {
-                    start,
-                    end: body_end,
-                });
-                end = body_end;
-            }
-        }
+        let body = saw_as.then(|| crate::parser::scripting::sql_function_body(self, &mut end));
 
+        let params = self.read_procedure_params(params_span);
         let ast = AstCreateDataMetricFunction {
             node_id: self.id_gen.next(),
             span: Span {
@@ -139,8 +128,9 @@ impl<'a> Parser<'a> {
             if_not_exists_span,
             name_span,
             params_span,
+            params,
             comment_span,
-            body_span,
+            body,
         };
         Ok(AstStmt::CreateDataMetricFunction(Box::new(ast)))
     }

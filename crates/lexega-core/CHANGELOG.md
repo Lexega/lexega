@@ -1,5 +1,136 @@
 # Changelog
 
+## 3.5.0
+
+### Breaking
+
+Code that builds one of these structs as a literal sets its new fields.
+
+- `SubqueryExpr::inner_facts` is a `NestedQuery`: the place of the subquery's facts in `StatementFacts::nested_queries`, or in `DiffStatementSnapshot::nested_queries` for one side of a diff, which are new. It was a `Box<QueryFacts>`. `project_query_facts` and `project_query_facts_with_outer_ctes` take the `NestedQueries` they add to. `FactValue` reads serialized facts by path and goes on in the nested query a path names; `MessageTemplate::render` takes one.
+- One converter turns every expression into facts. `derive_facts_from_table_plan`, `derive_facts_from_policy_plan`, `derive_facts_from_function_plan` and `project_view_prelude_facts` take an `ExpressionReader`, which reads an expression that is in no query. `with_lowered_policy_predicate` and `policy_body_is_always_true` are gone.
+- `CatalogCtx` has the new fields `parameters` and `nested_before`.
+- `ScalarExpr::Cast` has `kind: CastKind`, where it had `try_cast: bool`. `CastKind::null_on_failure` gives the old value. `SqlType` has `data_type`, the type by its parts. `Lit::Interval` is new: an interval was a `Lit::Str`.
+- `PgPolicyFact::target_columns` is gone.
+- `TextPiece::Value` has `of` (`ValueOf`, `TextCut`): what the value's text is computed from, such as a cut of another text, the rows of a query, or a function of its arguments.
+- A read of a script's variable or a routine's parameter is a column of its own: `ColumnOrigin::Variable`, `Lit::Variable` with the `VariableColumn` it holds, and `LineageHopKind::Variable`. `ir::variable` has `VariableScope` and `FlowVariable`, and `RelationsAt` gives what a variable holds (`HeldVariable`, `HeldRow`, `CursorQuery`). `DeclaredNames` maps each name to its `DeclaredName`.
+- `WrittenColumnEvent` and `ProjectionEvent` have `direct_sources`: the columns the value is drawn from as the statement itself reads them, absent where the same as `sources`.
+- `WrittenColumnEvent` and `ProjectionEvent` have `complete`: false where the value is made from one the script does not show (`ScalarExpr::is_a_value_not_shown`, `QueryReasoning::made_from_value_not_shown`) or from what a user's own function returns, or an earlier statement left values in a source that aren't known. It is serialized only where false, and `lexega` never gives it.
+- A parameter marker (`?`, `$1`, `:1`) is a `Lit::Variable`, keyed by `ir::variable::marker_key`, where it was `Lit::Variant("?")`. `dynamic_bodies::bound_arguments` gives the expressions a statement binds to the SQL text it runs, those `sp_executesql` passes by position included, and `placeholders_in` the markers of a text.
+- `RunUnread` has `LoopsAndCallsInPart`: what a script's repeated loops and calls do is followed in part. A `ScriptReasoning` implementation adds `cut_short`.
+- `StatementFacts::ddl` and `policy`, `StatementTrace::facts`, `TableEvent::sample`, and `ScopeFacts::connect_by` and `limit` are boxed. `AnalysisConfig` has `trace_keeps` (`TraceKeeps`): which part of each statement's trace the report holds.
+- `WrittenColumn` and `ColumnKey` have `Others`: the columns a source has beside those the plan lists, read together by a `*` where a value goes. A `*` or `t.*` in a call is a `ScalarExpr::Row` of its columns, except in `COUNT(*)`. So is a FROM item's name read as its row.
+- `MadeValue` has `from` (`ir::made_from::MadeFrom`): the columns a made column's values are drawn from. `ScriptTable` has `made_as` (`MadeAs`), and a `RelationState` implementation adds `made_as`. `Origins` names the columns a statement reads, each made one by what it was made from.
+- SQL text a script runs is analysed beside the script's catalog, its models and the relations it holds there (`run_bodies::Around`, `Beside`). `ScriptWalk::run_bodies` takes the catalog and the models, `ScriptReasoning::read_relay` a `Beside`, and a `RelationsRead` implementation adds `handed_to_text`.
+- `StatementTrace` has `in_sql_text`: the statement is of a text another statement runs, and its facts' spans are places in that text. `BodyRead` has `traces`.
+- A `QueryReasoning` implementation adds `result_column`: a set operation's column, for a branch's select item. A `SELECT … INTO` whose query is a set operation is one `RelPlan::CreateAsQuery` over the whole query, and its facts are those of a `create_table`.
+- A `QueryReasoning` implementation adds `column_sources`, the columns a column's value is drawn from, and `column_identity` (`ColumnIdentity`, `IdentityHop`), the one column a column is, unchanged.
+- `ProjectionEvent` and `WrittenColumnEvent` have `sources`. `LineageHop::name` is an `Option`: a derived table may have no alias.
+- `PlanWrite::Rows` has `target_columns`: the columns a multi-table `INSERT` writes into the target.
+- `ScriptPrepass::text_steps` is a `TextReadings`: the texts in order, which it derefs to a slice of, and `TextReadings::of`, the texts' statements whose body is a given text.
+- `TableColumnFacts` has `default_value`, `generation`, `collation`, `identity_generation` (`IdentityGeneration`), `identity_not_for_replication` and `options`. `TableFacts` and `ViewFacts` have `default_collation`.
+- `TemporalJoinTable` has `temporary`.
+- `ViewFacts` has `comment`, `location`, `cluster_by`, `partition_by`, `dist_style`, `dist_key_present`, `sort_key` and `backup`.
+- `TableFacts` has `inherits`, `of_type`, `partition_of` (`PartitionOfFacts`, with a `PartitionBoundFacts`) and `like_options` (`LikeOptionFacts`). `ViewFacts` has `temporary`.
+- `TableFacts` has `union_of`, `partition_count`, `subpartition_by`, `subpartition_count`, `partitions` (`PartitionFacts`) and `start_transaction`. `PartitionBoundFacts` has `LessThan`.
+- `CreateTableKind` has `FileTable`, `Node` and `Edge`. `TableColumnFacts` has `generated_period` (`GeneratedPeriod`). `TableFacts` has `periods` (`PeriodFacts`) and `global_temporary`, and `ViewFacts` has `global_temporary`. `DataType` has `xml_schema` (`XmlSchemaFacts`, `XmlContent`).
+- `TableFacts` has `replace_without_create`, `external`, `bucketing` (`BucketingFacts`, `BucketSortFacts`), `row_format` (`RowFormatFacts`, `DelimiterFacts`, `DelimiterKind`) and `stored_as` (`StoredAsFacts`). `TableFacts` has `read_only` and `from_template`. `ViewFacts` has `replica_of`, `schema_mode` (`ViewSchemaMode`), `nocopy` and `metric` (`MetricViewFacts`, `MetricFieldFacts`, `MetricJoinFacts`).
+- `CreateTriggerFacts` has `table`: the table a MySQL trigger fires on.
+- `CatalogTable` has `format` (`CatalogTableFormat`: `Delta`, or `Other` with the catalog's name for it): how the table stores its data, where the catalog says.
+- `DdlSchemaMutation::AddColumn` has `if_not_exists` and `DropColumn` has `if_exists`: whether `ADD COLUMN IF NOT EXISTS` or `DROP COLUMN IF EXISTS` is written. `ChangeBesidePlan::Makes` has `disposition` (`CreateDisposition`): `Create` for a `SELECT … INTO`, and a foreign table's as written.
+- `StatementKind` has no `PgDropTrigger` or `MssqlDropTrigger`: every `DROP TRIGGER` is `DropTrigger`, a `DdlPlanKind::DropTrigger`. `MssqlDdlKind` has no `DropTrigger`. `DdlPlan` has `drop_trigger` (`IrDropTriggerDetail`, `IrTriggerOn`), and `DdlFacts` has `drop_trigger` (`DropTriggerFacts`, `TriggerOnFacts`).
+- `PrivilegeObject` has `DatabaseLevel` (`LevelDatabase`: `Named`, or `Current`, settled from the script's `USE`): MySQL's database-level grant. Its facts are the database, with `on_all` and `on_future` true.
+- `RelPlan::Insert` has `placement` (`InsertPlacement`: `Listed`, `ByPosition`, `ByName`) where it had `by_name`. An insert that lists no columns has the columns the catalog lists for its target, in order, as `target_columns`: an `INSERT`, a MySQL `REPLACE`, a multi-table `INTO` and a `COPY INTO`.
+- `RelPlan::CreateTableForm` has `template`: the plan of a Snowflake `USING TEMPLATE (query)`, the node's one input. A `CREATE TABLE … USING TEMPLATE` whose query parses is a relation in the plan.
+- `NameScope` has `Temporary`: a T-SQL temporary table, kept in the dialect's namespace for them. `Session` is a table variable alone. `NameScope::place` places a name of each scope, and `TableRef::place_in` takes the name's `NameScope`.
+- `ProjectStar` and `ReturnedStar` have `listed`: the output of each item the star's expansion made that reads a column the star yields as it yields it, not an item a `REPLACE` expression holds.
+- A `Reasoning` implementation adds `fold_reader`.
+- A `ScriptReasoning` implementation adds `removals_left`: the tables and columns the script leaves the next file of a run to find removed. `NoScriptReasoning` gives none.
+- `ScriptInputs::table_drops` replaces `temporary_drops`: by its span, what each statement that drops a table drops (`TableDrop`), a temporary table or not, and whether a table of its name may stand behind the temporary one.
+- `statement_runs::StatementRun` has no `holder`.
+- `StatementLedger::populate_from_fact` takes the `Reading` the facts were read in: a context that runs the statement, or `None` where they were read where it is written.
+- `DynamicBodies::lending` takes the reader a script runs its SQL text with.
+- A `RunsFold` implementation adds `filled_texts`: each `FilledText` a statement runs as the reading reaches it, its pieces with each variable's text spliced in, and its parts (`FilledPart`), each written where the text is built or spliced from a variable. `RunAt` gains `filled`, the parts of a filled text.
+- `statement_runs::ContextKind` gains `Included`: a file a client includes (psql `\i`, SnowSQL `!source`), run where the include is written. A match over `ContextKind` needs the arm.
+- `bodies::Replaces` has `IfAbsent`: a definition written `IF NOT EXISTS` (a MySQL trigger or event, a Snowflake task or alert), which leaves one that stands and fails in nothing. A match over `Replaces` needs the arm.
+- `BodyChangeKind::Drop` and `BodyChangeRead::Drop` carry `if_exists`, and `RoutineChange::Drop` is `{ routines, if_exists }`: whether the `DROP` is written `IF EXISTS`.
+- `relations::columns::ddl_target_table` gives a temporary table's database and schema as its dialect keeps them (`tempdb.dbo` for T-SQL's `#t`), from `NameScope::fixed_place`, as a reference to the table is placed.
+- `StepAssignment::pieces` of a value that is one of several texts (a `CASE`'s results) is the value's pieces, a `TextPiece::Choice` of its texts, where it was `None`.
+- `text_pieces` of a `REPLACE` with no replacement argument ends in `TextPiece::Break`, as one with a replacement breaks before it: the text it removes is not read.
+- `catalog::ScriptRelations` no longer answers a read by offset: `at`, `at_here`, `find`, `latest_at`, `latest_keyed`, `in_session_schema` and `changed_here` are gone. `catalog::ScriptRelationsAt` takes a `RelationsInForce` view of what each place of a name holds where a statement reads it (`NoChanges`: none), and its `find`, `latest`, `holding`, `in_session_schema`, `temporary`, `holds` and `resolution` are public. A type that gives such a view (`InForceView`) answers `RelationState` through it. `ReadRelations` has `state`, a `RelationsRead` giving the relations each statement finds, and `changed_here`; `ReadRelations::at` gives them as `RelationsAt`, whose `of` is public, in a context that runs the statement (`Reading`) or where it is written.
+- This crate no longer reads a script along its paths. The `driver` module is gone, and so are `build_script_context_fold`, `ScriptContextFold`, `CalledBack`, `ScriptState`, `RunsReading`, `ScriptWithFunctions`, `columns_run`, `defining_reading` and `DefiningReading`. A provider that reads along paths hands its reader through `Reasoning::fold_reader`. `Engine::script_state` reads a script's state the way the engine's provider reads it.
+- `CreateTriggerFacts` has `events`, `update_columns`, `for_each` (`TriggerForEach`), `scope` (`TriggerScope`) and `named_events`. Its `timing` and `event` are each an `Option`. `event` is set only for a trigger on one event, and `timing` is `None` for a PostgreSQL event trigger. `TriggerEvent` has `Truncate`, and `TriggerTiming` has `InsteadOf`. `TriggerCreatePlan` has `definition` (`IrTriggerDefinition`) where it had `event`, `timing`, `target_table` and `target_table_span`, and `DdlPlan` has `trigger_definition`.
+- `TriggerStateFacts` has `which` (`TriggersNamed`), `triggers` and `scope`. `IrTriggerStateDetail` has `triggers` (`IrTriggersNamed`) and `on`. `TriggerFacts` has `table`. `IrTriggerDetail` has `table` and `new_owner`, and `IrTriggerAlterAction` has `OwnerTo`.
+- `StatementKind` has `PgAlterEventTrigger` and `CreateClassInstance`. `ObjectKind` has `ClassInstance`, and `DdlFacts` and `DdlPlan` have `instance_of`: the class of a Snowflake class instance.
+- `TableFacts` has `added_columns`, `dropped_columns`, `renamed_columns` (`ColumnRenamePair`) and `trigger_states`, and `ir::table_plan::TableAlterFlags` has the same four.
+- `ColumnRef` has `data_type_from` and `nullability_from`, and `ProjectionEvent` has `nullability_from`. Each is a `facts::catalog::DeclaredFrom`: `Catalog` or `Statement`. `CatalogColumn` has `declared` (`ColumnDeclaredFrom`), and `ColumnMetadata` has `data_type_from` and `nullable_from`. `DeclaredColumn` has `data_type` and `nullable`, and `DdlSchemaMutation::AddColumn` has `declared`.
+- `FunctionCallEvent` and `FunctionRead` have `function`, and `RoutineCallFacts` has `routine`: the full name of a function or procedure that a user defined. `ResolvedFunc::Unresolved` has `function`, and `ResolvedFunc::users` gives it.
+- `FuncCallExpr` has `stages` (`StageArgument`), and `NonValue` has `Stage`: a stage passed to a function. `TableFunctionEvent` has `over` (`TableFunctionOver`), and `ScanModifier` has `partitioned` (`PartitionedInput`).
+- `TableEvent` and `ScanModifier` have `given_rows`: the name stands for rows that a trigger or a data metric function is given.
+- `StreamFacts` has `source`, and `SynonymFacts` has `stands_for`. `StreamPlan` has `source` (`StreamSource`) and `clone_source`.
+- `PrincipalRef` has `application_package`, and so does `PrivilegeGrantee::Share`.
+- `CallArgumentFacts` has `command_password_literals`: each password written in an operating-system command. `ScriptPrepass` and `ScriptFold` have `command_passwords`. `SecretParameter` has `naming` and `command`, and `ParameterRun` has `command`. `ParameterRun::secret` and `SecretParameter::naming` are a `lexega_syntax::secrets::Naming`.
+- `DiffEvent` has `ColumnTypeChanged`, with the `column`, its `baseline` and `head` types, and `widens`.
+- `DynamicSqlSpliceQuoting` has `QuotesDoubled`. `HoleQuoting` has `Number`, `QuotesDoubled` and `OwnText`. `TextPiece` has `Character` and `QuotedName`, `TextPiece::Variable` has `cut`, and `TextPiece::Rewritten` has `quoting` and `fill` (`TextFill`).
+- `ColumnBinding::display_name` and `ColumnKey::display_name` give an `ir::column::ColumnName`: `Folded` or `Written`. They gave a `String`. `ColumnIdAllocator::fresh` takes an `impl Into<ColumnName>`.
+- `CatalogIdent::display_name` returns a `Cow<str>`.
+- `Assignment::variables` is a list of `AssignedVariable`, where it was a list of spans. `DdlPlan` has `truncated` (`TruncatedTable`): each table that a `TRUNCATE` lists.
+- `SessionContext` has `making`: the session that names the tables a statement creates, alters or drops, when its query looks in another schema.
+- `BodyRead::references` is a list of `lexega_syntax::secrets::SecretPlace`.
+- A `ScriptReasoning` implementation can add `for_run_text`: the reasoning for SQL text the script runs. `read_relay` takes the `TextRun` it reads, and a `RunsFold` implementation adds `text_runs`.
+- A `RelationState` implementation adds `trigger_rows` and `found_on_path`, and a `RelationsInForce` implementation adds `trigger_rows`. `RelationsRead::handed_to_text` takes the `Reading` the text runs in.
+- `CatalogSnapshot` has `definitions`, `definitions_unread` and `listed_at`, and `StatementTrace` has `text`.
+- `TraceKeeps` has `FactsAndText`, which keeps each statement's whole text beside its facts, with its secrets masked. `CatalogError` has `Corrupt`.
+- `CatalogSnapshotSchema::schema_versions` replaces `schema_version_value`: a snapshot has version 2 without definitions and version 3 with them.
+
+### Added
+
+- `facts::extract::literal_value` gives the published value of a lowered literal, and `written_literal_value` that of a literal's text. `called_function_name` gives a function's name as the call writes it.
+- `ColumnRef::lineage` and `ProjectionEvent::lineage` are filled where a `QueryReasoning` answers `column_identity`; `RecognitionOnly` answers none. `BindingTable::kept_side` gives the side whose value a join's merged column holds.
+- `ScriptReading` has `found` (the relation a statement's name finds, by where it stands), `is_a_session_table`, `lower_values` (the plan of a scripting statement's conditions and values) and `leave_for_next`. `ir::correlation::plan_referenced_columns`, `ScanIndex::table_of` and `ScanIndex::written_table` are public.
+- `ScanIndex::source_column` is public.
+- `existence_test` gives the object a condition tests the existence of (`ExistenceTest`): a T-SQL `OBJECT_ID('o') IS [NOT] NULL`, or an `[NOT] EXISTS` over a catalogue view, with what the view lists (`Catalogued`). The views read are `sys.objects`, `sys.tables`, `sys.procedures`, `sys.triggers`, `sys.columns`, `INFORMATION_SCHEMA.TABLES`, `INFORMATION_SCHEMA.ROUTINES` and `INFORMATION_SCHEMA.COLUMNS`. A test of a column (`Catalogued::Column`: those two views, or `COL_LENGTH('t', 'c') IS [NOT] NULL`) gives its table as the object and the column in `ExistenceTest::column`.
+- `table_guards` gives what a condition tells of each table it tests the existence of (`TableGuard`): `Presence::Present`, `Absent` or `NotKnown` where the condition holds and where it fails. A test that is one operand of an `AND` tells where the condition holds. `absence_guard` reads such an operand too: in `IF 1 = 1 AND OBJECT_ID('t') IS NULL`, the branch runs only where `t` is absent.
+- `RoutineKey`, `RoutineName`, `ParamType`, `bodies::Identity` and `BodyKind` implement `Hash`.
+- `facts::reasoning::TableIdentity` and `facts::query::DroppedObjectKind` implement `PartialOrd` and `Ord`.
+- `CatalogTable`, `CatalogColumn`, `CatalogConstraint`, `CatalogTag`, `CatalogObjectName`, `MadeValue`, `ColumnListing`, `RelationOrigin` and `ScriptTable` implement `PartialEq`: a `ScriptTable`'s query is the same one.
+- `Reasoning::fold_reader` gives the reader a provider's build reads a script along its paths with. `RecognitionOnly` gives none, and reads in plain order. `api::reads_paths()` says whether the function-style entry points read along paths.
+- `Engine::script_state` reads a script's state the way the engine's provider reads it: the session, names and values in force at each statement.
+- `FoldReader`, `RunsFold`, `ScriptRequest`, `ScriptWalk` and `ScriptReasoningInputs` are public: a provider's reader implements them. The types they carry are public too: `ScriptPrepass`, `ScriptRun`, `ReadRelations`, `Secrets`, `ReadingState`, `catalog::ScriptRelations` and `facts::reasoning::DynamicBodyOutcome`. `ScriptReading::new` builds a script's reading from its text, its `RelationInputs` and the `ScriptWalk` a reader makes of them.
+- `facts::reasoning::PATH_FIELDS` and `is_path_field` list the facts that only reading a script along its paths gives. `CompiledPredicate::reads_analysis` says whether a rule reads one of `REASONING_FIELDS`. `reads_reasoning` now also counts `PATH_FIELDS`, and so does the report's `analysis_depth` under `RecognitionOnly`.
+- `ir::catalog::ArgumentRoles`: what the arguments of a call are beside the values they hold, such as two values the call compares (`Compared`, `ARRAY_CONTAINS(v, a)`).
+- `facts::MASKED_VALUE`: the text that replaces a credential's value in the facts a report prints.
+- `facts::extract::written_type_kind`: the kind of a type as a statement or a catalog writes it.
+- `ir::lower_ddl::declared_column`: the type and the nullability that a `CREATE TABLE` gives a column.
+- `ir::dynamic_sql::is_numeric_type`: whether every value of a type is a number. `ir::dynamic_sql::quoted_name`: a string literal's text, written as a quoted name.
+- `IdentName::column`, `IdentName::of_key` and `IdentName::written_span`. `TableRef::of_routine` and `TableIdentity::of`.
+- `catalog::CatalogDefinition` describes one view, routine, trigger, task, job, synonym or other object in a snapshot, with its SQL. `CatalogSnapshot::definitions_unread` names the kinds of object that couldn't be listed, and why.
+- `catalog::DefinitionStore` reads the SQL that a snapshot keeps in a separate file. `CatalogError::Corrupt` means that SQL doesn't match the snapshot.
+- `TableKey::parts` gives a table's server, database, schema and name as its dialect folds them.
+
+### Changed
+
+- `Engine::recognition()` reads a script's statements in the order they are written. A `USE` or `SET` still applies to the statements after it. After a block, a branch or a loop that may change the session, and after a call to a routine the script defines, what they may change is not known. It reads no table, view or object an earlier statement makes, and runs no routine where it is called.
+- With a provider that reads a script along its paths, a statement of a body or a block is read in each context that runs it, under that context's session: once per call, trigger or rule that runs it, else once where it is written. A finding two readings give at one place is one finding. A routine's `SET search_path` clause and its owner's-rights namespace come from the state at the call; a SQL Server or MySQL routine runs in its own database at every call.
+- A T-SQL temporary table (`#t`, `##t`) is named in `tempdb.dbo`, whatever database or schema is in force or written on it.
+- A PostgreSQL call naming no schema of a built-in function's name that a script function also has may run either: PostgreSQL picks by argument types, which Lexega does not keep for built-ins. What the function would set after the call is not known.
+- A MySQL `CREATE TRIGGER`'s `ddl.target` is the trigger it creates; `ddl.create_trigger.table` is the table it fires on, which `ddl.target` was.
+- A grantee that names one principal is its whole name, a dot in it included (`'app'@'10.0.%'`, BigQuery's `"user:ana@example.com"`). A database role or application role keeps the last part of its dotted name.
+- An insert that lists no columns has the columns the catalog lists for its table in `query.written_columns`, in order.
+- A batch separator (`GO`) has no fact record.
+- A predicate's column (`ColumnRef`) that a reference passes on unchanged resolves to the table column it leads to: that column's name with its table. Column constraints name it so.
+- A T-SQL `EXEC sp_rename` of a table, with no type or the type `OBJECT`, has `ddl.table`: a `TableFacts` with `renamed` and one `TableRenamePair` in `renames`, whose `to` keeps the schema of `from`.
+- A rule whose only `each:` is under `not:` or `none:` gives a finding at the statement. The finding had no line and no preview.
+- A column name written in quotes keeps its case in the filters, joins and select items of `query.scopes`: Snowflake's `"email"` was `EMAIL` there.
+- A trigger is in its table's schema, and in the database in use. A stream and a synonym take the database and schema in use.
+- A SQL Server name with an empty schema, `archive..orders`, is in the database `archive`. It was in a schema named `archive`.
+- A table written without a schema is looked for in the schema of the SQL Server procedure, function, trigger or view that contains it. In a Snowflake view, function or dynamic table, it is looked for in that object's own schema.
+- The facts of an `IF`, `WHILE`, `REPEAT`, `CASE` and `CALL` have a `query` with what the condition or the arguments read.
+- `query.has_distinct`, `has_having`, `has_limit` and `has_qualify` describe the query of an `INSERT … SELECT` too.
+- An analysis with no rules loaded still gives every statement's facts.
+- `Engine::recognition()` leaves `script_context.routine_calls` empty, which it used to fill.
+- `references_column` in a subquery's `inner_facts` lists only the columns that the subquery and the subqueries inside it read. It used to list the columns of the whole statement.
+- The query of a BigQuery `CREATE TABLE FUNCTION f(…) AS <query>` has facts of its own, as any routine's body does.
+
 ## 3.4.0
 
 ### Breaking

@@ -12,8 +12,7 @@
 use crate::ast::types::{
     AstAlterPgTrigger, AstAlterSequence, AstAlterType, AstAnalyzeStmt, AstCommentOn,
     AstCreateExtension, AstCreateIndex, AstCreatePgTrigger, AstCreateSequence, AstCreateSynonym,
-    AstCreateType, AstDoBlock, AstDropPgTrigger, AstVacuum, PgAlterTriggerAction,
-    PgCascadeRestrict,
+    AstCreateType, AstDoBlock, AstVacuum, PgAlterTriggerAction,
 };
 use crate::formatter::printer::Printer;
 use crate::formatter::FormatterError;
@@ -1114,65 +1113,6 @@ pub fn format_alter_pg_trigger(
                 }
                 PgAlterTriggerAction::DependsOnExtension { span, .. } => {
                     printer.push_span(*span);
-                }
-            }
-
-            return Ok(());
-        }
-    }
-
-    printer.push_span(stmt.span);
-    Ok(())
-}
-
-/// Format a PostgreSQL DROP TRIGGER statement.
-pub fn format_drop_pg_trigger(
-    printer: &mut Printer,
-    stmt: &AstDropPgTrigger,
-) -> Result<(), FormatterError> {
-    if let Some(syntax_id) = stmt.syntax_id {
-        if let Some(syntax_arena) = printer.syntax_arena() {
-            let syntax = syntax_arena.get_drop_pg_trigger_stmt(syntax_id);
-            let drop_keyword = syntax.drop_keyword;
-            let trigger_keyword = syntax.trigger_keyword;
-            let if_keyword = syntax.if_keyword;
-            let exists_keyword = syntax.exists_keyword;
-            let on_keyword = syntax.on_keyword;
-            let _ = syntax_arena;
-
-            // DROP
-            printer.push_keyword_token_id(drop_keyword);
-
-            // TRIGGER
-            printer.space();
-            printer.push_keyword_token_id(trigger_keyword);
-
-            // [IF EXISTS]
-            if let Some(if_kw) = if_keyword {
-                printer.space();
-                printer.push_keyword_token_id(if_kw);
-                if let Some(exists_kw) = exists_keyword {
-                    printer.space();
-                    printer.push_keyword_token_id(exists_kw);
-                }
-            }
-
-            // Trigger name
-            printer.space();
-            printer.push_span(stmt.trigger_name);
-
-            // ON table_name
-            printer.space();
-            printer.push_keyword_token_id(on_keyword);
-            printer.space();
-            printer.push_span(stmt.table_name);
-
-            // [CASCADE | RESTRICT]
-            if let Some(cr) = &stmt.cascade_restrict {
-                printer.space();
-                match cr {
-                    PgCascadeRestrict::Cascade => printer.push_keyword("CASCADE"),
-                    PgCascadeRestrict::Restrict => printer.push_keyword("RESTRICT"),
                 }
             }
 

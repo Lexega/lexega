@@ -362,6 +362,23 @@ impl RenderArtifacts {
         self.unresolved_variable_spans.clear();
     }
 
+    /// These artifacts as the analysis of `script`, the parse of `sql`, reads
+    /// them: the text and the places in it that the script's spans are of
+    /// ([`crate::ast::AstScript::text`]). A report quotes and places `sql`.
+    pub fn read_as(&self, script: &crate::ast::AstScript) -> std::borrow::Cow<'_, Self> {
+        let Some(read) = &script.as_read else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        let spans = |spans: &[crate::lexer::token::Span]| script.read_spans(spans).into_owned();
+        std::borrow::Cow::Owned(Self {
+            sql: read.text().to_string(),
+            placeholder_spans: spans(&self.placeholder_spans),
+            unresolved_macro_spans: spans(&self.unresolved_macro_spans),
+            unresolved_variable_spans: spans(&self.unresolved_variable_spans),
+            ..self.clone()
+        })
+    }
+
     /// Where the render wrote text the run cannot see, as analysis reads it.
     pub fn holes(&self) -> TemplateHoles<'_> {
         TemplateHoles {

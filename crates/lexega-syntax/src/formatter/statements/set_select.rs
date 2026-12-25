@@ -9,14 +9,11 @@ use crate::formatter::FormatterError;
 
 /// Format a SET SELECT statement (UNION/INTERSECT/EXCEPT)
 ///
-/// SET SELECT is a binary tree structure:
-/// - left: `Box<AstStmt>` (can be Select or SetSelect)
-/// - op: UNION | INTERSECT | EXCEPT
-/// - modifier: None | All | Distinct
-/// - right: `Box<AstStmt>` (can be Select or SetSelect)
+/// SET SELECT is a first query and a list of set operators, each with the
+/// query after it.
 ///
 /// This is a CST-preserving formatter - we preserve parentheses and operator
-/// tokens from the source. The set_op_syntax_id field references a
+/// tokens from the source. A branch's set_op_syntax_id references a
 /// SyntaxSetOperator node that owns the operator and modifier token IDs.
 pub fn format_set_select(
     printer: &mut Printer,
@@ -34,19 +31,23 @@ pub fn format_set_select(
         super::select::push_open_parens(printer, paren_id);
     }
 
-    // Format left operand - dispatch handles Select vs nested SetSelect
-    super::format_select(printer, &set_select.left)?;
-
-    // Format set operator (UNION/INTERSECT/EXCEPT [ALL|DISTINCT])
-    printer.newline();
-    format_set_operator(printer, set_select)?;
-
-    // Format right operand - dispatch handles Select vs nested SetSelect
-    printer.newline();
-    super::format_select(printer, &set_select.right)?;
+    // Dispatch handles Select vs nested SetSelect
+    super::format_select(printer, &set_select.first)?;
+    for branch in &set_select.rest {
+        // The set operator (UNION/INTERSECT/EXCEPT [ALL|DISTINCT])
+        printer.newline();
+        format_set_operator_of(
+            printer,
+            branch.set_op_syntax_id,
+            &branch.op,
+            branch.modifier,
+        );
+        printer.newline();
+        super::format_select(printer, &branch.query)?;
+    }
 
     // Trailing ORDER BY / LIMIT / OFFSET applying to the whole set operation.
-    let body_end = set_select.right.span().end;
+    let body_end = set_select.last().span().end;
     if let Some(ref order_by) = set_select.order_by {
         printer.newline();
         super::select::format_order_by_clause_tracked(printer, order_by, order_by.span.start)?;
@@ -106,21 +107,6 @@ fn format_set_operator_syntax(
         printer.push_span(pairing);
     }
     true
-}
-
-/// Format the set operator keyword(s) using CST token IDs when available,
-/// falling back to keyword synthesis only when no syntax node exists.
-fn format_set_operator(
-    printer: &mut Printer,
-    set_select: &AstSetSelect,
-) -> Result<(), FormatterError> {
-    format_set_operator_of(
-        printer,
-        set_select.set_op_syntax_id,
-        &set_select.op,
-        set_select.modifier,
-    );
-    Ok(())
 }
 
 /// The set operator `op` with `modifier`, from the tokens of its syntax

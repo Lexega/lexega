@@ -2008,6 +2008,9 @@ impl<'a> Parser<'a> {
         let params_span = self.tokens_span(name_end, self.idx);
         let after = self.idx;
         let suffix = self.type_suffix_end(first, after, labelled);
+        let collation = suffix
+            .filter(|_| self.collated_type_at(first, labelled))
+            .and_then(|past| self.tokens_span(after + 1, past));
         self.idx = suffix.unwrap_or(after);
         let mut bounds = Vec::new();
         while let Some(end) = self.array_bound_end(self.idx, bounds.is_empty()) {
@@ -2031,6 +2034,7 @@ impl<'a> Parser<'a> {
             words,
             params_span,
             bounds,
+            collation,
             span: self.tokens_span(first, self.idx)?,
         }))
     }
@@ -2084,15 +2088,8 @@ impl<'a> Parser<'a> {
         }
         // A collation, where the dialect's type takes one: `STRING COLLATE
         // UTF8_BINARY`.
-        let collated = self
-            .dialect
-            .collated_types()
-            .iter()
-            .any(|ty| self.word_at(first, ty));
-        if collated && !labelled {
-            return self
-                .words_end(i, &["COLLATE"])
-                .and_then(|name| self.object_name_end(name));
+        if self.collated_type_at(first, labelled) {
+            return self.collation_suffix_end(i);
         }
         if labelled || !self.word_at(first, "CHAR") {
             return None;
@@ -2102,6 +2099,23 @@ impl<'a> Parser<'a> {
                 let name = self.any_words_end(i, &[&["CHARACTER", "SET"], &["CHARSET"]])?;
                 self.is_word_at(name).then_some(name + 1)
             })
+    }
+
+    /// The index past a type's `COLLATE <collation>` at `i`.
+    pub(crate) fn collation_suffix_end(&self, i: usize) -> Option<usize> {
+        self.words_end(i, &["COLLATE"])
+            .and_then(|name| self.object_name_end(name))
+    }
+
+    /// Whether the type at `first` takes a collation after it
+    /// ([`crate::dialect::Dialect::collated_types`]).
+    pub(crate) fn collated_type_at(&self, first: usize, labelled: bool) -> bool {
+        !labelled
+            && self
+                .dialect
+                .collated_types()
+                .iter()
+                .any(|ty| self.word_at(first, ty))
     }
 
     /// The index past the array bound at `i`: `[]` in every dialect, since
@@ -2315,13 +2329,17 @@ impl<'a> Parser<'a> {
             let open = self.idx;
             let source = self.source;
             let name_text = &source[name_span.start as usize..name_span.end as usize];
-            if let Some(past) = self.type_parameters_end(name_text, open) {
-                return Some(Ok(self.parameterized_type(name_span, past)));
+            if let Some((past, params)) = self.type_parameters_at(name_text, open) {
+                return Some(Ok(self.parameterized_type(name_span, past, params)));
             }
             return Some(match self.read_type_precision(name_span)? {
                 Ok(data_type) => Ok(data_type),
                 Err(error) => match self.type_modifiers_end(open) {
-                    Some(past) => Ok(self.parameterized_type(name_span, past)),
+                    Some(past) => Ok(self.parameterized_type(
+                        name_span,
+                        past,
+                        crate::ast::AstTypeParams::Written,
+                    )),
                     None => Err(error),
                 },
             });
@@ -2572,24 +2590,36 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// The index past the parentheses at `open` after the type named `name`
-    /// where they hold what the dialect writes there besides a precision
-    /// and a scale: other types ([`crate::dialect::Dialect::structured_types`])
-    /// or a schema collection
-    /// ([`crate::dialect::Dialect::schema_collection_types`]).
-    fn type_parameters_end(&mut self, name: &str, open: usize) -> Option<usize> {
+    /// The index past the parentheses at `open` after the type named `name`,
+    /// and what they hold, where it is what the dialect writes there besides
+    /// a precision and a scale: other types
+    /// ([`crate::dialect::Dialect::structured_types`]), kept as written, or a
+    /// schema collection ([`crate::dialect::Dialect::schema_collection_types`]).
+    fn type_parameters_at(
+        &mut self,
+        name: &str,
+        open: usize,
+    ) -> Option<(usize, crate::ast::AstTypeParams)> {
         let close = self.parens_end(open)? - 1;
         let named = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
         if named(self.dialect.structured_types()) {
             return self
                 .structured_parameters_read(open + 1, close)
-                .then_some(close + 1);
+                .then_some((close + 1, crate::ast::AstTypeParams::Written));
         }
         if named(self.dialect.schema_collection_types()) {
+            let document = self.words_end(open + 1, &["DOCUMENT"]).is_some();
             let at = self
                 .any_words_end(open + 1, &[&["CONTENT"], &["DOCUMENT"]])
                 .unwrap_or(open + 1);
-            return (self.object_name_end(at) == Some(close)).then_some(close + 1);
+            let (past, collection) = self.object_ref_at(at, self.id_gen.next())?;
+            return (past == close).then_some((
+                close + 1,
+                crate::ast::AstTypeParams::SchemaCollection {
+                    document,
+                    collection,
+                },
+            ));
         }
         None
     }
@@ -2661,7 +2691,12 @@ impl<'a> Parser<'a> {
 
     /// The type from `name_span` to the `)` before `past`, consumed, with
     /// what its parentheses hold as written.
-    fn parameterized_type(&mut self, name_span: Span, past: usize) -> AstDataType {
+    fn parameterized_type(
+        &mut self,
+        name_span: Span,
+        past: usize,
+        params: crate::ast::AstTypeParams,
+    ) -> AstDataType {
         self.idx = past;
         let span = Span {
             start: name_span.start,
@@ -2673,7 +2708,7 @@ impl<'a> Parser<'a> {
         AstDataType::Parameterized {
             syntax_id,
             span,
-            params: crate::ast::AstTypeParams::Written,
+            params,
         }
     }
 

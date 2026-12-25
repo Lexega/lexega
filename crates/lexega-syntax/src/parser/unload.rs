@@ -145,8 +145,8 @@ impl<'a> Parser<'a> {
     }
 
     /// The query the string literal at `literal` holds, read as SQL in this
-    /// parser's dialect from tokens placed where their text is written in
-    /// the source ([`tokens_at_source`]). `None` where the text is not one
+    /// parser's dialect from tokens placed over the text that writes them
+    /// ([`Self::held_in_string`]). `None` where the text is not one
     /// statement read whole: a statement not parsed, more or fewer than
     /// one, or one read only by recovering past what it could not parse.
     /// The query is written out from the `UNLOAD`'s own span, so the syntax
@@ -158,17 +158,22 @@ impl<'a> Parser<'a> {
             .get(literal.start as usize..literal.end as usize)
             .and_then(|raw| decode_string_literal(raw, self.dialect))
             .filter(|decoded| decoded.closed)?;
-        let (tokens, written) = tokens_at_source(self.source, literal, &decoded, self.dialect)?;
-        let as_written = written.iter().all(|&token| token);
-        let mut reader = Parser::with_dialect(self.source, &tokens, self.dialect);
+        let mut held = self.held_in_string(literal, &decoded)?;
+        let tokens = std::mem::take(&mut held.tokens);
+        let known = !tokens.iter().any(|tok| tok.kind == TokenKind::Unknown);
+        let mut reader = Parser::with_dialect(held.source, &tokens, self.dialect);
+        reader.readings = self.readings;
+        reader.depth = self.depth + 1;
         reader.id_gen = Rc::clone(&self.id_gen);
-        reader.placeholder_spans = self.placeholder_spans.clone();
-        reader.unknown_text = self.unknown_text.clone();
-        let query = as_written.then(|| reader.read_whole_statement()).flatten();
+        reader.placeholder_spans = held.read(&self.placeholder_spans);
+        reader.unknown_text = held.read(&self.unknown_text);
+        let query = known.then(|| reader.read_whole_statement()).flatten();
         if query.is_none() {
             reader.record_unparsed_secrets(0, tokens.len());
         }
-        self.redaction_spans.append(&mut reader.redaction_spans);
+        let secrets = std::mem::take(&mut reader.redaction_spans);
+        self.redaction_spans.extend(held.written(secrets));
+        self.bodies_met.append(&mut reader.bodies_met);
         query.map(|query| AstUnloadSource::Subquery(Box::new(query)))
     }
 

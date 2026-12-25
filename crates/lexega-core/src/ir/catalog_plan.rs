@@ -51,7 +51,7 @@ pub struct CatalogPlan {
 /// IR-internal mirror of [`crate::ast::AlterCatalogActionKind`]. The
 /// public-facts equivalent in `src/facts/ddl.rs::CatalogAlterAction`
 /// is projected from this enum at the single boundary point in
-/// `src/facts/extract.rs::project_catalog_alter_action`. The two
+/// `src/facts/extract/databricks.rs::project_catalog_alter_action`. The two
 /// shapes are 1:1 today; the IR-side type stays `pub(crate)` so
 /// future engine-internal divergence (carrying source spans,
 /// principal references, etc.) does not leak into the public schema.

@@ -332,8 +332,28 @@ impl<'a> Parser<'a> {
         let has_with = matches!(tok.kind, TokenKind::Keyword(Keyword::With));
         let has_lparen = matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen));
 
+        // The pre-9.0 option list, which PostgreSQL still accepts, may start
+        // without WITH: `TO 'f' CSV HEADER`, `FROM STDIN DELIMITER ','`.
         if !has_with && !has_lparen {
-            return Ok(None);
+            let start = tok.span.start;
+            let legacy = [
+                "BINARY",
+                "DELIMITER",
+                "NULL",
+                "CSV",
+                "HEADER",
+                "QUOTE",
+                "ESCAPE",
+                "FORCE",
+            ]
+            .iter()
+            .any(|word| tok.lexeme(self.source).eq_ignore_ascii_case(word));
+            if !legacy {
+                return Ok(None);
+            }
+            return self
+                .parse_pg_copy_legacy_options(start, tok.span.end)
+                .map(Some);
         }
 
         let start;
@@ -360,22 +380,9 @@ impl<'a> Parser<'a> {
                 next.map(|t| &t.kind),
                 Some(TokenKind::Punctuation(Punctuation::LParen))
             ) {
-                let mut end = with_tok.span.end;
-                while let Some(t) = self.peek_non_trivia() {
-                    if matches!(
-                        t.kind,
-                        TokenKind::Punctuation(Punctuation::Semi)
-                            | TokenKind::Eof
-                            | TokenKind::Keyword(Keyword::Where)
-                    ) {
-                        break;
-                    }
-                    let consumed = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["COPY option".to_string()])?;
-                    end = consumed.span.end;
-                }
-                return Ok(Some(Span { start, end }));
+                return self
+                    .parse_pg_copy_legacy_options(start, with_tok.span.end)
+                    .map(Some);
             }
         } else {
             // Direct '(' — peek ahead to check if this looks like options.
@@ -391,6 +398,27 @@ impl<'a> Parser<'a> {
             start,
             end: paren_span.end,
         }))
+    }
+
+    /// The pre-9.0 option list from `start`, its first token ending at `end`:
+    /// every token up to `;`, the end of input, or COPY FROM's WHERE, kept in
+    /// the options span.
+    fn parse_pg_copy_legacy_options(&mut self, start: u32, mut end: u32) -> ParseResult<Span> {
+        while let Some(t) = self.peek_non_trivia() {
+            if matches!(
+                t.kind,
+                TokenKind::Punctuation(Punctuation::Semi)
+                    | TokenKind::Eof
+                    | TokenKind::Keyword(Keyword::Where)
+            ) {
+                break;
+            }
+            let consumed = self
+                .advance()
+                .ok_or_eof(self.current_span(), vec!["COPY option".to_string()])?;
+            end = consumed.span.end;
+        }
+        Ok(Span { start, end })
     }
 
     /// Parse optional WHERE clause for COPY FROM.

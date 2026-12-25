@@ -97,6 +97,8 @@ pub struct TableFunctionRead {
     pub in_catalog: bool,
     /// Where the call is.
     pub span: Span,
+    /// The function, of a user's ([`ResolvedFunc::users`]).
+    pub users: Option<TableRef>,
 }
 
 impl TableFunctionRead {
@@ -107,7 +109,8 @@ impl TableFunctionRead {
         span: Span,
         functions: &crate::ir::catalog::FunctionCatalog,
     ) -> Option<Self> {
-        let (name, in_catalog) = match call.called_function()? {
+        let called = call.called_function()?;
+        let (name, in_catalog) = match called {
             ResolvedFunc::Resolved { id, .. } => (
                 functions
                     .signature(*id)
@@ -116,7 +119,7 @@ impl TableFunctionRead {
             ),
             ResolvedFunc::Unresolved { raw_name, .. } => (
                 raw_name.clone(),
-                crate::context_fold::text_effects::names_builtin_function_in(
+                crate::ir::catalog::names_builtin_function_in(
                     &crate::ir::lower::routine_name(raw_name),
                     &*crate::ir::normalize::dialect_in_force(),
                     functions,
@@ -127,6 +130,7 @@ impl TableFunctionRead {
             name,
             in_catalog,
             span,
+            users: called.users().cloned(),
         })
     }
 }
@@ -144,12 +148,12 @@ impl TableFunctionRead {
 ///   `has_aggregates`, `immediate_join_count`,
 ///   `select_output_columns`, `star_projections`) — set by the
 ///   outermost owning node along the scope-preserving spine.
-///   Sub-scopes (CTE bodies, derived tables, scalar subqueries,
-///   set-op branches, DML sub-sources) do not contribute, except to
-///   `has_where`: an `INSERT`'s is its source query's, a set
-///   operation's is true when every branch has a WHERE, and the WHERE
-///   of a CTE or derived table the outer rows come through unchanged
-///   counts ([`RelPlan::feeding_filters`]).
+///   An `INSERT`'s are its source query's. Sub-scopes (CTE bodies,
+///   derived tables, scalar subqueries, set-op branches, the sources of
+///   an `UPDATE`, a `DELETE` and a `MERGE`) do not contribute, except to
+///   `has_where`: a set operation's is true when every branch has a
+///   WHERE, and the WHERE of a CTE or derived table the outer rows come
+///   through unchanged counts ([`RelPlan::feeding_filters`]).
 /// - **Any-scope** booleans (`has_implicit_cross_join`) — true iff some
 ///   node anywhere in the plan satisfies the predicate.
 /// - **Per-scope-set** lists (`tables_read`, `tables_written`,
@@ -607,8 +611,9 @@ pub(crate) fn derive_facts_from_indexed_plan(
         walk_nested_query(held, &mut tables, &mut tables_written, &mut cte_refs, &ctx);
     }
     // Rows that pass a CTE's or derived table's WHERE on their way into the
-    // outer block are filtered as by the block's own.
-    if !plan.feeding_filters().is_empty() {
+    // outer block are filtered as by the block's own. A condition reads what
+    // the queries in it do.
+    if !plan.feeding_filters().is_empty() || plan.values_read_filtered() {
         out.has_where = true;
     }
     out.tables_read = finalize_table_set(tables);
@@ -2102,8 +2107,11 @@ fn column_refs_in_plan(
 
         RelPlan::Explain { .. } => {}
 
-        RelPlan::TableFunction { call, .. } => {
+        RelPlan::TableFunction { call, modifier, .. } => {
             collect_column_refs_in_scalar(call, bindings, scan_index, acc);
+            for key in modifier.partitioned.iter().flat_map(|over| over.keys()) {
+                collect_column_refs_in_scalar(key, bindings, scan_index, acc);
+            }
         }
 
         RelPlan::Lockstep { functions, .. } => {
@@ -2298,16 +2306,19 @@ fn column_refs_in_plan(
             column_refs_in_plan(mi_src, written, bindings, scan_index, acc);
         }
 
+        RelPlan::CreateTableForm { template, .. } => {
+            if let Some(t) = template {
+                column_refs_in_plan(t, written, bindings, scan_index, acc);
+            }
+        }
+
         RelPlan::CreateAsQuery { body, .. } => {
             if let Some(b) = body {
                 column_refs_in_plan(b, written, bindings, scan_index, acc);
             }
         }
 
-        RelPlan::CreateTableForm { .. }
-        | RelPlan::ParseRecovery { .. }
-        | RelPlan::Opaque { .. }
-        | RelPlan::InvalidInput { .. } => {}
+        RelPlan::ParseRecovery { .. } | RelPlan::Opaque { .. } | RelPlan::InvalidInput { .. } => {}
     }
 }
 
@@ -2622,9 +2633,7 @@ fn expand_star_for_output(
     out: &mut Vec<ColumnRef>,
 ) {
     let qualifier_norm = match &star.qualifier {
-        StarQualifier::Named(path) => path.first().map(|p| {
-            normalize_identifier_as(p.name.as_str(), crate::dialect::NameKind::TableAlias)
-        }),
+        StarQualifier::Named(path) => path.first().map(|part| part.name.as_str().to_string()),
         _ => None,
     };
     let mut visited: HashSet<usize> = HashSet::new();
@@ -2662,15 +2671,7 @@ fn expand_star_visit(
         } => {
             // Match qualifier against the alias / CTE name.
             if let Some(qn) = qualifier_norm {
-                let local_norm = match alias {
-                    Some(a) => {
-                        normalize_identifier_as(a.as_str(), crate::dialect::NameKind::TableAlias)
-                    }
-                    None => {
-                        normalize_identifier_as(name.as_str(), crate::dialect::NameKind::TableAlias)
-                    }
-                };
-                if local_norm != qn {
+                if alias.as_ref().unwrap_or(name).as_str() != qn {
                     return;
                 }
             }
@@ -2688,9 +2689,7 @@ fn expand_star_visit(
                 let Some(a) = alias else {
                     return;
                 };
-                if normalize_identifier_as(a.name.as_str(), crate::dialect::NameKind::TableAlias)
-                    != qn
-                {
+                if a.name.as_str() != qn {
                     return;
                 }
             }
@@ -3328,6 +3327,11 @@ fn collect_aliases(plan: &RelPlan, map: &mut HashMap<ColumnId, Option<String>>) 
             collect_aliases(body, map);
         }
         RelPlan::Explain { .. } => {}
+        RelPlan::CreateTableForm { template, .. } => {
+            if let Some(t) = template {
+                collect_aliases(t, map);
+            }
+        }
         RelPlan::CreateAsQuery { body, .. } => {
             if let Some(b) = body.as_deref() {
                 collect_aliases(b, map);
@@ -3351,7 +3355,6 @@ fn collect_aliases(plan: &RelPlan, map: &mut HashMap<ColumnId, Option<String>>) 
         | RelPlan::TableFunction { .. }
         | RelPlan::Lockstep { .. }
         | RelPlan::Values { .. }
-        | RelPlan::CreateTableForm { .. }
         | RelPlan::ParseRecovery { .. }
         | RelPlan::Opaque { .. }
         | RelPlan::InvalidInput { .. } => {}
@@ -4188,7 +4191,7 @@ fn walk(
             on_conflict,
             overwrite,
             replace_into: _,
-            by_name: _,
+            placement: _,
             overriding: _,
             with_schema_evolution: _,
             top,
@@ -4212,35 +4215,23 @@ fn walk(
                     walk_scalar(&key.expr, tables, tables_written, cte_refs, ctx);
                 }
             }
-            // INSERT is a DML root whose source is a sub-source
-            // scope. Outer-only flat fields (`immediate_join_count`,
-            // `has_group_by`, `has_aggregates`, `has_distinct`, ...)
-            // do not cross the boundary. `has_where` is surfaced from
-            // the source because INSERT has no top-level predicate of
-            // its own, so any filter on the data flowing in lives
-            // only in the source query.
+            // The rows it inserts are its query's: what the query says of
+            // itself (a WHERE, DISTINCT, HAVING, QUALIFY, a row cap) is the
+            // statement's, as a CREATE TABLE AS's is.
             use crate::ir::plan::InsertSource;
             match source {
-                InsertSource::Values(p) | InsertSource::Query(p) => {
-                    let mut scratch = DerivedFacts::empty();
-                    let mut scratch_cte_names: HashSet<IdentKey> = HashSet::new();
-                    let mut scratch_set_operations: Vec<SetOperationFact> = Vec::new();
-                    walk(
-                        p,
-                        &mut scratch,
-                        tables,
-                        tables_written,
-                        cte_refs,
-                        &mut scratch_cte_names,
-                        &mut scratch_set_operations,
-                        join_edges,
-                        containing_cte,
-                        ctx,
-                    );
-                    if scratch.has_where {
-                        facts.has_where = true;
-                    }
-                }
+                InsertSource::Values(p) | InsertSource::Query(p) => walk(
+                    p,
+                    facts,
+                    tables,
+                    tables_written,
+                    cte_refs,
+                    cte_names,
+                    set_operations,
+                    join_edges,
+                    containing_cte,
+                    ctx,
+                ),
                 InsertSource::DefaultValues | InsertSource::FromClient => {}
             }
             // ON CONFLICT clause: scalar-bearing fields (target
@@ -4558,25 +4549,45 @@ fn walk(
                 );
             }
         }
-        // Non-query-bearing DDL: no relational facts to derive, but the
-        // relation a change flow fills the table from is read.
+        // Non-query-bearing DDL: the relation a change flow fills the table
+        // from is read, and what a template query reads.
         RelPlan::CreateTableForm {
-            kind, source, span, ..
-        } => match (kind, source) {
-            (CreateTableFormKind::ChangeFlow, Some(source)) => {
-                tables.insert(source, Some(source.span.unwrap_or(*span)));
+            kind,
+            source,
+            template,
+            span,
+            ..
+        } => {
+            match (kind, source) {
+                (CreateTableFormKind::ChangeFlow, Some(source)) => {
+                    tables.insert(source, Some(source.span.unwrap_or(*span)));
+                }
+                (CreateTableFormKind::ChangeFlow, None)
+                | (
+                    CreateTableFormKind::Plain
+                    | CreateTableFormKind::Like
+                    | CreateTableFormKind::Clone
+                    | CreateTableFormKind::UsingTemplate
+                    | CreateTableFormKind::FromArchive
+                    | CreateTableFormKind::FromSnapshotSet,
+                    _,
+                ) => {}
             }
-            (CreateTableFormKind::ChangeFlow, None)
-            | (
-                CreateTableFormKind::Plain
-                | CreateTableFormKind::Like
-                | CreateTableFormKind::Clone
-                | CreateTableFormKind::UsingTemplate
-                | CreateTableFormKind::FromArchive
-                | CreateTableFormKind::FromSnapshotSet,
-                _,
-            ) => {}
-        },
+            if let Some(template) = template.as_deref() {
+                walk(
+                    template,
+                    facts,
+                    tables,
+                    tables_written,
+                    cte_refs,
+                    cte_names,
+                    set_operations,
+                    join_edges,
+                    containing_cte,
+                    ctx,
+                );
+            }
+        }
         RelPlan::WithScope { ctes, body, .. } => {
             // `WithScope` introduces CTE bindings visible to `body`
             // and to each other:
@@ -4905,7 +4916,12 @@ fn walk(
                 ctx,
             );
         }
-        RelPlan::TableFunction { call, span, .. } => {
+        RelPlan::TableFunction {
+            call,
+            span,
+            modifier,
+            ..
+        } => {
             if let Some(read) = TableFunctionRead::of(call, *span, ctx.functions) {
                 ctx.fn_acc.borrow_mut().push(read);
             }
@@ -4918,6 +4934,9 @@ fn walk(
             // and recurses through the wrapped `RelPlan` with the
             // outer accumulators.
             walk_scalar(call, tables, tables_written, cte_refs, ctx);
+            for key in modifier.partitioned.iter().flat_map(|over| over.keys()) {
+                walk_scalar(key, tables, tables_written, cte_refs, ctx);
+            }
         }
         RelPlan::Lockstep { functions, .. } => {
             for function in functions {
@@ -5434,10 +5453,12 @@ fn project_scan_modifier_fact(
         with_ordinality: _,
         options: _,
         partitions: _,
+        given_rows: _,
         streaming: _,
         index_hints: _,
         stage_read: _,
         resample: _,
+        partitioned: _,
     } = modifier;
     ScanModifierFact {
         table: table.clone(),
@@ -5481,7 +5502,6 @@ fn walk_for_scan_modifiers(plan: &RelPlan, out: &mut Vec<ScanModifierFact>) {
         | RelPlan::CteRef { .. }
         | RelPlan::ModelRef { .. }
         | RelPlan::TableFunction { .. }
-        | RelPlan::CreateTableForm { .. }
         | RelPlan::ParseRecovery { .. }
         | RelPlan::Opaque { .. } => {}
         RelPlan::InvalidInput { .. } => {}
@@ -5527,6 +5547,11 @@ fn walk_for_scan_modifiers(plan: &RelPlan, out: &mut Vec<ScanModifierFact>) {
             walk_for_scan_modifiers(body, out);
         }
         RelPlan::Explain { .. } => {}
+        RelPlan::CreateTableForm { template, .. } => {
+            if let Some(t) = template {
+                walk_for_scan_modifiers(t, out);
+            }
+        }
         RelPlan::CreateAsQuery { body, .. } => {
             if let Some(body) = body.as_deref() {
                 walk_for_scan_modifiers(body, out);
@@ -5688,8 +5713,7 @@ fn collect_column_names_in_isnull_arg(
             let Some(binding) = bindings.get(*column) else {
                 return;
             };
-            let name_norm =
-                normalize_identifier_as(&binding.display_name, crate::dialect::NameKind::Column);
+            let name_norm = binding.display_name.key().into_inner();
             out.insert(name_norm.clone());
             if let Some(qual) = qualifier_from_span(source, *span) {
                 out.insert(format!("{}.{}", qual, name_norm));
@@ -5854,8 +5878,7 @@ fn collect_qualified_refs_for_isnotnull(
             let Some(binding) = bindings.get(*column) else {
                 return;
             };
-            let name_norm =
-                normalize_identifier_as(&binding.display_name, crate::dialect::NameKind::Column);
+            let name_norm = binding.display_name.key().into_inner();
             let qual = qualifier_from_span(source, *span).unwrap_or_default();
             out.insert((qual, name_norm));
         }
@@ -5919,7 +5942,8 @@ pub fn visit_plan_for_scan_source(
                         | ColumnOrigin::Merged { .. }
                         | ColumnOrigin::SetOp { .. }
                         | ColumnOrigin::OuterRef { .. }
-                        | ColumnOrigin::RecursiveRef { .. } => b.display_name.clone(),
+                        | ColumnOrigin::RecursiveRef { .. }
+                        | ColumnOrigin::Variable { .. } => b.display_name.written(),
                     })
                     .unwrap_or_default();
                 out.insert(
@@ -5935,7 +5959,6 @@ pub fn visit_plan_for_scan_source(
         | RelPlan::CteRef { .. }
         | RelPlan::ModelRef { .. }
         | RelPlan::TableFunction { .. }
-        | RelPlan::CreateTableForm { .. }
         | RelPlan::ParseRecovery { .. }
         | RelPlan::Opaque { .. }
         | RelPlan::InvalidInput { .. } => {}
@@ -5981,6 +6004,11 @@ pub fn visit_plan_for_scan_source(
             visit_plan_for_scan_source(body, bindings, out);
         }
         RelPlan::Explain { .. } => {}
+        RelPlan::CreateTableForm { template, .. } => {
+            if let Some(t) = template {
+                visit_plan_for_scan_source(t, bindings, out);
+            }
+        }
         RelPlan::CreateAsQuery { body, .. } => {
             if let Some(body) = body.as_deref() {
                 visit_plan_for_scan_source(body, bindings, out);

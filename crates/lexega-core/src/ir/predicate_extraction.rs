@@ -97,7 +97,7 @@ pub(crate) fn column_id_to_ref(
                 None => ColumnSourceType::Unknown,
             };
             let mut col_ref =
-                ColumnRef::new(binding.display_name.clone()).with_source_type(source_type);
+                ColumnRef::new(binding.display_name.written()).with_source_type(source_type);
             if let Some(t) = resolved_table {
                 col_ref = col_ref.with_resolved_table(t);
             }
@@ -131,7 +131,9 @@ fn lit_to_predicate_value(lit: &Lit) -> Option<String> {
     match lit {
         Lit::Null | Lit::Default => None,
         Lit::Bool(b) => Some(b.to_string()),
-        Lit::Integer(s) | Lit::Float(s) | Lit::Str(s) => Some(s.clone()),
+        Lit::Integer(s) | Lit::Float(s) | Lit::Str(s) | Lit::Interval { written: s, .. } => {
+            Some(s.clone())
+        }
         Lit::Bytes { value, .. } | Lit::Typed { value, .. } => Some(value.clone()),
         // A bind parameter or a variable: a value the statement does not
         // know.
@@ -920,6 +922,11 @@ fn collect_scope_owned_identities(
             collect_scope_owned_identities(source, cols, scan_nodes)
         }
         RelPlan::Explain { body, .. } => collect_scope_owned_identities(body, cols, scan_nodes),
+        RelPlan::CreateTableForm { template, .. } => {
+            if let Some(t) = template {
+                collect_scope_owned_identities(t, cols, scan_nodes);
+            }
+        }
         RelPlan::CreateAsQuery { body, .. } => {
             if let Some(b) = body {
                 collect_scope_owned_identities(b, cols, scan_nodes);
@@ -932,7 +939,6 @@ fn collect_scope_owned_identities(
         }
         // Terminal / opaque variants own no observable identities.
         RelPlan::TableFunction { .. }
-        | RelPlan::CreateTableForm { .. }
         | RelPlan::InvalidInput { .. }
         | RelPlan::ParseRecovery { .. }
         | RelPlan::Opaque { .. } => {}
@@ -1045,7 +1051,8 @@ fn resolve_column_source_scan_node(
             | ColumnOrigin::Merged { .. }
             | ColumnOrigin::SetOp { .. }
             | ColumnOrigin::RecursiveRef { .. }
-            | ColumnOrigin::Unattributed { .. } => return None,
+            | ColumnOrigin::Unattributed { .. }
+            | ColumnOrigin::Variable { .. } => return None,
         }
     }
     None
@@ -1291,7 +1298,23 @@ fn operand_column(expr: &ScalarExpr) -> Option<(ColumnId, FieldPath)> {
     }
 }
 
-/// [`column_id_to_ref`] of `column`, named by the column followed by
+/// The column a predicate filters: [`column_id_to_ref`] of `column`, named
+/// by the table column it leads to where it leads to one. A filter on a
+/// column a CTE or a derived table passes on unchanged is a filter on that
+/// table column.
+fn predicate_column_ref(
+    column: ColumnId,
+    bindings: &BindingTable,
+    scan_index: &ScanIndex,
+) -> ColumnRef {
+    let mut col_ref = column_id_to_ref(column, bindings, scan_index);
+    if let Some((name, Some(_))) = scan_index.resolved_column(column, bindings) {
+        col_ref.name = name;
+    }
+    col_ref
+}
+
+/// [`predicate_column_ref`] of `column`, named by the column followed by
 /// `path`.
 fn column_path_ref(
     column: ColumnId,
@@ -1299,7 +1322,7 @@ fn column_path_ref(
     bindings: &BindingTable,
     scan_index: &ScanIndex,
 ) -> ColumnRef {
-    let mut col_ref = column_id_to_ref(column, bindings, scan_index);
+    let mut col_ref = predicate_column_ref(column, bindings, scan_index);
     col_ref.name.push_str(&path.suffix_text());
     col_ref
 }
@@ -1313,8 +1336,8 @@ fn operand_variable(source: &str, expr: &ScalarExpr) -> Option<(IdentKey, Column
         return None;
     };
     let (key, written) = match value {
-        Lit::Variable { name, written } => (name.clone(), written.clone()),
-        Lit::Variant(_) => {
+        Lit::Variable { name, written, .. } if written != "?" => (name.clone(), written.clone()),
+        Lit::Variable { .. } | Lit::Variant(_) => {
             let text = span_text(source, *span);
             if text.is_empty() || text == "?" {
                 return None;
@@ -1330,6 +1353,7 @@ fn operand_variable(source: &str, expr: &ScalarExpr) -> Option<(IdentKey, Column
         | Lit::Integer(_)
         | Lit::Float(_)
         | Lit::Str(_)
+        | Lit::Interval { .. }
         | Lit::Bytes { .. }
         | Lit::Typed { .. } => return None,
     };
@@ -1578,7 +1602,7 @@ fn subquery_column_and_table_from_plan(
         None => return (None, None),
     };
     let col_ref = match bindings.get(first_col_id) {
-        Some(binding) => ColumnRef::new(binding.display_name.clone()),
+        Some(binding) => ColumnRef::new(binding.display_name.written()),
         None => return (None, None),
     };
     let table_ref = first_scan_table_from_plan(plan);
@@ -1839,7 +1863,7 @@ pub(crate) fn extract_scalar_predicates(
             // keyed by its identity apart from every column.
             if let (
                 ScalarExpr::Lit {
-                    value: Lit::Variable { name, written },
+                    value: Lit::Variable { name, written, .. },
                     span: name_span,
                 },
                 ScalarExpr::Lit {
@@ -2272,7 +2296,7 @@ pub(crate) fn extract_scalar_predicates(
             if let ScalarExpr::Column { column, .. } | ScalarExpr::OuterRef { column, .. } =
                 left.as_ref()
             {
-                let col_ref = column_id_to_ref(*column, bindings, scan_index);
+                let col_ref = predicate_column_ref(*column, bindings, scan_index);
                 // Compose the typed predicate-op variant from `(op, quantifier,
                 // effective_negated)`. `(Eq, Any)` and `(NotEq, All)` normalize
                 // to [`PredicateOp::In`] / [`PredicateOp::NotIn`] under the
@@ -3473,6 +3497,25 @@ fn walk_plan(
         }
 
         // ── CreateAsQuery: walk the body ──────────────────────────────────
+        RelPlan::CreateTableForm { template, .. } => {
+            if let Some(t) = template {
+                walk_plan(
+                    source,
+                    t,
+                    bindings,
+                    scan_index,
+                    func_catalog,
+                    scope_path,
+                    scope_id,
+                    parent_scope_id,
+                    or_counter,
+                    not_isolation_counter,
+                    scope_id_gen,
+                    join_scope_counter,
+                    result,
+                );
+            }
+        }
         RelPlan::CreateAsQuery { body, .. } => {
             if let Some(b) = body.as_deref() {
                 walk_plan(
@@ -3542,7 +3585,6 @@ fn walk_plan(
         | RelPlan::CteRef { .. }
         | RelPlan::ModelRef { .. }
         | RelPlan::TableFunction { .. }
-        | RelPlan::CreateTableForm { .. }
         | RelPlan::InvalidInput { .. }
         | RelPlan::ParseRecovery { .. }
         | RelPlan::Opaque { .. } => {}

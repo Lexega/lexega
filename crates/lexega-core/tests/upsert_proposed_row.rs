@@ -23,12 +23,16 @@ fn ident(name: &str) -> CatalogIdent {
 /// `TEST_DB.PUBLIC.USERS (ID, EMAIL)`.
 fn users_catalog() -> CatalogIndex {
     let column = |name: &str| CatalogColumn {
+        declared: Default::default(),
         name: ident(name),
         data_type: Some("VARCHAR".to_string()),
         nullable: Some(true),
         tags: vec![],
     };
     let snapshot = CatalogSnapshot {
+        definitions: Vec::new(),
+        definitions_unread: Vec::new(),
+        listed_at: None,
         schema_version: CATALOG_SCHEMA_VERSION,
         listing: lexega_core::catalog::CatalogListing::Inventory,
         generated_at: None,
@@ -42,6 +46,7 @@ fn users_catalog() -> CatalogIndex {
             schemas: vec![CatalogSchema {
                 name: ident("PUBLIC"),
                 tables: vec![CatalogTable {
+                    format: None,
                     name: ident("USERS"),
                     kind: CatalogTableKind::Table,
                     columns: vec![column("ID"), column("EMAIL")],

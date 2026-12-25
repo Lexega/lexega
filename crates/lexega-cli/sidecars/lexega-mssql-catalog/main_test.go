@@ -70,8 +70,8 @@ func TestParsePullArgsConnStringSkipsServerReq(t *testing.T) {
 
 func TestBuildDSN(t *testing.T) {
 	t.Setenv("MSSQL_PASSWORD", "s3cr3t")
-	a := pullArgs{Server: "db.example.com", Port: 1433, User: "sa", Database: "Sales", Encrypt: "true", TrustServerCert: true, PasswordEnv: "MSSQL_PASSWORD"}
-	dsn, err := buildDSN(a)
+	a := pullArgs{connection: connection{Server: "db.example.com", Port: 1433, User: "sa", Database: "Sales", Encrypt: "true", TrustServerCert: true, PasswordEnv: "MSSQL_PASSWORD"}}
+	dsn, err := buildDSN(a, "")
 	if err != nil {
 		t.Fatalf("buildDSN failed: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestBuildDSN(t *testing.T) {
 
 func TestBuildDSNConnStringPassthrough(t *testing.T) {
 	t.Setenv("MY_DSN", "sqlserver://user:pw@host?database=Db")
-	dsn, err := buildDSN(pullArgs{ConnectionStringEnv: "MY_DSN"})
+	dsn, err := buildDSN(pullArgs{connection: connection{ConnectionStringEnv: "MY_DSN"}}, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestBuildDSNConnStringPassthrough(t *testing.T) {
 
 func TestBuildDSNConnStringEmpty(t *testing.T) {
 	_ = os.Unsetenv("MISSING_DSN")
-	if _, err := buildDSN(pullArgs{ConnectionStringEnv: "MISSING_DSN"}); err == nil {
+	if _, err := buildDSN(pullArgs{connection: connection{ConnectionStringEnv: "MISSING_DSN"}}, ""); err == nil {
 		t.Fatalf("expected error for empty connection-string env")
 	}
 }

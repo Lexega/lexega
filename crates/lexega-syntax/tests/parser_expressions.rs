@@ -194,8 +194,9 @@ mod expression_walk {
         if let AstStmt::Select(select) = stmt {
             select_parts(select, out);
         } else if let AstStmt::SetSelect(set) = stmt {
-            stmt_parts(&set.left, out);
-            stmt_parts(&set.right, out);
+            for query in set.queries() {
+                stmt_parts(query, out);
+            }
             tail_parts(
                 set.order_by.as_deref(),
                 set.limit.as_deref(),
@@ -905,7 +906,8 @@ mod expression_walk {
                 }
                 AstFunctionArg::Unparsed { .. }
                 | AstFunctionArg::DataType { .. }
-                | AstFunctionArg::NonValue { .. } => {}
+                | AstFunctionArg::NonValue { .. }
+                | AstFunctionArg::Stage { .. } => {}
             }
         }
     }

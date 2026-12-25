@@ -6,8 +6,10 @@
 // It reads Unity Catalog metadata from one workspace over its REST API:
 // catalogs, schemas, tables, columns, constraints, row filters and column
 // masks, and with --include-grants the permissions on each of those plus the
-// workspace's users and groups from the SCIM API. It emits a schema_version=2
-// CatalogSnapshot JSON consumed by the Rust engine (provider "databricks").
+// workspace's users and groups from the SCIM API. It emits a CatalogSnapshot
+// JSON consumed by the Rust engine (provider "databricks"): schema_version=3
+// with the definitions of views, streaming tables, functions and procedures, 2
+// without.
 //
 // Invocation contract (driven by `lexega catalog pull`):
 //
@@ -33,6 +35,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -112,6 +115,9 @@ type CatalogTable struct {
 	BytesEstimate    *uint64 `json:"bytes_estimate,omitempty"`
 
 	Constraints []CatalogConstraint `json:"constraints,omitempty"`
+
+	// Format is how the table stores its data: "delta", or {"other": name}.
+	Format any `json:"format,omitempty"`
 }
 
 type CatalogObjectName struct {
@@ -196,6 +202,10 @@ type CatalogSnapshot struct {
 	Policies         []CatalogPolicy          `json:"policies,omitempty"`
 	PolicyReferences []CatalogPolicyReference `json:"policy_references,omitempty"`
 	Grants           *CatalogGrants           `json:"grants,omitempty"`
+
+	Definitions       []Definition        `json:"definitions,omitempty"`
+	DefinitionsUnread []UnreadDefinitions `json:"definitions_unread,omitempty"`
+	ListedAt          string              `json:"listed_at,omitempty"`
 }
 
 type pullArgs struct {
@@ -210,6 +220,8 @@ type pullArgs struct {
 
 	MaxTables     int
 	IncludeGrants bool
+
+	Definitions definitionOptions
 }
 
 func progressf(format string, args ...any) {
@@ -261,6 +273,8 @@ func usage() {
 	fmt.Fprintf(os.Stderr, "  --exclude-db <CATALOG> (repeatable)\n")
 	fmt.Fprintf(os.Stderr, "  --max-tables <n> (default: 0 = unlimited)\n")
 	fmt.Fprintf(os.Stderr, "\n")
+	fmt.Fprint(os.Stderr, definitionUsage("views, streaming tables, functions and procedures",
+		"accepted, but Lexega always reads all of Databricks"))
 	fmt.Fprintf(os.Stderr, "Grant graph flags (for effective access analysis):\n")
 	fmt.Fprintf(os.Stderr, "  --include-grants    Pull Unity Catalog permissions, users and groups\n")
 }
@@ -279,6 +293,7 @@ func parsePullArgs(argv []string) (pullArgs, error) {
 	fs.BoolVar(&a.TokenStdin, "token-stdin", false, "")
 	fs.IntVar(&a.MaxTables, "max-tables", 0, "")
 	fs.BoolVar(&a.IncludeGrants, "include-grants", false, "")
+	definitions := definitionFlags(fs)
 
 	var includeDB multiString
 	var excludeDB multiString
@@ -300,6 +315,12 @@ func parsePullArgs(argv []string) (pullArgs, error) {
 	default:
 		return pullArgs{}, fmt.Errorf("invalid --provider: %q (this extractor reads Databricks)", provider)
 	}
+
+	options, err := definitions()
+	if err != nil {
+		return pullArgs{}, err
+	}
+	a.Definitions = options
 
 	if strings.TrimSpace(a.WorkspaceURL) == "" {
 		return pullArgs{}, errors.New("--workspace-url is required")
@@ -357,7 +378,8 @@ func runPull(args pullArgs) error {
 
 	progressf("Connecting to Databricks workspace: %s", workspaceURL)
 
-	client := &http.Client{Timeout: 60 * time.Second}
+	clock := &workspaceClock{}
+	client := &http.Client{Timeout: 60 * time.Second, Transport: clock}
 
 	catalogNames, err := databricksListCatalogs(ctx, client, workspaceURL, token)
 	if err != nil {
@@ -370,6 +392,9 @@ func runPull(args pullArgs) error {
 			continue
 		}
 		if len(args.ExcludeDB) > 0 && matches_any_ident_filter(cat, args.ExcludeDB) {
+			continue
+		}
+		if !args.Definitions.schemas.takesDatabase(cat) {
 			continue
 		}
 		selectedCatalogs = append(selectedCatalogs, cat)
@@ -390,10 +415,20 @@ func runPull(args pullArgs) error {
 	source := fmt.Sprintf("databricks workspace=%s", workspaceURL)
 	snapshot.Source = &source
 
+	definitions, err := newDefinitions(args.Out, args.Definitions)
+	if err != nil {
+		return err
+	}
+	defer definitions.abandon()
+	if !definitions.choice.none {
+		snapshot.SchemaVersion = schemaVersionWithDefinitions
+		snapshot.ListedAt = clock.first
+	}
+
 	tablesSeen := 0
 	allSecurables := make([]dbxSecurableRef, 0)
 	for _, catalogName := range selectedCatalogs {
-		dbEntry, tableCount, policies, refs, securables, err := databricksPullCatalog(ctx, client, workspaceURL, token, catalogName, args.MaxTables, &tablesSeen)
+		dbEntry, tableCount, policies, refs, securables, err := databricksPullCatalog(ctx, client, workspaceURL, token, catalogName, args.MaxTables, &tablesSeen, definitions)
 		if err != nil {
 			return fmt.Errorf("pull databricks catalog %s: %w", catalogName, err)
 		}
@@ -435,6 +470,16 @@ func runPull(args pullArgs) error {
 			}
 			progressf("Databricks grants: object_privileges=%d role_hierarchy=%d user_roles=%d", objPrivs, roleEdges, userRoles)
 		}
+	}
+
+	if err := definitions.finish(); err != nil {
+		return fmt.Errorf("write the definitions: %w", err)
+	}
+	snapshot.Definitions, snapshot.DefinitionsUnread = definitions.found, definitions.unread
+	if err := args.Definitions.writeRights(func(ctx context.Context, rights *loginRights) error {
+		return askRights(ctx, client, workspaceURL, token, allSecurables, rights)
+	}); err != nil {
+		return fmt.Errorf("write what the token may do: %w", err)
 	}
 
 	data, err := json.MarshalIndent(snapshot, "", "  ")
@@ -522,6 +567,8 @@ type dbxPage[T any] interface {
 // dbxNamed is a catalog or a schema in a list response.
 type dbxNamed struct {
 	Name string `json:"name"`
+	// Owner is a user, a group or a service principal.
+	Owner string `json:"owner"`
 }
 
 type dbxCatalogListResponse struct {
@@ -552,8 +599,17 @@ func (r dbxTableListResponse) nextPageToken() string { return r.NextPageToken }
 type dbxTableDef struct {
 	Name      string      `json:"name"`
 	FullName  string      `json:"full_name"`
+	Owner     string      `json:"owner"`
 	TableType string      `json:"table_type"`
 	Columns   []dbxColumn `json:"columns"`
+	// DataSourceFormat is Unity Catalog's "Data source format" (TableInfo's
+	// data_source_format): DELTA, DELTA_UNIFORM_ICEBERG, PARQUET, CSV, ….
+	DataSourceFormat string `json:"data_source_format"`
+	// ViewDefinition is the query of a view or a streaming table.
+	ViewDefinition  string `json:"view_definition"`
+	StorageLocation string `json:"storage_location"`
+	// UpdatedAt is in milliseconds since 1970.
+	UpdatedAt int64 `json:"updated_at"`
 
 	TableConstraints []dbxTableConstraint `json:"table_constraints"`
 	RowFilter        *dbxFunctionRef      `json:"row_filter"`
@@ -610,7 +666,25 @@ type dbxSecurableRef struct {
 	SecurableType string
 	ObjectType    string
 	FullName      string
+	Owner         string
 }
+
+// dbxEffective is who may do what with an object, what they were given on
+// what holds it included.
+type dbxEffective struct {
+	Principal  string `json:"principal"`
+	Privileges []struct {
+		Privilege string `json:"privilege"`
+	} `json:"privileges"`
+}
+
+type dbxEffectiveResponse struct {
+	PrivilegeAssignments []dbxEffective `json:"privilege_assignments"`
+	NextPageToken        string         `json:"next_page_token"`
+}
+
+func (r dbxEffectiveResponse) items() []dbxEffective { return r.PrivilegeAssignments }
+func (r dbxEffectiveResponse) nextPageToken() string { return r.NextPageToken }
 
 // SCIM response types for user/group extraction (effective access expansion)
 
@@ -670,6 +744,7 @@ func databricksPullCatalog(
 	workspaceURL, token, catalogName string,
 	maxTables int,
 	tablesSeen *int,
+	definitions *definitionsFound,
 ) (CatalogDatabase, int, []CatalogPolicy, []CatalogPolicyReference, []dbxSecurableRef, error) {
 	schemas, err := databricksList[dbxNamed, dbxSchemaListResponse](ctx, client, workspaceURL, token, "/api/2.1/unity-catalog/schemas", map[string]string{
 		"catalog_name": catalogName,
@@ -693,7 +768,7 @@ func databricksPullCatalog(
 
 	for _, s := range schemas {
 		schemaName := strings.TrimSpace(s.Name)
-		if schemaName == "" {
+		if schemaName == "" || !definitions.schemas.takes(catalogName, schemaName) {
 			continue
 		}
 
@@ -710,7 +785,16 @@ func databricksPullCatalog(
 			SecurableType: "schema",
 			ObjectType:    "SCHEMA",
 			FullName:      fmt.Sprintf("%s.%s", catalogName, schemaName),
+			Owner:         s.Owner,
 		})
+
+		// The views and functions of information_schema are the platform's own.
+		defined := !definitions.choice.none && !strings.EqualFold(schemaName, "information_schema")
+		if defined {
+			if err := definitions.addFunctions(ctx, client, workspaceURL, token, catalogName, schemaName); err != nil {
+				return CatalogDatabase{}, 0, nil, nil, nil, err
+			}
+		}
 
 		tables := make([]CatalogTable, 0, len(tableDefs))
 		for _, t := range tableDefs {
@@ -749,6 +833,15 @@ func databricksPullCatalog(
 				}
 				if len(detail.Properties) > 0 {
 					t.Properties = detail.Properties
+				}
+				if detail.ViewDefinition != "" {
+					t.ViewDefinition = detail.ViewDefinition
+				}
+			}
+
+			if defined {
+				if err := definitions.addTable(catalogName, schemaName, tableName, t); err != nil {
+					return CatalogDatabase{}, 0, nil, nil, nil, err
 				}
 			}
 
@@ -805,6 +898,7 @@ func databricksPullCatalog(
 				Constraints:      extractDatabricksConstraints(t.TableConstraints),
 				RowCountEstimate: rowCountPtr,
 				BytesEstimate:    bytesPtr,
+				Format:           mapDatabricksTableFormat(t.DataSourceFormat),
 			})
 
 			tablePolicies, tablePolicyRefs := extractDatabricksPolicies(catalogName, schemaName, tableName, t)
@@ -819,6 +913,7 @@ func databricksPullCatalog(
 				SecurableType: "table",
 				ObjectType:    mapDatabricksObjectType(t.TableType),
 				FullName:      fullName,
+				Owner:         t.Owner,
 			})
 
 			*tablesSeen++
@@ -856,16 +951,31 @@ func databricksPullCatalog(
 
 func mapDatabricksTableKind(tableType string) string {
 	switch strings.ToUpper(strings.TrimSpace(tableType)) {
-	case "MANAGED", "MANAGED_TABLE", "TABLE":
+	case "MANAGED", "MANAGED_TABLE", "TABLE", "MANAGED_SHALLOW_CLONE":
 		return "Table"
-	case "VIEW":
+	case "VIEW", "METRIC_VIEW":
 		return "View"
 	case "MATERIALIZED_VIEW":
 		return "MaterializedView"
-	case "EXTERNAL", "EXTERNAL_TABLE":
+	case "EXTERNAL", "EXTERNAL_TABLE", "EXTERNAL_SHALLOW_CLONE":
 		return "ExternalTable"
 	default:
 		return "Unknown"
+	}
+}
+
+// mapDatabricksTableFormat is a table's data source format as the snapshot
+// keeps it: "delta" for a Delta table, its Delta UniForm forms included;
+// {"other": name} for another; nil where Unity Catalog gives none.
+func mapDatabricksTableFormat(format string) any {
+	name := strings.ToUpper(strings.TrimSpace(format))
+	switch name {
+	case "":
+		return nil
+	case "DELTA", "DELTA_UNIFORM_ICEBERG", "DELTA_UNIFORM_HUDI":
+		return "delta"
+	default:
+		return map[string]string{"other": name}
 	}
 }
 
@@ -1110,6 +1220,109 @@ func databricksPullSCIMUsers(
 	return assignments, nil
 }
 
+// askedAtOnce is how many tables are asked about at a time.
+const askedAtOnce = 8
+
+// askRights asks what the token's user may do, itself or through a group.
+func askRights(ctx context.Context, client *http.Client, workspaceURL, token string, securables []dbxSecurableRef, rights *loginRights) error {
+	me, err := databricksGET[scimUser](ctx, client, workspaceURL, token, "/api/2.0/preview/scim/v2/Me", nil)
+	if err != nil {
+		return err
+	}
+	self := map[string]bool{me.UserName: true, "account users": true}
+	for _, group := range me.Groups {
+		self[group.Display] = true
+	}
+	delete(self, "")
+	if self["admins"] {
+		rights.Admin = "workspace admin"
+		return nil
+	}
+	metastore, err := databricksGET[dbxNamed](ctx, client, workspaceURL, token, "/api/2.1/unity-catalog/metastore_summary", nil)
+	rights.unchecked(err)
+	if self[metastore.Owner] {
+		rights.Admin = "metastore admin"
+		return nil
+	}
+	catalogs, err := databricksList[dbxNamed, dbxCatalogListResponse](ctx, client, workspaceURL, token, "/api/2.1/unity-catalog/catalogs", map[string]string{
+		"max_results": serverPageLength,
+	})
+	if err != nil {
+		return err
+	}
+	// Whoever may change a catalog or a schema may change every table in it.
+	whole := map[string]bool{}
+	for _, catalog := range catalogs {
+		whole[catalog.Name] = self[catalog.Owner]
+	}
+	canChange := func(s dbxSecurableRef) (bool, error) {
+		if self[s.Owner] {
+			return true, nil
+		}
+		given, err := databricksList[dbxEffective, dbxEffectiveResponse](ctx, client, workspaceURL, token,
+			"/api/2.1/unity-catalog/effective-permissions/"+s.SecurableType+"/"+url.PathEscape(s.FullName),
+			map[string]string{"max_results": serverPageLength})
+		if err != nil {
+			return false, err
+		}
+		for _, assignment := range given {
+			for _, given := range assignment.Privileges {
+				// MANAGE gives itself the others.
+				switch strings.ReplaceAll(strings.ToUpper(given.Privilege), "_", " ") {
+				case "MODIFY", "ALL PRIVILEGES", "MANAGE":
+					if self[assignment.Principal] {
+						return true, nil
+					}
+				}
+			}
+		}
+		return false, nil
+	}
+	var tables []dbxSecurableRef
+	var changed []bool
+	in := ""
+	for _, s := range securables {
+		switch s.SecurableType {
+		case "schema":
+			in = s.FullName
+			catalog, _, _ := strings.Cut(in, ".")
+			if whole[in] = whole[catalog]; !whole[in] {
+				if whole[in], err = canChange(s); err != nil {
+					rights.unchecked(err)
+				}
+			}
+		case "table":
+			// A view has no rows of its own.
+			if s.ObjectType == "TABLE" {
+				tables, changed = append(tables, s), append(changed, whole[in])
+			}
+		}
+	}
+	failed := make([]error, len(tables))
+	turns := make(chan struct{}, askedAtOnce)
+	var asked sync.WaitGroup
+	for at, table := range tables {
+		if changed[at] {
+			continue
+		}
+		asked.Add(1)
+		go func() {
+			defer asked.Done()
+			turns <- struct{}{}
+			defer func() { <-turns }()
+			changed[at], failed[at] = canChange(table)
+		}()
+	}
+	asked.Wait()
+	for at, table := range tables {
+		rights.unchecked(failed[at])
+		if changed[at] {
+			rights.canChange(table.FullName)
+		}
+	}
+	return nil
+}
+
 func databricksPullGrantGraph(
 	ctx context.Context,
 	client *http.Client,
@@ -1240,6 +1453,17 @@ func databricksList[T any, P dbxPage[T]](
 	}
 }
 
+// databricksError is an answer other than a success.
+type databricksError struct {
+	path    string
+	status  int
+	message string
+}
+
+func (e *databricksError) Error() string {
+	return fmt.Sprintf("databricks api %s returned %d: %s", e.path, e.status, e.message)
+}
+
 func databricksGET[T any](
 	ctx context.Context,
 	client *http.Client,
@@ -1273,7 +1497,7 @@ func databricksGET[T any](
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return zero, fmt.Errorf("databricks api %s returned %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+		return zero, &databricksError{path: path, status: resp.StatusCode, message: strings.TrimSpace(string(body))}
 	}
 
 	dec := json.NewDecoder(resp.Body)

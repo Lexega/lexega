@@ -562,62 +562,50 @@ pub(crate) fn set_or_select_stmt(p: &mut Parser<'_>) -> crate::error::ParseResul
 #[inline(always)]
 pub(crate) fn try_parse_set_operations_after(
     p: &mut Parser<'_>,
-    mut left_stmt: AstStmt,
+    mut first: AstStmt,
 ) -> crate::error::ParseResult<AstStmt> {
-    let mut last_set: Option<crate::ast::AstSetSelect> = None;
+    let mut rest: Vec<crate::ast::AstSetBranch> = Vec::new();
 
-    while p.peek().is_some() {
-        // Look for a set operator (UNION/INTERSECT/EXCEPT), after its mode.
-        let op_kind = match p.set_operator_after_mode(p.idx) {
-            Some(k) => k,
-            None => break,
-        };
-        let (modifier, set_op_syntax_id, pairing) = parse_set_operator(p);
+    // A set operator (UNION/INTERSECT/EXCEPT), after its mode.
+    while let Some(op) = p.set_operator_after_mode(p.idx) {
+        let operator = parse_set_operator(p);
 
         // Parse the right-hand side operand (could be SELECT or parenthesized statement)
-        let mut right_stmt = try_parse_set_operand(p)?;
+        let mut query = try_parse_set_operand(p)?;
 
         // INTERSECT operators that follow bind to the right operand.
-        if !matches!(op_kind, crate::ast::AstSetOpKind::Intersect) {
+        if !matches!(op, crate::ast::AstSetOpKind::Intersect) {
+            let mut bound: Vec<crate::ast::AstSetBranch> = Vec::new();
             while matches!(
                 p.set_operator_after_mode(p.idx),
                 Some(crate::ast::AstSetOpKind::Intersect)
             ) {
-                let (modifier, set_op_syntax_id, pairing) = parse_set_operator(p);
+                let operator = parse_set_operator(p);
                 let operand = try_parse_set_operand(p)?;
-                right_stmt = AstStmt::SetSelect(join_set_operands(
+                bound.push(set_branch(
                     p,
-                    right_stmt,
                     crate::ast::AstSetOpKind::Intersect,
-                    (modifier, set_op_syntax_id, pairing),
+                    operator,
                     operand,
                 )?);
             }
+            if !bound.is_empty() {
+                query = AstStmt::SetSelect(AstSetSelect::new(query, bound));
+            }
         }
-
-        let new_set = join_set_operands(
-            p,
-            left_stmt,
-            op_kind,
-            (modifier, set_op_syntax_id, pairing),
-            right_stmt,
-        )?;
-        left_stmt = AstStmt::SetSelect(new_set.clone());
-        last_set = Some(new_set);
+        rest.push(set_branch(p, op, operator, query)?);
     }
 
     // A trailing ORDER BY / LIMIT after the chain belongs to the whole set
-    // operation, not to any operand. (A lone SELECT — `last_set` is None —
-    // already carries its own tail and is left untouched.)
-    if let Some(set) = last_set.as_mut() {
-        attach_set_query_tail(p, set)?;
-    } else {
-        attach_outer_tail(p, &mut left_stmt)?;
+    // operation, not to any operand. (A lone SELECT already carries its own
+    // tail and is left untouched.)
+    if rest.is_empty() {
+        attach_outer_tail(p, &mut first)?;
+        return Ok(first);
     }
-
-    Ok(crate::parser::sql_stmt::finalize_set_or_select(
-        left_stmt, last_set,
-    ))
+    let mut set = AstSetSelect::new(first, rest);
+    attach_set_query_tail(p, &mut set)?;
+    Ok(AstStmt::SetSelect(set))
 }
 
 /// Consume the set operator keyword at the cursor, its optional `ALL` /
@@ -681,37 +669,27 @@ pub(crate) fn parse_set_operator(
     (modifier, set_op_syntax_id, pairing)
 }
 
-/// Build the set operation `left op right`. An operand is a SELECT, a set
-/// operation (parenthesised, or an `INTERSECT` chain on the right) or a
-/// VALUES query.
+/// The operator `op`, as [`parse_set_operator`] read it, with `query` after
+/// it: a SELECT, a set operation (parenthesised, or an `INTERSECT` chain) or
+/// a VALUES query.
 #[inline(never)]
-fn join_set_operands(
+fn set_branch(
     p: &mut Parser<'_>,
-    left: AstStmt,
     op: crate::ast::AstSetOpKind,
     (modifier, set_op_syntax_id, pairing): (
         crate::ast::AstSetModifier,
         crate::syntax::SyntaxSetOperatorId,
         Option<Box<crate::ast::AstSetPairing>>,
     ),
-    right: AstStmt,
-) -> crate::error::ParseResult<crate::ast::AstSetSelect> {
+    query: AstStmt,
+) -> crate::error::ParseResult<crate::ast::AstSetBranch> {
     use crate::error::ParseError;
 
     let node_id = p.id_gen.next();
-    if let AstStmt::Select(select) = right {
-        let mut set = crate::parser::sql_stmt::build_set_select(
-            node_id,
-            left,
-            op,
-            modifier,
-            Some(set_op_syntax_id),
-            *select,
-        );
-        set.pairing = pairing;
-        return Ok(set);
-    }
-    if !matches!(right, AstStmt::SetSelect(_) | AstStmt::ValuesQuery(_)) {
+    if !matches!(
+        query,
+        AstStmt::Select(_) | AstStmt::SetSelect(_) | AstStmt::ValuesQuery(_)
+    ) {
         return Err(ParseError::new(
             p.current_span(),
             crate::error::ParseErrorKind::InvalidStatement {
@@ -719,27 +697,13 @@ fn join_set_operands(
             },
         ));
     }
-    Ok(crate::ast::AstSetSelect {
+    Ok(crate::ast::AstSetBranch {
         node_id,
-        left: Box::new(left),
         op,
         modifier,
-        right: Box::new(right),
+        query,
         pairing,
         set_op_syntax_id: Some(set_op_syntax_id),
-        semicolon_token: None,
-        paren_syntax_id: None,
-        paren_span: None,
-        order_by: None,
-        limit: None,
-        offset: None,
-        limit_keyword_span: None,
-        fetch_clause_span: None,
-        fetch_with_ties_span: None,
-        offset_keyword_span: None,
-        limit_offset_comma_span: None,
-        limit_all_span: None,
-        outer_tail: None,
     })
 }
 
@@ -850,12 +814,30 @@ pub(crate) fn attach_set_query_tail(
 
     // (b) hoist a tail the bare last operand absorbed: the last operand of an
     // unparenthesized `INTERSECT` chain on the right is the one that holds it.
-    let mut last_operand = set.right.as_mut();
+    let AstSetSelect {
+        rest,
+        order_by,
+        limit,
+        offset,
+        limit_keyword_span,
+        fetch_clause_span,
+        fetch_with_ties_span,
+        offset_keyword_span,
+        limit_offset_comma_span,
+        ..
+    } = set;
+    let Some(last) = rest.last_mut() else {
+        return Ok(());
+    };
+    let mut last_operand = &mut last.query;
     while let AstStmt::SetSelect(inner) = last_operand {
         if inner.paren_syntax_id.is_some() {
             return Ok(());
         }
-        last_operand = inner.right.as_mut();
+        let Some(last) = inner.rest.last_mut() else {
+            return Ok(());
+        };
+        last_operand = &mut last.query;
     }
     if let AstStmt::Select(sel) = last_operand {
         // A parenthesized operand legitimately owns its inner tail.
@@ -865,14 +847,14 @@ pub(crate) fn attach_set_query_tail(
         let Some(tail) = absorbed_tail(sel) else {
             return Ok(());
         };
-        set.order_by = sel.order_by.take();
-        set.limit = sel.limit.take();
-        set.offset = sel.offset.take();
-        set.limit_keyword_span = sel.limit_keyword_span.take();
-        set.fetch_clause_span = sel.fetch_clause_span.take();
-        set.fetch_with_ties_span = sel.fetch_with_ties_span.take();
-        set.offset_keyword_span = sel.offset_keyword_span.take();
-        set.limit_offset_comma_span = sel.limit_offset_comma_span.take();
+        *order_by = sel.order_by.take();
+        *limit = sel.limit.take();
+        *offset = sel.offset.take();
+        *limit_keyword_span = sel.limit_keyword_span.take();
+        *fetch_clause_span = sel.fetch_clause_span.take();
+        *fetch_with_ties_span = sel.fetch_with_ties_span.take();
+        *offset_keyword_span = sel.offset_keyword_span.take();
+        *limit_offset_comma_span = sel.limit_offset_comma_span.take();
         // The operand ends at the token before the tail.
         let before = p.tokens.partition_point(|t| t.span.start < tail.start);
         if let Some(last) = before.checked_sub(1).and_then(|at| p.tokens.get(at)) {

@@ -20,6 +20,7 @@
 use crate::ast::{
     AstPgCopy, NodeId, PgCopyDirection as AstPgCopyDirection, PgCopySubject, PgCopyTarget,
 };
+use crate::ir::utils::{slice_span, text_name_parts};
 use crate::lexer::token::Span;
 
 #[derive(Debug, Clone)]
@@ -103,29 +104,9 @@ fn lower_pg_copy_subject_table(
         PgCopySubject::Table(span) => *span,
         PgCopySubject::Query(..) => return None,
     };
-    let start = span.start as usize;
-    let end = span.end as usize;
-    if start >= end || end > source.len() {
-        return None;
-    }
     // Each part as written: a quoted part keeps its quotes, so folding
     // keeps its case.
-    let parts = crate::ir::lower_ddl::relation_parts_written(&source[start..end]);
-    let len = parts.len();
-    if len == 0 {
-        return None;
-    }
-    let name = parts[len - 1].clone();
-    let schema = if len >= 2 {
-        Some(parts[len - 2].clone())
-    } else {
-        None
-    };
-    let db = if len >= 3 {
-        Some(parts[len - 3].clone())
-    } else {
-        None
-    };
+    let (db, schema, name) = text_name_parts(slice_span(source, span)?)?;
     Some(PgCopySubjectTable {
         name,
         schema,

@@ -5,8 +5,8 @@
 //! ordered and folded, the catalog's trust information, and the source and
 //! comments as the report quotes them.
 
-use crate::context_fold::ScriptContextFold;
-use crate::{analyzer, catalog, facts, ir, lexer, rules, template, IdentKey};
+use crate::facts::reasoning::ScriptFold;
+use crate::{analyzer, facts, ir, lexer, rules, template};
 use std::borrow::Cow;
 
 /// Build CatalogInfo from loaded catalog index for trust assessment in reports.
@@ -18,8 +18,8 @@ pub(super) fn build_catalog_info(
     catalog_index: Option<&crate::catalog::CatalogIndex>,
     catalog_path: Option<&str>,
     subjects: &[&analyzer::CatalogSubject],
-    fold: &ScriptContextFold,
-    relations: &catalog::ScriptRelations,
+    fold: &dyn ScriptFold,
+    relations: &crate::read_relations::ReadRelations,
 ) -> analyzer::CatalogInfo {
     let mut info = analyzer::CatalogInfo::default();
 
@@ -83,15 +83,20 @@ pub(super) fn build_catalog_info(
             std::collections::HashSet::new();
         for subject in subjects.iter().filter(|subject| !subject.created) {
             // The reference as lowering resolves one: the session's
-            // defaults fill the parts it omits.
+            // defaults fill the parts it omits, where the statement ran.
+            let _reading = subject
+                .reading
+                .map(|run| crate::facts::reasoning::ReadingScope::open(fold, run));
             let session = fold.session_context_at(subject.at);
             let mut table = subject.table.clone();
             ir::span_extract::apply_session_defaults_to_table_ref(&mut table, &session);
             let in_catalog = subject.in_catalog.or_else(|| {
                 (!subject.queried).then(|| {
-                    relations
-                        .at(subject.at)
-                        .table_presence(catalog, &subject.table, &session)
+                    relations.at(subject.at, subject.reading).table_presence(
+                        catalog,
+                        &subject.table,
+                        &session,
+                    )
                 })?
             });
             if in_catalog == Some(false) && !listed.contains(&table) {
@@ -142,15 +147,34 @@ pub(super) struct Placing<'a> {
     /// How the text was rendered from a template, where it was.
     pub(super) source_map: Option<&'a template::SourceMap>,
     pub(super) source_file: Option<&'a str>,
+    /// Where `text` writes the text as the analysis reads it, which every
+    /// offset is of.
+    pub(super) as_read: Option<&'a crate::ast::AsRead>,
 }
 
 impl Placing<'_> {
+    /// Byte `offset` of the text as the analysis reads it, in `text`.
+    fn in_text(&self, offset: usize) -> usize {
+        self.as_read.map_or(offset, |read| {
+            let at = lexer::token::Span {
+                start: offset as u32,
+                end: offset as u32,
+            };
+            read.written(at).start as usize
+        })
+    }
+
     /// The template line of byte `offset` of the analyzed text, where a
     /// template was rendered, and its place in the file the user wrote (the
     /// template, else the text). A byte with no place of its own in the
     /// template is placed at the start of the template line its line maps
     /// to.
     pub(super) fn written(&self, offset: usize) -> (Option<usize>, analyzer::TextPosition) {
+        self.written_at(self.in_text(offset))
+    }
+
+    /// [`Self::written`] of byte `offset` of `text`.
+    fn written_at(&self, offset: usize) -> (Option<usize>, analyzer::TextPosition) {
         let at = lexer::token::Span {
             start: offset as u32,
             end: offset as u32,
@@ -186,7 +210,8 @@ impl Placing<'_> {
         else {
             return;
         };
-        let (template_line, written) = self.written(offset);
+        let offset = self.in_text(offset);
+        let (template_line, written) = self.written_at(offset);
         let at = lexer::token::Span {
             start: offset as u32,
             end: offset as u32,
@@ -227,7 +252,7 @@ pub(super) fn rule_finding_to_report_finding(
     analyzed: &AnalyzedText<'_>,
     finding: rules::Finding,
     placing: Placing<'_>,
-    fold: &ScriptContextFold,
+    fold: &dyn ScriptFold,
     quoted: QuotedSource<'_>,
     statements: &[lexer::token::Span],
 ) -> analyzer::RuleMatch {
@@ -448,13 +473,13 @@ pub(super) fn unparsed_construct(
 
 /// What a report masks of the analysed text and the comments no preview
 /// quotes.
-pub(crate) struct QuotedText {
+pub struct QuotedText {
     /// What the report masks, each run printed as one mask.
     pub(crate) masked_runs: Vec<lexer::token::Span>,
     pub(super) comments: Vec<lexer::token::Span>,
     /// The parameters of the routines the text creates that take a secret
-    /// ([`ScriptContextFold::secret_parameters`]).
-    pub(super) secret_parameters: Vec<(lexer::token::Span, IdentKey)>,
+    /// ([`ScriptFold::secret_parameters`]).
+    pub(super) secret_parameters: Vec<crate::SecretParameter>,
 }
 
 /// The comments a report's previews leave out, in source order, none
@@ -478,7 +503,7 @@ pub(super) fn quoted_comments(
 
 /// The rendered line and column a finding is reported at: its first
 /// evidence that has both.
-pub(super) fn reported_position(finding: &analyzer::RuleMatch) -> Option<(usize, usize)> {
+pub(crate) fn reported_position(finding: &analyzer::RuleMatch) -> Option<(usize, usize)> {
     let analyzer::RuleMatch::Analysis(finding) = finding;
     finding.evidence.iter().find_map(|evidence| match evidence {
         analyzer::RiskEvidence::RuleMatch {
@@ -537,9 +562,17 @@ pub(super) struct QuotedSource<'a> {
     /// written, in source order: quoted as the template's text, unless a
     /// mask overlaps it.
     pub(super) stand_ins: &'a [(lexer::token::Span, String)],
+    /// Where `text` writes the text as the analysis reads it, which the
+    /// span of every statement is of.
+    pub(super) as_read: Option<&'a crate::ast::AsRead>,
 }
 
 impl<'a> QuotedSource<'a> {
+    /// Where `text` writes the statement at `span`.
+    fn written(&self, span: lexer::token::Span) -> lexer::token::Span {
+        self.as_read.map_or(span, |read| read.written(span))
+    }
+
     /// The text from `start` to `end`, each comment in it left out with the
     /// whitespace around it, one space standing where it separated two
     /// tokens. `None` where a bound is not a char boundary of the text.
@@ -607,6 +640,7 @@ impl<'a> QuotedSource<'a> {
     /// re-indenting a statement leaves its preview, and the fingerprint read
     /// from it, as they were.
     pub(super) fn finding_preview(&self, span: lexer::token::Span) -> Option<String> {
+        let span = self.written(span);
         let start = (span.start as usize).min(self.text.len());
         let end = (span.end as usize).min(self.text.len());
         self.text(start, end).map(|text| {
@@ -623,6 +657,7 @@ impl<'a> QuotedSource<'a> {
     /// to 80 characters and an ellipsis.
     pub(super) fn statement_preview(&self, span: lexer::token::Span) -> String {
         const PREVIEW_LEN: usize = 80;
+        let span = self.written(span);
         let start = (span.start as usize).min(self.text.len());
         let end = (span.end as usize).min(self.text.len()).max(start);
         let raw = self.text(start, end).unwrap_or_default();
@@ -638,6 +673,7 @@ impl<'a> QuotedSource<'a> {
     /// The first line of the first `max` bytes of the statement at `span`,
     /// its comments left out, trimmed.
     pub(super) fn prefix(&self, span: lexer::token::Span, max: usize) -> String {
+        let span = self.written(span);
         let start = floor_char_boundary(self.text, span.start as usize);
         let stop = (span.end as usize).min(self.text.len()).max(start);
         // Enough of the statement that `max` bytes are left once each comment

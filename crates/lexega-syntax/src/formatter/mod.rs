@@ -330,6 +330,7 @@ impl Formatter {
             AstStmt::ValuesQuery(_)
             | AstStmt::ReplaceInto(_)
             | AstStmt::PgCreateEventTrigger(_)
+            | AstStmt::PgAlterEventTrigger(_)
             | AstStmt::AlterFunction(_)
             | AstStmt::AlterProcedure(_)
             | AstStmt::CreateDatabase(_)
@@ -460,7 +461,6 @@ impl Formatter {
             | AstStmt::MssqlGoto(_)
             | AstStmt::MssqlLabel(_)
             | AstStmt::CreateMssqlTrigger(_)
-            | AstStmt::DropMssqlTrigger(_)
             | AstStmt::MssqlTriggerState(_)
             | AstStmt::Savepoint(_)
             | AstStmt::MssqlBulkInsert(_)
@@ -519,6 +519,7 @@ impl Formatter {
             | AstStmt::AlterService(_)
             | AstStmt::CreateNotebook(_)
             | AstStmt::CreateSnapshot(_)
+            | AstStmt::CreateClassInstance(_)
             | AstStmt::AlterSnapshot(_)
             | AstStmt::CreateContact(_)
             | AstStmt::AlterContact(_)
@@ -837,7 +838,7 @@ impl Formatter {
             AstStmt::AlterSequence(s) => statements::format_alter_sequence(printer, s),
             AstStmt::CreatePgTrigger(s) => statements::format_create_pg_trigger(printer, s),
             AstStmt::AlterPgTrigger(s) => statements::format_alter_pg_trigger(printer, s),
-            AstStmt::DropPgTrigger(s) => statements::format_drop_pg_trigger(printer, s),
+            AstStmt::DropTrigger(s) => statements::format_drop_trigger(printer, s),
             AstStmt::CreateDomain(s) => statements::format_create_domain(printer, s),
             AstStmt::AlterDomain(s) => statements::format_alter_domain(printer, s),
             AstStmt::DropDomain(s) => statements::format_drop_domain(printer, s),
@@ -1120,6 +1121,7 @@ mod inline_tests {
             comment_spans: vec![],
             read_bodies: vec![],
             cut_statements: vec![],
+            as_read: None,
         };
 
         // Empty script should format to empty output

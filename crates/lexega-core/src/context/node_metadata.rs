@@ -15,10 +15,10 @@ use serde::{Deserialize, Serialize};
 /// Names compare as the thread's dialect compares a name of their kind.
 /// This newtype ensures all HashMap keys are properly normalized via
 /// `normalize_identifier_as()`, making it impossible to accidentally use
-/// inconsistent casing.
+/// inconsistent casing. A clone shares the name's text.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct IdentKey(String);
+pub struct IdentKey(std::sync::Arc<str>);
 
 impl IdentKey {
     /// Create a new normalized identifier key for a part of a relation's
@@ -26,21 +26,21 @@ impl IdentKey {
     /// name of any other kind is keyed with [`Self::new_as`].
     #[inline]
     pub fn new(s: &str) -> Self {
-        Self(normalize_identifier(s))
+        Self(normalize_identifier(s).into())
     }
 
     /// Create a new normalized identifier key for a name of `kind`; a
     /// column's name is keyed with [`NameKind::Column`].
     #[inline]
     pub fn new_as(s: &str, kind: NameKind) -> Self {
-        Self(normalize_identifier_as(s, kind))
+        Self(normalize_identifier_as(s, kind).into())
     }
 
     /// Create from an already-normalized string (use with caution).
     /// Only use this when you know the string is already normalized.
     #[inline]
     pub fn from_normalized(s: String) -> Self {
-        Self(s)
+        Self(s.into())
     }
 
     /// Get the normalized string value.
@@ -52,7 +52,7 @@ impl IdentKey {
     /// Consume and return the inner normalized string.
     #[inline]
     pub fn into_inner(self) -> String {
-        self.0
+        self.0.to_string()
     }
 }
 
@@ -234,6 +234,18 @@ impl TableRef {
         }
     }
 
+    /// Whether it is a temporary table kept apart from the schemas of a
+    /// database ([`crate::dialect::Dialect::keeps_apart`]).
+    pub(crate) fn is_kept_apart(&self) -> bool {
+        let name =
+            crate::ir::normalize_identifier_as(&self.name, crate::dialect::NameKind::Relation);
+        crate::ir::normalize::dialect_in_force().keeps_apart(
+            self.db.as_deref(),
+            self.schema.as_deref(),
+            &name,
+        )
+    }
+
     /// The reference written `written` at `span`, whose name the statement
     /// computes when it runs ([`UnknownName::AtRunTime`]).
     pub fn named_when_run(written: String, span: crate::lexer::Span) -> Self {
@@ -268,13 +280,16 @@ impl TableRef {
         self.unknown.is_some()
     }
 
-    /// The reference placed in `session` ([`crate::ir::SessionContext::place`]):
-    /// the parts it leaves out filled from the session's, and where one of
-    /// them is a part the session does not know, the reference names no
-    /// table the check knows.
-    pub fn place_in(&mut self, session: &crate::ir::SessionContext) {
-        let unknown = session.unknown_left_out(&self.db, &self.schema);
-        session.place(&mut self.db, &mut self.schema);
+    /// The reference, a name of `scope`, placed in `session`
+    /// ([`crate::ir::ddl_plan::NameScope::place`]): the parts it leaves out
+    /// filled as its scope places them, and where one of them is a part the
+    /// session does not know, the reference names no table the check knows.
+    pub fn place_in(
+        &mut self,
+        scope: crate::ir::ddl_plan::NameScope,
+        session: &crate::ir::SessionContext,
+    ) {
+        let unknown = scope.place(session, &mut self.db, &mut self.schema);
         if !unknown.is_empty() {
             self.unknown = Some(UnknownName::SessionParts(unknown));
         }
@@ -395,6 +410,31 @@ impl TableKey {
                 .map(|s| IdentKey::new_as(s, crate::dialect::NameKind::Relation)),
             name: IdentKey::new_as(&table.name, own),
         }
+    }
+
+    /// The key of the relation `table` names, found at `database` and
+    /// `schema`.
+    pub(crate) fn found_at(
+        table: &TableRef,
+        database: Option<IdentKey>,
+        schema: Option<IdentKey>,
+    ) -> Self {
+        Self {
+            db: database,
+            schema,
+            ..Self::of(table)
+        }
+    }
+
+    /// The folded server, database, schema and name, each qualifier `None`
+    /// where the reference names none.
+    pub fn parts(&self) -> (Option<&str>, Option<&str>, Option<&str>, &str) {
+        (
+            self.server.as_ref().map(IdentKey::as_str),
+            self.db.as_ref().map(IdentKey::as_str),
+            self.schema.as_ref().map(IdentKey::as_str),
+            self.name.as_str(),
+        )
     }
 
     /// The folded name, the last part.

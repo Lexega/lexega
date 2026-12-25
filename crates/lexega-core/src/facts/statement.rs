@@ -43,9 +43,9 @@ pub struct StatementFacts {
     pub source_span: Option<Span>,
 
     pub query: Option<QueryFacts>,
-    pub ddl: Option<DdlFacts>,
+    pub ddl: Option<Box<DdlFacts>>,
     pub privilege: Option<PrivilegeFacts>,
-    pub policy: Option<PolicyFacts>,
+    pub policy: Option<Box<PolicyFacts>>,
     /// `ALTER USER/ACCOUNT { SET | UNSET } AUTHENTICATION POLICY …` —
     /// principal-policy attachment events. Omitted for non-attachment
     /// statements.
@@ -182,6 +182,12 @@ pub struct StatementFacts {
 
     pub script_context: ScriptContext,
     pub diff: Option<DiffFacts>,
+
+    /// The facts of each query nested in an expression of the statement
+    /// (an `EXISTS`, an `IN`, a scalar subquery), each once. A subquery's
+    /// `inner_facts` holds its query's place here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_queries: Vec<QueryFacts>,
 }
 
 /// A storage location a statement names by its URL or path
@@ -390,6 +396,12 @@ pub enum StatementKind {
     CreateExternalFunction,
     CreateTrigger,
     AlterTrigger,
+    /// `DROP TRIGGER [IF EXISTS] name [, …] [ON { table | DATABASE | ALL
+    /// SERVER }] [CASCADE | RESTRICT]`, in every dialect that has triggers:
+    /// MySQL's and T-SQL's by the trigger's name, PostgreSQL's `ON` the
+    /// table it is on, T-SQL's `ON DATABASE` or `ON ALL SERVER` for a DDL or
+    /// logon trigger. `ddl.drop_trigger` gives what `ON` names; cascade
+    /// flows through the shared `ddl.options.cascade` flag.
     DropTrigger,
 
     // ───────────── Stage / integration / warehouse / task ─────────────
@@ -655,6 +667,9 @@ pub enum StatementKind {
     /// Snowflake `CREATE SNAPSHOT`: a copy of a service's block storage
     /// volume.
     CreateSnapshot,
+    /// Snowflake `CREATE SNOWFLAKE.ML.FORECAST m ( … )`: an instance of a
+    /// class made (`ddl.instance_of`).
+    CreateClassInstance,
     /// Snowflake `ALTER SNAPSHOT`.
     AlterSnapshot,
     /// Snowflake `DROP SNAPSHOT`.
@@ -716,13 +731,13 @@ pub enum StatementKind {
     /// PostgreSQL `ALTER TRIGGER name ON table { RENAME TO new_name |
     /// [NO] DEPENDS ON EXTENSION ext }`.
     PgAlterTrigger,
-    /// PostgreSQL `DROP TRIGGER [IF EXISTS] name ON table [CASCADE | RESTRICT]`.
-    /// Cascade flows through the shared `ddl.options.cascade` flag.
-    PgDropTrigger,
     /// PostgreSQL `CREATE EVENT TRIGGER name ON event [WHEN …] EXECUTE
     /// { FUNCTION | PROCEDURE } function_name()`: the function runs at each
     /// such event in the database, with no call.
     PgCreateEventTrigger,
+    /// PostgreSQL `ALTER EVENT TRIGGER name { DISABLE | ENABLE [REPLICA |
+    /// ALWAYS] | OWNER TO new_owner | RENAME TO new_name }`.
+    PgAlterEventTrigger,
     /// PostgreSQL `ALTER TABLE [IF EXISTS] [ONLY] name [*]
     /// { ENABLE [ALWAYS|REPLICA] | DISABLE } TRIGGER { name | ALL | USER }` —
     /// enables or disables triggers on a table.
@@ -919,7 +934,9 @@ pub enum StatementKind {
     /// T-SQL `RECONFIGURE [WITH OVERRIDE]` — applies pending
     /// `sp_configure` server option changes to the running configuration.
     Reconfigure,
-    /// T-SQL server command: `CHECKPOINT`, `KILL` or `SHUTDOWN`.
+    /// T-SQL server command: `CHECKPOINT`, `KILL`, `SHUTDOWN`, or a `RESTORE`
+    /// that only reads a backup (`RESTORE HEADERONLY`, `FILELISTONLY`,
+    /// `LABELONLY`, `VERIFYONLY`, `REWINDONLY`).
     MssqlServerCommand,
     /// MySQL `OPTIMIZE TABLE t, …` — reorganizes the tables' storage.
     OptimizeTable,
@@ -944,11 +961,6 @@ pub enum StatementKind {
     RenameUser,
     MssqlBulkInsert,
     MssqlSetOption,
-    /// T-SQL `DROP TRIGGER [IF EXISTS] name [, …] [ON { DATABASE |
-    /// ALL SERVER }]` — drops a DML, DDL, or logon trigger. Distinct
-    /// from PostgreSQL `DROP TRIGGER … ON <table>` because the syntax
-    /// and scope differ (database/server vs table).
-    MssqlDropTrigger,
     /// T-SQL `{ ENABLE | DISABLE } TRIGGER { name [, …] | ALL } ON
     /// { object | DATABASE | ALL SERVER }` — turns DML, DDL or logon
     /// triggers on or off.
@@ -1174,11 +1186,14 @@ impl StatementFacts {
             script_context,
             diff,
             locations,
+            nested_queries,
         } = other;
         absorb_carrier(
             &mut self.query,
             query.filter(|query| !query.holds_nothing()),
         );
+        // Each reading numbers its nested queries on from those before it.
+        self.nested_queries.extend(nested_queries);
         absorb_carrier(&mut self.ddl, ddl);
         absorb_carrier(&mut self.privilege, privilege);
         absorb_carrier(&mut self.policy, policy);
@@ -1340,6 +1355,15 @@ impl StatementFacts {
         ];
         for literal in key_passwords.into_iter().flatten().flatten() {
             f(&mut literal.value);
+        }
+        let arguments = [
+            self.mssql_exec.as_mut().map(|exec| &mut exec.args),
+            self.call.as_mut().map(|call| &mut call.arguments),
+        ];
+        for argument in arguments.into_iter().flatten().flatten() {
+            for password in &mut argument.command_password_literals {
+                f(&mut password.value);
+            }
         }
         if let Some(intg) = &mut self.integration {
             // The same credential-property predicate the parser's redaction

@@ -6,14 +6,122 @@
 //! the statements that run in place, and the guards on a table's absence.
 
 use crate::flatten::flatten_statement_tree;
-use crate::{ast, driver, facts, ir, lexer, IdentKey};
+use crate::{ast, dialect, facts, ir, lexer, IdentKey};
+
+/// What kind of context a body runs in: where it is written, at a call, a
+/// trigger's or a rule's write, as SQL text, as a prepared statement, or as
+/// a `DO` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContextKind {
+    /// A routine's body where it is defined: its changes reach its own
+    /// later statements only.
+    Definition,
+    /// A routine's body run by a call.
+    Call,
+    /// A trigger's body run by a write.
+    Trigger,
+    /// A rule's commands run by a write.
+    Rule,
+    /// SQL text a statement runs.
+    Dynamic,
+    /// A prepared statement run by an `EXECUTE`.
+    Prepared,
+    /// A `DO` block, run where it is written.
+    Anonymous,
+    /// A file a client includes, run where the include is written (psql
+    /// `\i`, SnowSQL `!source`): its session changes and transaction go on
+    /// after it.
+    Included,
+}
+
+/// The statements a context runs, with the text their spans index.
+#[derive(Debug)]
+pub struct OwnBody {
+    pub script: ast::AstScript,
+    pub text: String,
+}
+
+/// The rights a body runs with. As far as Snowflake's abort setting goes,
+/// both run with the caller's; only a caller's rights one may change it.
+pub enum Rights {
+    /// A caller's rights procedure.
+    Callers,
+    /// An owner's rights procedure.
+    Owners,
+    /// Either.
+    NotKnown,
+}
+
+/// The rights the body of a context of `kind` that runs `procedure` runs
+/// with, `unstated` where its header names none; a header read in part may
+/// name either. Snowflake's `RESTRICTED CALLER` runs "as a caller's rights
+/// procedure".
+pub fn rights(
+    kind: ContextKind,
+    procedure: Option<&ast::AstCreateProcedureStmt>,
+    unstated: dialect::UnstatedRights,
+) -> Rights {
+    let procedure = match (kind, procedure) {
+        (ContextKind::Call, Some(procedure)) => procedure,
+        (ContextKind::Call, None)
+        | (
+            ContextKind::Definition
+            | ContextKind::Trigger
+            | ContextKind::Rule
+            | ContextKind::Dynamic
+            | ContextKind::Prepared
+            | ContextKind::Anonymous
+            | ContextKind::Included,
+            Some(_) | None,
+        ) => return Rights::NotKnown,
+    };
+    match &procedure.execute_as_mode {
+        Some(mode) => mode_rights(mode),
+        None if !procedure.header_unread.is_empty() => Rights::NotKnown,
+        None => match unstated {
+            dialect::UnstatedRights::Owners => Rights::Owners,
+            dialect::UnstatedRights::NotStated => Rights::NotKnown,
+        },
+    }
+}
+
+/// The rights `EXECUTE AS mode` gives a procedure, written in its `CREATE`
+/// or an `ALTER PROCEDURE`.
+pub(crate) fn mode_rights(mode: &ast::ExecuteAsMode) -> Rights {
+    match mode {
+        ast::ExecuteAsMode::Caller | ast::ExecuteAsMode::RestrictedCaller => Rights::Callers,
+        ast::ExecuteAsMode::Owner => Rights::Owners,
+        ast::ExecuteAsMode::Creator | ast::ExecuteAsMode::User { .. } => Rights::NotKnown,
+    }
+}
+
+/// The rights the procedure `stmt` defines runs with where a call runs it;
+/// `None` where `stmt` defines no procedure.
+pub(crate) fn procedure_rights(
+    stmt: &ast::AstStmt,
+    dialect: &dyn dialect::Dialect,
+) -> Option<Rights> {
+    if let ast::AstStmt::CreateProcedure(procedure) = stmt {
+        let unstated = dialect.script_flow().unstated_rights;
+        return Some(rights(ContextKind::Call, Some(procedure), unstated));
+    }
+    None
+}
+
+/// How many times a site's contexts run in one run of its statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SiteRuns {
+    /// Once.
+    Once,
+    /// Once or not at all: a call under a condition, `CASE`, `COALESCE`.
+    MayNotRun,
+    /// Any number of times: a call evaluated for each row a query reads.
+    PerRow,
+}
 
 /// Where a statement [`for_each_statement_run`] hands over runs.
 #[derive(Debug, Clone, Copy)]
 pub struct StatementRun<'a> {
-    /// The 0-indexed position, among the script's top-level statements,
-    /// of the statement or of the one holding it.
-    pub holder: u32,
     /// The end of the routine whose body holds it: `u32::MAX` for a
     /// statement that runs where it is written, outside any routine's,
     /// trigger's, event's or task's body (a DO block's body runs where it
@@ -62,7 +170,7 @@ pub fn for_each_statement_run<'s>(
 
 /// What [`walk_statement_runs`] hands over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reached {
+pub enum Reached {
     /// A statement that holds no body.
     Statement,
     /// A statement that holds bodies, before them: what it evaluates
@@ -72,25 +180,23 @@ pub(crate) enum Reached {
 
 /// [`for_each_statement_run`], handing `visit` each statement holding
 /// bodies too, before its bodies, where it runs.
-pub(crate) fn walk_statement_runs<'s>(
+pub fn walk_statement_runs<'s>(
     stmts: &'s [ast::AstStmt],
     sql: &str,
     visit: &mut dyn FnMut(&'s ast::AstStmt, StatementRun<'_>, Reached),
 ) {
     let mut unsettled = Vec::new();
-    for (holder, stmt) in stmts.iter().enumerate() {
-        let holder = u32::try_from(holder).unwrap_or(u32::MAX);
-        visit_statement_run(stmt, sql, holder, u32::MAX, &mut unsettled, None, visit);
+    for stmt in stmts {
+        visit_statement_run(stmt, sql, u32::MAX, &mut unsettled, None, visit);
     }
 }
 
-/// [`walk_statement_runs`] of `stmt`, held by the top-level statement
-/// `holder`, `until` the end of the routine whose body holds it, inside
-/// the `unsettled` bodies, its result the rows of `inserted_by`.
+/// [`walk_statement_runs`] of `stmt`, `until` the end of the routine whose
+/// body holds it, inside the `unsettled` bodies, its result the rows of
+/// `inserted_by`.
 fn visit_statement_run<'s>(
     stmt: &'s ast::AstStmt,
     sql: &str,
-    holder: u32,
     until: u32,
     unsettled: &mut Vec<UnsettledRange>,
     inserted_by: Option<&'s ast::AstStmt>,
@@ -98,7 +204,6 @@ fn visit_statement_run<'s>(
 ) {
     let bodies = stmt.bodies();
     let run = StatementRun {
-        holder,
         until,
         unsettled,
         inserted_by,
@@ -162,7 +267,7 @@ fn visit_statement_run<'s>(
             | ast::BodyRole::HandlerAction => None,
         };
         for inner in body.stmts {
-            visit_statement_run(inner, sql, holder, until, unsettled, inserted_by, visit);
+            visit_statement_run(inner, sql, until, unsettled, inserted_by, visit);
         }
         if held {
             unsettled.pop();
@@ -174,62 +279,233 @@ fn visit_statement_run<'s>(
 /// parts as written, each normalized: a T-SQL `IF OBJECT_ID('t'[, type]) IS
 /// NULL`, or an `IF NOT EXISTS (SELECT … FROM sys.tables | sys.objects |
 /// INFORMATION_SCHEMA.TABLES WHERE …)` naming the table by its name, and
-/// its schema where one is written, or by `object_id = OBJECT_ID('t')`.
+/// its schema where one is written, or by `object_id = OBJECT_ID('t')`;
+/// such a test that is one operand of an `AND` too ([`table_guards`]).
 /// `None` for any other statement.
 pub fn absence_guard(stmt: &ast::AstStmt, sql: &str) -> Option<facts::reasoning::TableIdentity> {
     let ast::AstStmt::MssqlIf(branch) = stmt else {
         return None;
     };
-    absent_table(&branch.condition, sql)
+    table_guards(&branch.condition, sql)
+        .into_iter()
+        .find(|guard| guard.holds == Presence::Absent)
+        .map(|guard| guard.table)
 }
 
-/// The table `condition` holds only where it is absent ([`absence_guard`]).
-fn absent_table(condition: &ast::AstExpr, sql: &str) -> Option<facts::reasoning::TableIdentity> {
+/// What the catalogue a condition looks an object up in lists
+/// ([`ExistenceTest`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Catalogued {
+    /// Any object: `OBJECT_ID`, `sys.objects`.
+    Object,
+    /// Tables: `sys.tables`, `INFORMATION_SCHEMA.TABLES`.
+    Table,
+    /// Procedures and functions: `sys.procedures`,
+    /// `INFORMATION_SCHEMA.ROUTINES`.
+    Routine,
+    /// Triggers: `sys.triggers`.
+    Trigger,
+    /// The columns of a table: `sys.columns`, `INFORMATION_SCHEMA.COLUMNS`,
+    /// `COL_LENGTH`.
+    Column,
+}
+
+/// An object a condition tests the existence of ([`existence_test`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExistenceTest {
+    /// Its parts as written, each normalized: for a column, its table.
+    pub object: facts::reasoning::TableIdentity,
+    pub catalogued: Catalogued,
+    /// The column of `object` the condition tests, where it tests one
+    /// ([`Catalogued::Column`]).
+    pub column: Option<IdentKey>,
+    /// Whether the condition holds where the object is absent.
+    pub absent: bool,
+}
+
+/// The object `condition` tests the existence of: a T-SQL `OBJECT_ID('o'[,
+/// type]) IS [NOT] NULL` or `COL_LENGTH('t', 'c') IS [NOT] NULL`, or an
+/// `[NOT] EXISTS (SELECT … FROM <catalogue view> WHERE …)` naming it by its
+/// name, and its schema where one is written, or by `object_id =
+/// OBJECT_ID('o')`; a column by its name beside its table. `None` for any
+/// other condition.
+pub fn existence_test(condition: &ast::AstExpr, sql: &str) -> Option<ExistenceTest> {
     if let ast::AstExpr::Parenthesized { expr, .. } = condition {
-        return absent_table(expr, sql);
+        return existence_test(expr, sql);
     }
-    if let ast::AstExpr::IsNull {
-        expr,
-        not_span: None,
-        ..
-    } = condition
-    {
-        return object_id_of(expr, sql);
+    if let ast::AstExpr::IsNull { expr, not_span, .. } = condition {
+        let absent = not_span.is_none();
+        if let Some(object) = object_id_of(expr, sql) {
+            return Some(ExistenceTest {
+                object,
+                catalogued: Catalogued::Object,
+                column: None,
+                absent,
+            });
+        }
+        let (object, column) = column_length_of(expr, sql)?;
+        return Some(ExistenceTest {
+            object,
+            catalogued: Catalogued::Column,
+            column: Some(column),
+            absent,
+        });
     }
     if let ast::AstExpr::ExistsSubquery {
-        subquery,
-        negated: true,
-        ..
+        subquery, negated, ..
     } = condition
     {
-        return listed_table(subquery, sql);
+        let (object, catalogued, column) = listed_object(subquery, sql)?;
+        return Some(ExistenceTest {
+            object,
+            catalogued,
+            column,
+            absent: *negated,
+        });
     }
     None
 }
 
+/// The operands of `expr` where it is an `AND`, each as written; `expr`
+/// itself where it is none.
+fn conjuncts(expr: &ast::AstExpr) -> Vec<&ast::AstExpr> {
+    if let ast::AstExpr::LogicalChain {
+        operator: ast::LogicalChainOperator::And,
+        operands,
+        ..
+    } = expr
+    {
+        operands.iter().map(|operand| &**operand).collect()
+    } else if let ast::AstExpr::BinaryOp {
+        operator: ast::BinaryOperator::And,
+        left,
+        right,
+        ..
+    } = expr
+    {
+        vec![&**left, &**right]
+    } else {
+        vec![expr]
+    }
+}
+
+/// Whether a table is there, as a condition tells ([`TableGuard`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    Present,
+    Absent,
+    NotKnown,
+}
+
+/// What a condition tells of a table where it holds and where it fails.
+#[derive(Debug, Clone)]
+pub struct TableGuard {
+    pub table: facts::reasoning::TableIdentity,
+    pub holds: Presence,
+    pub fails: Presence,
+}
+
+/// The tables `condition` tests the existence of ([`existence_test`]),
+/// with what it tells of each where it holds and where it fails: its own
+/// test on both edges; where it is an `AND`, each operand's where it holds.
+/// A test of any object (`OBJECT_ID`) is one of the table of its name.
+pub fn table_guards(condition: &ast::AstExpr, sql: &str) -> Vec<TableGuard> {
+    let presence = |test: &ExistenceTest, holds: bool| match test.absent == holds {
+        true => Presence::Absent,
+        false => Presence::Present,
+    };
+    let of_tables = |test: &ExistenceTest| match test.catalogued {
+        Catalogued::Object | Catalogued::Table => true,
+        Catalogued::Routine | Catalogued::Trigger | Catalogued::Column => false,
+    };
+    if let Some(test) = existence_test(condition, sql).filter(of_tables) {
+        return vec![TableGuard {
+            holds: presence(&test, true),
+            fails: presence(&test, false),
+            table: test.object,
+        }];
+    }
+    let mut held = Vec::new();
+    tests_holding(condition, sql, &mut held);
+    held.into_iter()
+        .filter(of_tables)
+        .map(|test| TableGuard {
+            holds: presence(&test, true),
+            fails: Presence::NotKnown,
+            table: test.object,
+        })
+        .collect()
+}
+
+/// Each existence test that holds wherever `condition`, an `AND` of them
+/// and of other operands at any depth, holds.
+fn tests_holding(condition: &ast::AstExpr, sql: &str, out: &mut Vec<ExistenceTest>) {
+    if let Some(test) = existence_test(condition, sql) {
+        out.push(test);
+        return;
+    }
+    match conjuncts(condition).as_slice() {
+        [only] => {
+            if let ast::AstExpr::Parenthesized { expr, .. } = only {
+                tests_holding(expr, sql, out);
+            }
+        }
+        operands => {
+            for operand in operands {
+                tests_holding(operand, sql, out);
+            }
+        }
+    }
+}
+
 /// The table `expr`, an `OBJECT_ID('t'[, type])`, names.
 fn object_id_of(expr: &ast::AstExpr, sql: &str) -> Option<facts::reasoning::TableIdentity> {
+    let name = positional(called(expr, sql, "object_id")?.first()?)?;
+    table_written_in(name, sql)
+}
+
+/// The table and the column `expr`, a `COL_LENGTH('t', 'c')`, names.
+fn column_length_of(
+    expr: &ast::AstExpr,
+    sql: &str,
+) -> Option<(facts::reasoning::TableIdentity, IdentKey)> {
+    let [table, column] = called(expr, sql, "col_length")? else {
+        return None;
+    };
+    Some((
+        table_written_in(positional(table)?, sql)?,
+        column_written_in(positional(column)?, sql)?,
+    ))
+}
+
+/// The arguments of `expr`, a call of the function `function`.
+fn called<'e>(
+    expr: &'e ast::AstExpr,
+    sql: &str,
+    function: &str,
+) -> Option<&'e [Box<ast::AstFunctionArg>]> {
     let ast::AstExpr::FunctionCall {
         func_name, args, ..
     } = expr
     else {
         return None;
     };
-    let function = ir::utils::slice_span(sql, func_name.span)?;
-    if !crate::dialect::normalize_identifier_as(function, crate::dialect::NameKind::Routine)
-        .eq_ignore_ascii_case("object_id")
-    {
-        return None;
-    }
-    let ast::AstFunctionArg::Positional(name) = &**args.first()? else {
-        return None;
-    };
-    table_written_in(name, sql)
+    let called = ir::utils::slice_span(sql, func_name.span)?;
+    crate::dialect::normalize_identifier_as(called, crate::dialect::NameKind::Routine)
+        .eq_ignore_ascii_case(function)
+        .then_some(args.as_slice())
 }
 
-/// The table the string literal `expr` writes the name of, its empty
-/// parts not written (`tempdb..#t`).
-fn table_written_in(expr: &ast::AstExpr, sql: &str) -> Option<facts::reasoning::TableIdentity> {
+/// The expression `arg` passes, where it is passed by position.
+fn positional(arg: &ast::AstFunctionArg) -> Option<&ast::AstExpr> {
+    let ast::AstFunctionArg::Positional(expr) = arg else {
+        return None;
+    };
+    Some(expr)
+}
+
+/// The text of the string literal `expr`.
+fn string_written_in(expr: &ast::AstExpr, sql: &str) -> Option<String> {
     let ast::AstExpr::Literal {
         literal: ast::AstLiteral::String { span },
         ..
@@ -237,7 +513,19 @@ fn table_written_in(expr: &ast::AstExpr, sql: &str) -> Option<facts::reasoning::
     else {
         return None;
     };
-    let text = ir::span_extract::string_literal_value(ir::utils::slice_span(sql, *span)?)?;
+    ir::span_extract::string_literal_value(ir::utils::slice_span(sql, *span)?)
+}
+
+/// The column the string literal `expr` writes the name of.
+fn column_written_in(expr: &ast::AstExpr, sql: &str) -> Option<IdentKey> {
+    let text = string_written_in(expr, sql)?;
+    Some(IdentKey::new_as(&text, crate::dialect::NameKind::Column))
+}
+
+/// The table the string literal `expr` writes the name of, its empty
+/// parts not written (`tempdb..#t`).
+fn table_written_in(expr: &ast::AstExpr, sql: &str) -> Option<facts::reasoning::TableIdentity> {
+    let text = string_written_in(expr, sql)?;
     let parts = ir::lower::split_dotted_name(&text);
     let (name, qualifiers) = parts.split_last()?;
     let mut qualifiers = qualifiers
@@ -251,11 +539,19 @@ fn table_written_in(expr: &ast::AstExpr, sql: &str) -> Option<facts::reasoning::
     ))
 }
 
-/// The table `query`, a query of one catalog view of tables (`sys.tables`,
-/// `sys.objects`, `INFORMATION_SCHEMA.TABLES`), lists where its filter
-/// names it: by the view's name column and schema column equal to string
-/// literals, or by `object_id = OBJECT_ID('t')`.
-fn listed_table(query: &ast::AstStmt, sql: &str) -> Option<facts::reasoning::TableIdentity> {
+/// The object `query`, a query of one catalogue view ([`Catalogued`]),
+/// lists where its filter names it: by the view's name column and schema
+/// column equal to string literals, or by `object_id = OBJECT_ID('o')`;
+/// with what the view lists, and for a view of columns, the column its
+/// column-name column equals.
+fn listed_object(
+    query: &ast::AstStmt,
+    sql: &str,
+) -> Option<(
+    facts::reasoning::TableIdentity,
+    Catalogued,
+    Option<IdentKey>,
+)> {
     let ast::AstStmt::Select(select) = query else {
         return None;
     };
@@ -269,36 +565,52 @@ fn listed_table(query: &ast::AstStmt, sql: &str) -> Option<facts::reasoning::Tab
                 == IdentKey::new_as(name, crate::dialect::NameKind::Relation)
         })
     };
-    let (name_column, schema_column) = if is(view.schema.as_deref(), "sys")
-        && (is(Some(&view.name), "tables") || is(Some(&view.name), "objects"))
-    {
-        ("name", None)
-    } else if is(view.schema.as_deref(), "information_schema") && is(Some(&view.name), "tables") {
-        ("table_name", Some("table_schema"))
+    let sys = is(view.schema.as_deref(), "sys");
+    let standard = is(view.schema.as_deref(), "information_schema");
+    let named = |name: &str| is(Some(&view.name), name);
+    // The view's columns that name the object, its schema and, of a view of
+    // columns, the column.
+    let (name_column, schema_column, column_column, catalogued) = if sys && named("objects") {
+        (Some("name"), None, None, Catalogued::Object)
+    } else if sys && named("tables") {
+        (Some("name"), None, None, Catalogued::Table)
+    } else if sys && named("procedures") {
+        (Some("name"), None, None, Catalogued::Routine)
+    } else if sys && named("triggers") {
+        (Some("name"), None, None, Catalogued::Trigger)
+    } else if sys && named("columns") {
+        (None, None, Some("name"), Catalogued::Column)
+    } else if standard && named("tables") {
+        (
+            Some("table_name"),
+            Some("table_schema"),
+            None,
+            Catalogued::Table,
+        )
+    } else if standard && named("routines") {
+        (
+            Some("routine_name"),
+            Some("routine_schema"),
+            None,
+            Catalogued::Routine,
+        )
+    } else if standard && named("columns") {
+        (
+            Some("table_name"),
+            Some("table_schema"),
+            Some("column_name"),
+            Catalogued::Column,
+        )
     } else {
         return None;
     };
-    let condition = &select.where_clause.as_ref()?.expr;
-    let conjuncts: Vec<&ast::AstExpr> = if let ast::AstExpr::LogicalChain {
-        operator: ast::LogicalChainOperator::And,
-        operands,
-        ..
-    } = condition
-    {
-        operands.iter().map(|operand| &**operand).collect()
-    } else if let ast::AstExpr::BinaryOp {
-        operator: ast::BinaryOperator::And,
-        left,
-        right,
-        ..
-    } = condition
-    {
-        vec![&**left, &**right]
-    } else {
-        vec![condition]
-    };
+    let conjuncts = conjuncts(&select.where_clause.as_ref()?.expr);
+    let mut object = None;
     let mut name = None;
     let mut schema = None;
+    let mut column = None;
+    let is_column =
+        |written: &str, named: Option<&str>| named.is_some_and(|named| is(Some(written), named));
     for conjunct in conjuncts {
         let ast::AstExpr::BinaryOp {
             operator: ast::BinaryOperator::Equal,
@@ -312,22 +624,33 @@ fn listed_table(query: &ast::AstStmt, sql: &str) -> Option<facts::reasoning::Tab
         let ast::AstExpr::Ident { column_ref, .. } = &**left else {
             continue;
         };
-        let column = ir::utils::slice_span(sql, column_ref.name.span)?;
-        if is(Some(column), "object_id") {
-            if let Some(table) = object_id_of(right, sql) {
-                return Some(table);
+        let written = ir::utils::slice_span(sql, column_ref.name.span)?;
+        if is(Some(written), "object_id") {
+            if object.is_none() {
+                object = object_id_of(right, sql);
             }
-        } else if is(Some(column), name_column) {
+        } else if is_column(written, name_column) {
             name = table_written_in(right, sql).map(|table| table.name);
-        } else if schema_column.is_some_and(|schema_column| is(Some(column), schema_column)) {
+        } else if is_column(written, schema_column) {
             schema = table_written_in(right, sql).map(|table| table.name);
+        } else if is_column(written, column_column) {
+            column = column_written_in(right, sql);
         }
     }
-    Some(facts::reasoning::TableIdentity {
-        database: None,
-        schema,
-        name: name?,
-    })
+    let object = match object {
+        Some(object) => object,
+        None => facts::reasoning::TableIdentity {
+            database: None,
+            schema,
+            name: name?,
+        },
+    };
+    match catalogued {
+        Catalogued::Column => Some((object, catalogued, Some(column?))),
+        Catalogued::Object | Catalogued::Table | Catalogued::Routine | Catalogued::Trigger => {
+            Some((object, catalogued, None))
+        }
+    }
 }
 
 /// Whether a body in this role may not run, or may run again, where it is
@@ -352,8 +675,8 @@ fn unsettled_body(role: ast::BodyRole) -> Option<bool> {
 }
 
 /// Whether a body in this role is the body of a routine: its variables are
-/// its own ([`VariableScope`]).
-pub(crate) fn is_routine_body(role: ast::BodyRole) -> bool {
+/// its own ([`VariableScope`](crate::context_fold::variables::VariableScope)).
+pub fn is_routine_body(role: ast::BodyRole) -> bool {
     match role {
         ast::BodyRole::Routine => true,
         ast::BodyRole::Declarations
@@ -371,11 +694,11 @@ pub(crate) fn is_routine_body(role: ast::BodyRole) -> bool {
     }
 }
 
-/// [`flatten_stmts_for_rules`] of `stmt`, less the statements of a
+/// [`flatten_stmts_for_rules`](crate::flatten_stmts_for_rules) of `stmt`, less the statements of a
 /// routine's body that runs where the routine is called rather than where
 /// it is written ([`is_routine_body`], [`routine_context`]): the statements
 /// that run where `stmt` runs.
-pub(crate) fn statements_run_in_place<'a>(stmt: &'a ast::AstStmt, out: &mut Vec<&'a ast::AstStmt>) {
+pub fn statements_run_in_place<'a>(stmt: &'a ast::AstStmt, out: &mut Vec<&'a ast::AstStmt>) {
     let mut tree = Vec::new();
     flatten_statement_tree(stmt, None, &mut tree);
     let mut in_place: Vec<bool> = Vec::with_capacity(tree.len());
@@ -384,19 +707,20 @@ pub(crate) fn statements_run_in_place<'a>(stmt: &'a ast::AstStmt, out: &mut Vec<
             None => parent.is_none(),
             Some((holder, parent)) => {
                 let defined = match routine_context(holder) {
-                    driver::ContextKind::Definition => holder.bodies().iter().any(|body| {
+                    ContextKind::Definition => holder.bodies().iter().any(|body| {
                         is_routine_body(body.role)
                             && body
                                 .stmts
                                 .iter()
                                 .any(|body_stmt| std::ptr::eq(body_stmt, *held))
                     }),
-                    driver::ContextKind::Anonymous
-                    | driver::ContextKind::Call
-                    | driver::ContextKind::Trigger
-                    | driver::ContextKind::Rule
-                    | driver::ContextKind::Dynamic
-                    | driver::ContextKind::Prepared => false,
+                    ContextKind::Anonymous
+                    | ContextKind::Call
+                    | ContextKind::Trigger
+                    | ContextKind::Rule
+                    | ContextKind::Dynamic
+                    | ContextKind::Prepared
+                    | ContextKind::Included => false,
                 };
                 in_place.get(parent).copied().unwrap_or(false) && !defined
             }
@@ -410,10 +734,10 @@ pub(crate) fn statements_run_in_place<'a>(stmt: &'a ast::AstStmt, out: &mut Vec<
 
 /// The context the routine body of `stmt` opens where it is written: a
 /// `DO` block runs there, any other routine's body is its definition.
-pub(crate) fn routine_context(stmt: &ast::AstStmt) -> driver::ContextKind {
+pub(crate) fn routine_context(stmt: &ast::AstStmt) -> ContextKind {
     use ast::BodyHolder as Held;
     match stmt.body_holder() {
-        Some(Held::DoBlock) => driver::ContextKind::Anonymous,
+        Some(Held::DoBlock) => ContextKind::Anonymous,
         Some(
             Held::Procedure { .. }
             | Held::Function { .. }
@@ -438,13 +762,13 @@ pub(crate) fn routine_context(stmt: &ast::AstStmt) -> driver::ContextKind {
             | Held::StatementQuery
             | Held::InsertExec,
         )
-        | None => driver::ContextKind::Definition,
+        | None => ContextKind::Definition,
     }
 }
 
 /// Whether a body of `kind` runs as a routine: a procedure's, a
 /// function's or a trigger's.
-pub(crate) fn runs_as_routine(kind: &facts::EnclosingKind) -> bool {
+pub fn runs_as_routine(kind: &facts::EnclosingKind) -> bool {
     match kind {
         facts::EnclosingKind::Procedure { .. }
         | facts::EnclosingKind::Function { .. }
@@ -462,7 +786,7 @@ pub(crate) fn runs_as_routine(kind: &facts::EnclosingKind) -> bool {
 /// The body `stmt` holds statements in, as a statement held there names
 /// it; `None` for a statement that holds no body, a `DO` (whose body is a
 /// block) and an `INSERT … EXEC` (whose `EXEC` is part of the insert).
-pub(crate) fn holding_body(stmt: &ast::AstStmt, sql: &str) -> Option<facts::EnclosingKind> {
+pub fn holding_body(stmt: &ast::AstStmt, sql: &str) -> Option<facts::EnclosingKind> {
     use ast::BodyHolder as Held;
     use facts::{ControlFlowKind as Flow, EnclosingKind as Body};
     // Each name as an object of its kind's is compared

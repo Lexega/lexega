@@ -8,7 +8,7 @@
 
 use lexega_core::analyzer::AnalysisConfig;
 use lexega_core::api::{
-    analyze_risk_with_policy_config, analyze_risk_with_policy_config_and_catalog_index,
+    analyze_risk_with_policy_config, analyze_risk_with_policy_config_and_catalog_index, reads_paths,
 };
 use lexega_core::catalog::{
     CatalogColumn, CatalogDatabase, CatalogIdent, CatalogSchema, CatalogSnapshot, CatalogTable,
@@ -19,6 +19,9 @@ use lexega_core::CatalogIndex;
 
 fn make_catalog_with_pii_tags() -> CatalogIndex {
     let snapshot = CatalogSnapshot {
+        definitions: Vec::new(),
+        definitions_unread: Vec::new(),
+        listed_at: None,
         schema_version: CATALOG_SCHEMA_VERSION,
         listing: lexega_core::catalog::CatalogListing::Inventory,
         generated_at: None,
@@ -38,12 +41,14 @@ fn make_catalog_with_pii_tags() -> CatalogIndex {
                 tables: vec![
                     // Tagged: DATA_CLASSIFICATION=CONFIDENTIAL on the table, PII on EMAIL/SSN.
                     CatalogTable {
+                        format: None,
                         name: CatalogIdent {
                             name: "CUSTOMERS".to_string(),
                         },
                         kind: lexega_core::catalog::CatalogTableKind::Table,
                         columns: vec![
                             CatalogColumn {
+                                declared: Default::default(),
                                 name: CatalogIdent {
                                     name: "ID".to_string(),
                                 },
@@ -52,6 +57,7 @@ fn make_catalog_with_pii_tags() -> CatalogIndex {
                                 tags: vec![],
                             },
                             CatalogColumn {
+                                declared: Default::default(),
                                 name: CatalogIdent {
                                     name: "EMAIL".to_string(),
                                 },
@@ -65,6 +71,7 @@ fn make_catalog_with_pii_tags() -> CatalogIndex {
                                 }],
                             },
                             CatalogColumn {
+                                declared: Default::default(),
                                 name: CatalogIdent {
                                     name: "SSN".to_string(),
                                 },
@@ -94,12 +101,14 @@ fn make_catalog_with_pii_tags() -> CatalogIndex {
                     },
                     // Untagged.
                     CatalogTable {
+                        format: None,
                         name: CatalogIdent {
                             name: "PRODUCTS".to_string(),
                         },
                         kind: lexega_core::catalog::CatalogTableKind::Table,
                         columns: vec![
                             CatalogColumn {
+                                declared: Default::default(),
                                 name: CatalogIdent {
                                     name: "ID".to_string(),
                                 },
@@ -108,6 +117,7 @@ fn make_catalog_with_pii_tags() -> CatalogIndex {
                                 tags: vec![],
                             },
                             CatalogColumn {
+                                declared: Default::default(),
                                 name: CatalogIdent {
                                     name: "NAME".to_string(),
                                 },
@@ -503,6 +513,31 @@ fn assert_missing_from(
     );
 }
 
+/// [`assert_missing`] as the engine reads `sql`: along its paths, it lists
+/// `along_paths`; in plain order, which reads no table an earlier statement
+/// creates, `in_order`.
+fn assert_missing_read(sql: &str, along_paths: &[&str], in_order: &[&str]) {
+    match reads_paths() {
+        true => assert_missing(sql, along_paths),
+        false => assert_missing(sql, in_order),
+    }
+}
+
+/// [`assert_missing_from`] as the engine reads `sql`, as
+/// [`assert_missing_read`] says.
+fn assert_missing_from_read(
+    catalog: &CatalogIndex,
+    dialect: Option<lexega_core::dialect::DialectRef>,
+    sql: &str,
+    along_paths: &[&str],
+    in_order: &[&str],
+) {
+    match reads_paths() {
+        true => assert_missing_from(catalog, dialect, sql, along_paths),
+        false => assert_missing_from(catalog, dialect, sql, in_order),
+    }
+}
+
 #[test]
 fn a_bulk_load_target_is_listed_as_a_missing_table() {
     let _folding = lexega_core::set_normalization_dialect("snowflake");
@@ -567,19 +602,22 @@ fn the_tables_a_defining_query_reads_are_listed() {
 #[test]
 fn a_table_the_script_created_is_not_listed_as_missing() {
     let _folding = lexega_core::set_normalization_dialect("snowflake");
-    assert_missing(
+    assert_missing_read(
         "CREATE TABLE zz_new (id INT); SELECT id FROM zz_new; \
          INSERT INTO zz_new (id) VALUES (1); ALTER TABLE zz_new ADD COLUMN x INT",
         &[],
+        &["zz_new"],
     );
-    assert_missing(
+    assert_missing_read(
         "CREATE VIEW zz_vw AS SELECT 1 AS id; SELECT id FROM ZZ_VW",
         &[],
+        &["ZZ_VW"],
     );
-    assert_missing(
+    assert_missing_read(
         "USE DATABASE otherdb; USE SCHEMA other; CREATE TABLE zz_s (id INT); \
          SELECT id FROM zz_s; SELECT id FROM otherdb.other.zz_s",
         &[],
+        &["otherdb.other.zz_s"],
     );
     // A read before the statement that creates the table, and a table of
     // the same name in another schema, are still missing.
@@ -628,14 +666,20 @@ fn a_ddl_target_is_asked_of_the_catalog_and_listed_as_it_is_written() {
         listed(snowflake(), "DROP VIEW analytics.public.\"MYTABLE\""),
         ["analytics.public.\"MYTABLE\""]
     );
-    // A view the script created under a quoted name is not missing.
+    // A view the script created under a quoted name is not missing, where
+    // the engine reads the statement that creates it; read in plain order,
+    // it is listed as written.
+    let in_order: &[&str] = match reads_paths() {
+        true => &[],
+        false => &["\"MyView\""],
+    };
     assert_eq!(
         listed(
             snowflake(),
             "CREATE VIEW \"MyView\" AS SELECT id FROM analytics.public.\"MyTable\"; \
              SELECT id FROM \"MyView\""
         ),
-        Vec::<String>::new()
+        in_order
     );
     // Targets and reads are listed as written.
     assert_eq!(
@@ -773,28 +817,32 @@ fn a_statement_that_reads_the_table_it_creates_lists_it() {
 #[test]
 fn a_created_table_is_not_missing_for_the_statements_after_it() {
     let _folding = lexega_core::set_normalization_dialect("snowflake");
-    assert_missing(
+    assert_missing_read(
         "CREATE VIEW zz_v AS SELECT id FROM zz_v2; SELECT id FROM zz_v",
         &["zz_v2"],
+        &["zz_v2", "zz_v"],
     );
-    assert_missing(
+    assert_missing_read(
         "CREATE TABLE zz_t (id INT); CREATE OR REPLACE TABLE zz_t AS SELECT id FROM zz_t",
         &[],
+        &["zz_t"],
     );
     // The next statement starts where the creating one ends.
-    assert_missing("CREATE TABLE zz_n (id INT);DROP TABLE zz_n", &[]);
-    assert_missing(
+    assert_missing_read("CREATE TABLE zz_n (id INT);DROP TABLE zz_n", &[], &["zz_n"]);
+    assert_missing_read(
         "CREATE TABLE zz_n AS SELECT 1 AS id;INSERT INTO zz_n (id) VALUES (1)",
         &[],
+        &["zz_n"],
     );
     // The index is keyed under the folding the statements are read under.
     let _mssql = lexega_core::set_normalization_dialect("mssql");
     let catalog = CatalogIndex::from_snapshot(quoted_name_snapshot()).expect("valid snapshot");
-    assert_missing_from(
+    assert_missing_from_read(
         &catalog,
         Some(lexega_core::dialect::mssql()),
         "CREATE TABLE dbo.zz_n (id INT)DROP TABLE dbo.zz_n",
         &[],
+        &["dbo.zz_n"],
     );
 }
 
@@ -833,9 +881,11 @@ fn snapshot_of(schemas: &[(&str, &[&str])]) -> CatalogSnapshot {
         name: name.to_string(),
     };
     let table = |name: &str| CatalogTable {
+        format: None,
         name: ident(name),
         kind: lexega_core::catalog::CatalogTableKind::Table,
         columns: vec![CatalogColumn {
+            declared: Default::default(),
             name: ident("ID"),
             data_type: Some("NUMBER".to_string()),
             nullable: Some(false),
@@ -851,6 +901,9 @@ fn snapshot_of(schemas: &[(&str, &[&str])]) -> CatalogSnapshot {
         columns_in_order: true,
     };
     CatalogSnapshot {
+        definitions: Vec::new(),
+        definitions_unread: Vec::new(),
+        listed_at: None,
         schema_version: CATALOG_SCHEMA_VERSION,
         listing: lexega_core::catalog::CatalogListing::Inventory,
         generated_at: None,
@@ -1148,15 +1201,43 @@ fn a_name_a_body_that_lists_every_column_does_not_have_is_reported_unknown() {
             format!("{users} JOIN {archive} USING (id, name)"),
             format!("{users} NATURAL JOIN {archive}"),
         ] {
-            for sql in [
-                format!("WITH c AS (SELECT * FROM {join}) SELECT nosuch FROM c"),
-                format!("WITH c AS (SELECT * FROM {join}) SELECT c.nosuch FROM c"),
-                format!("SELECT nosuch FROM (SELECT * FROM {join}) s"),
-                format!("SELECT s.nosuch FROM (SELECT * FROM {join}) s"),
-                format!("CREATE TABLE {made} AS SELECT * FROM {join}; SELECT nosuch FROM {made}"),
-                format!("CREATE VIEW {made} AS SELECT * FROM {join}; SELECT nosuch FROM {made}"),
+            for (sql, made_before) in [
+                (
+                    format!("WITH c AS (SELECT * FROM {join}) SELECT nosuch FROM c"),
+                    false,
+                ),
+                (
+                    format!("WITH c AS (SELECT * FROM {join}) SELECT c.nosuch FROM c"),
+                    false,
+                ),
+                (
+                    format!("SELECT nosuch FROM (SELECT * FROM {join}) s"),
+                    false,
+                ),
+                (
+                    format!("SELECT s.nosuch FROM (SELECT * FROM {join}) s"),
+                    false,
+                ),
+                (
+                    format!(
+                        "CREATE TABLE {made} AS SELECT * FROM {join}; SELECT nosuch FROM {made}"
+                    ),
+                    true,
+                ),
+                (
+                    format!(
+                        "CREATE VIEW {made} AS SELECT * FROM {join}; SELECT nosuch FROM {made}"
+                    ),
+                    true,
+                ),
             ] {
                 let found = unknown_columns(&sql, &catalog);
+                // Read in plain order, a table an earlier statement makes is
+                // not known, and so are none of its columns.
+                if made_before && !reads_paths() {
+                    assert_eq!(found, Vec::<String>::new(), "{in_order} {sql}");
+                    continue;
+                }
                 let [message] = found.as_slice() else {
                     panic!("{in_order} {sql}: expected one finding, got {found:?}");
                 };
@@ -1179,27 +1260,53 @@ fn a_name_a_body_that_lists_every_column_does_not_have_is_reported_unknown() {
                 );
             }
         }
-        for sql in [
+        for (sql, made_before) in [
             // A column of the table the body leaves out.
-            format!("WITH c AS (SELECT id FROM {users}) SELECT email FROM c"),
-            format!("SELECT s.nosuch FROM (SELECT id, 1 AS k FROM {users}) s"),
-            format!(
-                "WITH c AS (SELECT id FROM {users}), d AS (SELECT id FROM c) SELECT nosuch FROM d"
+            (
+                format!("WITH c AS (SELECT id FROM {users}) SELECT email FROM c"),
+                false,
             ),
-            format!(
-                "CREATE TABLE {made} AS WITH c AS (SELECT id FROM {users}) SELECT * FROM c; \
-                 SELECT nosuch FROM {made}"
+            (
+                format!("SELECT s.nosuch FROM (SELECT id, 1 AS k FROM {users}) s"),
+                false,
             ),
-            format!(
-                "CREATE TABLE {made} AS SELECT * FROM (SELECT id, 1 AS k FROM {users}) s; \
-                 SELECT k, nosuch FROM {made}"
+            (
+                format!(
+                    "WITH c AS (SELECT id FROM {users}), d AS (SELECT id FROM c) \
+                     SELECT nosuch FROM d"
+                ),
+                false,
             ),
-            format!(
-                "CREATE TABLE {made} (p INT, q INT); \
-                 WITH c AS (SELECT p FROM {made}) SELECT nosuch FROM c"
+            (
+                format!(
+                    "CREATE TABLE {made} AS WITH c AS (SELECT id FROM {users}) SELECT * FROM c; \
+                     SELECT nosuch FROM {made}"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "CREATE TABLE {made} AS SELECT * FROM (SELECT id, 1 AS k FROM {users}) s; \
+                     SELECT k, nosuch FROM {made}"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "CREATE TABLE {made} (p INT, q INT); \
+                     WITH c AS (SELECT p FROM {made}) SELECT nosuch FROM c"
+                ),
+                true,
             ),
         ] {
-            assert_eq!(unknown_columns(&sql, &catalog).len(), 1, "{in_order} {sql}");
+            // Read in plain order, a table an earlier statement makes is not
+            // known, and so are none of its columns.
+            let expected = usize::from(!made_before || reads_paths());
+            assert_eq!(
+                unknown_columns(&sql, &catalog).len(),
+                expected,
+                "{in_order} {sql}"
+            );
         }
         for sql in [
             // The body may hold the name.
@@ -1251,41 +1358,75 @@ fn a_table_created_under_any_spelling_of_its_name_is_not_listed_as_missing() {
         lexega_core::dialect::bigquery(),
     ] {
         let catalog = quoted_names_under(&dialect);
-        for sql in [
-            "CREATE TABLE IF NOT EXISTS zz_g (id INT); SELECT id FROM zz_g",
-            "CREATE TABLE IF NOT EXISTS s1.zz_g (id INT); SELECT id FROM s1.zz_g",
-            "CREATE TABLE IF NOT EXISTS zz_g AS SELECT 1 AS id; SELECT id FROM zz_g",
-            "CREATE TABLE IF NOT EXISTS /* c */ zz_g (id INT); SELECT id FROM zz_g",
+        for (sql, in_order) in [
+            (
+                "CREATE TABLE IF NOT EXISTS zz_g (id INT); SELECT id FROM zz_g",
+                "zz_g",
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS s1.zz_g (id INT); SELECT id FROM s1.zz_g",
+                "s1.zz_g",
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS zz_g AS SELECT 1 AS id; SELECT id FROM zz_g",
+                "zz_g",
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS /* c */ zz_g (id INT); SELECT id FROM zz_g",
+                "zz_g",
+            ),
         ] {
-            assert_missing_from(&catalog, Some(dialect.clone()), sql, &[]);
+            assert_missing_from_read(&catalog, Some(dialect.clone()), sql, &[], &[in_order]);
         }
     }
     let snowflake = lexega_core::dialect::snowflake();
     let catalog = quoted_names_under(&snowflake);
-    for sql in [
-        "CREATE TEMPORARY TABLE IF NOT EXISTS zz_g (id INT); SELECT id FROM zz_g",
-        "CREATE TABLE \"my.new\" (id INT); SELECT id FROM \"my.new\"",
-        "CREATE TABLE \"my.new\" AS SELECT 1 AS id; SELECT id FROM \"my.new\"",
-        "CREATE EXTERNAL TABLE zz_ge (id INT AS (value:c1::INT)) LOCATION = @zz_stage \
-         FILE_FORMAT = (TYPE = CSV); SELECT id FROM zz_ge",
+    for (sql, in_order) in [
+        (
+            "CREATE TEMPORARY TABLE IF NOT EXISTS zz_g (id INT); SELECT id FROM zz_g",
+            "zz_g",
+        ),
+        (
+            "CREATE TABLE \"my.new\" (id INT); SELECT id FROM \"my.new\"",
+            "\"my.new\"",
+        ),
+        (
+            "CREATE TABLE \"my.new\" AS SELECT 1 AS id; SELECT id FROM \"my.new\"",
+            "\"my.new\"",
+        ),
+        (
+            "CREATE EXTERNAL TABLE zz_ge (id INT AS (value:c1::INT)) LOCATION = @zz_stage \
+             FILE_FORMAT = (TYPE = CSV); SELECT id FROM zz_ge",
+            "zz_ge",
+        ),
     ] {
-        assert_missing_from(&catalog, Some(snowflake.clone()), sql, &[]);
+        assert_missing_from_read(&catalog, Some(snowflake.clone()), sql, &[], &[in_order]);
     }
     let postgres = lexega_core::dialect::postgres();
     let catalog = quoted_names_under(&postgres);
-    for sql in [
-        "CREATE TEMP TABLE IF NOT EXISTS zz_g (id INT); SELECT id FROM zz_g",
-        "CREATE UNLOGGED TABLE zz_g (id INT); SELECT id FROM zz_g",
-        "CREATE TABLE \"my.new\" (id INT); SELECT id FROM \"my.new\"",
+    for (sql, in_order) in [
+        (
+            "CREATE TEMP TABLE IF NOT EXISTS zz_g (id INT); SELECT id FROM zz_g",
+            "zz_g",
+        ),
+        (
+            "CREATE UNLOGGED TABLE zz_g (id INT); SELECT id FROM zz_g",
+            "zz_g",
+        ),
+        (
+            "CREATE TABLE \"my.new\" (id INT); SELECT id FROM \"my.new\"",
+            "\"my.new\"",
+        ),
     ] {
-        assert_missing_from(&catalog, Some(postgres.clone()), sql, &[]);
+        assert_missing_from_read(&catalog, Some(postgres.clone()), sql, &[], &[in_order]);
     }
     let databricks = lexega_core::dialect::databricks();
-    assert_missing_from(
+    assert_missing_from_read(
         &quoted_names_under(&databricks),
         Some(databricks.clone()),
         "CREATE EXTERNAL TABLE zz_ge (id INT) LOCATION 's3://b/p'; SELECT id FROM zz_ge",
         &[],
+        &["zz_ge"],
     );
     // A written table keeps every part it was written with.
     assert_missing_from(
@@ -3142,80 +3283,99 @@ fn created_table_report(
 #[test]
 fn a_create_in_any_of_its_leads_is_one_statement_whose_table_is_not_missing() {
     use lexega_core::dialect::{bigquery, databricks, postgres, snowflake};
-    let cases: [(lexega_core::dialect::DialectRef, &str, &[&str]); 13] = [
+    let cases: [(lexega_core::dialect::DialectRef, &str, &[&str], &[&str]); 13] = [
         (
             snowflake(),
             "CREATE OR ALTER TABLE zz_t (id INT); SELECT id FROM zz_t",
             &[],
+            &["zz_t"],
         ),
         (
             snowflake(),
             "CREATE OR ALTER TABLE s1.zz_t (id INT, email VARCHAR); SELECT id FROM s1.zz_t",
             &[],
+            &["s1.zz_t"],
         ),
         (
             databricks(),
             "REPLACE TABLE zz_t AS SELECT id FROM zz_src; SELECT id FROM zz_t",
             &["zz_src"],
+            &["zz_src", "zz_t"],
         ),
         (
             databricks(),
             "REPLACE TABLE zz_t (id INT) USING DELTA; SELECT id FROM zz_t",
             &[],
+            &["zz_t"],
         ),
         (
             databricks(),
             "CREATE OR REFRESH STREAMING TABLE zz_t AS SELECT id FROM zz_src; SELECT id FROM zz_t",
             &["zz_src"],
+            &["zz_src", "zz_t"],
         ),
         (
             databricks(),
             "CREATE STREAMING TABLE zz_t AS SELECT id FROM zz_src; SELECT id FROM zz_t",
             &["zz_src"],
+            &["zz_src", "zz_t"],
         ),
         (
             postgres(),
             "CREATE FOREIGN TABLE zz_t (id INT) SERVER zz_srv; SELECT id FROM zz_t",
             &[],
+            &["zz_t"],
         ),
         (
             postgres(),
             "CREATE FOREIGN TABLE IF NOT EXISTS s1.zz_t (id INT) SERVER zz_srv; \
              SELECT id FROM s1.zz_t",
             &[],
+            &["s1.zz_t"],
         ),
         (
             bigquery(),
             "CREATE SNAPSHOT TABLE zz_t CLONE zz_known; SELECT id FROM zz_t",
             &[],
+            &["zz_t"],
         ),
         (
             bigquery(),
             "CREATE SNAPSHOT TABLE IF NOT EXISTS d1.zz_t CLONE zz_known \
              FOR SYSTEM_TIME AS OF CURRENT_TIMESTAMP(); SELECT id FROM d1.zz_t",
             &[],
+            &["d1.zz_t"],
         ),
         (
             snowflake(),
             "CREATE TABLE IDENTIFIER('zz_t') (id INT); SELECT id FROM zz_t",
             &[],
+            &["zz_t"],
         ),
         (
             snowflake(),
             "CREATE TABLE IDENTIFIER('s1.zz_t') (id INT); SELECT id FROM s1.zz_t",
             &[],
+            &["s1.zz_t"],
         ),
         (
             snowflake(),
             "CREATE OR REPLACE TABLE IDENTIFIER('zz_t') AS SELECT id FROM zz_src; \
              SELECT id FROM zz_t",
             &["zz_src"],
+            &["zz_src", "zz_t"],
         ),
     ];
     let mut wrong: Vec<String> = cases
         .into_iter()
-        .filter_map(|(dialect, sql, missing)| {
+        .filter_map(|(dialect, sql, missing, in_order)| {
             let (listed, parsed, skipped, _) = created_table_report(dialect, sql);
+            // Read in plain order, the table the first statement creates is
+            // not known to the second: `in_order` lists it.
+            let missing = match reads_paths() {
+                true => missing,
+                false => in_order,
+            };
             let expected: Vec<String> = missing.iter().map(|m| m.to_string()).collect();
             ((listed.clone(), parsed, skipped) != (expected, 2, 0))
                 .then(|| format!("{sql}: missing {listed:?}, parsed {parsed}, skipped {skipped}"))
@@ -3236,59 +3396,75 @@ fn a_create_in_any_of_its_leads_is_one_statement_whose_table_is_not_missing() {
 #[test]
 fn a_snapshot_or_foreign_table_read_as_fully_as_it_was_created_is_not_missing() {
     use lexega_core::dialect::{bigquery, postgres};
-    let cases: [(lexega_core::dialect::DialectRef, &str); 10] = [
+    let cases: [(lexega_core::dialect::DialectRef, &str, &str); 10] = [
         (
             bigquery(),
             "CREATE SNAPSHOT TABLE `zz_p.zz_d.zz_t` CLONE zz_known; \
              SELECT id FROM `zz_p.zz_d.zz_t`",
+            "`zz_p`.`zz_d`.`zz_t`",
         ),
         (
             bigquery(),
             "CREATE SNAPSHOT TABLE `zz_p`.`zz_d`.`zz_t` CLONE zz_known; \
              SELECT id FROM `zz_p`.`zz_d`.`zz_t`",
+            "`zz_p`.`zz_d`.`zz_t`",
         ),
         (
             bigquery(),
             "CREATE SNAPSHOT TABLE zz_d.`ZzMixed` CLONE zz_known; SELECT id FROM zz_d.`ZzMixed`",
+            "zz_d.`ZzMixed`",
         ),
         (
             bigquery(),
             "CREATE SNAPSHOT TABLE zz_d . /* c */ zz_t CLONE zz_known; SELECT id FROM zz_d.zz_t",
+            "zz_d.zz_t",
         ),
         (
             bigquery(),
             "CREATE SNAPSHOT TABLE zz_d.zz_t CLONE zz_known; SELECT id FROM zz_d.zz_t",
+            "zz_d.zz_t",
         ),
         (
             postgres(),
             "CREATE FOREIGN TABLE \"my.new\" (id INT) SERVER zz_srv; SELECT id FROM \"my.new\"",
+            "\"my.new\"",
         ),
         (
             postgres(),
             "CREATE FOREIGN TABLE zz_s.\"My.T\" (id INT) SERVER zz_srv; \
              SELECT id FROM zz_s.\"My.T\"",
+            "zz_s.\"My.T\"",
         ),
         (
             postgres(),
             "CREATE FOREIGN TABLE zz_s.zz_t (id INT) SERVER zz_db.zz_srv; \
              SELECT id FROM zz_s.zz_t",
+            "zz_s.zz_t",
         ),
         (
             postgres(),
             "CREATE FOREIGN TABLE zz_s.zz_p PARTITION OF zz_s.zz_parent FOR VALUES IN (1) \
              SERVER zz_srv; SELECT id FROM zz_s.zz_p",
+            "zz_s.zz_p",
         ),
         (
             postgres(),
             "CREATE FOREIGN TABLE zz_s . /* c */ zz_t (id INT) SERVER zz_srv; \
              SELECT id FROM zz_s.zz_t",
+            "zz_s.zz_t",
         ),
     ];
     let wrong: Vec<String> = cases
         .into_iter()
-        .filter_map(|(dialect, sql)| {
+        .filter_map(|(dialect, sql, in_order)| {
             let (listed, parsed, skipped, _) = created_table_report(dialect, sql);
-            (!listed.is_empty() || parsed != 2 || skipped != 0)
+            // Read in plain order, the table the first statement creates is
+            // not known to the second: it is listed as `in_order`.
+            let expected: Vec<String> = match reads_paths() {
+                true => Vec::new(),
+                false => vec![in_order.to_string()],
+            };
+            (listed != expected || parsed != 2 || skipped != 0)
                 .then(|| format!("{sql}: missing {listed:?}, parsed {parsed}, skipped {skipped}"))
         })
         .collect();
@@ -3298,42 +3474,57 @@ fn a_snapshot_or_foreign_table_read_as_fully_as_it_was_created_is_not_missing() 
 #[test]
 fn a_create_table_query_written_without_as_reads_its_tables() {
     use lexega_core::dialect::{mssql, mysql};
-    let cases: [(lexega_core::dialect::DialectRef, &str, &[&str], usize); 7] = [
+    /// A dialect and its SQL; the tables missing, the statements parsed, and
+    /// the tables missing where it is read in plain order.
+    type Case = (
+        lexega_core::dialect::DialectRef,
+        &'static str,
+        &'static [&'static str],
+        usize,
+        &'static [&'static str],
+    );
+    let cases: [Case; 7] = [
         (
             mysql(),
             "CREATE TABLE zz_t SELECT id FROM zz_src; SELECT id FROM zz_t",
             &["zz_src"],
             2,
+            &["zz_src", "zz_t"],
         ),
         (
             mysql(),
             "CREATE TABLE t2 (a INT, b VARCHAR(10)) SELECT id, email FROM zz_src",
             &["zz_src"],
             1,
+            &["zz_src"],
         ),
         (
             mysql(),
             "CREATE TABLE zz_t (a INT) SELECT id FROM zz_src; SELECT a FROM zz_t",
             &["zz_src"],
             2,
+            &["zz_src", "zz_t"],
         ),
         (
             mysql(),
             "CREATE TABLE IF NOT EXISTS zz_t SELECT id FROM zz_src; SELECT id FROM zz_t",
             &["zz_src"],
             2,
+            &["zz_src", "zz_t"],
         ),
         (
             mysql(),
             "CREATE TABLE zz_t IGNORE SELECT id FROM zz_src; SELECT id FROM zz_t",
             &["zz_src"],
             2,
+            &["zz_src", "zz_t"],
         ),
         (
             mysql(),
             "CREATE TABLE zz_t ENGINE=InnoDB SELECT id FROM zz_src; SELECT id FROM zz_t",
             &["zz_src"],
             2,
+            &["zz_src", "zz_t"],
         ),
         // A T-SQL `SELECT` after a create is the next statement.
         (
@@ -3341,12 +3532,19 @@ fn a_create_table_query_written_without_as_reads_its_tables() {
             "CREATE TABLE dbo.zz_t (id INT)\nSELECT id FROM dbo.zz_src",
             &["dbo.zz_src"],
             2,
+            &["dbo.zz_src"],
         ),
     ];
     let mut wrong: Vec<String> = cases
         .into_iter()
-        .filter_map(|(dialect, sql, missing, statements)| {
+        .filter_map(|(dialect, sql, missing, statements, in_order)| {
             let (listed, parsed, skipped, _) = created_table_report(dialect, sql);
+            // Read in plain order, the table the first statement creates is
+            // not known to the second: `in_order` lists it.
+            let missing = match reads_paths() {
+                true => missing,
+                false => in_order,
+            };
             let expected: Vec<String> = missing.iter().map(|m| m.to_string()).collect();
             ((listed.clone(), parsed, skipped) != (expected, statements, 0))
                 .then(|| format!("{sql}: missing {listed:?}, parsed {parsed}, skipped {skipped}"))
@@ -3501,47 +3699,60 @@ fn findings(rules: &[&str], missing: &[&str]) -> (Vec<String>, Vec<String>) {
 fn a_relation_an_earlier_statement_creates_is_known_to_a_later_read() {
     let snowflake = lexega_core::dialect::snowflake;
     let mssql = lexega_core::dialect::mssql;
-    for (dialect, sql) in [
+    for (dialect, sql, in_order) in [
         (
             snowflake(),
             "CREATE TABLE s.zz_new (id INT); SELECT id FROM s.zz_new",
+            &["s.zz_new"][..],
         ),
         (
             snowflake(),
             "CREATE TABLE s.zz_ct AS SELECT id FROM analytics.public.customers; \
              SELECT id FROM s.zz_ct",
+            &["s.zz_ct"][..],
         ),
         (
             snowflake(),
             "CREATE VIEW s.zz_v AS SELECT id FROM analytics.public.customers; \
              SELECT id FROM s.zz_v",
+            &["s.zz_v"][..],
         ),
         (
             snowflake(),
             "CREATE TABLE s.zz_new (id INT); ALTER TABLE s.zz_new RENAME TO s.zz_renamed; \
              SELECT id FROM s.zz_renamed",
+            &["s.zz_new", "s.zz_renamed"][..],
         ),
         (
             mssql(),
             "CREATE TABLE s.zz_new (id INT);\nGO\nSELECT id FROM s.zz_new;",
+            &["s.zz_new"][..],
         ),
         (
             mssql(),
             "CREATE TABLE s.zz_new (id INT); SELECT id FROM s.zz_new;",
+            &["s.zz_new"][..],
         ),
         (
             mssql(),
             "SELECT id INTO s.zz_into FROM analytics.public.customers; \
              SELECT id FROM s.zz_into;",
+            &["s.zz_into"][..],
         ),
         // A table the catalog has, renamed, is known by its new name.
         (
             snowflake(),
             "ALTER TABLE analytics.public.customers RENAME TO analytics.public.clients; \
              SELECT email FROM analytics.public.clients",
+            &["analytics.public.clients"][..],
         ),
     ] {
-        assert_eq!(catalog_findings(dialect, sql), findings(&[], &[]), "{sql}");
+        // Read in plain order, the relation is not known to the later read.
+        let expected = match reads_paths() {
+            true => findings(&[], &[]),
+            false => findings(&["CAT-TBL-UNKNOWN"], in_order),
+        };
+        assert_eq!(catalog_findings(dialect, sql), expected, "{sql}");
     }
 }
 
@@ -3597,22 +3808,25 @@ fn the_columns_a_created_relation_declares_are_its_columns() {
     // The catalog's tables as it declares them: MySQL and BigQuery compare
     // a table's name as written, the other dialects fold either spelling.
     let snowflake = lexega_core::dialect::snowflake;
-    for (dialect, sql, rules) in [
+    for (dialect, sql, rules, in_order) in [
         (
             snowflake(),
             "CREATE TABLE s.zz_new (id INT, name TEXT); SELECT id, name FROM s.zz_new",
             &[][..],
+            &["s.zz_new"][..],
         ),
         (
             snowflake(),
             "CREATE TABLE s.zz_new (id INT); SELECT nope FROM s.zz_new",
             &["CAT-COL-UNKNOWN"][..],
+            &["s.zz_new"][..],
         ),
         (
             snowflake(),
             "CREATE VIEW s.zz_v (a, b) AS SELECT id, email FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT a, nope FROM s.zz_v",
             &["CAT-COL-UNKNOWN"][..],
+            &["s.zz_v"][..],
         ),
         // A rename keeps the columns.
         (
@@ -3620,6 +3834,7 @@ fn the_columns_a_created_relation_declares_are_its_columns() {
             "CREATE TABLE s.zz_new (id INT); ALTER TABLE s.zz_new RENAME TO s.zz_r; \
              SELECT nope FROM s.zz_r",
             &["CAT-COL-UNKNOWN"][..],
+            &["s.zz_new", "s.zz_r"][..],
         ),
         // A `CREATE … AS SELECT` has the columns its select list names.
         (
@@ -3627,12 +3842,14 @@ fn the_columns_a_created_relation_declares_are_its_columns() {
             "CREATE TABLE s.zz_ct AS SELECT id FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT nope FROM s.zz_ct",
             &["CAT-COL-UNKNOWN"][..],
+            &["s.zz_ct"][..],
         ),
         (
             snowflake(),
             "CREATE TABLE s.zz_ct AS SELECT id AS a, c.email FROM ANALYTICS.PUBLIC.CUSTOMERS c; \
              SELECT a, email FROM s.zz_ct",
             &[][..],
+            &["s.zz_ct"][..],
         ),
         // A star gives the columns of the tables it reads, where they are known.
         (
@@ -3640,12 +3857,14 @@ fn the_columns_a_created_relation_declares_are_its_columns() {
             "CREATE TABLE s.zz_ct AS SELECT * FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT nope FROM s.zz_ct",
             &["CAT-COL-UNKNOWN"][..],
+            &["s.zz_ct"][..],
         ),
         (
             snowflake(),
             "CREATE TABLE s.zz_ct AS SELECT c.* FROM ANALYTICS.PUBLIC.CUSTOMERS c; \
              SELECT email FROM s.zz_ct",
             &[][..],
+            &["s.zz_ct"][..],
         ),
         // In each dialect, as it writes names.
         (
@@ -3653,18 +3872,21 @@ fn the_columns_a_created_relation_declares_are_its_columns() {
             "CREATE TABLE s.zz_ct SELECT id, `Email` AS e2 FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT id, E2 FROM s.zz_ct",
             &[][..],
+            &["s.zz_ct"][..],
         ),
         (
             lexega_core::dialect::databricks(),
             "CREATE OR REPLACE TABLE s.zz_ct AS SELECT id, email FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT ID, email FROM s.zz_ct",
             &[][..],
+            &["s.zz_ct"][..],
         ),
         (
             lexega_core::dialect::postgres(),
             "CREATE TABLE s.zz_ct AS SELECT id AS \"Mixed\" FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT \"Mixed\" FROM s.zz_ct",
             &[][..],
+            &["s.zz_ct"][..],
         ),
         // An alias written as a string names no column as written.
         (
@@ -3672,6 +3894,7 @@ fn the_columns_a_created_relation_declares_are_its_columns() {
             "CREATE TABLE s.zz_ct AS SELECT id AS 'a b' FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT nope FROM s.zz_ct",
             &[][..],
+            &["s.zz_ct"][..],
         ),
         // An item with no name written is a column no other name matches.
         (
@@ -3679,12 +3902,14 @@ fn the_columns_a_created_relation_declares_are_its_columns() {
             "CREATE TABLE s.zz_src AS SELECT id + 1 FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              CREATE TABLE s.zz_ct AS SELECT * FROM s.zz_src; SELECT nope FROM s.zz_ct",
             &["CAT-COL-UNKNOWN"][..],
+            &["s.zz_src", "s.zz_ct"][..],
         ),
         (
             snowflake(),
             "CREATE TABLE s.zz_ct AS SELECT id + 1 FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT nope FROM s.zz_ct",
             &["CAT-COL-UNKNOWN"][..],
+            &["s.zz_ct"][..],
         ),
         // A table made like another has its columns.
         (
@@ -3692,6 +3917,7 @@ fn the_columns_a_created_relation_declares_are_its_columns() {
             "CREATE TABLE s.zz_src LIKE ANALYTICS.PUBLIC.CUSTOMERS; \
              CREATE TABLE s.zz_ct AS SELECT * FROM s.zz_src; SELECT nope FROM s.zz_ct",
             &["CAT-COL-UNKNOWN"][..],
+            &["s.zz_src", "s.zz_ct"][..],
         ),
         // A column a later statement adds is the table's.
         (
@@ -3699,19 +3925,23 @@ fn the_columns_a_created_relation_declares_are_its_columns() {
             "CREATE TABLE s.zz_new (id INT); ALTER TABLE s.zz_new ADD COLUMN extra INT; \
              SELECT extra FROM s.zz_new",
             &[][..],
+            &["s.zz_new"][..],
         ),
         // MySQL adds the listed columns beside the query's.
         (
             lexega_core::dialect::mysql(),
             "CREATE TABLE s.zz_t (extra INT) SELECT 1 AS id; SELECT id, extra FROM s.zz_t",
             &[][..],
+            &["s.zz_t"][..],
         ),
     ] {
-        assert_eq!(
-            catalog_findings(dialect, sql),
-            findings(rules, &[]),
-            "{sql}"
-        );
+        // Read in plain order, the relation is not known to the later read,
+        // and so are none of its columns.
+        let expected = match reads_paths() {
+            true => findings(rules, &[]),
+            false => findings(&["CAT-TBL-UNKNOWN"], in_order),
+        };
+        assert_eq!(catalog_findings(dialect, sql), expected, "{sql}");
     }
 }
 
@@ -3735,11 +3965,13 @@ fn a_relation_a_routine_creates_is_known_in_its_body_only() {
     let snowflake = lexega_core::dialect::snowflake;
     let routine = "CREATE PROCEDURE p() RETURNS INT LANGUAGE SQL AS $$ BEGIN \
                    CREATE TABLE s.zz_in (id INT); SELECT id FROM s.zz_in; RETURN 1; END $$;";
-    assert_eq!(
-        catalog_findings(snowflake(), routine),
-        findings(&[], &[]),
-        "{routine}"
-    );
+    // Read in plain order, the body's read does not know the table the
+    // statement before it creates.
+    let in_body = match reads_paths() {
+        true => findings(&[], &[]),
+        false => findings(&["CAT-TBL-UNKNOWN"], &["s.zz_in"]),
+    };
+    assert_eq!(catalog_findings(snowflake(), routine), in_body, "{routine}");
     let read_after = format!("{routine} SELECT id FROM s.zz_in");
     assert_eq!(
         catalog_findings(snowflake(), &read_after),

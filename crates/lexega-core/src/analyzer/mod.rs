@@ -16,7 +16,7 @@ pub mod sarif;
 
 pub(crate) use metrics::facts_tableref_to_metadata;
 
-pub use config::{AnalysisConfig, BoundParameter};
+pub use config::{AnalysisConfig, BoundParameter, TraceKeeps};
 pub use coverage::{
     statement_gaps, At, Coverage, CoverageEntry, CoverageLedger, MacroOwner, PartGap, Side,
     StatementGap, StatementGaps, StatementRead, StrictRefusal, Unread,
@@ -210,6 +210,10 @@ pub enum RunUnread {
     /// What a statement of a routine it runs (one it calls, or a trigger
     /// its write fires) does to tables is not followed by this analysis.
     RoutineRelationsNotFollowed,
+    /// The limit on following loops and calls again is reached in it, or in
+    /// the body it creates: each statement is read, and what repeated loops
+    /// and calls do to tables and variables is followed in part.
+    LoopsAndCallsInPart,
 }
 
 impl std::fmt::Display for RunUnread {
@@ -250,6 +254,9 @@ impl std::fmt::Display for RunUnread {
             }
             RunUnread::RoutineRelationsNotFollowed => {
                 "what a routine it runs does to tables is not followed"
+            }
+            RunUnread::LoopsAndCallsInPart => {
+                "it reaches the limit on following loops and calls again, so what they do is followed in part"
             }
         })
     }
@@ -296,7 +303,8 @@ impl RunUnread {
             | RunUnread::RoutineElsewhere
             | RunUnread::RoutineRunsUnread
             | RunUnread::RoutineNotKnown
-            | RunUnread::RoutineRelationsNotFollowed => true,
+            | RunUnread::RoutineRelationsNotFollowed
+            | RunUnread::LoopsAndCallsInPart => true,
             RunUnread::StagedFile
             | RunUnread::QueryRows
             | RunUnread::ArgumentNotRead
@@ -774,7 +782,16 @@ pub struct StatementTrace {
     /// siblings) are deliberately not surfaced here — the public
     /// schema is facts-only.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub facts: Option<crate::facts::StatementFacts>,
+    pub facts: Option<Box<crate::facts::StatementFacts>>,
+    /// The statement is of SQL text another statement runs: its facts' spans
+    /// are places in that text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_sql_text: bool,
+    /// The whole statement as the report quotes it, its secrets masked and
+    /// its comments left out, where the trace keeps it
+    /// ([`TraceKeeps::FactsAndText`]). No report prints it.
+    #[serde(skip)]
+    pub text: Option<String>,
 }
 
 /// Explicit details about what analysis could not interpret.

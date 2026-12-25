@@ -93,7 +93,15 @@ fn session_fold_after(earlier: Option<lexega_core::dialect::DialectRef>) -> Stri
         let sql = "USE ROLE Analyst;\nUSE DATABASE Prod;\nUSE SCHEMA \"Raw\";";
         let _folding = lexega_core::set_normalization_dialect("snowflake");
         let script = lexega_core::parse_sql(sql).expect("the script parses");
-        format!("{:?}", lexega_core::build_script_context_fold(&script, sql))
+        let engine = lexega_core::Engine::recognition();
+        let dialect = lexega_core::dialect::snowflake();
+        let state = engine.script_state(&script, sql, &dialect);
+        let end = u32::try_from(sql.len()).expect("the script is short");
+        format!(
+            "{:?} {:?}",
+            state.fold().last_role(),
+            state.fold().stated_session_at(end)
+        )
     })
     .join()
     .expect("the thread finishes")

@@ -1812,6 +1812,72 @@ impl<'a> Parser<'a> {
         })))
     }
 
+    /// The index past the class named at token `i`, by every part
+    /// (`SNOWFLAKE.ML.FORECAST`), where an instance's name or `IF` follows.
+    pub(crate) fn class_name_end(&self, i: usize) -> Option<usize> {
+        if !self.dialect.has_class_instances() {
+            return None;
+        }
+        let (past, class) = self.object_ref_at(i, self.id_gen.next())?;
+        let whole = class.parts.as_ref().is_some_and(|parts| parts.len() == 3);
+        let named = self
+            .tokens
+            .get(past)
+            .is_some_and(|t| self.can_be_identifier_token(t) || self.word_at(past, "IF"));
+        (whole && named).then_some(past)
+    }
+
+    /// Whether `<class> [IF NOT EXISTS] <name> ( … )` is written at token
+    /// `i`, after `CREATE` and its `OR REPLACE`, and nothing follows it.
+    pub(crate) fn class_instance_at(&self, i: usize) -> bool {
+        let written = || {
+            let class = self.object_name_end(i)?;
+            let name = self
+                .words_end(class, &["IF", "NOT", "EXISTS"])
+                .unwrap_or(class);
+            self.parens_end(self.object_name_end(name)?)
+        };
+        self.dialect.has_class_instances()
+            && written().is_some_and(|past| {
+                self.tokens.get(past).is_none_or(|t| {
+                    matches!(
+                        t.kind,
+                        TokenKind::Eof | TokenKind::Punctuation(Punctuation::Semi)
+                    )
+                })
+            })
+    }
+
+    /// Parse `CREATE [OR REPLACE] <class> [IF NOT EXISTS] <name> ( … )`.
+    pub(crate) fn try_parse_create_class_instance(&mut self) -> ParseResult<AstStmt> {
+        let _depth = self.track_depth("create_class_instance")?;
+        let create_span = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?
+            .span;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
+        let class = self.parse_object_ref()?;
+        let if_not_exists_span = self.parse_optional_if_not_exists()?;
+        let name = self.parse_object_ref()?;
+        let args = crate::parser::scripting::read_call_args(self)
+            .ok_or_eof(self.current_span(), vec!["(".to_string()])?;
+        Ok(AstStmt::CreateClassInstance(Box::new(
+            crate::ast::AstCreateClassInstance {
+                node_id: self.id_gen.next(),
+                span: Span {
+                    start: create_span.start,
+                    end: args.span.end,
+                },
+                create_span,
+                or_clause: or_clause.clause(),
+                class,
+                if_not_exists_span,
+                name,
+                args: args.args,
+            },
+        )))
+    }
+
     /// Parse `CREATE [OR REPLACE] CONTACT [IF NOT EXISTS] <name> [SET] <props>`.
     pub(crate) fn try_parse_create_contact(&mut self) -> ParseResult<AstStmt> {
         let _depth = self.track_depth("create_contact")?;
@@ -5267,13 +5333,11 @@ fn expect_keyword_or_identifier(
     Ok(tok.span)
 }
 
-/// Heuristic: returns `true` when `tok` looks like a Snowflake property
-/// keyword (unquoted identifier whose uppercase lexeme is all-caps with
-/// underscores — e.g. `OAUTH_CLIENT`, `STORAGE_AWS_ROLE_ARN`,
-/// `OAUTH_REFRESH_TOKEN_VALIDITY`). Used by the security-integration
-/// property scanner to recognise property boundaries when there's no
-/// comma separator (Snowflake's CREATE SECURITY INTEGRATION uses
-/// whitespace between `KEY = VALUE` pairs, not commas).
+/// Whether `tok` can name a property: an unquoted word of letters, digits
+/// and `_` (`OAUTH_CLIENT`, `sync_password`), other than `TRUE`, `FALSE`
+/// and `NULL`. The property scanner ends a value at such a word followed by
+/// `=`, since properties are separated by whitespace as often as by commas.
+/// An unquoted name is case-insensitive, so its case decides nothing.
 fn is_likely_property_name(tok: &crate::lexer::Token, source: &str, upper_lex: &str) -> bool {
     // Identifiers AND keywords qualify: property names like COMMENT /
     // TYPE / ENABLED lex as keywords. The caller additionally requires
@@ -5289,13 +5353,6 @@ fn is_likely_property_name(tok: &crate::lexer::Token, source: &str, upper_lex: &
     if !lex.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return false;
     }
-    // Reject TRUE/FALSE which are unquoted identifiers used as property
-    // values for ENABLED = TRUE, OAUTH_ISSUE_REFRESH_TOKENS = TRUE, etc.
-    if upper_lex == "TRUE" || upper_lex == "FALSE" || upper_lex == "NULL" {
-        return false;
-    }
-    // Property names are uppercase by convention in Snowflake docs.
-    // Lowercase identifiers are typically values (provider names like
-    // `aws_api_gateway`).
-    lex.chars().all(|c| !c.is_ascii_lowercase())
+    // TRUE / FALSE / NULL are values: ENABLED = TRUE, OAUTH_ISSUE_REFRESH_TOKENS = TRUE.
+    !matches!(upper_lex, "TRUE" | "FALSE" | "NULL")
 }

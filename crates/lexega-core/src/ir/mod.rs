@@ -91,6 +91,7 @@ pub mod lower;
 pub mod lower_ddl;
 pub mod lower_dispatch;
 pub mod lower_inputs;
+pub mod made_from;
 pub mod match_recognize_pattern;
 pub mod mcp_server_plan;
 pub mod model_catalog;
@@ -151,6 +152,7 @@ pub mod types;
 pub mod use_plan;
 pub mod user_mapping_plan;
 pub mod utils;
+pub mod variable;
 pub mod visitor;
 pub mod volatile_expr;
 pub mod volume_plan;
@@ -412,7 +414,7 @@ pub use policy_plan::{
 pub use pretty::PrettyPlan;
 pub use privilege_plan::{
     lower_alter_authorization_to_privilege_plan, lower_deny_to_privilege_plan,
-    lower_grant_to_privilege_plan, lower_revoke_to_privilege_plan, PrivilegeAction,
+    lower_grant_to_privilege_plan, lower_revoke_to_privilege_plan, LevelDatabase, PrivilegeAction,
     PrivilegeGrantee, PrivilegeObject, PrivilegeObjectScope, PrivilegeOptions, PrivilegePlan,
     PrivilegeSet, PrivilegeShape,
 };

@@ -16,7 +16,7 @@
 
 use crate::ast::{AstExpr, AstIdentifier, AstLiteral, AstOrderItem};
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
-use crate::lexer::{Keyword, Span, Token, TokenKind};
+use crate::lexer::{Keyword, Punctuation, Span, Token, TokenKind};
 use crate::parser::core::{track_depth, Parser};
 
 /// How far a string a template writes into runs
@@ -490,9 +490,14 @@ impl<'a> Parser<'a> {
 
         // Parse comma-separated argument list
         loop {
-            // Check for special case: COUNT(*) or similar
+            // `COUNT(*)` or similar. A `*` with modifiers, or among other
+            // arguments, is an argument as any other.
             if let Some(star) = self.peek() {
-                if matches!(star.kind, TokenKind::Operator(crate::lexer::Operator::Star)) {
+                if matches!(star.kind, TokenKind::Operator(crate::lexer::Operator::Star))
+                    && self.peek_ahead(1).is_none_or(|next| {
+                        matches!(next.kind, TokenKind::Punctuation(Punctuation::RParen))
+                    })
+                {
                     let star_tok = self
                         .advance()
                         .expect_invariant("Star operator should be available after peek");
@@ -690,6 +695,7 @@ impl<'a> Parser<'a> {
                 | crate::ast::AstFunctionArg::Table { .. }
                 | crate::ast::AstFunctionArg::DataType { .. }
                 | crate::ast::AstFunctionArg::NonValue { .. }
+                | crate::ast::AstFunctionArg::Stage { .. }
                 | crate::ast::AstFunctionArg::Introduced { .. }) => other,
             };
 
@@ -1101,6 +1107,7 @@ impl<'a> Parser<'a> {
                                 crate::ast::AstFunctionArg::Unparsed { .. }
                                 | crate::ast::AstFunctionArg::DataType { .. }
                                 | crate::ast::AstFunctionArg::NonValue { .. }
+                                | crate::ast::AstFunctionArg::Stage { .. }
                                 | crate::ast::AstFunctionArg::Introduced {
                                     value:
                                         crate::ast::AstIntroducedValue::DataType { .. }
@@ -1142,6 +1149,26 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `DEFAULT`, the current token, where a value goes: the default of the
+    /// column it is written to, or of the parameter it is passed for.
+    pub(crate) fn default_value(&mut self) -> AstExpr {
+        let word = self.advance().expect_invariant("DEFAULT peeked above");
+        AstExpr::Ident {
+            node_id: self.id_gen.next(),
+            column_ref: crate::ast::AstColumnRef {
+                node_id: self.id_gen.next(),
+                qualifier: None,
+                name: crate::ast::AstIdentifier {
+                    node_id: self.id_gen.next(),
+                    span: word.span,
+                    kind: crate::ast::AstIdentifierKind::Default,
+                    templated: None,
+                },
+                outer_join_marker: None,
+            },
+        }
+    }
+
     /// One argument of a call, at the current token: a positional,
     /// named or lambda argument, a `SELECT` or `EXECUTE IMMEDIATE`
     /// subquery, or T-SQL `OPENROWSET`'s `BULK '<file>'`.
@@ -1161,6 +1188,15 @@ impl<'a> Parser<'a> {
         if is_openrowset {
             if let Some(run) = self.openrowset_login_run() {
                 return Ok(run);
+            }
+        }
+        if let Some((past, source)) = self.stage_source_at(self.idx) {
+            if self.at_argument_end(past) {
+                self.idx = past;
+                return Ok(crate::ast::AstFunctionArg::Stage {
+                    stage: Box::new(source.stage),
+                    span: source.name.span,
+                });
             }
         }
         Ok(
@@ -1183,6 +1219,15 @@ impl<'a> Parser<'a> {
                     bulk_span: bulk_tok.span,
                     value: Box::new(value),
                 }
+            } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Default))
+                && self.peek_ahead(1).is_some_and(|next| {
+                    matches!(
+                        next.kind,
+                        TokenKind::Punctuation(Punctuation::Comma | Punctuation::RParen)
+                    )
+                })
+            {
+                crate::ast::AstFunctionArg::Positional(Box::new(self.default_value()))
             } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Execute)) {
                 // EXECUTE IMMEDIATE as function argument → statement-form
                 // subquery, e.g. Snowflake `RETURN TABLE(EXECUTE IMMEDIATE :q)`.
@@ -1247,21 +1292,35 @@ impl<'a> Parser<'a> {
                     )?;
                     // A literal given to a name that names a secret
                     // (`password => '…'`) is one.
-                    if crate::secrets::is_secret_name(name_tok.lexeme(self.source)) {
-                        if let Some(secret) = self.secret_value_at(self.idx) {
-                            self.redaction_spans.push(secret);
-                        }
+                    self.record_named_value(
+                        self.idx,
+                        crate::secrets::Naming::of(name_tok.lexeme(self.source)),
+                    );
+                    let name = crate::ast::AstIdentifier {
+                        node_id: self.id_gen.next(),
+                        span: name_tok.span,
+                        kind: crate::ast::AstIdentifierKind::Name,
+                        templated: None,
+                    };
+                    if let Some((type_keyword_span, data_type, end)) = self.type_literal()? {
+                        return Ok(crate::ast::AstFunctionArg::DataType {
+                            span: Span {
+                                start: name.span.start,
+                                end,
+                            },
+                            named: Some(Box::new(crate::ast::AstNamedType {
+                                name,
+                                arrow_span: arrow_tok.span,
+                                type_keyword_span,
+                            })),
+                            data_type,
+                        });
                     }
                     // Use error recovery for the value expression
                     let value = self.parse_expr_with_recovery()?;
 
                     crate::ast::AstFunctionArg::Named {
-                        name: crate::ast::AstIdentifier {
-                            node_id: self.id_gen.next(),
-                            span: name_tok.span,
-                            kind: crate::ast::AstIdentifierKind::Name,
-                            templated: None,
-                        },
+                        name,
                         arrow_span: arrow_tok.span,
                         value: Box::new(value),
                     }
@@ -1468,6 +1527,40 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A data type written after `TYPE` at the current token, up to the
+    /// call's next `,` or `)`: the keyword, the type and where it ends.
+    /// `None`, consuming nothing, for anything else there (a column named
+    /// `type`).
+    fn type_literal(&mut self) -> ParseResult<Option<(Span, crate::ast::AstDataType, u32)>> {
+        if !self.word_at(self.idx, "TYPE") || self.at_argument_end(self.idx + 1) {
+            return Ok(None);
+        }
+        let from = self.idx;
+        let Some(keyword) = self.advance().map(|t| t.span) else {
+            return Ok(None);
+        };
+        let read = self.parse_data_type();
+        let ends = self.at_argument_end(self.idx);
+        match (read, self.consumed_end()) {
+            (Some(Ok(data_type)), Some(end)) if ends => Ok(Some((keyword, data_type, end))),
+            (Some(Err(e)), _) if e.kind.is_resource_exhaustion() => Err(e),
+            (Some(Ok(_) | Err(_)) | None, _) => {
+                self.idx = from;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Whether the token at `at` ends a call's argument: `,` or `)`.
+    fn at_argument_end(&self, at: usize) -> bool {
+        self.tokens.get(at).is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Punctuation(Punctuation::Comma | Punctuation::RParen)
+            )
+        })
+    }
+
     /// The argument of a call the dialect says names a data type
     /// ([`crate::dialect::Dialect::non_value_arguments`]): a data type
     /// written by name up to the next `,` or `)`. Any other argument there
@@ -1477,7 +1570,7 @@ impl<'a> Parser<'a> {
         is_openrowset: bool,
         lparen_span: Span,
     ) -> ParseResult<crate::ast::AstFunctionArg> {
-        use crate::lexer::{IdentifierKind, Punctuation};
+        use crate::lexer::IdentifierKind;
         let from = self.idx;
         let name = self.peek().filter(|t| {
             matches!(
@@ -1491,15 +1584,11 @@ impl<'a> Parser<'a> {
         });
         if let Some(start) = name.map(|t| t.span.start) {
             let read = self.parse_data_type();
-            let ends = self.peek().is_some_and(|t| {
-                matches!(
-                    t.kind,
-                    TokenKind::Punctuation(Punctuation::Comma | Punctuation::RParen)
-                )
-            });
+            let ends = self.at_argument_end(self.idx);
             match (read, self.consumed_end()) {
                 (Some(Ok(data_type)), Some(end)) if ends => {
                     return Ok(crate::ast::AstFunctionArg::DataType {
+                        named: None,
                         data_type,
                         span: Span { start, end },
                     });
@@ -1631,7 +1720,6 @@ impl<'a> Parser<'a> {
         function: Span,
         position: usize,
     ) -> Option<crate::ast::AstFunctionArg> {
-        use crate::lexer::Punctuation;
         let name = self
             .source
             .get(function.start as usize..function.end as usize)?;
@@ -1642,13 +1730,7 @@ impl<'a> Parser<'a> {
             Some(stage) => stage,
             None => self.object_ref_at(self.idx, self.id_gen.next())?,
         };
-        let ends = self.tokens.get(next).is_some_and(|t| {
-            matches!(
-                t.kind,
-                TokenKind::Punctuation(Punctuation::Comma | Punctuation::RParen)
-            )
-        });
-        if !ends {
+        if !self.at_argument_end(next) {
             return None;
         }
         // From the argument's first token: a stage's `@` included.
@@ -1966,6 +2048,7 @@ impl<'a> Parser<'a> {
                     crate::ast::AstFunctionArg::Unparsed { .. }
                     | crate::ast::AstFunctionArg::DataType { .. }
                     | crate::ast::AstFunctionArg::NonValue { .. }
+                    | crate::ast::AstFunctionArg::Stage { .. }
                     | crate::ast::AstFunctionArg::Introduced {
                         value:
                             crate::ast::AstIntroducedValue::DataType { .. }

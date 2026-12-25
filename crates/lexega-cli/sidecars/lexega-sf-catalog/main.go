@@ -6,7 +6,8 @@
 // It connects to one Snowflake account, reads metadata — SHOW output,
 // INFORMATION_SCHEMA and the SNOWFLAKE.ACCOUNT_USAGE views for tables,
 // columns, constraints, policies, tags and grants — and emits a
-// schema_version=2 CatalogSnapshot JSON consumed by the Rust engine.
+// CatalogSnapshot JSON consumed by the Rust engine: schema_version=3 with the
+// definitions of views, routines, tasks and the like, 2 without.
 //
 // Invocation contract (driven by `lexega catalog pull`):
 //
@@ -30,6 +31,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -232,6 +234,10 @@ type CatalogSnapshot struct {
 	Policies         []CatalogPolicy          `json:"policies,omitempty"`
 	PolicyReferences []CatalogPolicyReference `json:"policy_references,omitempty"`
 	Grants           *CatalogGrants           `json:"grants,omitempty"`
+
+	Definitions       []Definition        `json:"definitions,omitempty"`
+	DefinitionsUnread []UnreadDefinitions `json:"definitions_unread,omitempty"`
+	ListedAt          string              `json:"listed_at,omitempty"`
 }
 
 type pullArgs struct {
@@ -261,6 +267,8 @@ type pullArgs struct {
 	// Grant graph options
 	IncludeGrants bool
 	MaxGrants     int
+
+	Definitions definitionOptions
 }
 
 func progressf(format string, args ...any) {
@@ -308,12 +316,12 @@ func usage() {
 	fmt.Fprintf(os.Stderr, "  --user <name>\n")
 	fmt.Fprintf(os.Stderr, "  --role <role>\n")
 	fmt.Fprintf(os.Stderr, "  --warehouse <wh>\n")
-	fmt.Fprintf(os.Stderr, "  --auth snowflake|externalbrowser|jwt|oauth (default: snowflake)\n")
+	fmt.Fprintf(os.Stderr, "  --auth snowflake|externalbrowser|jwt|oauth|pat (default: snowflake; pat is a programmatic access token)\n")
 	fmt.Fprintf(os.Stderr, "  --password-env <ENV> (default: SNOWFLAKE_PASSWORD)\n")
 	fmt.Fprintf(os.Stderr, "  --password-stdin (read password from stdin; snowflake auth only)\n")
 	fmt.Fprintf(os.Stderr, "  --prompt-password (prompt on TTY; snowflake auth only)\n")
 	fmt.Fprintf(os.Stderr, "  --token-env <ENV> (default: SNOWFLAKE_TOKEN)\n")
-	fmt.Fprintf(os.Stderr, "  --token-stdin (read OAuth token from stdin; oauth auth only)\n")
+	fmt.Fprintf(os.Stderr, "  --token-stdin (read the token from stdin; oauth and pat auth only)\n")
 	fmt.Fprintf(os.Stderr, "  --private-key-path <file> (jwt only; PKCS8 PEM)\n")
 	fmt.Fprintf(os.Stderr, "\n")
 	fmt.Fprintf(os.Stderr, "Scope flags:\n")
@@ -321,6 +329,8 @@ func usage() {
 	fmt.Fprintf(os.Stderr, "  --exclude-db <DB> (repeatable)\n")
 	fmt.Fprintf(os.Stderr, "  --max-tables <n> (default: 0 = unlimited)\n")
 	fmt.Fprintf(os.Stderr, "\n")
+	fmt.Fprint(os.Stderr, definitionUsage("views, routines, tasks and the like",
+		"ask again only of the procedures changed since that snapshot"))
 	fmt.Fprintf(os.Stderr, "Tag flags:\n")
 	fmt.Fprintf(os.Stderr, "  --include-tag <TAG> (repeatable; pull tags with these names from ACCOUNT_USAGE)\n")
 	fmt.Fprintf(os.Stderr, "                      Example: --include-tag PII --include-tag SENSITIVE\n")
@@ -355,6 +365,7 @@ func parsePullArgs(argv []string) (pullArgs, error) {
 	fs.IntVar(&a.MaxTables, "max-tables", 0, "")
 	fs.BoolVar(&a.IncludeGrants, "include-grants", false, "")
 	fs.IntVar(&a.MaxGrants, "max-grants", 500000, "")
+	definitions := definitionFlags(fs)
 
 	var includeDB multiString
 	var excludeDB multiString
@@ -385,6 +396,12 @@ func parsePullArgs(argv []string) (pullArgs, error) {
 		return pullArgs{}, fmt.Errorf("invalid --provider: %q (this extractor reads Snowflake)", *provider)
 	}
 
+	options, err := definitions()
+	if err != nil {
+		return pullArgs{}, err
+	}
+	a.Definitions = options
+
 	if a.Account == "" {
 		return pullArgs{}, errors.New("--account is required")
 	}
@@ -393,7 +410,7 @@ func parsePullArgs(argv []string) (pullArgs, error) {
 	}
 
 	switch strings.ToLower(strings.TrimSpace(a.Auth)) {
-	case "snowflake", "externalbrowser", "jwt", "oauth":
+	case "snowflake", "externalbrowser", "jwt", "oauth", "pat":
 	default:
 		return pullArgs{}, fmt.Errorf("invalid --auth: %q", a.Auth)
 	}
@@ -452,6 +469,9 @@ func runPull(args pullArgs) error {
 				continue
 			}
 		}
+		if !args.Definitions.schemas.takesDatabase(candidate) {
+			continue
+		}
 		dbNames = append(dbNames, candidate)
 	}
 	if len(args.IncludeDB) > 0 && len(dbNames) == 0 {
@@ -469,12 +489,18 @@ func runPull(args pullArgs) error {
 	source := fmt.Sprintf("snowflake account=%s user=%s role=%s warehouse=%s auth=%v", cfg.Account, cfg.User, cfg.Role, cfg.Warehouse, cfg.Authenticator)
 	snapshot.Source = &source
 
+	definitions, err := newDefinitions(args.Out, args.Definitions)
+	if err != nil {
+		return err
+	}
+	defer definitions.abandon()
+
 	tablesSeen := 0
 
 	filteredToSpecificDBs := len(args.IncludeDB) > 0
 	for _, dbName := range dbNames {
 		progressf("Pulling %s ...", dbName)
-		dbEntry, tableCount, err := pullDatabase(ctx, db, dbName, args.MaxTables, &tablesSeen, filteredToSpecificDBs)
+		dbEntry, tableCount, err := pullDatabase(ctx, db, dbName, args.Definitions.schemas, args.MaxTables, &tablesSeen, filteredToSpecificDBs)
 		if err != nil {
 			return fmt.Errorf("pull database %s: %w", dbName, err)
 		}
@@ -487,6 +513,12 @@ func runPull(args pullArgs) error {
 		if args.MaxTables > 0 && tablesSeen >= args.MaxTables {
 			progressf("Reached max tables limit (%d); stopping.", args.MaxTables)
 			break
+		}
+	}
+
+	if !definitions.choice.none {
+		if err := pullDefinitions(db, args, definitions, dbNames, &snapshot); err != nil {
+			return fmt.Errorf("pull the definitions: %w", err)
 		}
 	}
 
@@ -535,6 +567,16 @@ func runPull(args pullArgs) error {
 		return strings.ToUpper(snapshot.Databases[i].Name.Name) < strings.ToUpper(snapshot.Databases[j].Name.Name)
 	})
 
+	if err := definitions.finish(); err != nil {
+		return fmt.Errorf("write the definitions: %w", err)
+	}
+	snapshot.Definitions, snapshot.DefinitionsUnread = definitions.found, definitions.unread
+	if err := args.Definitions.writeRights(func(ctx context.Context, rights *loginRights) error {
+		return askRights(ctx, db, rights)
+	}); err != nil {
+		return fmt.Errorf("write what the login may do: %w", err)
+	}
+
 	data, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return err
@@ -556,6 +598,133 @@ func runPull(args pullArgs) error {
 		}
 		progressf("Wrote catalog snapshot: %s", args.Out)
 	}
+	return nil
+}
+
+// adminRoles are the system's own roles that manage an account, its users or
+// everything in it.
+var adminRoles = []string{"ACCOUNTADMIN", "SECURITYADMIN", "SYSADMIN", "USERADMIN", "ORGADMIN", "GLOBALORGADMIN"}
+
+// askRights asks what the login may do in each role it can take on. An access
+// token can hold its session to one role of the many its user has, so a role
+// counts only where the session holds it already or can switch to it.
+func askRights(ctx context.Context, db *sql.DB, rights *loginRights) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	rows, err := queryRows(ctx, conn, "SELECT CURRENT_AVAILABLE_ROLES() AS roles")
+	if err != nil {
+		return err
+	}
+	var available []string
+	if err := json.Unmarshal([]byte(getFieldCI(rows[0], "roles")), &available); err != nil {
+		return fmt.Errorf("read the roles of this login: %w", err)
+	}
+	if len(available) == 0 {
+		return errors.New("Snowflake listed no role for this login")
+	}
+	asked := make([]string, len(available))
+	for at, role := range available {
+		asked[at] = fmt.Sprintf("IS_ROLE_IN_SESSION('%s') AS r%d", strings.NewReplacer(`\`, `\\`, "'", "''").Replace(role), at)
+	}
+	rows, err = queryRows(ctx, conn, "SELECT "+strings.Join(asked, ", "))
+	if err != nil {
+		return err
+	}
+	inSession := map[string]bool{}
+	for at, role := range available {
+		inSession[role] = strings.EqualFold(getFieldCI(rows[0], fmt.Sprintf("r%d", at)), "true")
+	}
+	takesOn := func(role string) bool {
+		_, err := conn.ExecContext(ctx, "USE ROLE "+quoteIdent(role))
+		return err == nil
+	}
+	for _, admin := range adminRoles {
+		if slices.Contains(available, admin) && (inSession[admin] || takesOn(admin)) {
+			rights.Admin = admin
+			return nil
+		}
+	}
+	// Snowflake shows a grant only to a role that may use what it is on: those
+	// of the session first, then each other one as itself.
+	sort.SliceStable(available, func(i, j int) bool { return inSession[available[i]] && !inSession[available[j]] })
+	found := map[string]bool{}
+	for _, role := range available {
+		if !inSession[role] && !takesOn(role) {
+			continue
+		}
+		grants, err := queryRows(ctx, conn, "SHOW GRANTS TO ROLE "+quoteIdent(role))
+		if err != nil {
+			rights.unchecked(fmt.Errorf("role %s: %w", role, err))
+			continue
+		}
+		for _, grant := range grants {
+			privilege, on := getFieldCI(grant, "privilege"), getFieldCI(grant, "granted_on")
+			if privilege == "MANAGE GRANTS" {
+				rights.Admin = privilege
+				return nil
+			}
+			if changes(privilege, on) {
+				found[getFieldCI(grant, "name")] = true
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	names := make([]string, 0, len(found))
+	for name := range found {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		rights.canChange(name)
+	}
+	return nil
+}
+
+// changes says whether a privilege lets its holder change rows or drop
+// tables. Tables are of several kinds, such as TABLE and INTERACTIVE_TABLE.
+func changes(privilege, on string) bool {
+	switch privilege {
+	case "INSERT", "UPDATE", "DELETE", "TRUNCATE":
+		return strings.HasSuffix(on, "TABLE")
+	case "OWNERSHIP":
+		return strings.HasSuffix(on, "TABLE") || on == "SCHEMA" || on == "DATABASE"
+	default:
+		return false
+	}
+}
+
+// pullDefinitions adds the definitions of the databases chosen to snapshot.
+func pullDefinitions(db *sql.DB, args pullArgs, found *definitionsFound, dbNames []string, snapshot *CatalogSnapshot) error {
+	ctx, cancel := context.WithTimeout(context.Background(), definitionsTimeout)
+	defer cancel()
+	definitions := definitionPuller{
+		query:            func(ctx context.Context, q string) ([]map[string]string, error) { return queryRows(ctx, db, q) },
+		definitionsFound: found,
+	}
+	clock, err := definitions.query(ctx, "SELECT "+utcOf("CURRENT_TIMESTAMP()")+` AS "listed_at"`)
+	if err != nil {
+		return fmt.Errorf("read the account's clock: %w", err)
+	}
+	if len(clock) == 1 {
+		snapshot.ListedAt = getFieldCI(clock[0], "listed_at")
+	}
+	for _, dbName := range dbNames {
+		// Snowflake's own database, read only where it is asked for.
+		if strings.EqualFold(dbName, "SNOWFLAKE") && len(args.IncludeDB) == 0 {
+			continue
+		}
+		before := len(definitions.found)
+		if err := definitions.database(ctx, dbName); err != nil {
+			return fmt.Errorf("%s: %w", dbName, err)
+		}
+		progressf("  %s: definitions=%d", dbName, len(definitions.found)-before)
+	}
+	snapshot.SchemaVersion = schemaVersionWithDefinitions
 	return nil
 }
 
@@ -610,8 +779,11 @@ func snowflakeConfig(args pullArgs) (gosnowflake.Config, error) {
 	case "externalbrowser":
 		cfg.Authenticator = gosnowflake.AuthTypeExternalBrowser
 		// Password not required.
-	case "oauth":
+	case "oauth", "pat":
 		cfg.Authenticator = gosnowflake.AuthTypeOAuth
+		if strings.EqualFold(strings.TrimSpace(args.Auth), "pat") {
+			cfg.Authenticator = gosnowflake.AuthTypePat
+		}
 		tokBytes, err := resolveTokenBytes(args)
 		if err != nil {
 			return gosnowflake.Config{}, err
@@ -800,7 +972,7 @@ func listDatabases(ctx context.Context, db *sql.DB) ([]string, error) {
 	return names, nil
 }
 
-func pullDatabase(ctx context.Context, db *sql.DB, dbName string, maxTables int, tablesSeen *int, filteredToSpecificDBs bool) (CatalogDatabase, int, error) {
+func pullDatabase(ctx context.Context, db *sql.DB, dbName string, chosen schemaFilter, maxTables int, tablesSeen *int, filteredToSpecificDBs bool) (CatalogDatabase, int, error) {
 	// Defensive normalization: Snowflake system object names can show up with incidental whitespace
 	// depending on driver/result formatting. Normalize once so special cases (like SNOWFLAKE) are
 	// reliably detected.
@@ -815,6 +987,7 @@ func pullDatabase(ctx context.Context, db *sql.DB, dbName string, maxTables int,
 	if err != nil {
 		return CatalogDatabase{}, 0, err
 	}
+	tableRows = chosen.of(tableRows, dbName, "table_schema")
 
 	// Query constraints (best-effort). These INFORMATION_SCHEMA/ACCOUNT_USAGE queries can be expensive on large DBs.
 	// We keep them database-scoped for determinism and to avoid SHOW 10k limits.
@@ -872,6 +1045,9 @@ func pullDatabase(ctx context.Context, db *sql.DB, dbName string, maxTables int,
 		"SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, ORDINAL_POSITION FROM %s.INFORMATION_SCHEMA.COLUMNS",
 		quoteIdent(dbName),
 	)
+	if clause := chosen.clause("TABLE_SCHEMA", "'", tableRows, "table_schema"); clause != "" {
+		columnsSQL += " WHERE " + clause
+	}
 	colRows, err := queryRows(ctx, db, columnsSQL)
 	if err != nil {
 		return CatalogDatabase{}, 0, err
@@ -1317,7 +1493,12 @@ func quoteIdent(name string) string {
 	return "\"" + escaped + "\""
 }
 
-func queryRows(ctx context.Context, db *sql.DB, q string) ([]map[string]string, error) {
+// querier is a pool of connections, or one of them.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func queryRows(ctx context.Context, db querier, q string) ([]map[string]string, error) {
 	rows, err := db.QueryContext(ctx, q)
 	if err != nil {
 		return nil, err

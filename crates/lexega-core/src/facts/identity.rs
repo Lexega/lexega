@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 
 use crate::lexer::token::Span;
 
-use super::catalog::{CatalogTag, ColumnLineage, Nullability, TaintLabel};
+use super::catalog::{CatalogTag, ColumnLineage, DeclaredFrom, Nullability, TaintLabel};
 use super::literal::DataType;
 
 /// A SQL identifier. Carries the `raw` form (as written, with quoting and
@@ -215,6 +215,38 @@ impl IdentName {
             normalized,
             origin,
         }
+    }
+
+    /// The name of `kind` that folds to `key`, which the engine makes
+    /// ([`TextOrigin::Plain`]), spelled so that it reads back as that name.
+    #[doc(hidden)]
+    pub fn of_key(
+        key: &crate::context::node_metadata::IdentKey,
+        kind: crate::dialect::NameKind,
+    ) -> Self {
+        Self {
+            raw: crate::ir::lower::written_as(key, kind)
+                .unwrap_or_else(|| key.as_str().to_string()),
+            normalized: key.as_str().to_string(),
+            origin: TextOrigin::Plain,
+        }
+    }
+
+    /// A column's `name`, made of what `origin` says: folded as it is
+    /// compared, and spelled so that it reads back as that name.
+    #[doc(hidden)]
+    pub fn column(name: &crate::ir::column::ColumnName, origin: TextOrigin) -> Self {
+        Self {
+            raw: name.written(),
+            normalized: name.key().into_inner(),
+            origin,
+        }
+    }
+
+    /// Where the statement writes the name, where it does.
+    #[doc(hidden)]
+    pub fn written_span(&self) -> Option<Span> {
+        self.origin.span()
     }
 
     /// The name `raw` spells, which the engine or a catalog makes
@@ -605,9 +637,12 @@ impl TableRef {
     /// and names no table the check knows where `session` does not know one
     /// of them.
     pub(crate) fn placed_in(&self, sql: &str, session: &crate::ir::SessionContext) -> Self {
+        // A table variable is the session's own: no part comes from it.
         let held = match self.scope {
             crate::ir::ddl_plan::NameScope::Session => true,
-            crate::ir::ddl_plan::NameScope::Catalog => false,
+            crate::ir::ddl_plan::NameScope::Catalog | crate::ir::ddl_plan::NameScope::Temporary => {
+                false
+            }
         };
         if self.unknown.is_some() || held {
             return self.clone();
@@ -630,12 +665,21 @@ impl TableRef {
         }
         let mut database = self.database.as_ref().map(|part| part.raw.clone());
         let mut schema = self.schema.as_ref().map(|part| part.raw.clone());
-        let unknown = session.unknown_left_out(&database, &schema);
-        session.place(&mut database, &mut schema);
+        let unknown = self.scope.place(session, &mut database, &mut schema);
+        // A temporary table's parts are the dialect's, over any written.
+        let written_kept = match self.scope {
+            crate::ir::ddl_plan::NameScope::Catalog | crate::ir::ddl_plan::NameScope::Session => {
+                true
+            }
+            crate::ir::ddl_plan::NameScope::Temporary => false,
+        };
         let part = |kept: &Option<IdentName>, placed: Option<String>| {
-            kept.clone().or_else(|| {
-                placed.map(|s| IdentName::plain_as(s, crate::dialect::NameKind::Relation))
-            })
+            let placed =
+                || placed.map(|s| IdentName::plain_as(s, crate::dialect::NameKind::Relation));
+            match written_kept {
+                true => kept.clone().or_else(placed),
+                false => placed().or_else(|| kept.clone()),
+            }
         };
         let mut placed = Self::new(
             self.name.clone(),
@@ -695,6 +739,55 @@ impl TableRef {
         written.extend(segments);
         self.written = written.join(".");
         self
+    }
+
+    /// The routine `identity` names, the parts it leaves out as `session`
+    /// gives them: a call writes `written` for its own name, or a synonym's
+    /// where another stands for it.
+    #[doc(hidden)]
+    pub fn of_routine(
+        identity: &super::reasoning::TableIdentity,
+        written: &IdentName,
+        session: &crate::ir::SessionContext,
+    ) -> Self {
+        use crate::dialect::NameKind;
+        let part = |key: &crate::IdentKey| {
+            let name = key.as_str().to_string();
+            IdentName::from_parts(name.clone(), name, TextOrigin::Plain)
+        };
+        let own = IdentName::plain_as(written.raw.as_str(), NameKind::Relation);
+        let name = match own.normalized == identity.name.as_str() {
+            true => IdentName::plain_as(written.raw.as_str(), NameKind::Routine),
+            false => part(&identity.name),
+        };
+        Self::new(
+            name,
+            identity.schema.as_ref().map(part),
+            identity.database.as_ref().map(part),
+            TextOrigin::Plain,
+        )
+        .placed_in("", session)
+    }
+
+    /// This routine on the linked server `server`, where its name names one.
+    #[doc(hidden)]
+    pub fn on_server(self, server: Option<&crate::IdentKey>) -> Self {
+        let Some(server) = server else {
+            return self;
+        };
+        let name = server.as_str().to_string();
+        self.with_server(Some(IdentName::from_parts(
+            name.clone(),
+            name,
+            TextOrigin::Plain,
+        )))
+    }
+
+    /// The object of this name in `schema` of the database in use, whatever
+    /// parts the name writes.
+    pub(crate) fn placed_in_schema(&self, schema: &str) -> Self {
+        let schema = IdentName::plain_as(schema, crate::dialect::NameKind::Relation);
+        Self::new(self.name.clone(), Some(schema), None, self.origin)
     }
 
     /// This name in `owner`'s database, where it names none: T-SQL's
@@ -808,15 +901,30 @@ impl TableRef {
 pub struct ColumnRef {
     pub name: IdentName,
     /// The table, model or DML target the column belongs to, where the
-    /// engine knows it. `None` for a column of a CTE, a subquery or an
-    /// expression, and for one no source is known to hold.
+    /// engine knows it; for a column of a table function a user defined, the
+    /// function. `None` for a column of a CTE, a subquery or an expression,
+    /// and for one no source is known to hold.
     pub table: Option<TableRef>,
     pub source_span: Option<Span>,
-    /// Catalog-driven type when known.
+    /// The type the catalog, or a `CREATE TABLE` or `ALTER TABLE` in the
+    /// files checked, declares.
     pub data_type: Option<DataType>,
+    /// What declares `data_type`; absent where that is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_type_from: Option<DeclaredFrom>,
     pub catalog_tags: Vec<CatalogTag>,
     pub nullability: Nullability,
+    /// What declares the column nullable or `NOT NULL`, where `nullability`
+    /// is `catalog_nullable`, `catalog_non_nullable`, or `derived_nullable`
+    /// with the reason `derived_from_nullable_inputs`. Absent for any other,
+    /// for a column of several tables that say it differently, and where the
+    /// rows the script wrote show it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nullability_from: Option<DeclaredFrom>,
     pub taint_labels: Vec<TaintLabel>,
+    /// The table column the column is, unchanged, followed through CTEs and
+    /// derived tables. Absent for a computed column, and where lineage is not
+    /// analysed.
     pub lineage: Option<ColumnLineage>,
 }
 
@@ -830,8 +938,10 @@ impl ColumnRef {
             table,
             source_span: None,
             data_type: None,
+            data_type_from: None,
             catalog_tags: Vec::new(),
             nullability: Nullability::Unknown,
+            nullability_from: None,
             taint_labels: Vec::new(),
             lineage: None,
         }
@@ -1015,6 +1125,8 @@ pub enum ObjectKind {
     RestrictedSessionScope,
     /// Snowflake snapshot.
     Snapshot,
+    /// An instance of a Snowflake class (`SNOWFLAKE.ML.FORECAST m`).
+    ClassInstance,
     /// Snowflake snapshot policy.
     SnapshotPolicy,
     /// Snowflake snapshot set.
@@ -1152,6 +1264,7 @@ impl ObjectKind {
             | ObjectKind::PrivacyPolicy
             | ObjectKind::RestrictedSessionScope
             | ObjectKind::Snapshot
+            | ObjectKind::ClassInstance
             | ObjectKind::SnapshotPolicy
             | ObjectKind::SnapshotSet
             | ObjectKind::StorageLifecyclePolicy
@@ -1262,6 +1375,7 @@ impl From<&crate::ast::AstObjectKind> for ObjectKind {
             A::PrivacyPolicy => ObjectKind::PrivacyPolicy,
             A::RestrictedSessionScope => ObjectKind::RestrictedSessionScope,
             A::Snapshot => ObjectKind::Snapshot,
+            A::ClassInstance => ObjectKind::ClassInstance,
             A::SnapshotPolicy => ObjectKind::SnapshotPolicy,
             A::SnapshotSet => ObjectKind::SnapshotSet,
             A::StorageLifecyclePolicy => ObjectKind::StorageLifecyclePolicy,
@@ -1399,6 +1513,7 @@ impl ObjectKind {
             Self::PrivacyPolicy => "privacy policy",
             Self::RestrictedSessionScope => "restricted session scope",
             Self::Snapshot => "snapshot",
+            Self::ClassInstance => "class instance",
             Self::SnapshotPolicy => "snapshot policy",
             Self::SnapshotSet => "snapshot set",
             Self::StorageLifecyclePolicy => "storage lifecycle policy",
@@ -1446,6 +1561,10 @@ pub struct PrincipalRef {
     pub kind: PrincipalKind,
     pub name: IdentName,
     pub source_span: Option<Span>,
+    /// Snowflake `SHARE IN APPLICATION PACKAGE p`: the share of the package
+    /// `name` names, which every account the application is installed in reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub application_package: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

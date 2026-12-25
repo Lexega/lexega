@@ -134,6 +134,10 @@ pub struct FuncCallExpr {
     /// `STRUCT` named with `AS` (`STRUCT(1 AS x)`), in the order written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_args: Vec<NamedArgument>,
+    /// The stages it is passed (Snowflake `GET_PRESIGNED_URL(@s/a,
+    /// 'x.pdf')`), which `args` leaves out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<StageArgument>,
     /// Catalog-flagged: `CURRENT_DATE`, `NOW`, `GETDATE`, etc.
     pub is_temporal: bool,
     pub is_deterministic: bool,
@@ -142,6 +146,19 @@ pub struct FuncCallExpr {
     /// `true` when the function name resolves to a catalog entry.
     pub catalog_resolved: bool,
     pub source_span: Option<Span>,
+}
+
+/// A stage passed to a function.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct StageArgument {
+    /// Its place among the call's written arguments, from 0.
+    pub position: usize,
+    pub stage: super::identity::TableRef,
+    /// The path within the stage, as written after its `/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// An argument given by name (`name => value`), or a `STRUCT` field
@@ -306,53 +323,6 @@ pub enum BinaryOp {
     Other(IdentName),
 }
 
-impl BinaryOp {
-    /// The connective this operator is, where it is `and` or `or`.
-    pub(crate) fn connective(&self) -> Option<LogicalChainOp> {
-        match self {
-            Self::And => Some(LogicalChainOp::And),
-            Self::Or => Some(LogicalChainOp::Or),
-            Self::Eq
-            | Self::Neq
-            | Self::Lt
-            | Self::Lte
-            | Self::Gt
-            | Self::Gte
-            | Self::IsDistinctFrom
-            | Self::IsNotDistinctFrom
-            | Self::Like
-            | Self::ILike
-            | Self::NotLike
-            | Self::NotILike
-            | Self::Similar
-            | Self::NotSimilar
-            | Self::In
-            | Self::NotIn
-            | Self::Add
-            | Self::Sub
-            | Self::Mul
-            | Self::Div
-            | Self::Mod
-            | Self::Pow
-            | Self::Concat
-            | Self::BitAnd
-            | Self::BitOr
-            | Self::BitXor
-            | Self::ShiftLeft
-            | Self::ShiftRight
-            | Self::JsonGet
-            | Self::JsonGetText
-            | Self::ArrayContains
-            | Self::ArrayOverlap
-            | Self::MatchesRegex
-            | Self::NotMatchesRegex
-            | Self::MatchesRegexInsensitive
-            | Self::NotMatchesRegexInsensitive
-            | Self::Other(_) => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -488,8 +458,18 @@ pub enum CastKind {
     Strict,
     /// `TRY_CAST(expr AS type)` — returns NULL on conversion error.
     Try,
-    /// Snowflake `SAFE_CAST(expr AS type)` — returns NULL on error.
+    /// BigQuery `SAFE_CAST(expr AS type)` — returns NULL on error.
     Safe,
+}
+
+impl CastKind {
+    /// Whether a value that does not convert is NULL, not an error.
+    pub fn null_on_failure(self) -> bool {
+        match self {
+            Self::Strict => false,
+            Self::Try | Self::Safe => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -508,10 +488,46 @@ pub struct SubqueryExpr {
     pub kind: SubqueryKind,
     pub correlated: bool,
     pub source_span: Option<Span>,
-    /// Inner facts. `Box`ed to break the recursion in the type.
-    /// Recursive predicates can traverse via
-    /// `subquery.inner_facts.scopes.exists.<sub-path>`.
-    pub inner_facts: Box<super::query::QueryFacts>,
+    /// The facts of the subquery's query. A rule's path goes on in them
+    /// (`subquery.inner_facts.scopes`). Printed facts hold a number here:
+    /// the query's place in `nested_queries`, where 0 is the first.
+    #[cfg_attr(feature = "schema", schemars(with = "super::query::QueryFacts"))]
+    pub inner_facts: NestedQuery,
+}
+
+/// A nested query, by its place in the `nested_queries` of the statement, or
+/// of the side of a diff, that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NestedQuery(pub u32);
+
+/// The nested queries one reading of a statement finds, numbered on from
+/// those the readings before it found.
+#[derive(Debug, Default)]
+pub struct NestedQueries {
+    before: u32,
+    queries: Vec<super::query::QueryFacts>,
+}
+
+impl NestedQueries {
+    /// Those of a reading of a statement `before` queries were found in.
+    pub fn after(before: usize) -> Self {
+        Self {
+            before: before as u32,
+            queries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn hold(&mut self, query: super::query::QueryFacts) -> NestedQuery {
+        let place = NestedQuery(self.before + self.queries.len() as u32);
+        self.queries.push(query);
+        place
+    }
+
+    /// The queries this reading found.
+    pub fn into_queries(self) -> Vec<super::query::QueryFacts> {
+        self.queries
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

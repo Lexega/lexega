@@ -13,15 +13,15 @@ use crate::{ast, catalog, dialect, facts, ir, IdentKey};
 /// A write a statement makes into a table, as a trigger on the table sees
 /// it ([`statement_writes`]).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct TableWrite {
+pub struct TableWrite {
     /// The table, its parts as written: none filled from a session.
     pub(crate) target: crate::context::node_metadata::TableRef,
     /// The events the write raises.
-    pub(crate) events: catalog::WriteEvents,
+    pub events: catalog::WriteEvents,
     /// The columns its update assigns.
-    pub(crate) updated: catalog::UpdatedColumns,
+    pub updated: catalog::UpdatedColumns,
     /// It writes the table alone, none of its children (`ONLY`).
-    pub(crate) only: bool,
+    pub only: bool,
 }
 
 impl TableWrite {
@@ -60,7 +60,7 @@ impl TableWrite {
                 merge_updated(branches, name),
                 *only,
             ),
-            PlanWrite::Rows { target } => (
+            PlanWrite::Rows { target, .. } => (
                 *target,
                 catalog::WriteKind::Insert.events(),
                 catalog::UpdatedColumns::NONE,
@@ -86,9 +86,7 @@ impl TableWrite {
 /// writes the table alone (`ONLY`): a load's target; each table a
 /// `TRUNCATE` names, or its one target where it lists none. Any other plan
 /// writes none.
-pub(crate) fn ddl_written_tables(
-    plan: &ir::ddl_plan::DdlPlan,
-) -> Vec<(&ir::ddl_plan::DdlTarget, bool)> {
+pub fn ddl_written_tables(plan: &ir::ddl_plan::DdlPlan) -> Vec<(&ir::ddl_plan::DdlTarget, bool)> {
     match plan.action {
         ir::ddl_plan::DdlAction::BulkLoad => {
             plan.target.iter().map(|target| (target, false)).collect()
@@ -174,9 +172,9 @@ pub(crate) fn statement_writes(
                 return Vec::new();
             };
             let name = |column: &ir::ColumnId| {
-                bindings.get(*column).map(|binding| {
-                    IdentKey::new_as(&binding.display_name, ir::normalize::NameKind::Column)
-                })
+                bindings
+                    .get(*column)
+                    .map(|binding| binding.display_name.key())
             };
             let mut writes = Vec::new();
             plan_writes(&plan, &mut writes);
@@ -223,7 +221,7 @@ pub(crate) fn statement_writes(
 /// row it adds meets on a key (`replace_into`), one that puts its rows in
 /// place of every row (`overwrite`), or one that acts on a conflict as
 /// `on_conflict` says.
-pub(super) fn insert_kind(
+pub fn insert_kind(
     replace_into: bool,
     overwrite: bool,
     on_conflict: Option<&ir::OnConflict>,
@@ -260,20 +258,6 @@ fn merge_events(branches: &[ir::MergeBranch]) -> catalog::WriteEvents {
             };
             events.union(kind.events())
         })
-}
-
-/// A write a statement makes into a relation ([`RelationReading::written_rows`]).
-pub(super) struct StatementWrite {
-    /// The relation, named as written.
-    pub(super) target: crate::context::node_metadata::TableRef,
-    /// The rows written; `None` where rows are only removed.
-    pub(super) rows: Option<catalog::WrittenRows>,
-    /// The events the write raises.
-    pub(super) events: catalog::WriteEvents,
-    /// The columns its update assigns.
-    pub(super) updated: catalog::UpdatedColumns,
-    /// It writes the table alone, none of its children (`ONLY`).
-    pub(super) only: bool,
 }
 
 /// The columns `assignments` assign, `name` naming each; not read where a
@@ -334,37 +318,4 @@ fn merge_updated(
         }
     }
     catalog::UpdatedColumns::Named(columns)
-}
-
-/// What the branches of a `MERGE` write into its target, `name` naming
-/// each column it writes: rows not known where a branch inserts, or sets
-/// every column by name the catalog does not list; else the columns the
-/// branches set.
-pub(super) fn merge_written(
-    branches: &[ir::MergeBranch],
-    name: &dyn Fn(&ir::ColumnId) -> Option<IdentKey>,
-) -> catalog::WrittenRows {
-    let mut assigned = Vec::new();
-    for branch in branches {
-        match &branch.action {
-            ir::MergeAction::Insert { .. }
-            | ir::MergeAction::InsertStar { .. }
-            | ir::MergeAction::InsertAllByName { .. } => return catalog::WrittenRows::Unknown,
-            ir::MergeAction::Update { assignments } => assigned.extend(
-                assignments
-                    .iter()
-                    .flat_map(|assignment| &assignment.columns)
-                    .filter_map(name),
-            ),
-            ir::MergeAction::UpdateSetStar { columns, .. }
-            | ir::MergeAction::UpdateAllByName { columns } => {
-                if columns.is_empty() {
-                    return catalog::WrittenRows::Unknown;
-                }
-                assigned.extend(columns.iter().filter_map(|column| name(&column.written)));
-            }
-            ir::MergeAction::Delete | ir::MergeAction::DoNothing => {}
-        }
-    }
-    catalog::WrittenRows::Assigned(assigned)
 }

@@ -3,8 +3,8 @@
 
 use lexega_syntax::ast::{
     AstColumnRef, AstFrameBoundKind, AstGroupByVariant, AstJoinKind, AstLiteral, AstProjectionKind,
-    AstSelectItem, AstSetModifier, AstSetOpKind, AstSetQuantifier, AstStmt, AstWindowFrameKind,
-    ProjectionItemKind,
+    AstSelectItem, AstSetBranch, AstSetModifier, AstSetOpKind, AstSetQuantifier, AstStmt,
+    AstWindowFrameKind, ProjectionItemKind,
 };
 use lexega_syntax::syntax::SyntaxArena;
 use lexega_syntax::{parse_select_from_tokens, parse_sql, parse_stmt, tokenize, AstExpr};
@@ -1783,11 +1783,11 @@ fn ast_set_select_union_basic() {
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
         AstStmt::SetSelect(set) => {
-            assert!(matches!(set.op, AstSetOpKind::Union));
-            assert!(matches!(set.modifier, AstSetModifier::None));
+            assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
+            assert!(matches!(set.rest[0].modifier, AstSetModifier::None));
 
             // Left SELECT: SELECT 1
-            let left_sel = match &*set.left {
+            let left_sel = match &*set.first {
                 AstStmt::Select(sel) => sel,
                 _ => panic!("expected left operand to be SELECT"),
             };
@@ -1810,7 +1810,7 @@ fn ast_set_select_union_basic() {
             }
 
             // Right SELECT: SELECT 2
-            let right_sel = match &*set.right {
+            let right_sel = match &set.rest[0].query {
                 AstStmt::Select(sel) => sel,
                 _ => panic!("expected right operand to be SELECT"),
             };
@@ -1844,11 +1844,11 @@ fn ast_set_select_union_all_basic() {
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
         AstStmt::SetSelect(set) => {
-            assert!(matches!(set.op, AstSetOpKind::Union));
-            assert!(matches!(set.modifier, AstSetModifier::All));
+            assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
+            assert!(matches!(set.rest[0].modifier, AstSetModifier::All));
 
             // Left SELECT: SELECT 1
-            let left_sel = match &*set.left {
+            let left_sel = match &*set.first {
                 AstStmt::Select(sel) => sel,
                 _ => panic!("expected left operand to be SELECT"),
             };
@@ -1871,7 +1871,7 @@ fn ast_set_select_union_all_basic() {
             }
 
             // Right SELECT: SELECT 2
-            let right_sel = match &*set.right {
+            let right_sel = match &set.rest[0].query {
                 AstStmt::Select(sel) => sel,
                 _ => panic!("expected right operand to be SELECT"),
             };
@@ -1905,12 +1905,13 @@ fn ast_set_select_union_chain_basic() {
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
         AstStmt::SetSelect(outer) => {
-            // Outer: (SELECT 1 UNION SELECT 2) UNION SELECT 3
-            assert!(matches!(outer.op, AstSetOpKind::Union));
-            assert!(matches!(outer.modifier, AstSetModifier::None));
+            // SELECT 1, then UNION SELECT 2, then UNION SELECT 3
+            assert_eq!(outer.rest.len(), 2);
+            assert!(matches!(outer.rest[1].op, AstSetOpKind::Union));
+            assert!(matches!(outer.rest[1].modifier, AstSetModifier::None));
 
-            // Right of outer: SELECT 3
-            let right_sel = match &*outer.right {
+            // The last query: SELECT 3
+            let right_sel = match &outer.rest[1].query {
                 AstStmt::Select(sel) => sel,
                 _ => panic!("expected right operand of outer to be SELECT"),
             };
@@ -1932,18 +1933,14 @@ fn ast_set_select_union_chain_basic() {
                 _ => panic!("expected columns projection in right-most SELECT"),
             }
 
-            // Left of outer: a nested SetSelect for SELECT 1 UNION SELECT 2
-            let inner = match &*outer.left {
-                AstStmt::SetSelect(s) => s,
-                _ => panic!("expected left operand of outer to be nested SetSelect"),
-            };
-            assert!(matches!(inner.op, AstSetOpKind::Union));
-            assert!(matches!(inner.modifier, AstSetModifier::None));
-            let inner_left_sel = match &*inner.left {
+            // Before it: SELECT 1 UNION SELECT 2
+            assert!(matches!(outer.rest[0].op, AstSetOpKind::Union));
+            assert!(matches!(outer.rest[0].modifier, AstSetModifier::None));
+            let inner_left_sel = match &*outer.first {
                 AstStmt::Select(sel) => sel,
                 _ => panic!("expected inner left to be SELECT"),
             };
-            let inner_right_sel = match &*inner.right {
+            let inner_right_sel = match &outer.rest[0].query {
                 AstStmt::Select(sel) => sel,
                 _ => panic!("expected inner right to be SELECT"),
             };
@@ -2272,11 +2269,11 @@ fn ast_set_select_intersect_basic() {
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
         AstStmt::SetSelect(set) => {
-            assert!(matches!(set.op, AstSetOpKind::Intersect));
-            assert!(matches!(set.modifier, AstSetModifier::None));
+            assert!(matches!(set.rest[0].op, AstSetOpKind::Intersect));
+            assert!(matches!(set.rest[0].modifier, AstSetModifier::None));
 
             // Left SELECT: SELECT 1
-            let left_sel = match &*set.left {
+            let left_sel = match &*set.first {
                 AstStmt::Select(sel) => sel,
                 _ => panic!("expected left operand to be SELECT"),
             };
@@ -2299,7 +2296,7 @@ fn ast_set_select_intersect_basic() {
             }
 
             // Right SELECT: SELECT 1
-            let right_sel = match &*set.right {
+            let right_sel = match &set.rest[0].query {
                 AstStmt::Select(sel) => sel,
                 _ => panic!("expected right operand to be SELECT"),
             };
@@ -2333,11 +2330,11 @@ fn ast_set_select_except_basic() {
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
         AstStmt::SetSelect(set) => {
-            assert!(matches!(set.op, AstSetOpKind::Except));
-            assert!(matches!(set.modifier, AstSetModifier::None));
+            assert!(matches!(set.rest[0].op, AstSetOpKind::Except));
+            assert!(matches!(set.rest[0].modifier, AstSetModifier::None));
 
             // Left SELECT: SELECT 1
-            let left_sel = match &*set.left {
+            let left_sel = match &*set.first {
                 AstStmt::Select(sel) => sel,
                 _ => panic!("expected left operand to be SELECT"),
             };
@@ -2360,7 +2357,7 @@ fn ast_set_select_except_basic() {
             }
 
             // Right SELECT: SELECT 2
-            let right_sel = match &*set.right {
+            let right_sel = match &set.rest[0].query {
                 AstStmt::Select(sel) => sel,
                 _ => panic!("expected right operand to be SELECT"),
             };
@@ -2396,15 +2393,15 @@ fn ast_set_select_parenthesized_left() {
     match stmt {
         AstStmt::SetSelect(outer) => {
             // Outer operation should be EXCEPT
-            assert!(matches!(outer.op, AstSetOpKind::Except));
-            assert!(matches!(outer.modifier, AstSetModifier::None));
+            assert!(matches!(outer.rest[0].op, AstSetOpKind::Except));
+            assert!(matches!(outer.rest[0].modifier, AstSetModifier::None));
 
             // Left should be a nested SetSelect (UNION)
-            match &*outer.left {
+            match &*outer.first {
                 AstStmt::SetSelect(inner) => {
-                    assert!(matches!(inner.op, AstSetOpKind::Union));
+                    assert!(matches!(inner.rest[0].op, AstSetOpKind::Union));
                     // Verify inner contains SELECT 1 and SELECT 2
-                    match (&*inner.left, &*inner.right) {
+                    match (&*inner.first, &inner.rest[0].query) {
                         (AstStmt::Select(_), AstStmt::Select(_)) => { /* OK */ }
                         _ => panic!("expected inner UNION to have two SELECTs"),
                     }
@@ -2413,7 +2410,7 @@ fn ast_set_select_parenthesized_left() {
             }
 
             // Right should be SELECT 3
-            match &*outer.right {
+            match &outer.rest[0].query {
                 AstStmt::Select(_) => { /* OK */ }
                 _ => panic!("expected right operand to be SELECT"),
             }
@@ -2432,21 +2429,21 @@ fn ast_set_select_parenthesized_right() {
     match stmt {
         AstStmt::SetSelect(outer) => {
             // Outer operation should be INTERSECT
-            assert!(matches!(outer.op, AstSetOpKind::Intersect));
-            assert!(matches!(outer.modifier, AstSetModifier::None));
+            assert!(matches!(outer.rest[0].op, AstSetOpKind::Intersect));
+            assert!(matches!(outer.rest[0].modifier, AstSetModifier::None));
 
             // Left should be SELECT 1
-            match &*outer.left {
+            match &*outer.first {
                 AstStmt::Select(_) => { /* OK */ }
                 _ => panic!("expected left operand to be SELECT"),
             }
 
             // Right should be a nested SetSelect (EXCEPT)
-            match &*outer.right {
+            match &outer.rest[0].query {
                 AstStmt::SetSelect(inner) => {
-                    assert!(matches!(inner.op, AstSetOpKind::Except));
+                    assert!(matches!(inner.rest[0].op, AstSetOpKind::Except));
                     // Verify inner contains SELECT 2 and SELECT 3
-                    match (&*inner.left, &*inner.right) {
+                    match (&*inner.first, &inner.rest[0].query) {
                         (AstStmt::Select(_), AstStmt::Select(_)) => { /* OK */ }
                         _ => panic!("expected inner EXCEPT to have two SELECTs"),
                     }
@@ -2468,21 +2465,21 @@ fn ast_set_select_parenthesized_both() {
     match stmt {
         AstStmt::SetSelect(outer) => {
             // Outer operation should be INTERSECT
-            assert!(matches!(outer.op, AstSetOpKind::Intersect));
-            assert!(matches!(outer.modifier, AstSetModifier::None));
+            assert!(matches!(outer.rest[0].op, AstSetOpKind::Intersect));
+            assert!(matches!(outer.rest[0].modifier, AstSetModifier::None));
 
             // Left should be a nested SetSelect (UNION)
-            match &*outer.left {
+            match &*outer.first {
                 AstStmt::SetSelect(inner) => {
-                    assert!(matches!(inner.op, AstSetOpKind::Union));
+                    assert!(matches!(inner.rest[0].op, AstSetOpKind::Union));
                 }
                 _ => panic!("expected left operand to be nested SetSelect"),
             }
 
             // Right should be a nested SetSelect (EXCEPT)
-            match &*outer.right {
+            match &outer.rest[0].query {
                 AstStmt::SetSelect(inner) => {
-                    assert!(matches!(inner.op, AstSetOpKind::Except));
+                    assert!(matches!(inner.rest[0].op, AstSetOpKind::Except));
                 }
                 _ => panic!("expected right operand to be nested SetSelect"),
             }
@@ -2501,17 +2498,17 @@ fn ast_set_select_deeply_nested_parens() {
     match stmt {
         AstStmt::SetSelect(outer) => {
             // Outer operation should be EXCEPT
-            assert!(matches!(outer.op, AstSetOpKind::Except));
+            assert!(matches!(outer.rest[0].op, AstSetOpKind::Except));
 
             // Left should be a nested SetSelect (INTERSECT)
-            match &*outer.left {
+            match &*outer.first {
                 AstStmt::SetSelect(middle) => {
-                    assert!(matches!(middle.op, AstSetOpKind::Intersect));
+                    assert!(matches!(middle.rest[0].op, AstSetOpKind::Intersect));
 
                     // Left of middle should be another nested SetSelect (UNION)
-                    match &*middle.left {
+                    match &*middle.first {
                         AstStmt::SetSelect(inner) => {
-                            assert!(matches!(inner.op, AstSetOpKind::Union));
+                            assert!(matches!(inner.rest[0].op, AstSetOpKind::Union));
                         }
                         _ => panic!("expected deeply nested UNION"),
                     }
@@ -2533,11 +2530,11 @@ fn ast_set_select_parenthesized_simple() {
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
         AstStmt::SetSelect(set) => {
-            assert!(matches!(set.op, AstSetOpKind::Union));
-            assert!(matches!(set.modifier, AstSetModifier::None));
+            assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
+            assert!(matches!(set.rest[0].modifier, AstSetModifier::None));
 
             // Both operands should be SELECT
-            match (&*set.left, &*set.right) {
+            match (&*set.first, &set.rest[0].query) {
                 (AstStmt::Select(_), AstStmt::Select(_)) => { /* OK */ }
                 _ => panic!("expected both operands to be SELECT"),
             }
@@ -2680,9 +2677,9 @@ fn a_clause_after_a_stage_is_the_table_references() {
     }
 }
 
-fn set_operator_text(set: &lexega_syntax::ast::AstSetSelect) -> &'static str {
-    let all = matches!(set.modifier, AstSetModifier::All);
-    match (&set.op, all) {
+fn set_operator_text(branch: &AstSetBranch) -> &'static str {
+    let all = matches!(branch.modifier, AstSetModifier::All);
+    match (&branch.op, all) {
         (AstSetOpKind::Union, false) => "UNION",
         (AstSetOpKind::Union, true) => "UNION ALL",
         (AstSetOpKind::Intersect, false) => "INTERSECT",
@@ -2698,12 +2695,13 @@ fn set_operator_text(set: &lexega_syntax::ast::AstSetSelect) -> &'static str {
 /// operand as its source text.
 fn set_shape(src: &str, stmt: &AstStmt) -> String {
     if let AstStmt::SetSelect(set) = stmt {
-        return format!(
-            "({} {} {})",
-            set_shape(src, &set.left),
-            set_operator_text(set),
-            set_shape(src, &set.right)
-        );
+        return set
+            .rest
+            .iter()
+            .fold(set_shape(src, &set.first), |before, branch| {
+                let query = set_shape(src, &branch.query);
+                format!("({before} {} {query})", set_operator_text(branch))
+            });
     }
     if let AstStmt::ValuesQuery(values) = stmt {
         let span = values.values.span;
@@ -2863,11 +2861,11 @@ fn ast_set_select_trailing_clauses_belong_to_the_whole_chain() {
         panic!("expected a set operation");
     };
     assert!(set.order_by.is_some() && set.limit.is_some());
-    assert!(matches!(set.op, AstSetOpKind::Union));
-    let AstStmt::SetSelect(inner) = &*set.right else {
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
+    let AstStmt::SetSelect(inner) = &set.rest[0].query else {
         panic!("expected the INTERSECT on the right");
     };
-    let AstStmt::Select(last) = &*inner.right else {
+    let AstStmt::Select(last) = &inner.rest[0].query else {
         panic!("expected a SELECT operand");
     };
     assert!(last.order_by.is_none() && last.limit.is_none());

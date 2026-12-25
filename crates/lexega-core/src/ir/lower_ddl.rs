@@ -42,7 +42,8 @@ use crate::ir::normalize_identifier_as;
 use crate::lexer::Span;
 
 use super::ddl_plan::{
-    ColumnPlacement, DdlAction, DdlOptions, DdlPlan, DdlSchemaMutation, DdlTarget, IrTypeDefinition,
+    ColumnPlacement, DdlAction, DdlOptions, DdlPlan, DdlSchemaMutation, DdlTarget,
+    IrTriggerDefinition, IrTriggerOn, IrTypeDefinition,
 };
 use super::lower_inputs::{IrLowerInputs, LoweredStatement};
 use super::statement_plan::StatementPlan;
@@ -71,7 +72,8 @@ pub fn lower_ddl_stmt(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan>
 
 /// Whether `plan` drops, replaces, renames or swaps a schema or a
 /// database, and with it the relations it holds.
-pub(crate) fn changes_a_namespace(plan: &DdlPlan) -> bool {
+#[doc(hidden)]
+pub fn changes_a_namespace(plan: &DdlPlan) -> bool {
     if !namespace_kind(plan.object_kind) {
         return false;
     }
@@ -199,6 +201,7 @@ pub(crate) fn namespace_kind(kind: ObjectKind) -> bool {
         | ObjectKind::PrivacyPolicy
         | ObjectKind::RestrictedSessionScope
         | ObjectKind::Snapshot
+        | ObjectKind::ClassInstance
         | ObjectKind::SnapshotPolicy
         | ObjectKind::SnapshotSet
         | ObjectKind::StorageLifecyclePolicy
@@ -216,146 +219,6 @@ pub(crate) fn namespace_kind(kind: ObjectKind) -> bool {
         | ObjectKind::SemanticView
         | ObjectKind::Integration
         | ObjectKind::Generic => false,
-    }
-}
-
-/// Whether the target of `plan`, lowered from `stmt`, names a relation: a
-/// table, a view, a materialized, dynamic or external table, the table a
-/// load writes, or a BigQuery snapshot table.
-pub(crate) fn target_names_a_relation(stmt: &AstStmt, plan: &DdlPlan) -> bool {
-    match plan.object_kind {
-        ObjectKind::Table
-        | ObjectKind::View
-        | ObjectKind::MaterializedView
-        | ObjectKind::DynamicTable
-        | ObjectKind::ExternalTable => true,
-        ObjectKind::Stage | ObjectKind::Generic => match plan.action {
-            DdlAction::BulkLoad => true,
-            DdlAction::Create => matches!(stmt, AstStmt::BqCreateSnapshotTable(_)),
-            // An export writes files, no relation.
-            DdlAction::Export
-            | DdlAction::Alter
-            | DdlAction::Drop
-            | DdlAction::Rename
-            | DdlAction::Truncate
-            | DdlAction::Comment
-            | DdlAction::Refresh
-            | DdlAction::Grant
-            | DdlAction::Revoke
-            | DdlAction::Execute
-            | DdlAction::Configure
-            | DdlAction::Inspect
-            | DdlAction::Maintenance
-            | DdlAction::Lock
-            | DdlAction::ControlFlow
-            | DdlAction::Transaction
-            | DdlAction::Backup
-            | DdlAction::Restore => false,
-        },
-        ObjectKind::Schema
-        | ObjectKind::Database
-        | ObjectKind::Tag
-        | ObjectKind::Procedure
-        | ObjectKind::Function
-        | ObjectKind::Routine
-        | ObjectKind::Trigger
-        | ObjectKind::StoragePath
-        | ObjectKind::FileFormat
-        | ObjectKind::Pipe
-        | ObjectKind::Flow
-        | ObjectKind::Stream
-        | ObjectKind::ApiIntegration
-        | ObjectKind::StorageIntegration
-        | ObjectKind::ExternalAccessIntegration
-        | ObjectKind::NotificationIntegration
-        | ObjectKind::SecurityIntegration
-        | ObjectKind::CatalogIntegration
-        | ObjectKind::Warehouse
-        | ObjectKind::Task
-        | ObjectKind::Alert
-        | ObjectKind::NetworkRule
-        | ObjectKind::ResourceMonitor
-        | ObjectKind::Secret
-        | ObjectKind::Sequence
-        | ObjectKind::Role
-        | ObjectKind::User
-        | ObjectKind::Share
-        | ObjectKind::Recipient
-        | ObjectKind::Provider
-        | ObjectKind::AccessPolicy
-        | ObjectKind::Account
-        | ObjectKind::Session
-        | ObjectKind::MaskingPolicy
-        | ObjectKind::RowAccessPolicy
-        | ObjectKind::NetworkPolicy
-        | ObjectKind::SessionPolicy
-        | ObjectKind::PasswordPolicy
-        | ObjectKind::AggregationPolicy
-        | ObjectKind::ProjectionPolicy
-        | ObjectKind::JoinPolicy
-        | ObjectKind::DataMetricFunction
-        | ObjectKind::ReplicationGroup
-        | ObjectKind::AuthenticationPolicy
-        | ObjectKind::PgExtension
-        | ObjectKind::PgDomain
-        | ObjectKind::PgType
-        | ObjectKind::PgPublication
-        | ObjectKind::PgSubscription
-        | ObjectKind::PgRule
-        | ObjectKind::BqModel
-        | ObjectKind::Catalog
-        | ObjectKind::Volume
-        | ObjectKind::ExternalLocation
-        | ObjectKind::ServiceCredential
-        | ObjectKind::StorageCredential
-        | ObjectKind::Metastore
-        | ObjectKind::AnyFile
-        | ObjectKind::AnonymousFunction
-        | ObjectKind::Datashare
-        | ObjectKind::Index
-        | ObjectKind::Statistics
-        | ObjectKind::Group
-        | ObjectKind::ExternalSchema
-        | ObjectKind::FailoverGroup
-        | ObjectKind::Listing
-        | ObjectKind::Notebook
-        | ObjectKind::Workspace
-        | ObjectKind::Agent
-        | ObjectKind::CortexExtension
-        | ObjectKind::CortexSearchService
-        | ObjectKind::Dataset
-        | ObjectKind::DbtProject
-        | ObjectKind::DcmProject
-        | ObjectKind::Experiment
-        | ObjectKind::Gateway
-        | ObjectKind::GitRepository
-        | ObjectKind::ImageRepository
-        | ObjectKind::MaintenancePolicy
-        | ObjectKind::McpServer
-        | ObjectKind::ExternalMcpServer
-        | ObjectKind::Model
-        | ObjectKind::ModelMonitor
-        | ObjectKind::PackagesPolicy
-        | ObjectKind::PrivacyPolicy
-        | ObjectKind::RestrictedSessionScope
-        | ObjectKind::Snapshot
-        | ObjectKind::SnapshotPolicy
-        | ObjectKind::SnapshotSet
-        | ObjectKind::StorageLifecyclePolicy
-        | ObjectKind::ApplicationService
-        | ObjectKind::ArtifactRepository
-        | ObjectKind::Contact
-        | ObjectKind::OrganizationProfile
-        | ObjectKind::Application
-        | ObjectKind::ApplicationPackage
-        | ObjectKind::ComputePool
-        | ObjectKind::ExternalVolume
-        | ObjectKind::Connection
-        | ObjectKind::Service
-        | ObjectKind::Streamlit
-        | ObjectKind::SemanticView
-        | ObjectKind::Integration
-        | ObjectKind::Synonym => false,
     }
 }
 
@@ -700,6 +563,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 }
             }
             Some(DdlPlan {
+                instance_of: None,
                 action: DdlAction::Create,
                 object_kind: ObjectKind::ExternalTable,
                 target: target_from(s.table_name_span, source),
@@ -722,6 +586,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_trigger: None,
                 pg_trigger_state: None,
                 statistics: None,
+                trigger_definition: None,
+                drop_trigger: None,
                 bq_assert: None,
                 bq_create_model: None,
                 bq_export_data: None,
@@ -757,6 +623,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 ))
             };
             Some(DdlPlan {
+                instance_of: None,
                 action: DdlAction::Create,
                 object_kind: ObjectKind::ExternalSchema,
                 target: target_from(s.name_span, source),
@@ -775,6 +642,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_trigger: None,
                 pg_trigger_state: None,
                 statistics: None,
+                trigger_definition: None,
+                drop_trigger: None,
                 bq_assert: None,
                 bq_create_model: None,
                 bq_export_data: None,
@@ -1030,9 +899,10 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             s.span,
         )),
         AstStmt::AlterTable(s) => Some(DdlPlan {
+            instance_of: None,
             action: DdlAction::Alter,
             object_kind: match s.table_kind {
-                crate::ast::AstAlteredTable::Table | crate::ast::AstAlteredTable::Streaming => {
+                crate::ast::AstAlteredTable::Table | crate::ast::AstAlteredTable::Streaming | crate::ast::AstAlteredTable::Iceberg => {
                     ObjectKind::Table
                 }
                 crate::ast::AstAlteredTable::External => ObjectKind::ExternalTable,
@@ -1053,6 +923,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             pg_trigger: None,
             pg_trigger_state: None,
             statistics: None,
+            trigger_definition: None,
+            drop_trigger: None,
             bq_assert: None,
             bq_create_model: None,
             bq_export_data: None,
@@ -1072,6 +944,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         // mutation per pair. Each mutation carries its own pair source so
         // multi-pair renames don't attribute pairs 2+ to the plan target.
         AstStmt::MysqlRenameTable(s) => Some(DdlPlan {
+            instance_of: None,
             action: DdlAction::Rename,
             object_kind: ObjectKind::Table,
             target: s
@@ -1102,6 +975,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             pg_trigger: None,
             pg_trigger_state: None,
             statistics: None,
+            trigger_definition: None,
+            drop_trigger: None,
             bq_assert: None,
             bq_create_model: None,
             bq_export_data: None,
@@ -1219,7 +1094,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         // ---- DROP — Snowflake/core ----
         AstStmt::Drop(s) => {
             // `cascade_restrict_span` covers a single keyword; classify
-            // it by reading the source slice. Mirrors the DropPgTrigger
+            // it by reading the source slice. Mirrors the DropTrigger
             // arm below and the per-family lowerings in
             // `table_plan.rs` / `dynamic_table_plan.rs`.
             let cascade = matches!(
@@ -1230,7 +1105,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 s.cascade_restrict_span,
                 Some(span) if drop_keyword_matches(source, span, "RESTRICT")
             );
-            Some(plan(
+            let mut dropped = plan(
                 DdlAction::Drop,
                 ObjectKind::from(&s.object_kind),
                 s.target_name
@@ -1244,7 +1119,13 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 },
                 s.node_id,
                 s.span,
-            ))
+            );
+            if s.object_kind == crate::ast::AstObjectKind::ClassInstance {
+                dropped.instance_of = s
+                    .object_type_span
+                    .and_then(|class| target_from(class, source));
+            }
+            Some(dropped)
         }
         AstStmt::DropRowAccessPolicy(s) => Some(simple(
             DdlAction::Drop,
@@ -1635,6 +1516,19 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 s.node_id,
                 s.span,
             );
+            plan.options.disposition =
+                CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some());
+            Some(plan)
+        }
+        AstStmt::CreateClassInstance(s) => {
+            let mut plan = simple(
+                DdlAction::Create,
+                ObjectKind::ClassInstance,
+                target_from_name(&s.name, source),
+                s.node_id,
+                s.span,
+            );
+            plan.instance_of = target_from_name(&s.class, source);
             plan.options.disposition =
                 CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some());
             Some(plan)
@@ -2065,24 +1959,72 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 s.span,
             )
         }),
-        AstStmt::CreatePgTrigger(s) => Some(plan(
-            DdlAction::Create,
-            ObjectKind::Trigger,
-            target_from(s.trigger_name, source),
-            DdlOptions {
-                disposition: CreateDisposition::of(s.or_clause, false),
-                ..DdlOptions::default()
-            },
-            s.node_id,
-            s.span,
-        )),
-        AstStmt::PgCreateEventTrigger(s) => Some(simple(
-            DdlAction::Create,
-            ObjectKind::Trigger,
-            target_from(s.name, source),
-            s.node_id,
-            s.span,
-        )),
+        AstStmt::CreatePgTrigger(s) => Some(DdlPlan {
+            trigger_definition: pg_trigger_definition(s, source),
+            ..plan(
+                DdlAction::Create,
+                ObjectKind::Trigger,
+                target_from(s.trigger_name, source),
+                DdlOptions {
+                    disposition: CreateDisposition::of(s.or_clause, false),
+                    ..DdlOptions::default()
+                },
+                s.node_id,
+                s.span,
+            )
+        }),
+        AstStmt::PgCreateEventTrigger(s) => Some(DdlPlan {
+            trigger_definition: Some(Box::new(IrTriggerDefinition {
+                on: IrTriggerOn::Database,
+                timing: None,
+                events: crate::catalog::WriteEvents::NONE,
+                named_events: vec![s.event],
+                update_columns: Vec::new(),
+                per_row: None,
+            })),
+            ..simple(
+                DdlAction::Create,
+                ObjectKind::Trigger,
+                target_from(s.name, source),
+                s.node_id,
+                s.span,
+            )
+        }),
+        AstStmt::PgAlterEventTrigger(s) => {
+            use crate::ast::AstPgEventTriggerAction as Action;
+            use crate::ir::ddl_plan::{
+                IrTriggerAlterAction, IrTriggerDetail, IrTriggerStateDetail, IrTriggersNamed,
+            };
+            let mut p = simple(
+                DdlAction::Alter,
+                ObjectKind::Trigger,
+                target_from(s.name, source),
+                s.node_id,
+                s.span,
+            );
+            let altered = |action, new_owner| IrTriggerDetail {
+                action,
+                table: None,
+                new_owner,
+            };
+            match s.action {
+                Action::State(action) => {
+                    p.pg_trigger_state = Some(IrTriggerStateDetail {
+                        action: project_ast_trigger_state_action(action),
+                        triggers: IrTriggersNamed::Named(vec![s.name]),
+                        on: IrTriggerOn::Database,
+                    });
+                }
+                Action::OwnerTo { owner } => {
+                    p.pg_trigger = Some(altered(IrTriggerAlterAction::OwnerTo, Some(owner)));
+                }
+                Action::RenameTo { name } => {
+                    p.renamed_to = target_from(name, source);
+                    p.pg_trigger = Some(altered(IrTriggerAlterAction::RenameTo, None));
+                }
+            }
+            Some(p)
+        }
         AstStmt::AlterPgTrigger(s) => {
             let mut p = simple(
                 DdlAction::Alter,
@@ -2099,19 +2041,24 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             };
             p.pg_trigger = Some(crate::ir::ddl_plan::IrTriggerDetail {
                 action: project_ast_alter_trigger_action(&s.action),
+                table: Some(s.table_name),
+                new_owner: None,
             });
             Some(p)
         }
-        AstStmt::DropPgTrigger(s) => {
-            let (cascade, restrict) = match s.cascade_restrict {
-                Some(crate::ast::PgCascadeRestrict::Cascade) => (true, false),
-                Some(crate::ast::PgCascadeRestrict::Restrict) => (false, true),
+        AstStmt::DropTrigger(s) => {
+            let (cascade, restrict) = match s.cascade_mode {
+                Some(crate::ast::AstCascadeMode::Cascade) => (true, false),
+                Some(crate::ast::AstCascadeMode::Restrict) => (false, true),
                 None => (false, false),
             };
-            Some(plan(
+            let mut p = plan(
                 DdlAction::Drop,
                 ObjectKind::Trigger,
-                target_from(s.trigger_name, source),
+                s.trigger_names
+                    .first()
+                    .copied()
+                    .and_then(|name| target_from(name, source)),
                 DdlOptions {
                     if_exists: s.if_exists,
                     cascade,
@@ -2120,7 +2067,23 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 },
                 s.node_id,
                 s.span,
-            ))
+            );
+            p.drop_trigger = Some(crate::ir::ddl_plan::IrDropTriggerDetail {
+                on: match s.on {
+                    None if s.event => Some(IrTriggerOn::Database),
+                    Some(crate::ast::AstTriggerOn::Table(table)) => {
+                        target_from(table, source).map(crate::ir::ddl_plan::IrTriggerOn::Table)
+                    }
+                    Some(crate::ast::AstTriggerOn::Database) => {
+                        Some(crate::ir::ddl_plan::IrTriggerOn::Database)
+                    }
+                    Some(crate::ast::AstTriggerOn::AllServer) => {
+                        Some(crate::ir::ddl_plan::IrTriggerOn::Server)
+                    }
+                    None => None,
+                },
+            });
+            Some(p)
         }
         AstStmt::CreateDomain(s) => Some(simple(
             DdlAction::Create,
@@ -2539,16 +2502,15 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             ))
         }
         AstStmt::PgAlterTableTriggerState(s) => {
+            let table = target_from(s.table_name, source);
             let mut p = simple(
                 DdlAction::Alter,
                 ObjectKind::Trigger,
-                target_from(s.table_name, source),
+                table.clone(),
                 s.node_id,
                 s.span,
             );
-            p.pg_trigger_state = Some(crate::ir::ddl_plan::IrTriggerStateDetail {
-                action: project_ast_trigger_state_action(s.action),
-            });
+            p.pg_trigger_state = table.map(|table| trigger_state_detail(s.action, &s.target, table));
             Some(p)
         }
         AstStmt::PgDropSequence(s) => {
@@ -2621,6 +2583,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 inputs.placeholder_spans,
             ));
             Some(DdlPlan {
+                instance_of: None,
                 action: DdlAction::Export,
                 object_kind: ObjectKind::Stage,
                 target: None,
@@ -2639,6 +2602,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_trigger: None,
                 pg_trigger_state: None,
                 statistics: None,
+                trigger_definition: None,
+                drop_trigger: None,
                 bq_assert: None,
                 bq_create_model: None,
                 bq_export_data: Some(crate::ir::ddl_plan::IrBqExportDataDetail { body }),
@@ -2660,6 +2625,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 inputs.placeholder_spans,
             ));
             Some(DdlPlan {
+                instance_of: None,
                 action: DdlAction::BulkLoad,
                 object_kind: ObjectKind::Generic,
                 target: target_from(s.target_table_span, source),
@@ -2678,6 +2644,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_trigger: None,
                 pg_trigger_state: None,
                 statistics: None,
+                trigger_definition: None,
+                drop_trigger: None,
                 bq_assert: None,
                 bq_create_model: None,
                 bq_export_data: None,
@@ -2730,7 +2698,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             let mut plan = simple(
                 DdlAction::Create,
                 ObjectKind::Trigger,
-                target_from(s.target_table_span, source),
+                target_from(s.name_span, source),
                 s.node_id,
                 s.span,
             );
@@ -2755,6 +2723,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             // without re-walking the AST.
             let inner_reads_table = collect_bq_assert_inner_reads(&s.expression, inputs);
             Some(DdlPlan {
+                instance_of: None,
                 action: DdlAction::ControlFlow,
                 object_kind: ObjectKind::Generic,
                 target: None,
@@ -2773,6 +2742,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_trigger: None,
                 pg_trigger_state: None,
                 statistics: None,
+                trigger_definition: None,
+                drop_trigger: None,
                 bq_assert: Some(crate::ir::ddl_plan::IrBqAssertDetail {
                     description,
                     inner_reads_table,
@@ -2861,6 +2832,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 inputs.placeholder_spans,
             ));
             Some(DdlPlan {
+                instance_of: None,
                 action: DdlAction::Create,
                 object_kind: ObjectKind::BqModel,
                 target: target_from(s.model_name_span, source),
@@ -2879,6 +2851,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_trigger: None,
                 pg_trigger_state: None,
                 statistics: None,
+                trigger_definition: None,
+                drop_trigger: None,
                 bq_assert: None,
                 bq_create_model: Some(crate::ir::ddl_plan::IrBqCreateModelDetail {
                     remote_connection,
@@ -2899,6 +2873,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 inputs.placeholder_spans,
             ));
             Some(DdlPlan {
+                instance_of: None,
                 action: DdlAction::Alter,
                 object_kind: ObjectKind::BqModel,
                 target: target_from(s.model_name_span, source),
@@ -2917,6 +2892,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_trigger: None,
                 pg_trigger_state: None,
                 statistics: None,
+                trigger_definition: None,
+                drop_trigger: None,
                 bq_assert: None,
                 bq_create_model: None,
                 bq_export_data: None,
@@ -2934,6 +2911,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 inputs.placeholder_spans,
             ));
             Some(DdlPlan {
+                instance_of: None,
                 action: DdlAction::Export,
                 object_kind: ObjectKind::BqModel,
                 target: target_from(s.model_name_span, source),
@@ -2952,6 +2930,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_trigger: None,
                 pg_trigger_state: None,
                 statistics: None,
+                trigger_definition: None,
+                drop_trigger: None,
                 bq_assert: None,
                 bq_create_model: None,
                 bq_export_data: None,
@@ -3451,6 +3431,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         // Session statements have their own plan (`SessionPlan`).
         AstStmt::AlterSession(_) | AstStmt::PgSet(_) => None,
         AstStmt::MssqlSetOption(s) => Some(DdlPlan {
+            instance_of: None,
             action: DdlAction::Configure,
             object_kind: ObjectKind::Generic,
             target: None,
@@ -3473,6 +3454,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             pg_trigger: None,
             pg_trigger_state: None,
             statistics: None,
+            trigger_definition: None,
+            drop_trigger: None,
             bq_assert: None,
             bq_create_model: None,
             bq_export_data: None,
@@ -3507,25 +3490,18 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             body: lower_bodies(stmt, inputs),
             ..lower_mssql_trigger_definition(s, source)
         }),
-        AstStmt::DropMssqlTrigger(s) => Some(plan(
-            DdlAction::Drop,
-            ObjectKind::Trigger,
-            s.trigger_names
-                .first()
-                .copied()
-                .and_then(|sp| target_from(sp, source)),
-            DdlOptions {
-                if_exists: s.if_exists,
-                ..DdlOptions::default()
-            },
-            s.node_id,
-            s.span,
-        )),
         AstStmt::MssqlTriggerState(s) => {
-            use crate::ast::types::{MssqlTriggerScope, MssqlTriggerStateAction};
-            let target = match &s.scope {
-                MssqlTriggerScope::Object(object) => target_from_name(object, source),
-                MssqlTriggerScope::Database | MssqlTriggerScope::AllServer => None,
+            use crate::ast::types::{MssqlTriggerList, MssqlTriggerScope, MssqlTriggerStateAction};
+            use crate::ir::ddl_plan::{
+                IrTriggerStateAction, IrTriggerStateDetail, IrTriggersNamed,
+            };
+            let (target, on) = match &s.scope {
+                MssqlTriggerScope::Object(object) => {
+                    let target = target_from_name(object, source);
+                    (target.clone(), target.map(IrTriggerOn::Table))
+                }
+                MssqlTriggerScope::Database => (None, Some(IrTriggerOn::Database)),
+                MssqlTriggerScope::AllServer => (None, Some(IrTriggerOn::Server)),
             };
             let mut p = simple(
                 DdlAction::Alter,
@@ -3534,15 +3510,18 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 s.node_id,
                 s.span,
             );
-            p.pg_trigger_state = Some(crate::ir::ddl_plan::IrTriggerStateDetail {
+            p.pg_trigger_state = on.map(|on| IrTriggerStateDetail {
                 action: match s.action {
-                    MssqlTriggerStateAction::Enable => {
-                        crate::ir::ddl_plan::IrTriggerStateAction::Enable
-                    }
-                    MssqlTriggerStateAction::Disable => {
-                        crate::ir::ddl_plan::IrTriggerStateAction::Disable
+                    MssqlTriggerStateAction::Enable => IrTriggerStateAction::Enable,
+                    MssqlTriggerStateAction::Disable => IrTriggerStateAction::Disable,
+                },
+                triggers: match &s.triggers {
+                    MssqlTriggerList::All => IrTriggersNamed::All,
+                    MssqlTriggerList::Named(names) => {
+                        IrTriggersNamed::Named(names.iter().map(|name| name.span).collect())
                     }
                 },
+                on,
             });
             Some(p)
         }
@@ -3591,6 +3570,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
 
         // ---- Procedure / Function definitions (inline variants) ----
         AstStmt::CreateProcedure(s) => Some(DdlPlan {
+            instance_of: None,
             action: definition_action(s.verb),
             object_kind: ObjectKind::Procedure,
             target: target_from(s.name_span, source),
@@ -3612,6 +3592,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             pg_trigger: None,
             pg_trigger_state: None,
             statistics: None,
+            trigger_definition: None,
+            drop_trigger: None,
             bq_assert: None,
             bq_create_model: None,
             bq_export_data: None,
@@ -3622,6 +3604,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             locations: Vec::new(),
         }),
         AstStmt::CreateFunction(s) => Some(DdlPlan {
+            instance_of: None,
             action: definition_action(s.verb),
             object_kind: ObjectKind::Function,
             target: target_from(s.name_span, source),
@@ -3644,6 +3627,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             pg_trigger: None,
             pg_trigger_state: None,
             statistics: None,
+            trigger_definition: None,
+            drop_trigger: None,
             bq_assert: None,
             bq_create_model: None,
             bq_export_data: None,
@@ -3654,6 +3639,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             locations: Vec::new(),
         }),
         AstStmt::CreateTableFunction(s) => Some(DdlPlan {
+            instance_of: None,
             action: DdlAction::Create,
             object_kind: ObjectKind::Function,
             target: target_from(s.name_span, source),
@@ -3680,6 +3666,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             pg_trigger: None,
             pg_trigger_state: None,
             statistics: None,
+            trigger_definition: None,
+            drop_trigger: None,
             bq_assert: None,
             bq_create_model: None,
             bq_export_data: None,
@@ -4477,13 +4465,65 @@ pub(crate) fn lower_mssql_trigger_definition(
     s: &crate::ast::types::AstCreateMssqlTrigger,
     source: &str,
 ) -> DdlPlan {
-    simple(
-        definition_action(s.verb),
-        ObjectKind::Trigger,
-        target_from(s.name_span, source),
-        s.node_id,
-        s.span,
-    )
+    DdlPlan {
+        trigger_definition: mssql_trigger_definition(s, source),
+        ..simple(
+            definition_action(s.verb),
+            ObjectKind::Trigger,
+            target_from(s.name_span, source),
+            s.node_id,
+            s.span,
+        )
+    }
+}
+
+/// What a T-SQL trigger is on and runs at: a table's or a view's once for
+/// each statement; `None` where the name of its table is not read.
+fn mssql_trigger_definition(
+    s: &crate::ast::types::AstCreateMssqlTrigger,
+    source: &str,
+) -> Option<Box<IrTriggerDefinition>> {
+    use crate::ast::types::{MssqlDdlTriggerScope, MssqlTriggerEvent};
+    let on = match s.ddl_scope {
+        Some(MssqlDdlTriggerScope::Database) => IrTriggerOn::Database,
+        Some(MssqlDdlTriggerScope::AllServer) => IrTriggerOn::Server,
+        None => IrTriggerOn::Table(target_from(s.target_span, source)?),
+    };
+    Some(Box::new(IrTriggerDefinition {
+        on,
+        timing: Some(crate::relations::triggers::mssql_trigger_timing(s)),
+        events: crate::relations::triggers::mssql_trigger_events(s),
+        named_events: s
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                MssqlTriggerEvent::Named(name) => Some(*name),
+                MssqlTriggerEvent::Insert
+                | MssqlTriggerEvent::Update
+                | MssqlTriggerEvent::Delete => None,
+            })
+            .collect(),
+        update_columns: Vec::new(),
+        per_row: s.ddl_scope.is_none().then_some(false),
+    }))
+}
+
+/// What a PostgreSQL trigger is on and runs at; `None` where the name of its
+/// table is not read.
+fn pg_trigger_definition(
+    s: &crate::ast::AstCreatePgTrigger,
+    source: &str,
+) -> Option<Box<IrTriggerDefinition>> {
+    let (events, _) = crate::relations::triggers::pg_trigger_events(s, source);
+    let (per_row, _) = crate::relations::triggers::pg_trigger_rows(s);
+    Some(Box::new(IrTriggerDefinition {
+        on: IrTriggerOn::Table(target_from(s.table_name, source)?),
+        timing: Some(crate::relations::triggers::pg_trigger_timing(s)),
+        events,
+        named_events: Vec::new(),
+        update_columns: crate::relations::triggers::pg_update_columns(s).collect(),
+        per_row: Some(per_row),
+    }))
 }
 
 /// The column a view's `RENAME [COLUMN] a TO b` renames; names not read for
@@ -4872,6 +4912,7 @@ fn table_location_set(kind: &crate::ast::AstAlterTableActionKind) -> &[Span] {
             ..
         } => location_spans,
         K::NamedAction { .. }
+        | K::TriggerState { .. }
         | K::RenameTo { .. }
         | K::RenameColumn { .. }
         | K::ChangeColumn { .. }
@@ -4953,6 +4994,7 @@ fn simple(
         node_id,
         span,
         renamed_to: None,
+        instance_of: None,
         schema_mutations: Vec::new(),
         mssql_set_option: None,
         mssql_principal_source: None,
@@ -4963,6 +5005,8 @@ fn simple(
         pg_trigger: None,
         pg_trigger_state: None,
         statistics: None,
+        trigger_definition: None,
+        drop_trigger: None,
         bq_assert: None,
         bq_create_model: None,
         bq_export_data: None,
@@ -4992,6 +5036,7 @@ fn plan(
         node_id,
         span,
         renamed_to: None,
+        instance_of: None,
         schema_mutations: Vec::new(),
         mssql_set_option: None,
         mssql_principal_source: None,
@@ -5002,6 +5047,8 @@ fn plan(
         pg_trigger: None,
         pg_trigger_state: None,
         statistics: None,
+        trigger_definition: None,
+        drop_trigger: None,
         bq_assert: None,
         bq_create_model: None,
         bq_export_data: None,
@@ -5035,6 +5082,7 @@ fn with_body(
         node_id,
         span,
         renamed_to: None,
+        instance_of: None,
         schema_mutations: Vec::new(),
         mssql_set_option: None,
         mssql_principal_source: None,
@@ -5045,6 +5093,8 @@ fn with_body(
         pg_trigger: None,
         pg_trigger_state: None,
         statistics: None,
+        trigger_definition: None,
+        drop_trigger: None,
         bq_assert: None,
         bq_create_model: None,
         bq_export_data: None,
@@ -5137,6 +5187,25 @@ fn project_ast_alter_trigger_action(
     match action {
         A::RenameTo { .. } => I::RenameTo,
         A::DependsOnExtension { .. } => I::DependsOnExtension,
+    }
+}
+
+/// The state `action` sets for the triggers `target` takes, those of `table`.
+pub(super) fn trigger_state_detail(
+    action: crate::ast::PgAlterTableTriggerStateAction,
+    target: &crate::ast::PgAlterTableTriggerStateTarget,
+    table: DdlTarget,
+) -> crate::ir::ddl_plan::IrTriggerStateDetail {
+    use crate::ast::PgAlterTableTriggerStateTarget as Target;
+    use crate::ir::ddl_plan::IrTriggersNamed;
+    crate::ir::ddl_plan::IrTriggerStateDetail {
+        action: project_ast_trigger_state_action(action),
+        triggers: match target {
+            Target::Named(names) => IrTriggersNamed::Named(names.clone()),
+            Target::All => IrTriggersNamed::All,
+            Target::User => IrTriggersNamed::User,
+        },
+        on: IrTriggerOn::Table(table),
     }
 }
 
@@ -5424,6 +5493,7 @@ fn lower_create_principal(s: &crate::ast::types::AstCreatePrincipal, source: &st
         node_id: s.node_id,
         span: s.span,
         renamed_to: None,
+        instance_of: None,
         schema_mutations: Vec::new(),
         mssql_set_option: None,
         mssql_principal_source,
@@ -5434,6 +5504,8 @@ fn lower_create_principal(s: &crate::ast::types::AstCreatePrincipal, source: &st
         pg_trigger: None,
         pg_trigger_state: None,
         statistics: None,
+        trigger_definition: None,
+        drop_trigger: None,
         bq_assert: None,
         bq_create_model: None,
         bq_export_data: None,
@@ -5467,6 +5539,7 @@ fn lower_alter_principal(s: &crate::ast::types::AstAlterPrincipal, source: &str)
         node_id: s.node_id,
         span: s.span,
         renamed_to: None,
+        instance_of: None,
         schema_mutations: Vec::new(),
         mssql_set_option: None,
         mssql_principal_source,
@@ -5477,6 +5550,8 @@ fn lower_alter_principal(s: &crate::ast::types::AstAlterPrincipal, source: &str)
         pg_trigger: None,
         pg_trigger_state: None,
         statistics: None,
+        trigger_definition: None,
+        drop_trigger: None,
         bq_assert: None,
         bq_create_model: None,
         bq_export_data: None,
@@ -5507,6 +5582,7 @@ fn lower_drop_principal(s: &crate::ast::types::AstDropPrincipal, source: &str) -
         node_id: s.node_id,
         span: s.span,
         renamed_to: None,
+        instance_of: None,
         schema_mutations: Vec::new(),
         mssql_set_option: None,
         mssql_principal_source: None,
@@ -5528,6 +5604,8 @@ fn lower_drop_principal(s: &crate::ast::types::AstDropPrincipal, source: &str) -
         pg_trigger: None,
         pg_trigger_state: None,
         statistics: None,
+        trigger_definition: None,
+        drop_trigger: None,
         bq_assert: None,
         bq_create_model: None,
         bq_export_data: None,
@@ -5907,6 +5985,7 @@ fn collect_ast_expr_subqueries<'a>(
                     crate::ast::AstFunctionArg::Unparsed { .. }
                     | crate::ast::AstFunctionArg::DataType { .. }
                     | crate::ast::AstFunctionArg::NonValue { .. }
+                    | crate::ast::AstFunctionArg::Stage { .. }
                     | crate::ast::AstFunctionArg::Introduced {
                         value:
                             crate::ast::AstIntroducedValue::DataType { .. }
@@ -5953,6 +6032,7 @@ fn collect_ast_expr_subqueries<'a>(
                     crate::ast::AstFunctionArg::Unparsed { .. }
                     | crate::ast::AstFunctionArg::DataType { .. }
                     | crate::ast::AstFunctionArg::NonValue { .. }
+                    | crate::ast::AstFunctionArg::Stage { .. }
                     | crate::ast::AstFunctionArg::Introduced {
                         value:
                             crate::ast::AstIntroducedValue::DataType { .. }
@@ -6271,7 +6351,8 @@ fn drop_keyword_matches(source: &str, span: Span, keyword: &str) -> bool {
     }
 }
 
-pub(crate) fn target_from(span: Span, source: &str) -> Option<DdlTarget> {
+#[doc(hidden)]
+pub fn target_from(span: Span, source: &str) -> Option<DdlTarget> {
     let start = span.start as usize;
     let end = span.end as usize;
     if start >= end || end > source.len() {
@@ -6280,13 +6361,16 @@ pub(crate) fn target_from(span: Span, source: &str) -> Option<DdlTarget> {
     target_of_parts(&relation_parts_written(&source[start..end]), span)
 }
 
-/// The parts of the relation name `text` writes, each as written
+/// The parts of the relation name `text` writes, each as written, `None` for
+/// one it leaves out between two dots (`db..name`)
 /// ([`crate::ir::utils::relation_written_parts`]).
-pub(crate) fn relation_parts_written(text: &str) -> Vec<String> {
-    crate::ir::utils::relation_written_parts(split_qualified(text).into_iter().map(Some).collect())
+pub(crate) fn relation_parts_written(text: &str) -> Vec<Option<String>> {
+    let named = crate::ir::utils::identifier_string_name(text);
+    let parts = split_qualified_keeping_empty(named.as_deref().unwrap_or(text));
+    let written = parts
         .into_iter()
-        .flatten()
-        .collect()
+        .map(|part| (!part.is_empty()).then_some(part));
+    crate::ir::utils::relation_written_parts(written.collect())
 }
 
 /// The table of the column whose qualified name `source` writes at `span`
@@ -6297,28 +6381,17 @@ pub(crate) fn column_table_target(span: Span, source: &str) -> Option<DdlTarget>
     if start >= end || end > source.len() {
         return None;
     }
-    let parts = split_qualified(&source[start..end]);
+    let parts = relation_parts_written(&source[start..end]);
     let (_column, table) = parts.split_last()?;
     target_of_parts(table, span)
 }
 
-/// The target named by `parts`, its last three as name, schema, database.
-fn target_of_parts(parts: &[String], span: Span) -> Option<DdlTarget> {
-    let len = parts.len();
-    if len == 0 {
-        return None;
-    }
-    let name = parts[len - 1].clone();
-    let schema = if len >= 2 {
-        Some(parts[len - 2].clone())
-    } else {
-        None
-    };
-    let db = if len >= 3 {
-        Some(parts[len - 3].clone())
-    } else {
-        None
-    };
+/// The target named by `parts`, its last three as name, schema, database;
+/// `None` where it has no name.
+fn target_of_parts(parts: &[Option<String>], span: Span) -> Option<DdlTarget> {
+    let mut parts = parts.iter().rev().cloned();
+    let name = parts.next()??;
+    let (schema, db) = (parts.next().flatten(), parts.next().flatten());
     Some(DdlTarget {
         name,
         schema,
@@ -6340,7 +6413,8 @@ fn replication_action(verb: crate::ast::AstReplicationVerb) -> DdlAction {
     }
 }
 
-pub(crate) fn target_from_name(name: &crate::ast::AstObjectRef, source: &str) -> Option<DdlTarget> {
+#[doc(hidden)]
+pub fn target_from_name(name: &crate::ast::AstObjectRef, source: &str) -> Option<DdlTarget> {
     let written: Option<Vec<String>> = name.parts.as_ref().and_then(|parts| {
         parts
             .iter()
@@ -6472,7 +6546,11 @@ fn collect_alter_table_schema_mutations(
                     });
                 }
             }
-            K::AddColumn { columns, .. } => {
+            K::AddColumn {
+                columns,
+                if_not_exists_span,
+                ..
+            } => {
                 if columns.is_empty() {
                     out.push(DdlSchemaMutation::ColumnsUnread);
                 }
@@ -6486,6 +6564,12 @@ fn collect_alter_table_schema_mutations(
                             out.push(DdlSchemaMutation::AddColumn {
                                 column_name,
                                 placement,
+                                if_not_exists: if_not_exists_span.is_some(),
+                                declared: col_def
+                                    .definition
+                                    .as_deref()
+                                    .map(|column| declared_column(column, source))
+                                    .unwrap_or_default(),
                             })
                         }
                         (Some(_) | None, None) | (None, Some(_)) => {
@@ -6498,15 +6582,18 @@ fn collect_alter_table_schema_mutations(
                     }
                 }
             }
-            K::DropColumn { columns, .. } => {
+            K::DropColumn {
+                columns, if_exists, ..
+            } => {
                 if columns.is_empty() {
                     out.push(DdlSchemaMutation::ColumnsUnread);
                 }
                 for col_span in columns {
                     match name(*col_span) {
-                        Some(column_name) => {
-                            out.push(DdlSchemaMutation::DropColumn { column_name })
-                        }
+                        Some(column_name) => out.push(DdlSchemaMutation::DropColumn {
+                            column_name,
+                            if_exists: *if_exists,
+                        }),
                         None => out.push(DdlSchemaMutation::ColumnsUnread),
                     }
                 }
@@ -6671,6 +6758,7 @@ fn collect_alter_table_schema_mutations(
             | K::SetTblProperties { .. }
             | K::UnsetTblProperties { .. }
             | K::RowLevelSecurity { .. }
+            | K::TriggerState { .. }
             | K::OwnerTo { .. } => {}
             K::NamedAction { kind, .. } => match kind {
                 // A parent's rows shown under the table's name, a
@@ -6735,194 +6823,56 @@ fn collect_alter_table_schema_mutations(
     out
 }
 
-/// What `s` drops of what its table declares: its primary key, a
-/// constraint or an index by name (or one whose name is not read), the
-/// `NOT NULL` of a column dropped or redefined without it, and, for an
-/// action not read, every declaration.
-pub(crate) fn dropped_declarations(
-    s: &crate::ast::AstAlterTable,
+/// The type of `column` and whether it may be NULL, as its definition says:
+/// a column declared neither `NOT NULL` nor a primary key may be, a `SERIAL`
+/// one may not. What an
+/// identity, a computed column, a column the system fills or one of a type
+/// not known to be the dialect's own (a domain, an alias type) may hold is
+/// not said by the definition alone.
+pub fn declared_column(
+    column: &crate::ast::AstCreateTableColumn,
     source: &str,
-) -> Vec<crate::catalog::DroppedDeclaration> {
-    use crate::ast::AstAlterTableActionKind as K;
-    use crate::ast::AstNamedTableAction as N;
-    use crate::catalog::DroppedDeclaration as D;
-    let name = |span: Span, kind: NameKind| {
-        source
-            .get(span.start as usize..span.end as usize)
-            .filter(|text| !text.trim().is_empty())
-            .map(|text| IdentKey::new_as(text, kind))
+) -> crate::ir::ddl_plan::DeclaredColumn {
+    use crate::facts::literal::DataTypeKind;
+    let data_type = match (&column.data_type, column.data_type_span) {
+        (Some(read), _) => Some(crate::facts::extract::data_type_of(read, source)),
+        (None, Some(span)) => crate::ir::utils::slice_span(source, span)
+            .map(|text| crate::facts::extract::classify_catalog_data_type(text.trim())),
+        (None, None) => None,
     };
-    let mut out = Vec::new();
-    for action in &s.actions {
-        match &action.kind {
-            K::DropPrimaryKey { .. } => out.push(D::PrimaryKey),
-            K::DropConstraint { name_span, .. } => {
-                out.push(D::Constraint(name(*name_span, NameKind::Relation)))
-            }
-            K::AlterColumnDropNotNull {
-                column_name_span, ..
-            } => {
-                if let Some(column) = name(*column_name_span, NameKind::Column) {
-                    out.push(D::NotNull(column));
-                }
-            }
-            K::NamedAction {
-                kind, name_span, ..
-            } => match kind {
-                N::DropConstraint => out.push(D::Constraint(
-                    name_span.and_then(|span| name(span, NameKind::Relation)),
-                )),
-                N::DropUnique => out.push(D::Constraint(None)),
-                N::DropIndex => out.push(D::Index(
-                    name_span.and_then(|span| name(span, NameKind::Relation)),
-                )),
-                // Every column is replaced: whatever they declared is gone.
-                N::ReplaceColumns => out.push(D::Every),
-                N::AddCheck
-                | N::AddDefault
-                | N::AddIndex
-                | N::AddPartition
-                | N::AddPeriod
-                | N::AddPrimaryKey
-                | N::AddUnique
-                | N::AlterConstraint
-                | N::AlterIndex
-                | N::ChangeTracking
-                | N::CheckConstraint
-                | N::DisableTrigger
-                | N::Distribution
-                | N::DropCheck
-                | N::DropFeature { .. }
-                | N::DropForeignKey
-                | N::DropPartition
-                | N::DropPeriod
-                | N::DropSystemVersioning
-                | N::DropPrivacyPolicy
-                | N::EnableTrigger
-                | N::FiletableNamespace
-                | N::Inherit
-                | N::NoInherit
-                | N::KeysState
-                | N::NocheckConstraint
-                | N::PartitionMaintenance
-                | N::SetLocation
-                | N::RefreshSchedule
-                | N::RefreshFiles
-                | N::AddFiles
-                | N::RemoveFiles
-                | N::PredictiveOptimization
-                | N::Rebuild
-                | N::RenameConstraint
-                | N::RenameIndex
-                | N::ReplicaIdentity
-                | N::ResetOptions
-                | N::RowLevelSecurity
-                | N::RuleState
-                | N::SearchOptimization
-                | N::TableOption
-                | N::AppendFrom
-                | N::ValidateConstraint => {}
-            },
-            // A column redefined keeps its `NOT NULL` only where the
-            // definition writes it; an operation on another part keeps it.
-            K::AlterColumn {
-                column_name_span,
-                nullability,
-                ..
-            } => match nullability {
-                crate::ast::AstAlteredNullability::Redefined { not_null: false }
-                | crate::ast::AstAlteredNullability::NotNullDropped => {
-                    out.extend(name(*column_name_span, NameKind::Column).map(D::NotNull));
-                }
-                crate::ast::AstAlteredNullability::Redefined { not_null: true }
-                | crate::ast::AstAlteredNullability::NotNullSet
-                | crate::ast::AstAlteredNullability::Kept => {}
-            },
-            K::ChangeColumn {
-                old_name_span,
-                new_name_span,
-                null_written,
-                ..
-            } => {
-                if *null_written != Some(false) {
-                    for column in [old_name_span, new_name_span] {
-                        out.extend(name(*column, NameKind::Column).map(D::NotNull));
-                    }
-                }
-            }
-            K::AlterColumnList { columns, .. } => {
-                out.extend(
-                    columns
-                        .iter()
-                        .filter_map(|column| name(column.name_span, NameKind::Column))
-                        .map(D::NotNull),
-                );
-            }
-            K::Unknown { .. } | K::GovernanceSpan { .. } => out.push(D::Every),
-            K::AddColumn { .. }
-            | K::AddConstraint { .. }
-            | K::AddDataMetricFunction { .. }
-            | K::AddRowAccessPolicy(_)
-            | K::AddSearchOptimization { .. }
-            | K::AddStorageLifecyclePolicy { .. }
-            | K::AlterColumnDropDefault { .. }
-            | K::AlterColumnSetDataType { .. }
-            | K::AlterColumnSetDefault { .. }
-            | K::AlterColumnSetOptions { .. }
-            | K::AttachPartition { .. }
-            | K::ClusterBy { .. }
-            | K::DetachPartition { .. }
-            | K::DropAllRowAccessPolicies { .. }
-            | K::DropClusteringKey { .. }
-            | K::DropColumn { .. }
-            | K::DropColumnMask { .. }
-            | K::AddColumnMasked { .. }
-            | K::DropDataMetricFunction { .. }
-            | K::DropRowAccessPolicy { .. }
-            | K::DropRowFilter { .. }
-            | K::DropSearchOptimization { .. }
-            | K::DropStorageLifecyclePolicy { .. }
-            | K::OwnerTo { .. }
-            | K::RenameColumn { .. }
-            | K::RenameTo { .. }
-            | K::ResumeRecluster { .. }
-            | K::RowLevelSecurity { .. }
-            | K::Set { .. }
-            | K::SetAggregationPolicy { .. }
-            | K::SetColumnMask { .. }
-            | K::SetColumnMaskingPolicy(_)
-            | K::SetColumnProjectionPolicy(_)
-            | K::SetColumnTag { .. }
-            | K::SetDataMetricSchedule { .. }
-            | K::SetDefaultCollate { .. }
-            | K::SetJoinPolicy { .. }
-            | K::SetOptions { .. }
-            | K::SetRowFilter { .. }
-            | K::SetSchema { .. }
-            | K::SetTag { .. }
-            | K::SetTblProperties { .. }
-            | K::SuspendRecluster { .. }
-            | K::SwapWith { .. }
-            | K::SwitchTo { .. }
-            | K::Unset { .. }
-            | K::UnsetAggregationPolicy { .. }
-            | K::UnsetColumnMaskingPolicy { .. }
-            | K::UnsetColumnProjectionPolicy { .. }
-            | K::UnsetColumnTag { .. }
-            | K::UnsetDataMetricSchedule { .. }
-            | K::UnsetJoinPolicy { .. }
-            | K::UnsetTag { .. }
-            | K::UnsetTblProperties { .. } => {}
+    let keyed = column
+        .constraints
+        .iter()
+        .any(|own| matches!(own.kind, crate::ast::AstConstraintKind::PrimaryKey { .. }));
+    let serial = data_type
+        .as_ref()
+        .is_some_and(|read| crate::facts::extract::serial_kind_of(&read.raw).is_some());
+    let not_said = column.identity_or_autoincrement_span.is_some()
+        || column.virtual_expr_span.is_some()
+        || column.generated_period.is_some()
+        || column.unread.is_some();
+    let nullable = match (column.not_null || keyed || serial, &data_type) {
+        (true, _) => Some(false),
+        (false, Some(read)) => {
+            let dialect = crate::ir::normalize::dialect_in_force();
+            let own = !matches!(read.kind, DataTypeKind::Other(_))
+                || crate::ir::dynamic_sql::is_numeric_type(&read.raw, dialect.as_ref());
+            (!not_said && own).then_some(true)
         }
+        (false, None) => None,
+    };
+    crate::ir::ddl_plan::DeclaredColumn {
+        data_type: data_type.map(|read| read.raw),
+        nullable,
     }
-    out
 }
 
 /// The tags `tags` write, each as a catalog records a tag: the parts of its
 /// name folded as the dialect folds a name, and its value where it is a
 /// string literal. A tag whose name is not read as one to three parts is
 /// left out.
-pub(crate) fn written_tags(
+#[doc(hidden)]
+pub fn written_tags(
     tags: &[crate::ast::AstTagRef],
     source: &str,
 ) -> Vec<crate::catalog::CatalogTag> {
@@ -6953,7 +6903,8 @@ pub(crate) fn written_tags(
 /// whole, quotes included. Whitespace inside the qualified name is
 /// skipped at the top level; it is preserved inside quoted segments.
 /// `IDENTIFIER('…')` is split as the name its string writes.
-pub(crate) fn split_qualified(s: &str) -> Vec<String> {
+#[doc(hidden)]
+pub fn split_qualified(s: &str) -> Vec<String> {
     match crate::ir::utils::identifier_string_name(s) {
         Some(written) => split_qualified_text(&written),
         None => split_qualified_text(s),

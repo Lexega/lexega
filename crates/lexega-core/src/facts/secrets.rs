@@ -22,8 +22,9 @@
 //! column under another name the run gives it (a rename, a view's column).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use lexega_syntax::secrets::{is_secret_name, is_secret_only_as_key, string_literal_content};
+use lexega_syntax::secrets::{string_literal_content, Naming, SecretPlace};
 
 use crate::ast::{AstExpr, AstMysqlSetKind, AstStmt};
 use crate::catalog::Resolution;
@@ -46,140 +47,6 @@ use crate::ir::visitor::{
 };
 use crate::ir::SessionContext;
 use crate::lexer::token::Span;
-
-/// The table columns each column of `query`, by position, is made of: a
-/// column it copies, one its expression, aggregate or row reads, the body
-/// column a CTE or a derived table pairs it with, an `UNPIVOT`'s source
-/// columns, and a set operation's or a merge's inputs, followed to the
-/// columns of the tables it scans,
-/// each by its table and name. `None` where `query`'s columns are not all
-/// known by position, or a column reads one no table it scans is known to
-/// hold.
-pub(crate) fn column_sources(
-    query: &RelPlan,
-    bindings: &BindingTable,
-) -> Option<Vec<Vec<(TableRef, String)>>> {
-    let positions = query.positional_columns();
-    if !positions.places_every_column() {
-        return None;
-    }
-    let mut gathered = Gathered::default();
-    gathered.roots.push(query);
-    gathered.visit_rel_plan(query);
-    let steps = PairingSteps::of(query);
-    let mut unattributed = false;
-    let sources = positions
-        .known
-        .iter()
-        .map(|column| {
-            let mut found = Vec::new();
-            let mut seen = BTreeSet::new();
-            let mut pending = vec![*column];
-            while let Some(column) = pending.pop() {
-                if !seen.insert(column) {
-                    continue;
-                }
-                let exprs: Vec<&ScalarExpr> = match gathered.definitions.get(&column) {
-                    Some(Definition::Expr(expr)) => vec![expr],
-                    Some(Definition::Call(args, named)) => args
-                        .iter()
-                        .chain(named.iter().map(|(_, expr)| expr))
-                        .collect(),
-                    Some(Definition::Row { rows, at }) => row_values(rows, *at),
-                    None => Vec::new(),
-                };
-                for expr in exprs {
-                    pending.extend(columns_read(expr));
-                }
-                pending.extend(gathered.unpivoted.get(&column).into_iter().flatten());
-                pending.extend(steps.body_column(column));
-                match bindings.get(column).map(|binding| &binding.origin) {
-                    Some(ColumnOrigin::Table {
-                        table_node,
-                        column: written,
-                        ..
-                    }) => {
-                        let table = gathered
-                            .scanned
-                            .get(&column)
-                            .or_else(|| gathered.nodes.get(table_node));
-                        if let Some(table) = table {
-                            found.push(((*table).clone(), written.text().into_owned()));
-                        }
-                    }
-                    Some(ColumnOrigin::SetOp { inputs }) => pending.extend(inputs),
-                    Some(ColumnOrigin::Merged { value, .. }) => pending.extend(value.sides()),
-                    Some(ColumnOrigin::OuterRef { outer_column, .. }) => {
-                        pending.push(*outer_column)
-                    }
-                    Some(ColumnOrigin::Unattributed { .. }) => unattributed = true,
-                    Some(ColumnOrigin::Computed { .. } | ColumnOrigin::RecursiveRef { .. })
-                    | None => {}
-                }
-            }
-            found
-        })
-        .collect();
-    (!unattributed).then_some(sources)
-}
-
-/// Each table `query` scans, once, and whether it gives values of them
-/// names of its own other than a select list's (an `UNPIVOT`'s value
-/// columns).
-pub(crate) fn tables_scanned(query: &RelPlan) -> (Vec<TableRef>, bool) {
-    let mut gathered = Gathered::default();
-    gathered.roots.push(query);
-    gathered.visit_rel_plan(query);
-    let mut tables: Vec<TableRef> = Vec::new();
-    for table in gathered.nodes.into_values() {
-        if !tables.contains(table) {
-            tables.push(table.clone());
-        }
-    }
-    (tables, !gathered.unpivoted.is_empty())
-}
-
-/// The columns `expr` reads outside a subquery, a scalar subquery's column
-/// included.
-fn columns_read(expr: &ScalarExpr) -> Vec<ColumnId> {
-    struct Read(Vec<ColumnId>);
-    impl<'e> ScalarExprVisitor<'e> for Read {
-        fn visit_scalar_expr(&mut self, expr: &'e ScalarExpr) {
-            match expr {
-                ScalarExpr::Column { column, .. }
-                | ScalarExpr::OuterRef { column, .. }
-                | ScalarExpr::PatternVarRef { column, .. } => self.0.push(*column),
-                ScalarExpr::ScalarSubquery { subquery, .. } => {
-                    self.0.extend(subquery.positional_columns().at(0).column());
-                    return;
-                }
-                ScalarExpr::Lit { .. }
-                | ScalarExpr::BinOp { .. }
-                | ScalarExpr::LogicalChain { .. }
-                | ScalarExpr::OperatorChain { .. }
-                | ScalarExpr::UnaryOp { .. }
-                | ScalarExpr::FuncCall { .. }
-                | ScalarExpr::Row { .. }
-                | ScalarExpr::Case { .. }
-                | ScalarExpr::Cast { .. }
-                | ScalarExpr::InList { .. }
-                | ScalarExpr::Between { .. }
-                | ScalarExpr::Like { .. }
-                | ScalarExpr::Exists { .. }
-                | ScalarExpr::QuantifiedCmp { .. }
-                | ScalarExpr::RowCmp { .. }
-                | ScalarExpr::WindowFn { .. }
-                | ScalarExpr::FieldAccess { .. }
-                | ScalarExpr::Lambda { .. }
-                | ScalarExpr::Opaque { .. } => {}
-            }
-            walk_scalar_expr_standalone(self, expr);
-        }
-    }
-    let mut read = Read(Vec::new());
-    read.visit_scalar_expr(expr);
-    read.0
-}
 
 /// What a statement's text is read with: the text, its dialect, the
 /// function catalog in force at the statement, the names the run gives each
@@ -255,7 +122,7 @@ impl Places<'_> {
 /// does not state (MySQL's `lower_case_table_names`, a case-insensitive
 /// BigQuery dataset), so two that may are taken to.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct NamedTable {
+pub struct NamedTable {
     database: Option<IdentKey>,
     schema: Schemas,
     name: IdentKey,
@@ -304,7 +171,7 @@ impl NamedTable {
 
     /// The table, or the tables, `resolution` gives a name: any schema's
     /// where it may be any, each of a set's.
-    fn resolved(resolution: &Resolution) -> Self {
+    pub fn resolved(resolution: &Resolution) -> Self {
         match resolution {
             Resolution::One(table) => Self::of(table),
             Resolution::Any(table) => Self {
@@ -351,110 +218,138 @@ impl NamedTable {
 
 /// `name`, a column's name as written, as named columns are compared: its
 /// quotes stripped and without case ([`NamedTable`]).
-fn column_key(name: &str) -> IdentKey {
+pub fn column_key(name: &str) -> IdentKey {
     IdentKey::from_normalized(normalize_identifier_as(name, NameKind::Column).to_lowercase())
 }
 
 /// A column of a named table ([`NamedTable`], [`column_key`]).
 type NamedColumn = (NamedTable, IdentKey);
 
+/// A name as a run's statements write it: two that differ may name one thing.
+pub trait Named: Ord {
+    /// What every name that may name the same thing shares.
+    type Key: Ord + Clone;
+    fn key(&self) -> Self::Key;
+    /// Whether `self` and `other`, of one key, may name the same thing.
+    fn meets(&self, other: &Self) -> bool;
+}
+
+impl Named for NamedTable {
+    type Key = IdentKey;
+
+    fn key(&self) -> IdentKey {
+        self.name.clone()
+    }
+
+    fn meets(&self, other: &NamedTable) -> bool {
+        NamedTable::meets(self, other)
+    }
+}
+
+impl Named for NamedColumn {
+    type Key = (IdentKey, IdentKey);
+
+    fn key(&self) -> Self::Key {
+        (self.0.name.clone(), self.1.clone())
+    }
+
+    fn meets(&self, other: &NamedColumn) -> bool {
+        self.1 == other.1 && self.0.meets(&other.0)
+    }
+}
+
+/// The names of one key, each with what is recorded of it.
+type OfKey<N, T> = Arc<Vec<(Arc<N>, T)>>;
+
+/// What is recorded of each name, found by its key.
+#[derive(Debug, Clone)]
+pub struct ByName<N: Named, T>(im::OrdMap<N::Key, OfKey<N, T>>);
+
+impl<N: Named, T> Default for ByName<N, T> {
+    fn default() -> Self {
+        Self(im::OrdMap::new())
+    }
+}
+
+impl<N: Named, T: Clone + PartialEq> ByName<N, T> {
+    /// Record `what` of `name`, once.
+    pub fn record(&mut self, name: Arc<N>, what: T) {
+        let of_key = self.0.entry(name.key()).or_default();
+        let recorded = (name, what);
+        if !of_key.contains(&recorded) {
+            Arc::make_mut(of_key).push(recorded);
+        }
+    }
+
+    /// Record all `other` records.
+    pub fn merge(&mut self, other: &Self) {
+        for (name, what) in other.0.values().flat_map(|of_key| of_key.iter()) {
+            self.record(Arc::clone(name), what.clone());
+        }
+    }
+
+    /// What is recorded of each name that may name what `name` does.
+    fn of<'a>(&'a self, name: &'a N) -> impl Iterator<Item = &'a T> {
+        self.0
+            .get(&name.key())
+            .into_iter()
+            .flat_map(|of_key| of_key.iter())
+            .filter(|(recorded, _)| recorded.meets(name))
+            .map(|(_, what)| what)
+    }
+}
+
+impl<N: Named> ByName<N, Arc<N>> {
+    /// Record that `a` and `b` name one thing, each found from the other.
+    pub fn record_same(&mut self, a: N, b: N) {
+        let (a, b) = (Arc::new(a), Arc::new(b));
+        self.record(Arc::clone(&a), Arc::clone(&b));
+        self.record(b, a);
+    }
+}
+
 /// The names a run's statements give a column beyond its own: a rename, a
 /// synonym, a view's column and the column of the table it shows. A value
 /// written into or compared with a column under one name goes to it under
 /// each.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct ColumnNames {
+pub struct ColumnNames {
     /// Two names of one table whose columns keep their names: a rename, a
     /// synonym.
-    same_tables: Vec<(NamedTable, NamedTable)>,
+    pub same_tables: ByName<NamedTable, Arc<NamedTable>>,
     /// Two names of one column, or a column and one it reads: a rename, a
     /// view's column and the column of the table it shows.
-    same_columns: Vec<(NamedColumn, NamedColumn)>,
+    pub same_columns: ByName<NamedColumn, Arc<NamedColumn>>,
     /// The columns whose values a statement of the run reads back and runs
     /// as SQL text: a value stored there is SQL text the run runs.
-    run: Vec<NamedColumn>,
+    pub run: ByName<NamedColumn, ()>,
 }
 
 impl ColumnNames {
-    /// No name given.
-    pub(crate) const NONE: ColumnNames = ColumnNames {
-        same_tables: Vec::new(),
-        same_columns: Vec::new(),
-        run: Vec::new(),
-    };
-
-    /// Record every name `other` records.
-    pub(crate) fn merge(&mut self, other: &ColumnNames) {
-        self.same_tables.extend(other.same_tables.iter().cloned());
-        self.same_columns.extend(other.same_columns.iter().cloned());
-        self.run.extend(other.run.iter().cloned());
-    }
-
-    /// Record that a statement of the run reads the values of the column
-    /// `column` of `table` back and runs them as SQL text.
-    pub(crate) fn run_column(&mut self, table: &Resolution, column: &str) {
-        let named = (NamedTable::resolved(table), column_key(column));
-        if !self.run.contains(&named) {
-            self.run.push(named);
-        }
-    }
-
     /// Whether the run runs the values of the column `column` of `table`
     /// as SQL text, under any name the run gives it.
     fn runs(&self, table: &Resolution, column: &str) -> bool {
-        !self.run.is_empty()
-            && self.names_of(table, column).iter().any(|(table, column)| {
-                self.run
-                    .iter()
-                    .any(|(run, name)| name == column && run.meets(table))
-            })
-    }
-
-    /// Record that `a` and `b`, each as its name resolves, name one table.
-    pub(crate) fn same_table(&mut self, a: &Resolution, b: &Resolution) {
-        self.same_tables
-            .push((NamedTable::resolved(a), NamedTable::resolved(b)));
-    }
-
-    /// Record that the column `a_column` of `a` is the column `b_column` of
-    /// `b`, or reads it.
-    pub(crate) fn same_column(
-        &mut self,
-        a: &Resolution,
-        a_column: &str,
-        b: &Resolution,
-        b_column: &str,
-    ) {
-        self.same_columns.push((
-            (NamedTable::resolved(a), column_key(a_column)),
-            (NamedTable::resolved(b), column_key(b_column)),
-        ));
+        !self.run.0.is_empty()
+            && self
+                .names_of(table, column)
+                .iter()
+                .any(|named| self.run.of(named).next().is_some())
     }
 
     /// The column `column` of `table`, and every column the run names it
     /// by: through each table and column it is recorded the same as.
-    fn names_of(&self, table: &Resolution, column: &str) -> Vec<NamedColumn> {
-        let mut seen: Vec<NamedColumn> = Vec::new();
-        let mut pending = vec![(NamedTable::resolved(table), column_key(column))];
-        while let Some((table, column)) = pending.pop() {
-            if seen.contains(&(table.clone(), column.clone())) {
+    fn names_of(&self, table: &Resolution, column: &str) -> BTreeSet<Arc<NamedColumn>> {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![Arc::new((NamedTable::resolved(table), column_key(column)))];
+        while let Some(named) = pending.pop() {
+            if !seen.insert(Arc::clone(&named)) {
                 continue;
             }
-            for (a, b) in &self.same_tables {
-                for (from, to) in [(a, b), (b, a)] {
-                    if from.meets(&table) {
-                        pending.push((to.clone(), column.clone()));
-                    }
-                }
+            let (table, column) = &*named;
+            for to in self.same_tables.of(table) {
+                pending.push(Arc::new((NamedTable::clone(to), column.clone())));
             }
-            for (a, b) in &self.same_columns {
-                for (from, to) in [(a, b), (b, a)] {
-                    if from.1 == column && from.0.meets(&table) {
-                        pending.push(to.clone());
-                    }
-                }
-            }
-            seen.push((table, column));
+            pending.extend(self.same_columns.of(&named).cloned());
         }
         seen
     }
@@ -464,8 +359,8 @@ impl ColumnNames {
     fn other_names(&self, table: &Resolution, column: &str) -> Vec<IdentKey> {
         let own = column_key(column);
         self.names_of(table, column)
-            .into_iter()
-            .map(|(_, name)| name)
+            .iter()
+            .map(|named| named.1.clone())
             .filter(|name| *name != own)
             .collect()
     }
@@ -473,13 +368,13 @@ impl ColumnNames {
 
 /// What a statement's walk finds ([`Evidence`]).
 #[derive(Debug, Default)]
-pub(crate) struct Found {
+pub struct Found {
     /// Each literal with evidence that it is a secret's value: a string's
     /// content, a typed literal's string's, a number's whole text.
     pub(crate) secrets: Vec<Span>,
     /// Each variable or placeholder written where a secret's value goes:
     /// the value it holds, or is bound to, is the secret.
-    pub(crate) references: Vec<Span>,
+    pub(crate) references: Vec<SecretPlace>,
     /// Each string literal stored into a column whose values the run runs
     /// as SQL text ([`ColumnNames::run_column`]): its text is SQL the run
     /// runs.
@@ -589,7 +484,7 @@ pub(crate) fn script_secrets(
 }
 
 /// A value or a condition a scripting statement holds outside any query.
-enum ScriptValue<'s> {
+pub(crate) enum ScriptValue<'s> {
     /// Read on its own.
     Alone(&'s AstExpr),
     /// A simple `CASE` statement's operand and the values it is compared
@@ -606,7 +501,7 @@ enum ScriptValue<'s> {
 
 impl<'s> ScriptValue<'s> {
     /// Each expression, in the order [`script_literals`] reads them.
-    fn exprs(&self) -> Vec<&'s AstExpr> {
+    pub(crate) fn exprs(&self) -> Vec<&'s AstExpr> {
         match self {
             ScriptValue::Alone(expr) => vec![expr],
             ScriptValue::Compared { operand, values } => std::iter::once(*operand)
@@ -623,7 +518,7 @@ impl<'s> ScriptValue<'s> {
 /// of an `IF`, `CASE`, `WHILE` or `REPEAT`, the value a variable is
 /// assigned or declared with, a returned value, a `CALL`'s arguments.
 /// Statements a statement holds are read on their own.
-fn script_values(stmt: &AstStmt) -> Vec<ScriptValue<'_>> {
+pub(crate) fn script_values(stmt: &AstStmt) -> Vec<ScriptValue<'_>> {
     match stmt {
         AstStmt::If(s) => s
             .branches
@@ -851,6 +746,7 @@ fn script_values(stmt: &AstStmt) -> Vec<ScriptValue<'_>> {
         | AstStmt::CreatePgPolicy(_)
         | AstStmt::CreatePgTrigger(_)
         | AstStmt::PgCreateEventTrigger(_)
+        | AstStmt::PgAlterEventTrigger(_)
         | AstStmt::CreatePipe(_)
         | AstStmt::CreateProjectionPolicy(_)
         | AstStmt::CreateJoinPolicy(_)
@@ -893,12 +789,11 @@ fn script_values(stmt: &AstStmt) -> Vec<ScriptValue<'_>> {
         | AstStmt::DropExternalAccessIntegration(_)
         | AstStmt::DropExternalLocation(_)
         | AstStmt::DropMaskingPolicy(_)
-        | AstStmt::DropMssqlTrigger(_)
+        | AstStmt::DropTrigger(_)
         | AstStmt::MssqlTriggerState(_)
         | AstStmt::DropNetworkPolicy(_)
         | AstStmt::DropPasswordPolicy(_)
         | AstStmt::DropPgPolicy(_)
-        | AstStmt::DropPgTrigger(_)
         | AstStmt::DropPipe(_)
         | AstStmt::DropProjectionPolicy(_)
         | AstStmt::DropJoinPolicy(_)
@@ -1026,6 +921,7 @@ fn script_values(stmt: &AstStmt) -> Vec<ScriptValue<'_>> {
         | AstStmt::AlterService(_)
         | AstStmt::CreateNotebook(_)
         | AstStmt::CreateSnapshot(_)
+        | AstStmt::CreateClassInstance(_)
         | AstStmt::AlterSnapshot(_)
         | AstStmt::CreateContact(_)
         | AstStmt::AlterContact(_)
@@ -1053,7 +949,7 @@ fn script_values(stmt: &AstStmt) -> Vec<ScriptValue<'_>> {
 }
 
 /// How a computed column is defined.
-enum Definition<'p> {
+pub enum Definition<'p> {
     /// By an expression.
     Expr(&'p ScalarExpr),
     /// By an aggregate's or a window function's arguments.
@@ -1098,8 +994,8 @@ type CallArgs<'p> = (&'p [ScalarExpr], &'p [(IdentKey, ScalarExpr)]);
 /// of each aggregate and window call of a plan node, and each value
 /// written into a column.
 #[derive(Default)]
-struct Gathered<'p> {
-    definitions: BTreeMap<ColumnId, Definition<'p>>,
+pub struct Gathered<'p> {
+    pub definitions: BTreeMap<ColumnId, Definition<'p>>,
     aliases: BTreeMap<ColumnId, &'p IdentKey>,
     calls: Vec<CallArgs<'p>>,
     writes: Vec<(Target<'p>, Written<'p>)>,
@@ -1107,20 +1003,20 @@ struct Gathered<'p> {
     equalities: Vec<(&'p ScalarExpr, &'p ScalarExpr)>,
     /// The plans walked from outside any plan: a statement's, or a
     /// subquery a value outside a query holds.
-    roots: Vec<&'p RelPlan>,
+    pub roots: Vec<&'p RelPlan>,
     /// The table each column a statement writes is of.
     written_tables: BTreeMap<ColumnId, &'p TableRef>,
     /// Each write by position: its table, and the query or the rows it
     /// writes.
     positional: Vec<(&'p TableRef, Positional<'p>)>,
     /// The table each column a scan reads is of.
-    scanned: BTreeMap<ColumnId, &'p TableRef>,
+    pub scanned: BTreeMap<ColumnId, &'p TableRef>,
     /// The source columns each value column of an `UNPIVOT` takes its
     /// values from, one of each group.
-    unpivoted: BTreeMap<ColumnId, Vec<ColumnId>>,
+    pub unpivoted: BTreeMap<ColumnId, Vec<ColumnId>>,
     /// The table each scan or write target reads, by the node its columns
     /// are allocated on.
-    nodes: BTreeMap<crate::ast::NodeId, &'p TableRef>,
+    pub nodes: BTreeMap<crate::ast::NodeId, &'p TableRef>,
     /// How many plans the walk is inside.
     depth: usize,
 }
@@ -1508,7 +1404,9 @@ struct Classifier<'p, 'a> {
     bindings: &'a BindingTable,
     steps: Vec<PairingSteps<'p>>,
     reading: Reading<'a>,
-    secret: BTreeSet<ColumnId>,
+    /// Each column that reads a secret, by the name of what it reads that
+    /// says most.
+    secret: BTreeMap<ColumnId, Naming>,
 }
 
 impl<'p, 'a> Classifier<'p, 'a> {
@@ -1523,7 +1421,7 @@ impl<'p, 'a> Classifier<'p, 'a> {
             bindings,
             steps,
             reading,
-            secret: BTreeSet::new(),
+            secret: BTreeMap::new(),
         };
         classifier.secret = classifier.secret_columns();
         classifier
@@ -1532,7 +1430,7 @@ impl<'p, 'a> Classifier<'p, 'a> {
     /// Every column that reads a secret: those that read one directly,
     /// then, in one pass over the columns each column reads, every column
     /// reading one of them.
-    fn secret_columns(&self) -> BTreeSet<ColumnId> {
+    fn secret_columns(&self) -> BTreeMap<ColumnId, Naming> {
         let columns: BTreeSet<ColumnId> = self
             .bindings
             .iter()
@@ -1540,11 +1438,13 @@ impl<'p, 'a> Classifier<'p, 'a> {
             .chain(self.gathered.definitions.keys().copied())
             .collect();
         let mut readers: BTreeMap<ColumnId, Vec<ColumnId>> = BTreeMap::new();
-        let mut pending = Vec::new();
+        let (mut named, mut keyed) = (Vec::new(), Vec::new());
         for column in columns {
             let reads = self.column_reads(column);
-            if reads.direct {
-                pending.push(column);
+            match reads.direct {
+                Naming::Plain => {}
+                Naming::Key => keyed.push(column),
+                Naming::Secret => named.push(column),
             }
             for read in reads.columns {
                 readers.entry(read).or_default().push(column);
@@ -1557,10 +1457,13 @@ impl<'p, 'a> Classifier<'p, 'a> {
                 readers.entry(right).or_default().push(left);
             }
         }
-        let mut secret = BTreeSet::new();
-        while let Some(column) = pending.pop() {
-            if secret.insert(column) {
-                pending.extend(readers.get(&column).into_iter().flatten().copied());
+        let mut secret = BTreeMap::new();
+        for (naming, mut pending) in [(Naming::Secret, named), (Naming::Key, keyed)] {
+            while let Some(column) = pending.pop() {
+                if let std::collections::btree_map::Entry::Vacant(place) = secret.entry(column) {
+                    place.insert(naming);
+                    pending.extend(readers.get(&column).into_iter().flatten().copied());
+                }
             }
         }
         secret
@@ -1573,7 +1476,13 @@ impl<'p, 'a> Classifier<'p, 'a> {
         if let Some(binding) = self.bindings.get(column) {
             match &binding.origin {
                 ColumnOrigin::Table { column, .. } | ColumnOrigin::Unattributed { column, .. } => {
-                    reads.direct |= names_a_secret(&column.text());
+                    reads.direct = reads.direct.max(column_naming(&column.text()));
+                }
+                // A row's field is named as a column is.
+                ColumnOrigin::Variable { field, .. } => {
+                    if let Some(field) = field {
+                        reads.direct = reads.direct.max(column_naming(&field.display_name()));
+                    }
                 }
                 ColumnOrigin::SetOp { inputs } => reads.columns.extend(inputs),
                 ColumnOrigin::Merged { value, .. } => reads.columns.extend(value.sides()),
@@ -1617,15 +1526,25 @@ impl<'p, 'a> Classifier<'p, 'a> {
         walk.visit_scalar_expr(expr);
     }
 
-    /// Whether `expr` reads a secret.
-    fn reads_secret(&self, expr: &ScalarExpr) -> bool {
+    /// How what `expr` reads names a secret, by what says most.
+    fn reads_secret(&self, expr: &ScalarExpr) -> Naming {
         let mut reads = Reads::default();
         self.expr_reads(expr, &mut reads);
-        reads.direct
-            || reads
-                .columns
-                .iter()
-                .any(|column| self.secret.contains(column))
+        self.read_of(&reads)
+    }
+
+    /// How what `reads` holds names a secret, by what says most.
+    fn read_of(&self, reads: &Reads) -> Naming {
+        reads
+            .columns
+            .iter()
+            .map(|column| self.column(*column))
+            .fold(reads.direct, Naming::max)
+    }
+
+    /// How what `column` reads names a secret, by what says most.
+    fn column(&self, column: ColumnId) -> Naming {
+        self.secret.get(&column).copied().unwrap_or(Naming::Plain)
     }
 
     /// The table `column` is a column of, where the statement scans,
@@ -1648,7 +1567,8 @@ impl<'p, 'a> Classifier<'p, 'a> {
                         | ColumnOrigin::SetOp { .. }
                         | ColumnOrigin::OuterRef { .. }
                         | ColumnOrigin::RecursiveRef { .. }
-                        | ColumnOrigin::Unattributed { .. },
+                        | ColumnOrigin::Unattributed { .. }
+                        | ColumnOrigin::Variable { .. },
                     )
                     | None => None,
                 },
@@ -1703,42 +1623,41 @@ impl<'p, 'a> Classifier<'p, 'a> {
                     .unwrap_or_default();
                 others
                     .iter()
-                    .map(|name| Naming::of_column(name.as_str()))
-                    .fold(Naming::of_column(&binding.display_name), Naming::max)
+                    .map(|name| column_naming(name.as_str()))
+                    .fold(column_naming(&binding.display_name), Naming::max)
             }),
-            Target::Named(name) => Naming::as_written(name.as_str()),
+            Target::Named(name) => Naming::of(name.as_str()),
             Target::Output(column) => self
                 .gathered
                 .aliases
                 .get(column)
-                .map_or(Naming::Plain, |alias| Naming::as_written(alias.as_str())),
+                .map_or(Naming::Plain, |alias| Naming::of(alias.as_str())),
         }
     }
 
-    /// Whether `written`, the value of a column named as `naming` says, is
-    /// a secret's: a column named for one holds one, but a column named for
+    /// How `written`, the value of a column named as `naming` says, is named
+    /// for a secret: a column named for one holds one, but a column named for
     /// one only as a key holds that row's key where the value is computed
     /// from columns of the tables the statement reads and reads no secret
     /// (`md5(concat_ws('-', order_id, line_no)) AS order_line_key`).
-    fn holds_a_secret(&self, naming: Naming, written: &Written<'_>) -> bool {
+    fn holds(&self, naming: Naming, written: &Written<'_>) -> Naming {
         match naming {
-            Naming::Plain => false,
-            Naming::Key => match written {
-                Written::Value(expr) => {
-                    let mut reads = Reads::default();
-                    self.expr_reads(expr, &mut reads);
-                    reads.direct
-                        || reads
-                            .columns
-                            .iter()
-                            .any(|column| self.secret.contains(column))
-                        || !self.read_from_a_table(reads.columns)
+            Naming::Plain | Naming::Secret => naming,
+            Naming::Key => {
+                let (read, columns) = match written {
+                    Written::Value(expr) => {
+                        let mut reads = Reads::default();
+                        self.expr_reads(expr, &mut reads);
+                        (self.read_of(&reads), reads.columns)
+                    }
+                    Written::Column(column) => (self.column(*column), vec![*column]),
+                };
+                if read == Naming::Plain && !self.read_from_a_table(columns) {
+                    naming
+                } else {
+                    read
                 }
-                Written::Column(column) => {
-                    self.secret.contains(column) || !self.read_from_a_table(vec![*column])
-                }
-            },
-            Naming::Secret => true,
+            }
         }
     }
 
@@ -1755,12 +1674,15 @@ impl<'p, 'a> Classifier<'p, 'a> {
                 Some(ColumnOrigin::Table { .. } | ColumnOrigin::Unattributed { .. }) => {
                     return true
                 }
+                // A row a variable holds is one a query read.
+                Some(ColumnOrigin::Variable { field, .. }) if field.is_some() => return true,
                 Some(
                     ColumnOrigin::Computed { .. }
                     | ColumnOrigin::Merged { .. }
                     | ColumnOrigin::SetOp { .. }
                     | ColumnOrigin::OuterRef { .. }
-                    | ColumnOrigin::RecursiveRef { .. },
+                    | ColumnOrigin::RecursiveRef { .. }
+                    | ColumnOrigin::Variable { .. },
                 )
                 | None => {}
             }
@@ -1774,7 +1696,8 @@ impl<'p, 'a> Classifier<'p, 'a> {
 /// columns it reads.
 #[derive(Default)]
 struct Reads {
-    direct: bool,
+    /// How it names a secret itself.
+    direct: Naming,
     columns: Vec<ColumnId>,
 }
 
@@ -1791,42 +1714,49 @@ impl<'e> ScalarExprVisitor<'e> for ReadsOf<'_, '_> {
             | ScalarExpr::OuterRef { column, .. }
             | ScalarExpr::PatternVarRef { column, .. } => self.reads.columns.push(*column),
             ScalarExpr::Lit { value, .. } => {
-                self.reads.direct |= match value {
-                    Lit::Variable { name, .. } => is_secret_name(name.as_str()),
+                let naming = match value {
+                    Lit::Variable { name, .. } => Naming::of(name.as_str()),
                     // A reference to a variable no scope around declares
                     // (`$v`, `:v`), by its name as written.
-                    Lit::Variant(name) => is_secret_name(name),
+                    Lit::Variant(name) => Naming::of(name),
                     Lit::Null
                     | Lit::Default
                     | Lit::Bool(_)
                     | Lit::Integer(_)
                     | Lit::Float(_)
                     | Lit::Str(_)
+                    | Lit::Interval { .. }
                     | Lit::Bytes { .. }
-                    | Lit::Typed { .. } => false,
+                    | Lit::Typed { .. } => Naming::Plain,
                 };
+                self.names(naming);
             }
             ScalarExpr::FieldAccess { path, .. } => {
-                self.reads.direct |= path.iter().any(|step| match step {
-                    FieldStep::Field(name) => names_a_secret(name),
-                    // A slice selects by position, never by key.
-                    FieldStep::Index(_) | FieldStep::Slice { .. } => false,
-                    FieldStep::IndexExpr(key) => self.names_a_secret_key(key),
-                });
+                for step in path {
+                    self.names(match step {
+                        FieldStep::Field(name) => column_naming(name),
+                        // A slice selects by position, never by key.
+                        FieldStep::Index(_) | FieldStep::Slice { .. } => Naming::Plain,
+                        FieldStep::IndexExpr(key) => self.key_naming(key),
+                    });
+                }
             }
             ScalarExpr::BinOp { op, right, .. } => {
-                self.reads.direct |= reads_a_key(*op) && self.names_a_secret_key(right);
+                if reads_a_key(*op) {
+                    self.names(self.key_naming(right));
+                }
             }
             ScalarExpr::FuncCall { func, args, .. } => {
                 match self.reading.functions.argument_roles(func) {
                     Some(ArgumentRoles::Path { from }) => {
-                        self.reads.direct |= args
-                            .iter()
-                            .skip(from)
-                            .any(|key| self.names_a_secret_key(key));
+                        for key in args.iter().skip(from) {
+                            self.names(self.key_naming(key));
+                        }
                     }
                     Some(
-                        ArgumentRoles::KeyValuePairs { .. } | ArgumentRoles::PathValuePairs { .. },
+                        ArgumentRoles::KeyValuePairs { .. }
+                        | ArgumentRoles::PathValuePairs { .. }
+                        | ArgumentRoles::Compared,
                     )
                     | None => {}
                 }
@@ -1859,51 +1789,35 @@ impl<'e> ScalarExprVisitor<'e> for ReadsOf<'_, '_> {
 }
 
 impl ReadsOf<'_, '_> {
-    /// Whether `key`, a string written as a key of or a path into a
-    /// document, names a secret.
-    fn names_a_secret_key(&self, key: &ScalarExpr) -> bool {
-        string_text(key, self.reading).is_some_and(is_secret_name)
+    /// How `key`, a string written as a key of or a path into a document,
+    /// names a secret.
+    fn key_naming(&self, key: &ScalarExpr) -> Naming {
+        string_text(key, self.reading).map_or(Naming::Plain, Naming::of)
+    }
+
+    /// What is read is named as `naming` says.
+    fn names(&mut self, naming: Naming) {
+        self.reads.direct = self.reads.direct.max(naming);
     }
 }
 
-/// Whether a column or field name, as written, names a secret: its words
-/// are read as written (`userPw`), before the dialect folds its case.
-fn names_a_secret(name: &str) -> bool {
-    Naming::of_column(name) != Naming::Plain
+/// How a column or field name names a secret: its words are read as written
+/// (`userPw`), before the dialect folds its case, and as it folds it.
+fn column_naming(name: &str) -> Naming {
+    Naming::of(name).max(Naming::of(&normalize_identifier_as(name, NameKind::Column)))
 }
 
-/// How a name names a secret; a name of several forms, or a column of
-/// several names, by the one that says most.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Naming {
-    /// It names none.
-    Plain,
-    /// Only by its last word `key` ([`is_secret_only_as_key`]): the key may
-    /// as well be a row's.
-    Key,
-    /// Otherwise.
-    Secret,
-}
-
-impl Naming {
-    /// How `name`, as written, names a secret ([`is_secret_name`]).
-    fn as_written(name: &str) -> Self {
-        if !is_secret_name(name) {
-            Self::Plain
-        } else if is_secret_only_as_key(name) {
-            Self::Key
-        } else {
-            Self::Secret
-        }
+/// Whether the text at `content` of `source`, a literal's, is a secret as the
+/// value of what `naming` names ([`Naming::holds_literal`]); one that holds a value
+/// the script writes in when it runs may be.
+pub(crate) fn holds_secret(naming: Naming, source: &str, content: Span) -> bool {
+    let written_in = source
+        .get(content.start as usize..content.end as usize)
+        .is_some_and(|text| text.contains(crate::ir::dynamic_sql::HOLE_MARKER_PREFIX));
+    if written_in {
+        return naming != Naming::Plain;
     }
-
-    /// How a column or field name names a secret ([`names_a_secret`]).
-    fn of_column(name: &str) -> Self {
-        Self::as_written(name).max(Self::as_written(&normalize_identifier_as(
-            name,
-            NameKind::Column,
-        )))
-    }
+    naming.holds_literal(source, content)
 }
 
 /// The text between the quotes of `expr`, where it is a string literal.
@@ -1921,7 +1835,7 @@ fn string_literal_span(expr: &ScalarExpr) -> Option<Span> {
         return None;
     };
     match value {
-        Lit::Str(_) | Lit::Bytes { .. } => Some(*span),
+        Lit::Str(_) | Lit::Interval { .. } | Lit::Bytes { .. } => Some(*span),
         Lit::Null
         | Lit::Default
         | Lit::Bool(_)
@@ -1937,7 +1851,7 @@ fn string_literal_span(expr: &ScalarExpr) -> Option<Span> {
 fn text_literal_span(expr: &ScalarExpr) -> Option<Span> {
     match expr {
         ScalarExpr::Lit {
-            value: Lit::Str(_),
+            value: Lit::Str(_) | Lit::Interval { .. },
             span,
         } => Some(*span),
         ScalarExpr::Lit { .. }
@@ -1968,7 +1882,7 @@ fn text_literal_span(expr: &ScalarExpr) -> Option<Span> {
 
 /// The values at place `at` of `rows`; every value of them where a row
 /// has none there, as any of them may be the column's.
-fn row_values(rows: &[Vec<ScalarExpr>], at: usize) -> Vec<&ScalarExpr> {
+pub fn row_values(rows: &[Vec<ScalarExpr>], at: usize) -> Vec<&ScalarExpr> {
     match rows.iter().all(|row| at < row.len()) {
         true => rows.iter().filter_map(|row| row.get(at)).collect(),
         false => rows.iter().flatten().collect(),
@@ -1980,7 +1894,8 @@ fn row_values(rows: &[Vec<ScalarExpr>], at: usize) -> Vec<&ScalarExpr> {
 fn written_value(expr: &ScalarExpr) -> WrittenValue {
     match expr {
         ScalarExpr::Lit {
-            value: Lit::Str(_), ..
+            value: Lit::Str(_) | Lit::Interval { .. },
+            ..
         } => WrittenValue::Text,
         ScalarExpr::Lit {
             value: Lit::Bool(_),
@@ -2122,7 +2037,7 @@ struct Evidence<'c, 'p, 'a> {
     secrets: BTreeSet<(u32, u32)>,
     /// The span of each variable or placeholder written where a secret's
     /// value goes.
-    references: BTreeSet<(u32, u32)>,
+    references: BTreeMap<(u32, u32), Naming>,
     /// The span of each string literal stored where the run runs it.
     run_texts: BTreeSet<(u32, u32)>,
 }
@@ -2134,7 +2049,7 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
         let mut evidence = Self {
             classifier,
             secrets: BTreeSet::new(),
-            references: BTreeSet::new(),
+            references: BTreeMap::new(),
             run_texts: BTreeSet::new(),
         };
         for (args, named) in &classifier.gathered.calls {
@@ -2147,11 +2062,10 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
         // A value written into a column named for a secret, of any kind;
         // a string stored where the run runs it is SQL text.
         for (target, written) in &classifier.gathered.writes {
-            if classifier.holds_a_secret(classifier.naming(target), written) {
-                match written {
-                    Written::Value(expr) => evidence.mask_value(expr),
-                    Written::Column(column) => evidence.mask_column(*column),
-                }
+            let naming = classifier.holds(classifier.naming(target), written);
+            match written {
+                Written::Value(expr) => evidence.mask_value(expr, naming),
+                Written::Column(column) => evidence.mask_column(*column, naming),
             }
             if classifier.runs(target) {
                 let stored = match written {
@@ -2168,7 +2082,7 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
         for (table, written) in &classifier.gathered.positional {
             let names = classifier.reading.places.columns(table);
             let name_at = |at: usize| names.as_ref().and_then(|names| names.get(at)).copied();
-            let naming = |at: usize| name_at(at).map_or(Naming::Plain, Naming::of_column);
+            let naming = |at: usize| name_at(at).map_or(Naming::Plain, column_naming);
             let resolved = classifier.reading.places.resolved(table);
             let runs = |at: usize| {
                 name_at(at).is_some_and(|name| classifier.reading.names.runs(&resolved, name))
@@ -2177,9 +2091,8 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
                 Positional::Query(query) => {
                     let positions = query.positional_columns();
                     for (at, column) in positions.known.iter().enumerate() {
-                        if classifier.holds_a_secret(naming(at), &Written::Column(*column)) {
-                            evidence.mask_column(*column);
-                        }
+                        let naming = classifier.holds(naming(at), &Written::Column(*column));
+                        evidence.mask_column(*column, naming);
                         if runs(at) {
                             evidence.run_texts(classifier.defined_literals(*column));
                         }
@@ -2188,9 +2101,8 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
                 Positional::Rows(rows) => {
                     for row in rows.iter() {
                         for (at, expr) in row.iter().enumerate() {
-                            if classifier.holds_a_secret(naming(at), &Written::Value(expr)) {
-                                evidence.mask_value(expr);
-                            }
+                            let naming = classifier.holds(naming(at), &Written::Value(expr));
+                            evidence.mask_value(expr, naming);
                             if runs(at) {
                                 evidence.run_texts(text_literal_span(expr));
                             }
@@ -2202,10 +2114,9 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
         // A value a select item names for a secret (`SELECT 4821 AS pin`)
         // is that secret's value.
         for (column, alias) in &classifier.gathered.aliases {
-            let naming = Naming::of_column(alias.as_str());
-            if classifier.holds_a_secret(naming, &Written::Column(*column)) {
-                evidence.mask_column(*column);
-            }
+            let naming = column_naming(alias.as_str());
+            let naming = classifier.holds(naming, &Written::Column(*column));
+            evidence.mask_column(*column, naming);
         }
         evidence
     }
@@ -2219,7 +2130,14 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
         };
         Found {
             secrets: spans(self.secrets),
-            references: spans(self.references),
+            references: self
+                .references
+                .into_iter()
+                .map(|((start, end), naming)| SecretPlace {
+                    at: Span { start, end },
+                    naming,
+                })
+                .collect(),
             run_texts: spans(self.run_texts),
         }
     }
@@ -2232,22 +2150,30 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
     }
 
     /// Each literal of `expr` of any kind, at any depth, and of every value
-    /// it reads, is a secret: `expr` is a secret's value, or is compared
-    /// with one or with a value computed from one ([`Self::reach`]).
-    fn mask_value(&mut self, expr: &ScalarExpr) {
-        let columns = self.literals_and_reads(expr);
-        self.reach(columns);
+    /// it reads, is a secret: `expr` is the value of what `naming` names for
+    /// one, or is compared with one or with a value computed from one
+    /// ([`Self::reach`]). None is where it names none.
+    fn mask_value(&mut self, expr: &ScalarExpr, naming: Naming) {
+        if naming == Naming::Plain {
+            return;
+        }
+        let columns = self.literals_and_reads(expr, naming);
+        self.reach(columns, naming);
     }
 
     /// The literals the value of `column`, a column of a query, is written
     /// with are secrets ([`Self::mask_value`]).
-    fn mask_column(&mut self, column: ColumnId) {
-        self.reach(vec![column]);
+    fn mask_column(&mut self, column: ColumnId, naming: Naming) {
+        if naming != Naming::Plain {
+            self.reach(vec![column], naming);
+        }
     }
 
-    /// Each literal of `expr` is a secret; the columns `expr` reads.
-    fn literals_and_reads(&mut self, expr: &ScalarExpr) -> Vec<ColumnId> {
+    /// Each literal of `expr` is a secret, as `naming` says; the columns
+    /// `expr` reads.
+    fn literals_and_reads(&mut self, expr: &ScalarExpr, naming: Naming) -> Vec<ColumnId> {
         let mut literals = Literals {
+            naming,
             reading: self.classifier.reading,
             secrets: &mut self.secrets,
             references: &mut self.references,
@@ -2264,7 +2190,7 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
     /// copies, it is paired with, or it is a set operation's, a merge's or a
     /// correlation's input of. A column of a table holds no literal of the
     /// statement.
-    fn reach(&mut self, mut columns: Vec<ColumnId>) {
+    fn reach(&mut self, mut columns: Vec<ColumnId>, naming: Naming) {
         let classifier = self.classifier;
         let mut seen = BTreeSet::new();
         while let Some(column) = columns.pop() {
@@ -2281,7 +2207,7 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
                 None => Vec::new(),
             };
             for expr in defined {
-                let read = self.literals_and_reads(expr);
+                let read = self.literals_and_reads(expr, naming);
                 columns.extend(read);
             }
             columns.extend(classifier.body_column(column));
@@ -2297,6 +2223,7 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
                     ColumnOrigin::Table { .. }
                     | ColumnOrigin::Unattributed { .. }
                     | ColumnOrigin::Computed { .. }
+                    | ColumnOrigin::Variable { .. }
                     | ColumnOrigin::RecursiveRef { .. },
                 )
                 | None => {}
@@ -2314,9 +2241,7 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
 
     /// `value` is compared with `other` ([`Self::compared`]).
     fn compared_with(&mut self, other: &ScalarExpr, value: &ScalarExpr) {
-        if self.classifier.reads_secret(other) {
-            self.mask_value(value);
-        }
+        self.mask_value(value, self.classifier.reads_secret(other));
     }
 
     /// `left` is compared with the column at `at` of `query`
@@ -2326,21 +2251,15 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
             return;
         };
         let classifier = self.classifier;
-        if classifier.reads_secret(left) {
-            self.mask_column(column);
-        }
-        if classifier.secret.contains(&column) {
-            self.mask_value(left);
-        }
+        self.mask_column(column, classifier.reads_secret(left));
+        self.mask_value(left, classifier.column(column));
     }
 
     /// A call's arguments, each with its name where it has one: an
     /// argument named for a secret is a secret's value.
     fn call<'e>(&mut self, arguments: impl Iterator<Item = (Option<&'e str>, &'e ScalarExpr)>) {
         for (name, expr) in arguments {
-            if name.is_some_and(is_secret_name) {
-                self.mask_value(expr);
-            }
+            self.mask_value(expr, name.map_or(Naming::Plain, Naming::of));
         }
     }
 
@@ -2389,7 +2308,7 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
         );
         for ((_, expr), reads) in written.iter().zip(uses) {
             if reads == Some(ArgumentUse::Credential) {
-                self.mask_value(expr);
+                self.mask_value(expr, Naming::Secret);
             }
         }
     }
@@ -2401,13 +2320,12 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
         let reading = self.classifier.reading;
         for pair in args.get(from..).unwrap_or_default().chunks(2) {
             if let [path, value] = pair {
-                let keyed = string_text(path, reading).is_some_and(|path| {
-                    path.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                        .any(|key| !key.is_empty() && is_secret_name(key))
-                });
-                if keyed {
-                    self.mask_value(value);
-                }
+                let naming = string_text(path, reading)
+                    .into_iter()
+                    .flat_map(|path| path.split(|c: char| !(c.is_alphanumeric() || c == '_')))
+                    .map(Naming::of)
+                    .fold(Naming::Plain, Naming::max);
+                self.mask_value(value, naming);
             }
         }
     }
@@ -2418,9 +2336,8 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
         let reading = self.classifier.reading;
         for pair in args.get(from..).unwrap_or_default().chunks(2) {
             if let [key, value] = pair {
-                if string_text(key, reading).is_some_and(is_secret_name) {
-                    self.mask_value(value);
-                }
+                let naming = string_text(key, reading).map_or(Naming::Plain, Naming::of);
+                self.mask_value(value, naming);
             }
         }
     }
@@ -2431,6 +2348,11 @@ impl<'c, 'p, 'a> Evidence<'c, 'p, 'a> {
         match self.classifier.reading.functions.argument_roles(func) {
             Some(ArgumentRoles::KeyValuePairs { from }) => self.pairs(args, from),
             Some(ArgumentRoles::PathValuePairs { from }) => self.path_pairs(args, from),
+            Some(ArgumentRoles::Compared) => {
+                if let [one, other, ..] = args {
+                    self.compared(one, other);
+                }
+            }
             Some(ArgumentRoles::Path { .. }) | None => {}
         }
     }
@@ -2453,20 +2375,19 @@ impl<'e> RelPlanVisitor<'e> for Evidence<'_, '_, '_> {
             } => {
                 // `operators[i]` joins the fold of `operands[..=i]` with
                 // `operands[i + 1]`.
-                let mut folded_reads = false;
+                let mut folded_reads = Naming::Plain;
                 for (at, (op, right)) in operators.iter().zip(operands.iter().skip(1)).enumerate() {
-                    folded_reads |= operands
-                        .get(at)
-                        .is_some_and(|left| self.classifier.reads_secret(left));
+                    if let Some(left) = operands.get(at) {
+                        folded_reads = folded_reads.max(self.classifier.reads_secret(left));
+                    }
                     if !compares(*op) {
                         continue;
                     }
-                    if folded_reads {
-                        self.mask_value(right);
-                    }
-                    if self.classifier.reads_secret(right) {
+                    self.mask_value(right, folded_reads);
+                    let read = self.classifier.reads_secret(right);
+                    if read != Naming::Plain {
                         for left in operands.iter().take(at + 1) {
-                            self.mask_value(left);
+                            self.mask_value(left, read);
                         }
                     }
                 }
@@ -2488,9 +2409,10 @@ impl<'e> RelPlanVisitor<'e> for Evidence<'_, '_, '_> {
                 ..
             } => self.compared_with_query(left, query, 0),
             ScalarExpr::QuantifiedCmp {
-                right: QuantifiedRhs::Array(_),
+                left,
+                right: QuantifiedRhs::Array(array),
                 ..
-            } => {}
+            } => self.compared(left, array),
             ScalarExpr::RowCmp { left, subquery, .. } => {
                 for (at, element) in left.iter().enumerate() {
                     self.compared_with_query(element, subquery, at);
@@ -2555,33 +2477,44 @@ impl<'e> RelPlanVisitor<'e> for Evidence<'_, '_, '_> {
 /// `secrets` the content span of each string literal, of the string of
 /// each typed literal, and the span of each number and binary value.
 struct Literals<'m, 'a> {
+    /// How what they are the value of is named for a secret.
+    naming: Naming,
     reading: Reading<'a>,
     secrets: &'m mut BTreeSet<(u32, u32)>,
     /// Each variable or placeholder met, whose value is the secret.
-    references: &'m mut BTreeSet<(u32, u32)>,
+    references: &'m mut BTreeMap<(u32, u32), Naming>,
 }
 
 impl<'e> RelPlanVisitor<'e> for Literals<'_, '_> {
     fn visit_scalar_expr(&mut self, expr: &'e ScalarExpr) {
         if let Some(span) = string_literal_span(expr) {
             let content = string_literal_content(span, self.reading.source, self.reading.dialect);
-            self.secrets.insert((content.start, content.end));
+            if holds_secret(self.naming, self.reading.source, content) {
+                self.secrets.insert((content.start, content.end));
+            }
         }
         if let ScalarExpr::Lit { value, span } = expr {
             let masked = match value {
                 // A typed literal (`DATE '…'`) is a string under its type's
                 // name: the string is the value.
-                Lit::Typed { .. } => Some(typed_literal_content(*span, self.reading)),
-                Lit::Integer(_) | Lit::Float(_) | Lit::Bytes { .. } => Some(*span),
+                Lit::Typed { .. } => Some(typed_literal_content(*span, self.reading))
+                    .filter(|content| holds_secret(self.naming, self.reading.source, *content)),
+                Lit::Integer(_) | Lit::Float(_) => {
+                    holds_secret(self.naming, self.reading.source, *span).then_some(*span)
+                }
+                Lit::Bytes { .. } => Some(*span),
                 // A variable or a placeholder is a name: what it holds is
                 // the secret.
                 Lit::Variant(_) | Lit::Variable { .. } => {
-                    self.references.insert((span.start, span.end));
+                    let place = self.references.entry((span.start, span.end)).or_default();
+                    *place = (*place).max(self.naming);
                     None
                 }
                 // A truth value or NULL holds no secret; a string is masked
                 // by its content.
-                Lit::Null | Lit::Default | Lit::Bool(_) | Lit::Str(_) => None,
+                Lit::Null | Lit::Default | Lit::Bool(_) | Lit::Str(_) | Lit::Interval { .. } => {
+                    None
+                }
             };
             if let Some(masked) = masked {
                 self.secrets.insert((masked.start, masked.end));
@@ -2633,12 +2566,14 @@ struct Secret {
 
 /// The values of one text with evidence that they are secrets (see the
 /// module's documentation): what every report of the text masks, and the
-/// only thing it masks. Every quote of the text ([`Self::quote`]) and every
-/// fact string read from it ([`printing`]) asks it.
+/// only thing it masks. Every quote of the text and every fact string read
+/// from it asks it.
 #[derive(Debug, Default)]
-pub(crate) struct Secrets {
-    /// The text the secrets are of.
+pub struct Secrets {
+    /// The text the secrets are of, as its analysis reads it.
     source: String,
+    /// Where the text as written, which a report quotes, writes that.
+    as_read: Option<crate::ast::AsRead>,
     /// The text's significant tokens, in source order.
     tokens: Vec<Span>,
     /// In source order, none overlapping another. It grows as each
@@ -2648,10 +2583,16 @@ pub(crate) struct Secrets {
 
 impl Secrets {
     /// The secrets of `source`, whose significant tokens are at `tokens`,
-    /// at `spans`.
-    pub(crate) fn new(source: &str, tokens: Vec<Span>, spans: &[Span]) -> Self {
+    /// at `spans`; `as_read` where it is a text as it reads.
+    pub(crate) fn new(
+        source: &str,
+        as_read: Option<crate::ast::AsRead>,
+        tokens: Vec<Span>,
+        spans: &[Span],
+    ) -> Self {
         let secrets = Self {
             source: source.to_string(),
+            as_read,
             tokens,
             secrets: std::cell::RefCell::default(),
         };
@@ -2703,12 +2644,16 @@ impl Secrets {
         self.secrets.borrow().is_empty()
     }
 
-    /// The span of each secret, in source order.
+    /// Where the text as written writes each secret, in source order.
     pub(crate) fn masked_spans(&self) -> Vec<Span> {
+        let written = |span| match &self.as_read {
+            Some(read) => read.written(span),
+            None => span,
+        };
         self.secrets
             .borrow()
             .iter()
-            .map(|secret| secret.span)
+            .map(|secret| written(secret.span))
             .collect()
     }
 
@@ -2725,13 +2670,13 @@ impl Secrets {
         runs
     }
 
-    /// `src`, the text, as a report prints it whole: each secret printed as
+    /// `src`, the text as written, as a report prints it whole: each secret printed as
     /// one mask whatever its length ([`masked_fixed`]).
     pub(crate) fn quote_fixed(&self, src: &str) -> String {
         masked_fixed(src, 0, src.len(), &self.masked_runs()).into_owned()
     }
 
-    /// `src`, the text, as a report quotes it: each secret overwritten with
+    /// `src`, the text as written, as a report quotes it: each secret overwritten with
     /// `*`, byte for byte, so each offset of the text is that of the quote.
     /// Borrowed where it holds none.
     pub(crate) fn quote<'a>(&self, src: &'a str) -> std::borrow::Cow<'a, str> {
@@ -3152,7 +3097,12 @@ mod tests {
     #[test]
     fn overlapping_secrets_are_one() {
         let source = "SET password = 'hunter2';";
-        let secrets = Secrets::new(source, vec![span(16, 23)], &[span(16, 23), span(18, 20)]);
+        let secrets = Secrets::new(
+            source,
+            None,
+            vec![span(16, 23)],
+            &[span(16, 23), span(18, 20)],
+        );
         assert_eq!(secrets.masked_spans(), vec![span(16, 23)]);
         assert_eq!(secrets.quote_fixed(source), "SET password = '****';");
     }

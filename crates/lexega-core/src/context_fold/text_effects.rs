@@ -9,16 +9,17 @@ use crate::context_fold::hooks::RunsAt;
 use crate::context_fold::in_force::RoutineChange;
 use crate::context_fold::keys::StaticKeys;
 use crate::context_fold::touches::{run_leaves, Leaves, RoutineTouches};
-use crate::context_fold::ScriptContextFold;
+use crate::context_fold::ScriptPrepass;
 use crate::flatten::flat_stmts_for_rules;
+pub use crate::ir::catalog::names_builtin_function;
 use crate::routines::routine_name;
 use crate::statement_runs::statements_run_in_place;
 use crate::{ast, dialect, facts, ir, lexer, IdentKey};
 
 /// What the SQL text a script runs, read, may call, define and put in
-/// force ([`DynamicBodies::text_calls`]).
+/// force.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct TextCalls {
+pub struct TextCalls {
     /// The calls a statement of it, at any depth, makes where it reads a
     /// procedure as a table whose run leaves objects alone
     /// ([`call_leaves`]).
@@ -43,10 +44,10 @@ pub(crate) struct TextCalls {
     pub(super) rights: Vec<IdentKey>,
 }
 
-/// A body that runs with no call SQL text puts in force ([`TextCalls`]),
+/// A body that runs with no call SQL text puts in force,
 /// each with the table it is on as the text writes it, where it names one.
 #[derive(Debug, Clone)]
-pub(super) enum TextBody {
+pub enum TextBody {
     /// Created or given a body: its action written in the text, the routine
     /// at that place of [`TextCalls::routines`].
     Held(
@@ -97,9 +98,9 @@ pub(crate) struct TextRoutine {
     pub(super) leaves: Leaves,
 }
 
-/// What names a routine SQL text defines ([`TextRoutine`]).
+/// What names a routine SQL text defines.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum TextRoutineName {
+pub enum TextRoutineName {
     /// The last part of its name.
     Named(IdentKey),
     /// A name holding text the run does not know: no call of a name the
@@ -112,7 +113,7 @@ pub(super) enum TextRoutineName {
 impl TextCalls {
     /// What `script`, SQL text a script runs parsed from `text`, may call,
     /// define and put in force, `unknown` the spans of `text` written for
-    /// values the run does not know, `fold` the text's own fold where the
+    /// values the run does not know, `prepass` that of the text's own fold where the
     /// text creates a routine ([`defines_routines`]). A statement of it, at
     /// any depth, calls a routine by its name where it runs a body (`CALL`,
     /// `EXEC` of a procedure) or calls a function where the call may run
@@ -127,7 +128,7 @@ impl TextCalls {
         unknown: &[lexer::token::Span],
         synonyms: &ir::dynamic_sql::ScriptSynonyms,
         dialect: &dyn dialect::Dialect,
-        fold: Option<&ScriptContextFold>,
+        prepass: Option<&ScriptPrepass>,
     ) -> Self {
         // What runs where the text runs: not the body of a routine or task
         // it defines.
@@ -145,7 +146,7 @@ impl TextCalls {
                 Some(RoutineChange::Rights { from, .. }) => out.rights.push(from.name.clone()),
                 Some(
                     RoutineChange::Define { .. }
-                    | RoutineChange::Drop(_)
+                    | RoutineChange::Drop { .. }
                     | RoutineChange::Rename { .. }
                     | RoutineChange::MoveAny,
                 )
@@ -174,12 +175,12 @@ impl TextCalls {
                 None => bodies.holds_action().then_some(TextRoutineName::Action),
             };
             let held = name.and_then(|name| {
-                let fold = fold?;
-                let (place, touches) = fold.routine_touches(stmt.span())?;
+                let prepass = prepass?;
+                let (place, touches) = prepass.routine_touches(stmt.span())?;
                 out.routines.push(TextRoutine {
                     name,
                     touches,
-                    keys: std::sync::Arc::clone(&fold.static_keys),
+                    keys: std::sync::Arc::clone(&prepass.static_keys),
                     place,
                     leaves: run_leaves(stmt, dialect),
                 });
@@ -239,7 +240,7 @@ pub(super) fn call_leaves(
 /// A call that may run statements by its form ([`call_leaves`]),
 /// by the last part of its name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum RunnableCall {
+pub enum RunnableCall {
     /// A call of a routine: the statement itself (`CALL`, T-SQL `EXEC`),
     /// which runs a procedure, or a function's of a name the dialect does
     /// not build in.
@@ -252,9 +253,27 @@ pub(super) enum RunnableCall {
 }
 
 impl RunnableCall {
+    /// Each call a routine named `name` answers.
+    pub(super) fn of_name(name: &IdentKey) -> [Self; 2] {
+        [Self::Routine(name.clone()), Self::BuiltinName(name.clone())]
+    }
+
     /// The call naming the parts `name` in `dialect`, the `statement`
-    /// itself or a function's; `None` where it names nothing.
+    /// itself or a function's; `None` where it names nothing, or a routine
+    /// on another server, which is none of the run's.
     pub(super) fn named(
+        name: &[IdentKey],
+        statement: bool,
+        dialect: &dyn dialect::Dialect,
+    ) -> Option<Self> {
+        match ir::lower::routine_server(name) {
+            Some(_) => None,
+            None => Self::on_any_server(name, statement, dialect),
+        }
+    }
+
+    /// [`Self::named`], whichever server the name is on.
+    pub(super) fn on_any_server(
         name: &[IdentKey],
         statement: bool,
         dialect: &dyn dialect::Dialect,
@@ -280,39 +299,8 @@ impl RunnableCall {
 /// Whether a function call may run SQL text it is passed in `dialect`: a
 /// function a user defines can, or, read as a `table` by a `FROM`, it may
 /// call a procedure.
-pub(crate) fn may_run_sql_text(dialect: &dyn dialect::Dialect, table: bool) -> bool {
+pub fn may_run_sql_text(dialect: &dyn dialect::Dialect, table: bool) -> bool {
     dialect.user_functions_run_sql_text() || (table && dialect.table_calls_may_run_procedures())
-}
-
-/// Whether a call naming the parts `name` names a function `dialect`
-/// defines, which runs none of its arguments: written bare and known to its
-/// catalog, or written in the schema its built-ins are in. The dialect's
-/// catalog is built once for the process
-/// ([`ir::FunctionCatalog::dialect_defined`]).
-pub(crate) fn names_builtin_function(name: &[IdentKey], dialect: &dyn dialect::Dialect) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-    let catalog =
-        ir::FunctionCatalog::dialect_defined(ir::CatalogDialect::from_dialect_name(dialect.name()));
-    names_builtin_function_in(name, dialect, catalog)
-}
-
-/// [`names_builtin_function`] against `catalog`, the dialect's.
-pub(crate) fn names_builtin_function_in(
-    name: &[IdentKey],
-    dialect: &dyn dialect::Dialect,
-    catalog: &ir::FunctionCatalog,
-) -> bool {
-    let Some((function, qualifier)) = name.split_last() else {
-        return false;
-    };
-    match qualifier.last() {
-        None => catalog.is_builtin(function),
-        Some(schema) => dialect
-            .builtin_function_schema()
-            .is_some_and(|builtin| ir::lower::routine_name(builtin).last() == Some(schema)),
-    }
 }
 
 /// What runs the SQL text a statement runs.
@@ -347,7 +335,7 @@ fn text_runner(run: &ir::dynamic_sql::SqlRun<'_>) -> TextRunner {
 }
 
 /// Where the SQL text `run` runs: a staged file's, in the session.
-pub(super) fn text_place(run: &ir::dynamic_sql::SqlRun<'_>) -> ir::dynamic_sql::RunPlace {
+pub fn text_place(run: &ir::dynamic_sql::SqlRun<'_>) -> ir::dynamic_sql::RunPlace {
     match &run.source {
         ir::dynamic_sql::RunSource::StagedFile => ir::dynamic_sql::RunPlace::Session,
         ir::dynamic_sql::RunSource::Text(text) => text.place.clone(),
@@ -361,7 +349,7 @@ pub(super) fn text_place(run: &ir::dynamic_sql::SqlRun<'_>) -> ir::dynamic_sql::
 /// "executed by the SQL Server Agent service" (sp_add_jobstep); Database
 /// Mail's query, "executed in a separate session" (sp_send_dbmail); text
 /// run on a linked server).
-pub(crate) fn text_session_kept(
+pub fn text_session_kept(
     session: dialect::RunSession,
     run: &ir::dynamic_sql::SqlRun<'_>,
 ) -> dialect::SessionChangesKept {
@@ -378,7 +366,7 @@ pub(crate) fn text_session_kept(
 
 /// The session SQL text a statement runs in the caller's session starts in.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TextStart {
+pub enum TextStart {
     /// The caller's, as it is where the statement runs.
     Caller,
     /// The caller's, in the database named.

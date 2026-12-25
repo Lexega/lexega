@@ -17,8 +17,9 @@
 //! the assigned `TRUE` / `FALSE` value: presence of the span drives
 //! the typed flag.
 
-use super::ddl_plan::CreateDisposition;
-use crate::ast::{AstCreateStream, AstDropStream, NodeId};
+use super::ddl_plan::{CreateDisposition, DdlTarget};
+use super::lower_ddl::target_from;
+use crate::ast::{AstCreateStream, AstDropStream, NodeId, StreamSourceType};
 use crate::lexer::token::Span;
 
 #[derive(Debug, Clone)]
@@ -27,6 +28,10 @@ pub struct StreamPlan {
     pub target: Option<StreamTarget>,
     pub options: StreamOptions,
     pub create_flags: StreamCreateFlags,
+    /// What a new stream follows the changes of (`ON TABLE t`).
+    pub source: Option<StreamSource>,
+    /// The stream a new one copies (`CLONE s`).
+    pub clone_source: Option<DdlTarget>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -37,6 +42,13 @@ pub enum StreamAction {
     Create,
     /// `DROP STREAM`
     Drop,
+}
+
+/// The object a stream follows the changes of.
+#[derive(Debug, Clone)]
+pub struct StreamSource {
+    pub kind: StreamSourceType,
+    pub target: DdlTarget,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +101,16 @@ pub fn lower_create_stream_to_stream_plan(s: &AstCreateStream, source: &str) -> 
             copy_grants: s.copy_grants_span.is_some(),
         },
         create_flags,
+        source: s
+            .source_type
+            .zip(s.source_name_span)
+            .and_then(|(kind, name)| {
+                let target = target_from(name, source)?;
+                Some(StreamSource { kind, target })
+            }),
+        clone_source: s
+            .clone_source_span
+            .and_then(|name| target_from(name, source)),
         node_id: s.node_id,
         span: s.span,
     }
@@ -105,6 +127,8 @@ pub fn lower_drop_stream_to_stream_plan(s: &AstDropStream, source: &str) -> Stre
             copy_grants: false,
         },
         create_flags: StreamCreateFlags::default(),
+        source: None,
+        clone_source: None,
         node_id: s.node_id,
         span: s.span,
     }

@@ -1,6 +1,6 @@
 # Lexega rule corpus
 
-The built-in rules of [Lexega](https://lexega.com): 1038 predicates over the
+The built-in rules of [Lexega](https://lexega.com): 1040 predicates over the
 facts [`lexega-core`](../crates/lexega-core) extracts from a SQL statement,
 written as data in [`builtin_rules.yaml`](builtin_rules.yaml).
 
@@ -69,10 +69,12 @@ Matching ignores ASCII case. Both operators read strings only: an absent or
 non-string value makes both false. List names are unique in a file, and a rule naming a list that
 does not exist is rejected, as is a file with neither `rules:` nor `lists:`.
 
-Two lists are built in, and the inline-secret rules (`CRED-AWS-LEAK`,
+Lexega has four built-in lists. Two of them are for the tables your own jobs
+empty and refill, described in [Tables your jobs rebuild](#tables-your-jobs-rebuild).
+The inline-secret rules use the other two (`CRED-AWS-LEAK`,
 `CRED-PWD-LEAK`, `CRED-APIKEY-LEAK`, `CRED-CONNSTR-LEAK`, `CRED-DUMMY-VALUE`, the BigQuery `*-PWD-LEAK`,
 `*-APIKEY-LEAK` and `*-CONNSTR-LEAK` rules, `MSSQL-LINKEDSRV-LOGIN-CRED`, `MSSQL-OPENROWSET-INLINE-CRED`,
-`MSSQL-OPENDATASOURCE-INLINE-CRED` and the T-SQL `*-INLINE-PASSWORD` rules) read them. A password
+`MSSQL-OPENDATASOURCE-INLINE-CRED` and the T-SQL `*-INLINE-PASSWORD` rules). A password
 inside a URL (`s3://user:password@bucket`) or a connection string (`PWD=…`) is tested on its own:
 
 | List | Holds |
@@ -97,6 +99,35 @@ lists:
 A custom message that fills a slot from a credential field
 (`{mssql_key_management.password_literals}`) prints the value unmasked.
 
+### Tables your jobs rebuild
+
+It is normal for a job to empty a staging table and fill it again. List those
+tables once, and Lexega stops reporting SQL that empties, drops or replaces them:
+
+```yaml
+lists:
+  rebuilt_schemas:
+    extend: { values: [STG, STAGING] }
+  rebuilt_tables:
+    extend: { patterns: ["*.DAILY_LOAD"] }
+```
+
+| List | What to put in it |
+|------|-------------------|
+| `rebuilt_schemas` | Schema names. Each name covers every table in that schema. |
+| `rebuilt_tables` | Table names as findings show them, such as `SHOP.MART.DAILY_LOAD`. |
+
+Both lists start with one placeholder, `<none>`, which doesn't match any table.
+These rules use the lists: `TBL-DROP`, `TBL-TRUNCATE`, `TBL-REPLACE`,
+`TBL-OVERWRITE`, `TBL-OVERWRITE-PARTITION`, `TBL-OVERWRITE-WHERE` and
+`DBX-LOAD-OVERWRITE`. `DML-WRITE-UNBOUNDED` uses them for a `DELETE`, but not for
+an `UPDATE`.
+
+If a statement also changes a table that isn't in the lists, Lexega still reports
+the statement. With only `STG` listed, Lexega reports `DROP TABLE stg.a, mart.b`.
+If the SQL leaves out the schema, as `TRUNCATE TABLE orders` does,
+`rebuilt_schemas` doesn't cover the table.
+
 Defining a list under a built-in name is rejected: use `extend` or `replace`,
 and drop `lists:` from a copy of the built-in file. Name your own lists for what
 they hold and do not start them with `credential_` or another family word, which the
@@ -111,7 +142,7 @@ text stays unrendered. A team that wants them reported replaces
 
 ## What is in it
 
-By severity: 103 critical, 100 high, 322 medium, 204 low, 309 info.
+By severity: 103 critical, 100 high, 323 medium, 204 low, 310 info.
 
 An identifier starts with what the rule looks at: a platform (`SNW-`
 Snowflake, `MSSQL-`, `PG-` PostgreSQL, `DBX-` Databricks, `BQ-` BigQuery,
@@ -125,17 +156,24 @@ a catalog snapshot (`--catalog`).
 Every rule is evaluated. What a rule can see depends on the facts the engine
 fills.
 
-- 56 rules read a fact that needs analysis across scopes, statements or
-  scripts. `lexega-core` on its own leaves those facts at their defaults, so
-  these rules stay silent or report less precisely, and every report says how
-  many rules that affects. They are listed below.
-- 91 rules (`DIFF-*`) predicate on `diff` facts: what changed between two
+- 70 rules read a fact that needs analysis across scopes, statements or
+  scripts, such as the columns of a table an earlier statement creates or
+  what a call runs. `lexega-core` on its own fills those facts only from the
+  statement and the catalog, so these rules stay silent or report less
+  precisely, and every report says how many rules that affects. They are
+  listed below.
+- 93 rules (`DIFF-*`) predicate on `diff` facts: what changed between two
   versions of a script. Nothing in `lexega-core` or `lexega-cli` produces
   those facts, so these rules do not fire there.
 
 <details>
-<summary>The 56 rules that read a fact needing analysis</summary>
+<summary>The 70 rules that read a fact needing analysis</summary>
 
+- `CAT-COL-AMBIGUOUS`
+- `CAT-COL-UNKNOWN`
+- `CAT-TBL-UNKNOWN`
+- `DBX-GRT-TO-RECIPIENT`
+- `DBX-VACUUM-LOWRET`
 - `DML-MERGE-DELETE`
 - `DML-MERGE-DELETE-BY-SOURCE`
 - `DML-WRITE-UNBOUNDED`
@@ -151,6 +189,9 @@ fills.
 - `GRT-BROAD-PRIV`
 - `GRT-BROAD-PRIV-HI`
 - `GRT-SYSROLE-EXP`
+- `GRT-TO-SHARE`
+- `GRT-TO-USER`
+- `INFO-GRT-REVOKE-PRINCIPAL`
 - `INFO-Q-PRED-TEMPORAL`
 - `PROC-DYNSQL`
 - `Q-AGG-EXPLODE-CENH`
@@ -171,6 +212,7 @@ fills.
 - `Q-JOIN-LEFT-FILT`
 - `Q-JOIN-NULL-CENH`
 - `Q-JOIN-TEMPORAL-CENH`
+- `Q-JOIN-TYPEMIS-CENH`
 - `Q-MULTI-TEMPORAL-CENH`
 - `Q-NULL-COUNT-CENH`
 - `Q-NULL-EQ`
@@ -184,13 +226,18 @@ fills.
 - `Q-SCAN-1TBL`
 - `Q-SCAN-NOFILT`
 - `Q-SUBQ-REPEAT`
+- `Q-TBL-SELSTAR-WIDE-CENH`
 - `Q-TBL-UNBOUNDED-CENH`
+- `Q-VIEW-REF-CENH`
 - `Q-WIN-HICARD-CENH`
 - `Q-WIN-NONDET`
 - `Q-WIN-NOPART`
 - `Q-WIN-NOPART-CENH`
 - `RS-UNLOAD-CLASSIFIED`
 - `SNW-EXPORT-CLASSIFIED`
+- `SNW-NETRULE-INGRESS-ANY`
+- `TBL-DROP`
+- `TBL-TRUNCATE`
 - `UDF-DYNSQL`
 
 </details>

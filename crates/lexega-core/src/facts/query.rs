@@ -71,6 +71,12 @@ pub struct FunctionCallEvent {
     /// The schema written before the name, when one is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<IdentName>,
+    /// The function, by every part of its name, those the call leaves out as
+    /// the session gives them: as a `CREATE FUNCTION` names it. Omitted for a
+    /// function the dialect builds in, and for syntax written as a call
+    /// (`EXTRACT(YEAR FROM d)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<TableRef>,
     pub source_span: Option<Span>,
     /// The clause the call is written in, the innermost where several hold
     /// it; absent for a call anywhere else (a select list, a value set or
@@ -166,6 +172,7 @@ pub enum FileExportTargetKind {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(rename = "NestedQuery"))]
 pub struct QueryFacts {
     pub reads_table: Vec<TableEvent>,
     pub writes_table: Vec<TableEvent>,
@@ -235,7 +242,9 @@ pub struct QueryFacts {
     /// through it unchanged: one read on a side no outer join pads, whose
     /// body only filters, projects or sorts its rows (`WITH done AS
     /// (SELECT … WHERE status = 'done') SELECT … FROM done`). A `WHERE` in
-    /// a subquery does not count.
+    /// a subquery does not count, except in a condition or a value a
+    /// statement has no query around (`IF EXISTS (SELECT …)`, `CALL p((SELECT
+    /// …))`), which has one where each query in it does.
     pub has_where: bool,
     /// The predicate that bounds the statement (an `UPDATE` / `DELETE`
     /// `WHERE`, a `MERGE … ON`, the outer scope's `WHERE`) holds on every
@@ -275,7 +284,8 @@ pub struct QueryFacts {
     pub has_join_predicate_filters: bool,
 
     /// Deduplicated schema identifiers across `reads_table` ∪
-    /// `writes_table`.
+    /// `writes_table`. A SQL Server `#` table and a PostgreSQL temporary table
+    /// are in none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schemas_touched: Vec<IdentName>,
 
@@ -297,18 +307,18 @@ pub struct QueryFacts {
     pub or_tautologies: Vec<OrTautologyEvent>,
 
     /// Source tables referenced by this statement that declare at least
-    /// one temporal-typed (DATE / TIME / TIMESTAMP) column in the catalog.
-    /// Empty when no catalog is attached. Pairs with
-    /// `temporal_gating_expressions` to identify join patterns involving
-    /// temporal columns.
+    /// one temporal-typed (DATE / TIME / TIMESTAMP) column, in the catalog
+    /// or in a `CREATE TABLE` or `ADD COLUMN` of the files checked. Pairs
+    /// with `temporal_gating_expressions` to identify join patterns
+    /// involving temporal columns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub temporal_join_tables: Vec<TemporalJoinTable>,
 
     /// Predicates in WHERE / JOIN-ON / QUALIFY / MERGE / UPDATE /
     /// DELETE that reference a temporal function or a temporal column
     /// from one of the `temporal_join_tables`. Column-reference entries
-    /// require a catalog; function-call entries (e.g. `CURRENT_DATE`)
-    /// fire without one.
+    /// need the column's type to be known; function-call entries (e.g.
+    /// `CURRENT_DATE`) do not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub temporal_gating_expressions: Vec<TemporalGatingExpression>,
 
@@ -334,7 +344,8 @@ pub struct QueryFacts {
     pub stale_column_refs: Vec<StaleColumnReference>,
 
     /// Per-statement deduplicated list of base-table column references.
-    /// One entry per distinct `(table, column_name)` pair. Derived-table,
+    /// One entry per distinct `(table, column_name)` pair. A subquery's own
+    /// facts list those the subquery reads, its nested subqueries' included. Derived-table,
     /// CTE, VALUES, and TVF column references are excluded. The
     /// `in_catalog` field reports the catalog-lookup outcome:
     /// `true` — the catalog declared the column on the table;
@@ -1241,6 +1252,11 @@ pub struct MergeFacts {
     pub branches: Vec<MergeBranchFacts>,
 }
 
+/// A written column or a select item whose sources are all given.
+fn every_source() -> bool {
+    true
+}
+
 /// A column an `INSERT`, an `UPDATE … SET` assignment, a `MERGE` branch or
 /// an upsert's update action writes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1265,6 +1281,29 @@ pub struct WrittenColumnEvent {
     /// when untainted or value-preserving.
     #[serde(default)]
     pub value_exposure: super::catalog::ValueExposure,
+    /// The table columns the written value is drawn from, as a projection's
+    /// `sources`: `INSERT INTO report (contact) SELECT email FROM customers`
+    /// draws `report.contact` from `customers.email`. A `MERGE` that writes
+    /// the column in several branches lists what all of them draw on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<ColumnRef>>,
+    /// The table columns the value is drawn from as the statement itself
+    /// reads them, through its own CTEs and derived tables and no further:
+    /// `e` of a view `v` over `customers.email` is `v.e`, where `sources`
+    /// gives `customers.email`. A value a variable holds is drawn from what
+    /// the statement that set it read. Absent where the same as `sources`,
+    /// and where `sources` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_sources: Option<Vec<ColumnRef>>,
+    /// `false` where `sources` and the value's classification may lack some:
+    /// the value is made from one the script does not show, such as a
+    /// procedure's parameter, or from what a user's own function returns, or
+    /// an earlier statement left values in a source that Lexega can't trace,
+    /// such as rows loaded from a file. A parameter
+    /// that only picks rows (`WHERE id = @id`) does not count. Absent where
+    /// they lack none.
+    #[serde(default = "every_source", skip_serializing_if = "Clone::clone")]
+    pub complete: bool,
     /// The assignment, the `INSERT` column or the `MERGE` action that
     /// writes the column.
     pub source_span: Option<Span>,
@@ -1401,7 +1440,7 @@ pub enum StaleTableState {
 }
 
 /// The kind of object that was dropped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", schemars(rename = "DroppedObjectType"))]
@@ -1495,17 +1534,27 @@ pub enum RepeatedSubqueryKind {
     Quantified,
 }
 
-/// A source table that declares at least one temporal-typed column
-/// in the attached catalog.
+/// A source table that declares at least one temporal-typed column, in
+/// the catalog or in the files checked.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct TemporalJoinTable {
     pub table: TableRef,
-    /// Names of columns on `table` whose catalog `data_type` resolves
-    /// to a temporal kind (DATE / TIME / TIMESTAMP / TIMESTAMP_NTZ /
+    /// Names of columns on `table` whose declared data type is of a
+    /// temporal kind (DATE / TIME / TIMESTAMP / TIMESTAMP_NTZ /
     /// TIMESTAMP_TZ / TIMESTAMP_LTZ, or the dialect's equivalent).
     pub temporal_column_names: Vec<IdentName>,
+    /// The table is one the session holds: named as a temporary table
+    /// (T-SQL `#t`, `##t`), or one an earlier statement of the script
+    /// created temporary and that is still there. Omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporary: bool,
+    /// Whether the statement joins it to another table of the list. Tables
+    /// that only the branches of a `UNION` read, one each, are not joined.
+    /// Omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
 }
 
 /// A temporal sub-expression inside a predicate (WHERE / JOIN-ON /
@@ -1598,9 +1647,9 @@ pub struct ScopeFacts {
     pub privacy: Option<PrivacyEvent>,
     /// `START WITH … CONNECT BY …`: the scope's rows walked as a hierarchy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connect_by: Option<ConnectByEvent>,
+    pub connect_by: Option<Box<ConnectByEvent>>,
     pub order_by: Vec<OrderByEvent>,
-    pub limit: Option<LimitEvent>,
+    pub limit: Option<Box<LimitEvent>>,
     pub qualify: Option<Expr>,
 
     pub aggregates: Vec<AggregateEvent>,
@@ -1754,6 +1803,12 @@ pub struct TableEvent {
     /// Omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub temporary: bool,
+    /// The name is no table: it stands for rows the statement's body is
+    /// given. A trigger's are the rows that fired it (T-SQL's `inserted` and
+    /// `deleted`, a transition table); a Snowflake data metric function's
+    /// argument is the table it is called on. Omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub given_rows: bool,
     /// The storage credential the read names: Databricks `FROM
     /// delta.`s3://…` WITH (CREDENTIAL my_cred)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1772,7 +1827,7 @@ pub struct TableEvent {
     /// `SAMPLE | TABLESAMPLE …`: the read takes a sample of the table's
     /// rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sample: Option<SampleRead>,
+    pub sample: Option<Box<SampleRead>>,
     /// PostgreSQL `ONLY`: the table's descendant tables are not read, or,
     /// on a table written (`UPDATE ONLY t`, `DELETE FROM ONLY t`, `MERGE
     /// INTO ONLY t`), not written.
@@ -2287,10 +2342,12 @@ pub struct JoinColumnPair {
     #[serde(default)]
     pub unique_key_backed: bool,
     /// `true` when a catalog that lists its tables' keys is attached and
-    /// a key was looked for on a side whose column is not one a table
-    /// function yields. `false` when no catalog is attached, the catalog
-    /// lists no keys (one built from dbt source tags names only some
-    /// columns), or uniqueness is not analysed: a `false`
+    /// says of this pair: a key was found, or the catalog has the tables
+    /// both columns come from and neither side has one. A table function
+    /// declares no key: joined to one, a table of the catalog's is enough.
+    /// `false` when no catalog is attached, it lists no keys (one built
+    /// from dbt source tags names only some columns), it lacks a table of
+    /// either side, or uniqueness is not analysed: a `false`
     /// `unique_key_backed` then does not say the schema declares no key,
     /// while a `true` one still holds.
     #[serde(default)]
@@ -2608,13 +2665,48 @@ pub struct ProjectionEvent {
     pub alias: Option<IdentName>,
     pub kind: ProjectionKind,
     pub nullability: Nullability,
+    /// What declares the column, or those the item is drawn from, nullable or
+    /// `NOT NULL`; absent as a column reference's is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nullability_from: Option<super::catalog::DeclaredFrom>,
     pub taint_labels: Vec<TaintLabel>,
     /// How this column relates to its classified source value (when
     /// tainted): whether it can surface the value or only a collapsed
     /// statistic. `Value` when untainted or value-preserving.
     #[serde(default)]
     pub value_exposure: super::catalog::ValueExposure,
+    /// The table column the item is, unchanged. Absent for a computed item,
+    /// and for a set operation's whose branches give different columns.
     pub lineage: Option<ColumnLineage>,
+    /// The table columns the item's value is drawn from, each once, through
+    /// every CTE and derived table: `LOWER(c.email)` is drawn from
+    /// `customers.email`. What a window call partitions or orders by, and
+    /// what a scalar subquery filters by, are counted. Empty for a value
+    /// drawn from none. A set operation's items are its first branch's, each
+    /// with what every branch draws on. The value of a table function is drawn from the columns it
+    /// is called with: `f.value` of `FLATTEN(t.payload) f` from `t.payload`.
+    /// A column whose table is not known has no `table`, nor has the column
+    /// of a table function that is called with none.
+    /// Absent where lineage is not analysed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<ColumnRef>>,
+    /// The table columns the value is drawn from as the statement itself
+    /// reads them, through its own CTEs and derived tables and no further:
+    /// `e` of a view `v` over `customers.email` is `v.e`, where `sources`
+    /// gives `customers.email`. A value a variable holds is drawn from what
+    /// the statement that set it read. Absent where the same as `sources`,
+    /// and where `sources` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_sources: Option<Vec<ColumnRef>>,
+    /// `false` where `sources` and the value's classification may lack some:
+    /// the value is made from one the script does not show, such as a
+    /// procedure's parameter, or from what a user's own function returns, or
+    /// an earlier statement left values in a source that Lexega can't trace,
+    /// such as rows loaded from a file. A parameter
+    /// that only picks rows (`WHERE id = @id`) does not count. Absent where
+    /// they lack none.
+    #[serde(default = "every_source", skip_serializing_if = "Clone::clone")]
+    pub complete: bool,
     pub source_span: Option<Span>,
 }
 
@@ -2925,6 +3017,22 @@ pub struct TableFunctionEvent {
     /// by position.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rows_from: bool,
+    /// Snowflake `TABLE(f(…) OVER ( … ))`: which of the rows read before it
+    /// the function is given together. Empty for `OVER ()`, which gives it
+    /// every row at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<TableFunctionOver>,
+}
+
+/// The rows a table function is given together, and their order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct TableFunctionOver {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partition_by: Vec<Expr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_by: Vec<OrderByEvent>,
 }
 
 /// A table function a statement reads rows from.
@@ -2937,6 +3045,11 @@ pub struct FunctionRead {
     pub name: IdentName,
     #[serde(default)]
     pub origin: FunctionOrigin,
+    /// The function, by every part of its name, as a call's `function`
+    /// (`query.function_calls[].function`). Omitted for one the dialect
+    /// builds in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<TableRef>,
     pub source_span: Option<Span>,
 }
 

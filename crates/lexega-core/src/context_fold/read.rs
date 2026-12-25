@@ -2,29 +2,31 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! The fold of a script, built: its statements read in flatten order and its
-//! paths walked ([`script_context_fold_reading`]).
+//! paths walked.
 
 use crate::context_fold::bodies::{table_trigger_states, BodyStatement};
 use crate::context_fold::held_texts::{
-    executed_variable_literals, literals_run_through_variables, routine_names,
-    variables_written_into_executed, AssignedTexts, TextEvent,
+    executed_variable_literals, literals_run_through_variables, passwords_in_commands,
+    routine_names, variables_written_into_executed, writes_variable_text, AssignedTexts, TextEvent,
 };
 use crate::context_fold::in_force::routine_change;
 use crate::context_fold::keys::{PrincipalId, StaticKeys, VarId};
 use crate::context_fold::namespace::{
-    namespace_set, routine_namespace, routine_options, search_path_schema, use_target_components,
-    written_namespace, NamespaceSet, Naming, OwnSchema, RoutineNamespace, StatementPlace,
+    names_no_query, namespace_set, own_namespace, routine_namespace, routine_options,
+    search_path_schema, trigger_namespace, use_target_components, NamespaceSet, Naming,
+    OwnNamespaceBy, OwnSchema, RoutineNamespace, StatementPlace,
 };
 use crate::context_fold::objects::{
     DeclaredTable, NetworkRuleEvent, PreparedStatement, PrincipalEvent, PropertyChange,
 };
-use crate::context_fold::path_state::PathContext;
+use crate::context_fold::prepass::VariableValue;
 use crate::context_fold::settle::{
-    settle_runs, HeldRun, PreparedRun, SettleBase, SettleInputs, ValueTarget, PATH_ROUNDS,
+    settle_runs, HeldRun, PreparedRun, SettleBase, SettleInputs, TextsOf, ValueTarget,
 };
 use crate::context_fold::steps::{
-    ArgumentNull, Awaited, BoundFunction, CallReach, CalledValue, JobOf, PathClause, PendingCall,
-    PendingStep, StatementStep, StepArgument, StepAssignment, StepObjects, StepParameter, WholeRun,
+    ArgumentNull, Awaited, BoundFunction, CallReach, CalledOf, CalledValue, JobOf, PathClause,
+    PendingCall, PendingStep, StatementStep, StepArgument, StepAssignment, StepObjects,
+    StepParameter, TextReadings, VariablesRun,
 };
 use crate::context_fold::text_effects::{
     call_leaves, text_place, text_session_kept, RunnableCall, TextStart,
@@ -33,84 +35,61 @@ use crate::context_fold::text_flows::{
     called_by_value, identifier_variable, run_whole_variable, ArgumentText, ArgumentsRun,
     CalledByValue, PendingRun, ScriptRun, ScriptRunText, TargetRun, TextFlows,
 };
-use crate::context_fold::touches::{run_leaves, CarriedRoutines, Leaves};
+use crate::context_fold::touches::{run_leaves, CarriedInto, Leaves};
 use crate::context_fold::variables::{
-    declared_function, declared_in, declared_variables, variable_key, DeclaredScope, FlowVariable,
-    VariableNames, VariableScope,
+    declared_function, declared_names, variable_key, FlowVariable, VariableNames, VariableScope,
 };
-use crate::context_fold::{held_may_skip, CallDepth, FoldSource, FoldStatement, ScriptContextFold};
-use crate::dynamic_bodies::{BudgetScope, BuiltSteps, DynamicBodies, Keep};
+use crate::context_fold::{
+    body_may_skip, body_places, FoldStatement, ScriptPrepass, StatementOrder,
+};
+use crate::dynamic_bodies::{BudgetScope, BuiltSteps, DynamicBodies};
 use crate::flatten::flatten_statement_tree;
 use crate::routines::{routine_name, routine_own_name, routine_parts_identity, script_synonyms};
-use crate::run_scripts::RunPrincipals;
-use crate::script_state::{FoldStart, RunsReading, ScriptState};
 use crate::statement_runs::{holding_body, is_routine_body, routine_context};
-use crate::{analyzer, ast, dialect, driver, facts, ir, lexer, run_bodies, IdentKey};
+use crate::{analyzer, ast, dialect, facts, ir, lexer, run_bodies, IdentKey};
+use lexega_syntax::secrets::Naming as SecretNaming;
 
-/// Fold the script into the session, names and values in force at each
-/// statement along its paths: the role `USE ROLE` makes active, the
-/// namespace `USE` sets, the texts variables hold, and the string literals
-/// the script runs as dynamic SQL.
-///
-/// Reuses the typed `USE` recognition (`lower_use_to_use_plan`) and the
-/// standard identifier normalization, so the role name matches the
-/// `use_stmt` facts exactly. A role takes effect for statements after
-/// its `USE ROLE` on the paths that run it. The fold keeps the script, so
-/// a start given after ([`ScriptContextFold::starting_under`],
-/// [`ScriptContextFold::binding`]) reads its paths again.
-pub fn build_script_context_fold(script: &ast::AstScript, sql: &str) -> ScriptContextFold {
-    let mut fold = script_context_fold(script, sql, &ir::normalize::dialect_in_force());
-    fold.source = Some(std::sync::Arc::new(FoldSource {
-        script: script.clone(),
-        sql: sql.to_string(),
-    }));
-    fold
+/// A script's pre-pass as its statements say each on its own, with what a
+/// reading along its paths settles again ([`read_prepass`]).
+pub struct PrepassRead<'s> {
+    pub prepass: ScriptPrepass,
+    /// The statements the parse cut, by their spans.
+    pub cut_statements: std::collections::BTreeSet<(u32, u32)>,
+    pub reading: DynamicBodies,
+    pub settle: SettleAgain<'s>,
 }
 
-/// [`build_script_context_fold`], the text the script builds read as
-/// `dialect` reads its calls, the SQL text it runs read for what it does to
-/// the session alone.
-pub(crate) fn script_context_fold(
-    script: &ast::AstScript,
-    sql: &str,
-    dialect: &dialect::DialectRef,
-) -> ScriptContextFold {
-    ScriptState::read(
-        script,
-        sql,
-        RunsReading::here(dialect, Keep::default()),
-        FoldStart::AsWritten,
-    )
-    .fold
+/// What a reading along the paths reads again where a text may run that
+/// is read along them ([`settle_runs`]): the steps before any text was
+/// settled, where one is, the runs, and each routine's holder and what its
+/// run leaves its caller.
+pub struct SettleAgain<'s> {
+    pub base: Option<SettleBase>,
+    pub held_runs: Vec<PreparedRun<'s>>,
+    pub routine_holders: Vec<Option<usize>>,
+    pub routine_leaves: Vec<Leaves>,
 }
 
-/// [`script_context_fold`], the SQL text the script runs read by `reading`
+/// The pre-pass of `script`, the script of `sql`: its statements read in
+/// flatten order, each on its own, the SQL text it runs read by `reading`
 /// (under its dialect, keeping what it keeps), each literal where a
-/// statement first runs it, and the routines another script of the run
-/// defines told by `elsewhere`
-/// ([`facts::reasoning::Reasoning::routines_elsewhere`]): the arguments of a
-/// call into one are read as those of a call into a routine the script
-/// defines. With the fold, the reading. The passes through a script's
-/// context, alone: [`ScriptState::read`] runs them for the passes after.
-pub(crate) fn script_context_fold_reading(
-    script: &ast::AstScript,
-    sql: &str,
+/// statement first runs it, the routines another script of the run defines
+/// told by `elsewhere` ([`facts::reasoning::Reasoning::routines_elsewhere`])
+/// and those the scripts read before leave in force by `carried`: the
+/// arguments of a call into one are read as those of a call into a routine
+/// the script defines. `texts_of` says which texts a run of a variable's is
+/// read with.
+pub fn read_prepass<'s>(
+    script: &'s ast::AstScript,
+    sql: &'s str,
     elsewhere: &dyn facts::reasoning::Reasoning,
     reading: DynamicBodies,
-    walk: Option<FoldStart<'_>>,
-) -> (ScriptContextFold, DynamicBodies) {
+    carried: &dyn CarriedInto,
+    texts_of: TextsOf<'_>,
+) -> PrepassRead<'s> {
     let read_as = reading.run.dialect.clone();
     let dialect = read_as.as_ref();
     let mut reading = reading;
-    // The routines the scripts run before leave in force, which the
-    // script's calls may run.
-    let carried: std::sync::Arc<CarriedRoutines> = walk
-        .as_ref()
-        .and_then(FoldStart::carried)
-        .cloned()
-        .map(std::sync::Arc::new)
-        .unwrap_or_default();
-    let carrying = walk.as_ref().and_then(FoldStart::carried).is_some();
     // The synonyms in force where a statement one level out runs the text,
     // then its own.
     reading.synonyms =
@@ -132,8 +111,10 @@ pub(crate) fn script_context_fold_reading(
     let mut routine_leaves: Vec<Leaves> = Vec::new();
     let mut routine_search_paths: Vec<(std::ops::Range<u32>, Vec<facts::IdentName>)> = Vec::new();
     // The bodies of routines the dialect runs in the routine's own namespace.
-    let mut routine_namespaces: Vec<(std::ops::Range<u32>, RoutineNamespace)> = Vec::new();
+    let mut routine_namespaces: Vec<(std::ops::Range<u32>, RoutineNamespace, OwnNamespaceBy)> =
+        Vec::new();
     let body_namespace = dialect.syntax_meaning().routine_body_namespace;
+    let mut named_in_callers_schema: Vec<std::ops::Range<u32>> = Vec::new();
     // The stretch of the script each `CREATE SCHEMA`'s elements cover, with
     // the schema, and whether the statement read may be one of the last's.
     let mut schema_element_scopes: Vec<(std::ops::Range<u32>, facts::IdentName)> = Vec::new();
@@ -149,6 +130,10 @@ pub(crate) fn script_context_fold_reading(
     let mut executed: Vec<(VariableScope, ir::dynamic_sql::ExecutedVariable)> = Vec::new();
     // Each string literal assigned to each variable, by where its statement
     // starts.
+    let mut values: std::collections::BTreeMap<FlowVariable, Vec<VariableValue>> =
+        std::collections::BTreeMap::new();
+    // Each with the variable it is given to.
+    let mut given_to_secrets: Vec<(FlowVariable, (u32, FlowVariable, SecretNaming))> = Vec::new();
     let mut held_literals: std::collections::BTreeMap<
         FlowVariable,
         Vec<(u32, ir::dynamic_sql::ExecutedLiteral)>,
@@ -162,21 +147,20 @@ pub(crate) fn script_context_fold_reading(
     // with what runs it and the variable it is, run whole, or why no
     // reading reads it.
     let mut runs_read: Vec<(lexer::token::Span, PendingRun)> = Vec::new();
+    let declared = std::sync::Arc::new(declared_names(script, sql));
     let names = VariableNames {
         sql,
         session_variables: ir::dynamic_sql::SessionVariables::of(dialect),
+        declared: &declared,
     };
     // The routines whose bodies hold the statement read, innermost last.
     let mut open: Vec<usize> = Vec::new();
     let mut nested: Vec<(&ast::AstStmt, Option<usize>)> = Vec::new();
-    let mut batch = 0usize;
+    // Where the batch read starts.
+    let mut batch = 0u32;
     let cut_ids: std::collections::BTreeSet<ast::NodeId> =
         script.cut_statements.iter().map(|cut| cut.stmt).collect();
     let mut cut_statements = std::collections::BTreeSet::new();
-    // The names declared over stretches of the script, and those declared
-    // at the top level of the batch read, each from where it is declared.
-    let mut declared: Vec<DeclaredScope> = Vec::new();
-    let mut batch_declared: Vec<(u32, Vec<IdentKey>)> = Vec::new();
     // The functions the script's top-level statements define.
     let mut declared_functions: Vec<(u32, String, ast::AstFunctionReturns)> = Vec::new();
     // Where each batch starts.
@@ -207,14 +191,8 @@ pub(crate) fn script_context_fold_reading(
     for stmt in &script.stmts {
         // T-SQL's `GO` ends a batch: the next one's variables are its own.
         if let ast::AstStmt::GoBatchSeparator { .. } = stmt {
-            batch += 1;
-            batch_starts.push(stmt.span().start);
-            let to = stmt.span().start;
-            declared.extend(batch_declared.drain(..).map(|(from, names)| DeclaredScope {
-                from,
-                to,
-                names,
-            }));
+            batch = stmt.span().start;
+            batch_starts.push(batch);
         }
         // T-SQL's schema elements: the statements after a `CREATE SCHEMA`
         // that make or grant on objects, up to the first that does neither.
@@ -239,13 +217,10 @@ pub(crate) fn script_context_fold_reading(
                 in_schema_elements = true;
             }
         }
-        let declares = declared_variables(stmt, sql);
-        if !declares.is_empty() {
-            batch_declared.push((stmt.span().start, declares));
-        }
         nested.clear();
         flatten_statement_tree(stmt, None, &mut nested);
         let first = statements.len();
+        let places = body_places(nested.iter().map(|(holder, _)| *holder));
         for &(inner, parent) in &nested {
             let span = inner.span();
             statement_at
@@ -260,11 +235,11 @@ pub(crate) fn script_context_fold_reading(
             reading.spend_as(holding_routine.map_or(BudgetScope::Script, BudgetScope::Routine));
             let mut namespace = namespace_set(inner, sql, dialect, StatementPlace::Script);
             let mut assigned_here: Vec<StepAssignment> = Vec::new();
+            let held_in = places.get(&std::ptr::from_ref(inner));
             statements.push(FoldStatement {
                 parent: parent.map(|p| first + p),
-                may_skip: parent
-                    .and_then(|p| nested.get(p))
-                    .is_some_and(|(holder, _)| held_may_skip(holder, inner)),
+                may_skip: held_in.is_some_and(|(_, role)| body_may_skip(*role)),
+                in_body: held_in.map(|(place, _)| *place),
                 body: holding_body(inner, sql),
                 parameters: ir::dynamic_sql::created_routine(inner)
                     .map(|(_, params)| ir::dynamic_sql::parameter_keys(params, sql))
@@ -275,7 +250,6 @@ pub(crate) fn script_context_fold_reading(
                 let span = inner.span();
                 cut_statements.insert((span.start, span.end));
             }
-            declared.extend(declared_in(inner, sql));
             // A routine's own `SET search_path` is its body's path.
             // Staged code and a body with no text have no range.
             let body_start = |body: Option<&ast::AstRoutineBody>, end: u32| {
@@ -355,13 +329,10 @@ pub(crate) fn script_context_fold_reading(
                     .collect();
                 routine_search_paths.push((body, listed));
             }
-            if let ast::AstStmt::DeclareTable {
-                name, column_names, ..
-            } = inner
-            {
-                let columns: Option<Vec<String>> = column_names
+            if let ast::AstStmt::DeclareTable { name, columns, .. } = inner {
+                let columns: Option<Vec<String>> = columns
                     .iter()
-                    .map(|column| ir::utils::slice_span(sql, (*column)?).map(str::to_string))
+                    .map(|column| ir::utils::slice_span(sql, column.name_span?).map(str::to_string))
                     .collect();
                 if let (Some(columns), Some(name)) =
                     (columns, ir::utils::slice_span(sql, name.span))
@@ -405,6 +376,36 @@ pub(crate) fn script_context_fold_reading(
                         == Some(variable)
                 })
             };
+            for text in &texts {
+                let given: Vec<FlowVariable> = text
+                    .made_of
+                    .variables
+                    .iter()
+                    .filter_map(|(name, session)| names.variable(scope, name, *session))
+                    .collect();
+                let naming = sql
+                    .get(text.name.start as usize..text.name.end as usize)
+                    .map_or(SecretNaming::Plain, SecretNaming::of);
+                if naming != SecretNaming::Plain {
+                    if let Some(target) = names.variable(scope, &text.name, text.session) {
+                        given_to_secrets.extend(
+                            given
+                                .iter()
+                                .map(|from| (target.clone(), (at, from.clone(), naming))),
+                        );
+                    }
+                }
+                if text.made_of.literals.is_empty() && given.is_empty() {
+                    continue;
+                }
+                if let Some(variable) = names.variable(scope, &text.name, text.session) {
+                    values.entry(variable).or_default().push(VariableValue {
+                        at,
+                        literals: text.made_of.literals.clone(),
+                        variables: given,
+                    });
+                }
+            }
             for (text, literal) in ir::dynamic_sql::assigned_string_literals(&texts) {
                 if let Some(variable) = names.variable(scope, &text.name, text.session) {
                     held_literals
@@ -424,10 +425,16 @@ pub(crate) fn script_context_fold_reading(
                     .variable(scope, &text.name, text.session)
                     .and_then(|variable| static_keys.variables.intern(variable));
                 if let Some(id) = id {
-                    // A value that is one of several texts holds none known.
+                    // A value that is one of several texts holds each of
+                    // them: one assignment, of the whole value's pieces.
+                    let pieces = match (text.choice, &text.whole) {
+                        (false, _) => text.pieces.clone(),
+                        (true, Some(whole)) => whole.clone(),
+                        (true, None) => continue,
+                    };
                     assigned_here.push(StepAssignment {
                         variable: VarId(id),
-                        pieces: (!text.choice).then(|| text.pieces.clone()),
+                        pieces: Some(pieces),
                         rows: text.rows,
                         by_text: false,
                         argument: match text.read {
@@ -454,22 +461,27 @@ pub(crate) fn script_context_fold_reading(
                 }
             }
             let bodies = inner.bodies();
-            let written_namespace = bodies
+            if matches!(OwnSchema::of(body_namespace), OwnSchema::OwnThen(_))
+                && bodies.is_empty()
+                && names_no_query(inner)
+            {
+                named_in_callers_schema.push(inner.span().start..inner.span().end);
+            }
+            let own_namespace = bodies
                 .iter()
                 .find_map(|body| body.routine)
-                .and_then(|routine| {
-                    written_namespace(routine, inner, sql, OwnSchema::of(body_namespace))
-                })
+                .and_then(|routine| own_namespace(routine, inner, sql, body_namespace))
                 .map(Box::new);
             for body in &bodies {
                 let (Some(first), Some(last)) = (body.stmts.first(), body.stmts.last()) else {
                     continue;
                 };
-                let own = body
-                    .routine
-                    .and_then(|routine| routine_namespace(routine, inner, sql, body_namespace));
-                if let Some(own) = own {
-                    routine_namespaces.push((first.span().start..last.span().end, own));
+                let own = match body.routine {
+                    Some(routine) => routine_namespace(routine, inner, sql, dialect),
+                    None => trigger_namespace(inner, sql, body_namespace),
+                };
+                if let Some((own, by)) = own {
+                    routine_namespaces.push((first.span().start..last.span().end, own, by));
                 }
             }
             text_events.extend(
@@ -500,17 +512,21 @@ pub(crate) fn script_context_fold_reading(
                 .as_ref()
                 .map(|run| ir::dynamic_sql::run_pieces(run, sql, dialect))
                 .unwrap_or_default();
-            let runs_whole = run
+            let whole = run
                 .is_some()
                 .then(|| run_whole_variable(names, scope, &pieces))
                 .flatten()
                 .and_then(|variable| static_keys.variables.intern(variable))
-                .map(|variable| {
-                    Box::new(WholeRun {
-                        variable: VarId(variable),
-                        apart: (!namespace.is_empty()).then(|| Box::new(namespace.clone())),
-                    })
-                });
+                .map(VarId);
+            let written_into = run.is_some()
+                && ir::dynamic_sql::whole_variable(&pieces).is_none()
+                && writes_variable_text(&pieces);
+            let runs_variables = (whole.is_some() || written_into).then(|| {
+                Box::new(VariablesRun {
+                    whole,
+                    apart: (!namespace.is_empty()).then(|| Box::new(namespace.clone())),
+                })
+            });
             let read = run.as_ref().map(|run| match &run.source {
                 ir::dynamic_sql::RunSource::Text(text) => match text.text {
                     ir::dynamic_sql::RunText::Expr(_) => PendingRun::Written(
@@ -573,21 +589,9 @@ pub(crate) fn script_context_fold_reading(
                 }
                 None => {}
             }
-            // A variable written raw in the text, and the routine a value
-            // names, may hold text known where it is assigned.
-            let writes_variable = pieces.iter().any(|piece| match piece {
-                ir::dynamic_sql::TextPiece::Variable { quoting, .. } => {
-                    *quoting == ir::dynamic_sql::HoleQuoting::Raw
-                }
-                ir::dynamic_sql::TextPiece::Literal(_)
-                | ir::dynamic_sql::TextPiece::QuotedLiteral(_)
-                | ir::dynamic_sql::TextPiece::TemplateText { .. }
-                | ir::dynamic_sql::TextPiece::Verbatim(_)
-                | ir::dynamic_sql::TextPiece::Value { .. }
-                | ir::dynamic_sql::TextPiece::Rewritten { .. }
-                | ir::dynamic_sql::TextPiece::Choice { .. }
-                | ir::dynamic_sql::TextPiece::Break => false,
-            });
+            // A variable whose text is written into the text, and the routine
+            // a value names, may hold text known where it is assigned.
+            let writes_variable = writes_variable_text(&pieces);
             let held = (writes_variable || value_target.is_some()).then(|| HeldRun {
                 step: steps.len(),
                 stmt: inner,
@@ -628,7 +632,10 @@ pub(crate) fn script_context_fold_reading(
                 .filter_map(|call| {
                     Some(PendingCall {
                         leaves: call_leaves(call.statement, call.table, dialect)?,
-                        runnable: RunnableCall::named(&call.name, call.statement, dialect)?,
+                        runnable: RunnableCall::on_any_server(&call.name, call.statement, dialect)?,
+                        of: ir::lower::routine_server(&call.name)
+                            .map_or(CalledOf::Run, |server| CalledOf::Server(server.clone())),
+                        name_at: call.name_span,
                         name: routine_parts_identity(&call.name)?,
                         written: routine_own_name(call.name_span, sql),
                         span: call.span,
@@ -642,6 +649,7 @@ pub(crate) fn script_context_fold_reading(
                             .map(|(name, value)| StepArgument {
                                 name: name.clone(),
                                 null: ArgumentNull::of(*value),
+                                at: value.map(|value| value.span()),
                                 pieces: value
                                     .map(|value| ir::dynamic_sql::text_pieces(value, sql, dialect)),
                             })
@@ -688,8 +696,8 @@ pub(crate) fn script_context_fold_reading(
             // routine it calls.
             let runs = match (opens, run.is_some(), calls_routine) {
                 (Some(_), _, _) | (None, false, false) => None,
-                (None, true, _) => Some(driver::ContextKind::Dynamic),
-                (None, false, true) => Some(driver::ContextKind::Call),
+                (None, true, _) => Some(crate::statement_runs::ContextKind::Dynamic),
+                (None, false, true) => Some(crate::statement_runs::ContextKind::Call),
             };
             let bodies_read = BodyStatement::of(inner, sql, &synonyms, dialect);
             // A statement Snowflake's `ASYNC (…)` holds runs as a child job:
@@ -748,9 +756,9 @@ pub(crate) fn script_context_fold_reading(
                 text_routines: 0..0,
                 job,
                 awaits,
-                runs_whole,
+                runs_variables,
                 parameters: StepParameter::of(inner, sql, dialect),
-                written_namespace,
+                own_namespace,
                 named: Naming::Known,
                 writes: crate::relations::writes::statement_writes(inner, sql, &synonyms, dialect),
                 body_unread: routine.is_some()
@@ -786,15 +794,6 @@ pub(crate) fn script_context_fold_reading(
     // The literals the statements run where they are written, each read
     // where its statement runs it; those after are met once the flows are.
     let read_where_run = dynamic_sql_literals.len();
-    declared.extend(
-        batch_declared
-            .into_iter()
-            .map(|(from, names)| DeclaredScope {
-                from,
-                to: u32::MAX,
-                names,
-            }),
-    );
     // Each statement whose text writes a variable raw, or that calls the
     // routine a variable's value names, read again now that every
     // assignment is: as the texts the variable may hold where each value
@@ -828,9 +827,28 @@ pub(crate) fn script_context_fold_reading(
         .map(|held| PreparedRun::of(held, &assigned_texts, sql, dialect))
         .collect();
     drop(assigned_texts);
-    // A text that may run is read along the script's paths where its
-    // variables' texts are not known wherever they are read: the steps it
-    // settles are those the walks after start from.
+    // A value that names only routines that run SQL text names no routine:
+    // the statement runs that text, as a call of the routine by its own name
+    // does.
+    let text_alone: std::collections::BTreeMap<(u32, u32), &PreparedRun<'_>> = held_runs
+        .iter()
+        .filter(|held| held.text_alone().is_some())
+        .map(|held| ((held.owner().start, held.owner().end), held))
+        .collect();
+    for held in text_alone.values() {
+        if let Some(pending) = pending_steps.get_mut(held.step) {
+            pending.calls.retain(|call| call.by_value.is_none());
+        }
+    }
+    // The paths hold the text of each variable a run's text is made of, a
+    // parameter no statement assigns among them.
+    let argument_uses = flows.argument_uses(names, dialect, elsewhere);
+    for variable in &argument_uses.run_here {
+        static_keys.variables.intern(variable.clone());
+    }
+    // A text a variable's is written into is read along the script's paths:
+    // the steps it settles are those the readings along the paths after
+    // start from.
     let along_paths = held_runs.iter().any(PreparedRun::along_paths);
     let base = along_paths.then(|| SettleBase {
         steps: steps.clone(),
@@ -841,7 +859,7 @@ pub(crate) fn script_context_fold_reading(
     });
     let touches = settle_runs(
         &held_runs,
-        &std::collections::BTreeMap::new(),
+        texts_of,
         SettleInputs {
             steps: &mut steps,
             pending: pending_steps,
@@ -853,7 +871,7 @@ pub(crate) fn script_context_fold_reading(
             holders: &routine_holders,
             leaves: &routine_leaves,
             routines: flows.routines.len(),
-            carried: &carried,
+            carried,
             sql,
             dialect,
         },
@@ -886,9 +904,20 @@ pub(crate) fn script_context_fold_reading(
                 PendingRun::Written(pieces, origin, variable) => {
                     ScriptRunText::Written(flows.written_run(pieces, origin, variable, given_back))
                 }
-                PendingRun::VariableTarget(variable) => ScriptRunText::Target(TargetRun::Variable(
-                    variable.as_ref().map(|variable| flows.body_text(variable)),
-                )),
+                PendingRun::VariableTarget(variable) => match text_alone
+                    .get(&(owner.start, owner.end))
+                    .and_then(|held| Some((held.text_alone()?, held.scope())))
+                {
+                    Some((pieces, scope)) => ScriptRunText::Written(flows.written_run(
+                        pieces.to_vec(),
+                        run_bodies::RunOrigin::SystemRoutine,
+                        run_whole_variable(names, scope, pieces),
+                        given_back,
+                    )),
+                    None => ScriptRunText::Target(TargetRun::Variable(
+                        variable.as_ref().map(|variable| flows.body_text(variable)),
+                    )),
+                },
                 PendingRun::IdentifierTarget(name) => {
                     ScriptRunText::Target(TargetRun::Identifier { name })
                 }
@@ -901,10 +930,12 @@ pub(crate) fn script_context_fold_reading(
     let ArgumentsRun {
         run: arguments_run,
         may_run,
+        commands,
+        command_parameters,
         routine_runs,
         bound_runs,
         bound: parameter_arguments,
-    } = flows.arguments_run(names, dialect, elsewhere, &given_back);
+    } = flows.arguments_run(argument_uses, names, dialect, &given_back);
     runs.extend(routine_runs);
     let arguments_run: Vec<ArgumentText> = arguments_run
         .into_iter()
@@ -919,6 +950,13 @@ pub(crate) fn script_context_fold_reading(
         );
         text_events.push((at, scope, TextEvent::Executed(pieces)));
     }
+    text_events.extend(commands.into_iter().map(|command| {
+        let run = TextEvent::Command {
+            argument: command.argument,
+            pieces: command.pieces,
+        };
+        (command.at, command.scope, run)
+    }));
     // The literals a statement runs as written, or through a variable
     // whose whole text one is.
     let mut run_as_written: std::collections::BTreeSet<(u32, u32)> = dynamic_sql_literals
@@ -945,14 +983,30 @@ pub(crate) fn script_context_fold_reading(
         .iter()
         .filter_map(|(scope, variable)| Some((*scope, variable_key(&variable.name, sql)?)))
         .collect();
+    let run_whole: std::collections::BTreeSet<FlowVariable> = executed
+        .iter()
+        .filter(|(_, variable)| variable.whole)
+        .filter_map(|(scope, variable)| Some((*scope, variable_key(&variable.name, sql)?)))
+        .collect();
+    values.retain(|variable, _| !run_whole.contains(variable));
+    let given_to_secrets = given_to_secrets
+        .into_iter()
+        .filter(|(target, _)| !run_whole.contains(target))
+        .map(|(_, given)| given)
+        .collect();
     let run_reads: Vec<(lexer::token::Span, usize)> = selected
         .into_iter()
         .filter(|(variable, ..)| run.contains(variable))
         .map(|(_, select, place)| (select, place))
         .collect();
     dynamic_sql_literals.extend(executed_variable_literals(&assigned, &executed, sql));
-    let through_variables = literals_run_through_variables(text_events, names);
+    let through_variables = literals_run_through_variables(
+        text_events,
+        names,
+        &StatementOrder::of(&statements, &statement_at),
+    );
     dynamic_sql_literals.extend(through_variables.spliced);
+    let command_passwords = passwords_in_commands(&through_variables.commands, sql, dialect);
     run_as_written.extend(
         through_variables
             .as_written
@@ -975,19 +1029,18 @@ pub(crate) fn script_context_fold_reading(
         };
         reading.read_literal(executed, sql, as_written);
     }
-    let mut fold = ScriptContextFold {
-        start: ir::SessionContext::default(),
+    let text_steps = TextReadings::new(reading.text_steps());
+    static_keys.know_principals_of(&text_steps);
+    let prepass = ScriptPrepass {
         steps: std::sync::Arc::new(steps),
-        text_steps: std::sync::Arc::new(reading.text_steps()),
-        caller_calls: None,
+        text_steps: std::sync::Arc::new(text_steps),
         touches: std::sync::Arc::new(touches),
         static_keys: std::sync::Arc::new(static_keys),
         dialect: Some(read_as.clone()),
-        source: None,
-        paths: None,
-        entry: PathContext::default(),
+        within: Vec::new(),
         routine_search_paths,
         routine_namespaces,
+        named_in_callers_schema,
         schema_element_scopes,
         default_search_path: match dialect.syntax_meaning().default_search_path {
             dialect::DefaultSearchPath::Schemas(schemas) => schemas,
@@ -995,104 +1048,47 @@ pub(crate) fn script_context_fold_reading(
                 &[]
             }
         },
-        cut_statements,
         synonyms,
+        session_variables: names.session_variables,
         declared,
         declared_functions,
-        runs: Vec::new(),
         runs_read: runs,
         bound_runs,
-        routine_calls: Vec::new(),
         routine_spans,
         statements,
+        span_order: crate::context_fold::prepass::SpanOrder::of(&statement_at),
         statement_at,
         batch_starts,
         held_literals,
+        values,
+        given_to_secrets,
         parameter_arguments,
-        session_variables: names.session_variables,
+        command_passwords,
+        command_parameters,
         prepared,
         run_reads,
         declared_tables,
         maintained,
         text_starts,
-        run_principals: RunPrincipals::default(),
-        bound: std::collections::BTreeMap::new(),
-        calls: CallDepth::of(elsewhere),
-        carried: carrying.then(|| std::sync::Arc::clone(&carried)),
     };
-    fold.place_bound_runs();
-    let Some(start) = walk else {
-        return (fold, reading);
-    };
-    let mut fold = start.apply(fold);
-    let Some(base) = base else {
-        fold.walk_paths(script, sql);
-        return (fold, reading);
-    };
-    // The texts read along the paths each walk reaches the runs with,
-    // settled until they hold: each walk reads the steps the texts of the
-    // walk before settled. Past the bound, they are not read along the
-    // paths.
-    let runs: std::collections::BTreeMap<usize, Vec<ir::dynamic_sql::TextPiece>> = held_runs
-        .iter()
-        .filter(|held| held.along_paths())
-        .map(|held| (held.step, held.pieces.clone()))
-        .collect();
-    let mut read: std::collections::BTreeMap<usize, Vec<Vec<ir::dynamic_sql::TextPiece>>> =
-        std::collections::BTreeMap::new();
-    for round in 0..=PATH_ROUNDS {
-        let walked: std::collections::BTreeMap<_, _> = fold
-            .read_paths(script, sql, &runs)
-            .into_iter()
-            .filter_map(|(step, texts)| Some((step, texts?)))
-            .collect();
-        if walked == read {
-            break;
-        }
-        read = match round < PATH_ROUNDS {
-            true => walked,
-            false => std::collections::BTreeMap::new(),
-        };
-        let mut steps = base.steps.clone();
-        let mut keys = base.keys.clone();
-        let touches = settle_runs(
-            &held_runs,
-            &read,
-            SettleInputs {
-                steps: &mut steps,
-                pending: base.pending.clone(),
-                keys: &mut keys,
-                reading: &mut reading,
-                text_starts: &mut fold.text_starts,
-                routine_spans: &fold.routine_spans,
-                named: &base.named,
-                holders: &routine_holders,
-                leaves: &routine_leaves,
-                routines: base.routines,
-                carried: &carried,
-                sql,
-                dialect,
-            },
-        );
-        fold.steps = std::sync::Arc::new(steps);
-        fold.text_steps = std::sync::Arc::new(reading.text_steps());
-        fold.touches = std::sync::Arc::new(touches);
-        fold.static_keys = std::sync::Arc::new(keys);
-        if round == PATH_ROUNDS {
-            fold.walk_paths(script, sql);
-        }
+    PrepassRead {
+        prepass,
+        cut_statements,
+        reading,
+        settle: SettleAgain {
+            base,
+            held_runs,
+            routine_holders,
+            routine_leaves,
+        },
     }
-    (fold, reading)
 }
 
 /// Whose text budget a statement at `span` spends ([`BudgetScope`]): the
 /// innermost of `routines`, the spans of the statements that create the
 /// script's routines by their place, whose body holds it; else the
 /// script's top-level statements'.
-pub(super) fn budget_scope_in(
-    routines: &[lexer::token::Span],
-    span: lexer::token::Span,
-) -> BudgetScope {
+pub fn budget_scope_in(routines: &[lexer::token::Span], span: lexer::token::Span) -> BudgetScope {
     routines
         .iter()
         .enumerate()

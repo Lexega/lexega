@@ -206,6 +206,27 @@ impl<'a> Parser<'a> {
         .unwrap_or(i)
     }
 
+    /// The index past what a `RESTORE` that only reads a backup writes at `i`,
+    /// after its keyword: `{ HEADERONLY | … } FROM device [, …] [WITH option
+    /// [, …]]`. `None` where that is not written there.
+    pub(crate) fn restore_only_end(&self, i: usize) -> Option<usize> {
+        let devices = self.any_words_end(
+            i,
+            &[
+                &["HEADERONLY", "FROM"],
+                &["FILELISTONLY", "FROM"],
+                &["LABELONLY", "FROM"],
+                &["VERIFYONLY", "FROM"],
+                &["REWINDONLY", "FROM"],
+            ],
+        )?;
+        let end = self.comma_list_end(devices, |j| self.backup_device_end(j))?;
+        Some(
+            self.with_list_end(end, |j| self.restore_option_end(j))
+                .unwrap_or(end),
+        )
+    }
+
     /// The index past a RESTORE option at `i`: `MOVE value TO value`, or
     /// `name [= value [AFTER value]] [(…)]`.
     fn restore_option_end(&self, i: usize) -> Option<usize> {

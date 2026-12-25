@@ -1,0 +1,2554 @@
+// Copyright (c) 2025-2026 Lexega LLC
+// SPDX-License-Identifier: BUSL-1.1
+
+//! `AstStmt`, every statement, its span and node accessors, and the bodies
+//! statements hold.
+
+use super::*;
+use crate::lexer::Span;
+
+/// A SQL or Snowflake Scripting statement.
+///
+/// This enum represents all supported statement types including:
+/// - **DML**: SELECT, INSERT, UPDATE, DELETE, MERGE
+/// - **DDL**: CREATE TABLE, CREATE FUNCTION, CREATE PROCEDURE, DROP, TRUNCATE  
+/// - **Query**: SHOW, DESCRIBE
+/// - **Scripting**: Block, If, Case, Loop, While, For, Return, etc.
+/// - **Special**: PipeChain for Snowflake's pipe operators
+///
+/// Each variant contains all the information needed to represent that
+/// statement type, including source spans for every syntactic element.
+#[derive(Debug, Clone)]
+pub enum AstStmt {
+    Select(Box<AstSelect>),
+    SetSelect(AstSetSelect),
+    /// Standalone VALUES query (PostgreSQL)
+    /// VALUES (1, 'a'), (2, 'b') [ORDER BY ...] [LIMIT ...] [OFFSET ...]
+    ValuesQuery(Box<AstValuesQuery>),
+    /// Databricks / BigQuery pipe query: `FROM t |> WHERE … |> SELECT …`.
+    PipeQuery(Box<AstPipeQuery>),
+    /// Opaque content that should be emitted verbatim (e.g., set operators in Jinja blocks)
+    OpaqueContent {
+        node_id: crate::ast::NodeId,
+        span: Span,
+    },
+    /// MSSQL utility batch separator: `GO [count]`
+    GoBatchSeparator {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Optional repeat count in `GO <count>`.
+        count_span: Option<Span>,
+    },
+    /// A sqlcmd command line (`:r file`, `:setvar name value`, `:on error
+    /// exit`, `:connect server`, `!! dir`, …), kept as written: the client
+    /// runs it, and sends to the server none of the line but the query of
+    /// `:exit(query)`.
+    SqlcmdCommand {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// The command's name, `!!` for an operating-system command.
+        name_span: Span,
+        action: SqlcmdAction,
+    },
+    /// T-SQL `RECONFIGURE [WITH OVERRIDE]` — applies pending
+    /// `sp_configure` server option changes to the running configuration.
+    Reconfigure {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span of the `WITH OVERRIDE` clause, when present.
+        with_override_span: Option<Span>,
+    },
+    /// T-SQL server command, kept as written: `CHECKPOINT [duration]`,
+    /// `KILL { session_id | 'uow' } [WITH { STATUSONLY | COMMIT | ROLLBACK }]`,
+    /// `KILL QUERY NOTIFICATION SUBSCRIPTION { ALL | id }`, `KILL STATS JOB id`,
+    /// `SHUTDOWN [WITH NOWAIT]`, and `RESTORE { HEADERONLY | FILELISTONLY |
+    /// LABELONLY | VERIFYONLY | REWINDONLY } FROM device [, …] [WITH option
+    /// [, …]]`, which reads a backup and restores nothing.
+    MssqlServerCommand {
+        node_id: crate::ast::NodeId,
+        span: Span,
+    },
+    /// MSSQL EXEC / EXECUTE procedure call
+    /// Syntax: `EXEC[UTE] [@return_var =] [schema.]procedure_name [args] | EXEC[UTE] (string_expr)`
+    MssqlExec(Box<AstMssqlExec>),
+    /// T-SQL `EXECUTE AS { LOGIN | USER } = '<principal>'` — switches
+    /// the session's execution context to another principal.
+    MssqlExecuteAs(Box<AstMssqlExecuteAs>),
+    /// T-SQL `REVERT [WITH COOKIE = @var]` — ends the most recent
+    /// `EXECUTE AS` context switch.
+    MssqlRevert {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span of the `WITH COOKIE = @var` clause, when present.
+        with_cookie_span: Option<Span>,
+    },
+    /// T-SQL `{CREATE|ALTER|DROP} { SERVER AUDIT [SPECIFICATION] |
+    /// DATABASE AUDIT SPECIFICATION } <name> …` — audit lifecycle.
+    MssqlAuditDdl(Box<AstMssqlAuditDdl>),
+    /// T-SQL `{CREATE|ALTER} EVENT SESSION <name> ON …` and `CREATE EVENT
+    /// NOTIFICATION <name> ON …`.
+    MssqlEventDdl(Box<AstMssqlEventDdl>),
+    /// T-SQL `{CREATE|ALTER|DROP} { MASTER KEY | SYMMETRIC KEY |
+    /// ASYMMETRIC KEY | CERTIFICATE | [DATABASE SCOPED] CREDENTIAL }` —
+    /// encryption-hierarchy and credential lifecycle.
+    MssqlSecurityObjectDdl(Box<AstMssqlSecurityObjectDdl>),
+    /// MSSQL TRY...CATCH error handling block
+    MssqlTryCatch(Box<AstMssqlTryCatch>),
+    /// MSSQL IF...ELSE control flow (no THEN / END IF)
+    /// Syntax: IF condition statement [ELSE statement]
+    MssqlIf(Box<AstMssqlIf>),
+    /// MSSQL WHILE loop (no DO / END WHILE)
+    /// Syntax: WHILE condition statement
+    MssqlWhile(Box<AstMssqlWhile>),
+    /// MSSQL PRINT statement
+    /// Syntax: PRINT expression
+    MssqlPrint(Box<AstMssqlPrint>),
+    /// MSSQL THROW statement
+    /// Syntax: THROW (re-throw) or THROW number, 'message', state
+    MssqlThrow(Box<AstMssqlThrow>),
+    /// MSSQL RAISERROR statement
+    /// Syntax: RAISERROR(msg, severity, state [, args...]) [WITH option [, ...]]
+    MssqlRaiserror(Box<AstMssqlRaiserror>),
+    /// MSSQL SET option ON/OFF statement
+    /// Syntax: SET NOCOUNT ON, SET ANSI_NULLS OFF, SET IDENTITY_INSERT table ON, etc.
+    MssqlSetOption(Box<AstMssqlSetOption>),
+    /// MySQL SET statement family (variable assignment + NAMES / CHARSET /
+    /// PASSWORD / ROLE / DEFAULT ROLE / TRANSACTION).
+    MysqlSet(Box<AstMysqlSet>),
+    /// MySQL `UNLOCK {TABLES | TABLE}`: the session's table locks released.
+    MysqlUnlockTables(Box<AstMysqlUnlockTables>),
+    /// MSSQL WAITFOR statement — delays execution.
+    /// Syntax: WAITFOR DELAY 'time' | WAITFOR TIME 'time'
+    MssqlWaitfor(Box<AstMssqlWaitfor>),
+    /// T-SQL `RECEIVE`, alone or inside `WAITFOR ( … )`: messages taken
+    /// from a Service Broker queue.
+    MssqlReceive(Box<AstMssqlReceive>),
+    /// MSSQL GOTO statement — unconditional jump to a label.
+    /// Syntax: GOTO label_name
+    MssqlGoto(Box<AstMssqlGoto>),
+    /// MSSQL label declaration — target for GOTO.
+    /// Syntax: label_name:
+    MssqlLabel(Box<AstMssqlLabel>),
+    /// MSSQL CREATE [OR ALTER] TRIGGER statement
+    /// Syntax: CREATE [OR ALTER] TRIGGER name ON table [AFTER|INSTEAD OF|FOR] events AS body
+    CreateMssqlTrigger(Box<AstCreateMssqlTrigger>),
+    /// MSSQL ENABLE / DISABLE TRIGGER statement
+    /// Syntax: { ENABLE | DISABLE } TRIGGER { name [,...n] | ALL } ON { object | DATABASE | ALL SERVER }
+    MssqlTriggerState(Box<AstMssqlTriggerState>),
+    /// A savepoint: T-SQL `SAVE { TRAN | TRANSACTION } name`, `SAVEPOINT
+    /// name`, `RELEASE [SAVEPOINT] name`.
+    Savepoint(Box<AstSavepoint>),
+    /// MSSQL BULK INSERT statement
+    /// Syntax: BULK INSERT table FROM 'filepath' [WITH (options)]
+    MssqlBulkInsert(Box<AstMssqlBulkInsert>),
+    /// MSSQL CREATE EXTERNAL MODEL statement (SQL Server 2025)
+    /// Syntax: CREATE EXTERNAL MODEL name [AUTHORIZATION owner] WITH (options)
+    MssqlCreateExternalModel(Box<AstMssqlCreateExternalModel>),
+    MssqlCreateExternalDataSource(Box<AstMssqlCreateExternalDataSource>),
+    /// MSSQL ALTER EXTERNAL DATA SOURCE statement (T-SQL / PolyBase)
+    MssqlAlterExternalDataSource(Box<AstMssqlAlterExternalDataSource>),
+    CreateForeignServer(Box<AstCreateForeignServer>),
+    AlterForeignServer(Box<AstAlterForeignServer>),
+    MssqlAlterServerConfiguration(Box<AstMssqlAlterServerConfiguration>),
+    CreateUserMapping(Box<AstCreateUserMapping>),
+    AlterUserMapping(Box<AstAlterUserMapping>),
+    DropUserMapping(Box<AstDropUserMapping>),
+    CreateForeignTable(Box<AstCreateForeignTable>),
+    /// SQL/MED `IMPORT FOREIGN SCHEMA` (PostgreSQL FDW bulk remote-table import).
+    ImportForeignSchema(Box<AstImportForeignSchema>),
+    /// MSSQL ALTER EXTERNAL MODEL statement (SQL Server 2025)
+    /// Syntax: ALTER EXTERNAL MODEL name SET (options)
+    MssqlAlterExternalModel(Box<AstMssqlAlterExternalModel>),
+    /// MSSQL DROP EXTERNAL MODEL statement (SQL Server 2025)
+    /// Syntax: DROP EXTERNAL MODEL [IF EXISTS] name
+    MssqlDropExternalModel(Box<AstMssqlDropExternalModel>),
+    /// MSSQL CREATE VECTOR INDEX statement (SQL Server 2025)
+    /// Syntax: CREATE VECTOR INDEX name ON table(column) WITH (options) [ON filegroup]
+    MssqlCreateVectorIndex(Box<AstMssqlCreateVectorIndex>),
+    /// SQL clause fragment (WHERE, JOIN, HAVING) that appears inside Jinja blocks
+    /// These are fragments of SELECT statements wrapped for proper AST handling
+    ClauseFragment {
+        node_id: crate::ast::NodeId,
+        fragment: Box<StatementFragment>,
+        span: Span,
+    },
+    CreateTable(Box<AstCreateTable>),
+    CreateView(Box<AstCreateView>),
+    CreateDynamicTable(Box<AstCreateDynamicTable>),
+    CreateTask(Box<AstCreateTask>),
+    CreateStage(Box<AstCreateStage>),
+    CreateRowAccessPolicy(Box<AstCreateRowAccessPolicy>),
+    CreateMaskingPolicy(Box<AstCreateMaskingPolicy>),
+    CreateNetworkPolicy(Box<AstCreateNetworkPolicy>),
+    CreateSessionPolicy(Box<AstCreateSessionPolicy>),
+    CreateAuthenticationPolicy(Box<AstCreateAuthenticationPolicy>),
+    CreateApiIntegration(Box<AstCreateApiIntegration>),
+    CreateNotificationIntegration(Box<AstCreateNotificationIntegration>),
+    CreatePasswordPolicy(Box<AstCreatePasswordPolicy>),
+    CreateAggregationPolicy(Box<AstCreateAggregationPolicy>),
+    CreateProjectionPolicy(Box<AstCreateProjectionPolicy>),
+    CreateStorageIntegration(Box<AstCreateStorageIntegration>),
+    AlterRowAccessPolicy(Box<AstAlterRowAccessPolicy>),
+    AlterMaskingPolicy(Box<AstAlterMaskingPolicy>),
+    AlterNetworkPolicy(Box<AstAlterNetworkPolicy>),
+    AlterSessionPolicy(Box<AstAlterSessionPolicy>),
+    /// `ALTER SESSION { SET | UNSET }` — session-scoped parameter mutation
+    /// (Snowflake). Distinct from [`AstAlterSessionPolicy`], which alters a
+    /// named policy object.
+    AlterSession(Box<AstAlterSession>),
+    AlterAuthenticationPolicy(Box<AstAlterAuthenticationPolicy>),
+    /// `ALTER USER … { SET | UNSET } AUTHENTICATION POLICY` — narrow typed
+    /// parser scoped to the AUTHPOL-attachment slice. Other ALTER USER
+    /// actions continue to route to [`AstAlterPrincipal`].
+    AlterUser(Box<AstAlterUser>),
+    /// `ALTER ACCOUNT { SET | UNSET } AUTHENTICATION POLICY` — narrow typed
+    /// parser scoped to the AUTHPOL-attachment slice. Other ALTER ACCOUNT
+    /// actions fall through to the generic statement path.
+    AlterAccount(Box<AstAlterAccount>),
+    AlterApiIntegration(Box<AstAlterApiIntegration>),
+    AlterNotificationIntegration(Box<AstAlterNotificationIntegration>),
+    /// `CREATE [OR REPLACE] SHARE [IF NOT EXISTS] <name> [COMMENT = '<text>']`
+    CreateShare(Box<AstCreateShare>),
+    /// `ALTER SHARE [IF EXISTS] <name> { ADD | REMOVE | SET } ACCOUNTS = …`
+    AlterShare(Box<AstAlterShare>),
+    /// `CREATE [OR REPLACE] DATASHARE [IF NOT EXISTS] <name>` (Redshift cross-account data sharing)
+    CreateDatashare(Box<AstCreateDatashare>),
+    /// `ALTER DATASHARE <name> { ADD | REMOVE } { TABLE | SCHEMA } … | SET { PUBLICACCESSIBLE | INCLUDENEW } …`
+    AlterDatashare(Box<AstAlterDatashare>),
+    /// `CREATE [OR REPLACE] SECURITY INTEGRATION [IF NOT EXISTS] <name> TYPE = … …`
+    CreateSecurityIntegration(Box<AstCreateSecurityIntegration>),
+    /// `ALTER SECURITY INTEGRATION [IF EXISTS] <name> { SET | UNSET | RENAME TO } …`
+    AlterSecurityIntegration(Box<AstAlterSecurityIntegration>),
+    /// `CREATE [OR REPLACE] CATALOG INTEGRATION [IF NOT EXISTS] <name> CATALOG_SOURCE = … …`
+    CreateCatalogIntegration(Box<AstCreateCatalogIntegration>),
+    /// `ALTER CATALOG INTEGRATION [IF EXISTS] <name> SET …`
+    AlterCatalogIntegration(Box<AstAlterCatalogIntegration>),
+    /// `CREATE [OR REPLACE] MCP SERVER [IF NOT EXISTS] <name> FROM SPECIFICATION <string>`
+    CreateMcpServer(Box<AstCreateMcpServer>),
+    /// `CREATE EXTERNAL MCP SERVER <name> WITH DISPLAY_NAME = … URL = … API_INTEGRATION = …`
+    CreateExternalMcpServer(Box<AstCreateExternalMcpServer>),
+    /// `ALTER REPLICATION GROUP [IF EXISTS] <name> { SET | UNSET | ADD … | REMOVE … } …`
+    AlterReplicationGroup(Box<AstAlterReplicationGroup>),
+    /// `ALTER FAILOVER GROUP [IF EXISTS] <name> { SET | UNSET | ADD … | REMOVE … } …`
+    AlterFailoverGroup(Box<AstAlterFailoverGroup>),
+    AlterPasswordPolicy(Box<AstAlterPasswordPolicy>),
+    AlterAggregationPolicy(Box<AstAlterAggregationPolicy>),
+    AlterProjectionPolicy(Box<AstAlterProjectionPolicy>),
+    AlterStorageIntegration(Box<AstAlterStorageIntegration>),
+    AlterTable(Box<AstAlterTable>),
+    AlterView(Box<AstAlterView>),
+    AlterMaterializedView(Box<AstAlterMaterializedView>),
+    AlterDynamicTable(Box<AstAlterDynamicTable>),
+    AlterFunction(Box<AstAlterFunction>),
+    AlterProcedure(Box<AstAlterProcedure>),
+    AlterStage(Box<AstAlterStage>),
+    AlterTask(Box<AstAlterTask>),
+    Show(Box<AstShow>),
+    Describe(AstDescribe),
+    Use(AstUse),
+    Truncate(AstTruncate),
+    Drop(AstDrop),
+    DropRowAccessPolicy(Box<AstDropRowAccessPolicy>),
+    DropAllRowAccessPolicies(Box<AstDropAllRowAccessPolicies>),
+    DropMaskingPolicy(Box<AstDropMaskingPolicy>),
+    DropNetworkPolicy(Box<AstDropNetworkPolicy>),
+    DropSessionPolicy(Box<AstDropSessionPolicy>),
+    DropAuthenticationPolicy(Box<AstDropAuthenticationPolicy>),
+    DropApiIntegration(Box<AstDropApiIntegration>),
+    DropNotificationIntegration(Box<AstDropNotificationIntegration>),
+    DropPasswordPolicy(Box<AstDropPasswordPolicy>),
+    DropAggregationPolicy(Box<AstDropAggregationPolicy>),
+    DropProjectionPolicy(Box<AstDropProjectionPolicy>),
+    DropStorageIntegration(Box<AstDropStorageIntegration>),
+    DropTask(Box<AstDropTask>),
+    // Warehouse statements
+    CreateWarehouse(Box<AstCreateWarehouse>),
+    AlterWarehouse(Box<AstAlterWarehouse>),
+    DropWarehouse(Box<AstDropWarehouse>),
+    // Pipe statements
+    CreatePipe(Box<AstCreatePipe>),
+    AlterPipe(Box<AstAlterPipe>),
+    DropPipe(Box<AstDropPipe>),
+    // Tag statements (Snowflake object tagging; DROP TAG routes through generic `Drop`)
+    CreateTag(Box<AstCreateTag>),
+    AlterTag(Box<AstAlterTag>),
+    UndropTag(Box<AstUndropTag>),
+    CreateFileFormat(Box<AstCreateFileFormat>),
+    AlterFileFormat(Box<AstAlterFileFormat>),
+    // Secret statements (Snowflake; DROP SECRET routes through generic `Drop`)
+    CreateSecret(Box<AstCreateSecret>),
+    AlterSecret(Box<AstAlterSecret>),
+    // Network-rule statements (Snowflake; DROP NETWORK RULE routes through generic `Drop`)
+    CreateNetworkRule(Box<AstCreateNetworkRule>),
+    AlterNetworkRule(Box<AstAlterNetworkRule>),
+    // Resource-monitor statements (Snowflake; DROP RESOURCE MONITOR routes through generic `Drop`)
+    CreateResourceMonitor(Box<AstCreateResourceMonitor>),
+    AlterResourceMonitor(Box<AstAlterResourceMonitor>),
+    CreateComputePool(Box<AstCreateComputePool>),
+    AlterComputePool(Box<AstAlterComputePool>),
+    CreateGitRepository(Box<AstCreateGitRepository>),
+    AlterGitRepository(Box<AstAlterGitRepository>),
+    // Image-repository statements (Snowflake SPCS; DROP IMAGE REPOSITORY routes through generic `Drop`)
+    CreateImageRepository(Box<AstCreateImageRepository>),
+    AlterImageRepository(Box<AstAlterImageRepository>),
+    // Streamlit statements (Snowflake; DROP STREAMLIT routes through generic `Drop`)
+    CreateStreamlit(Box<AstCreateStreamlit>),
+    AlterStreamlit(Box<AstAlterStreamlit>),
+    // Service statements (Snowflake SPCS; DROP SERVICE routes through generic `Drop`)
+    CreateService(Box<AstCreateService>),
+    AlterService(Box<AstAlterService>),
+    // Notebook statements (Snowflake; DROP NOTEBOOK routes through generic `Drop`)
+    CreateNotebook(Box<AstCreateNotebook>),
+    CreateSnapshot(Box<AstCreateSnapshot>),
+    /// `CREATE [OR REPLACE] <class> [IF NOT EXISTS] <name> ( … )` (Snowflake).
+    CreateClassInstance(Box<AstCreateClassInstance>),
+    AlterSnapshot(Box<AstAlterNamedObject>),
+    CreateContact(Box<AstCreateContact>),
+    AlterContact(Box<AstAlterNamedObject>),
+    AlterNotebook(Box<AstAlterNotebook>),
+    // Semantic view statements (Snowflake; DROP SEMANTIC VIEW routes through generic `Drop`)
+    CreateSemanticView(Box<AstCreateSemanticView>),
+    AlterSemanticView(Box<AstAlterSemanticView>),
+    // Cortex search service statements (Snowflake; DROP routes through generic `Drop`)
+    CreateCortexSearchService(Box<AstCreateCortexSearchService>),
+    AlterCortexSearchService(Box<AstAlterCortexSearchService>),
+    // Native Apps: APPLICATION (DROP via generic `Drop`) + APPLICATION PACKAGE (two-word DROP)
+    CreateApplication(Box<AstCreateApplication>),
+    AlterApplication(Box<AstAlterApplication>),
+    CreateApplicationPackage(Box<AstCreateApplicationPackage>),
+    AlterApplicationPackage(Box<AstAlterApplicationPackage>),
+    // Listing statements (Snowflake Marketplace; DROP LISTING via generic `Drop`)
+    CreateListing(Box<AstCreateListing>),
+    AlterListing(Box<AstAlterListing>),
+    // Account provisioning (Snowflake; DROP via generic `Drop`, two-word for MANAGED ACCOUNT)
+    CreateManagedAccount(Box<AstCreateManagedAccount>),
+    CreateAccount(Box<AstCreateAccount>),
+    // Client file-transfer commands (Snowflake PUT/GET/REMOVE/LIST — top-level, not CREATE)
+    StageFileCommand(Box<AstStageFileCommand>),
+    // Alert statements (Snowflake; DROP ALERT routes through generic `Drop`)
+    CreateAlert(Box<AstCreateAlert>),
+    AlterAlert(Box<AstAlterAlert>),
+    // Join-policy statements (Snowflake; ninth policy kind)
+    CreateJoinPolicy(Box<AstCreateJoinPolicy>),
+    AlterJoinPolicy(Box<AstAlterJoinPolicy>),
+    DropJoinPolicy(Box<AstDropJoinPolicy>),
+    // Data metric function (Snowflake; DROP routes through generic `Drop`)
+    CreateDataMetricFunction(Box<AstCreateDataMetricFunction>),
+    // Replication / failover group (Snowflake; DROP routes through generic `Drop`)
+    CreateReplicationFailoverGroup(Box<AstCreateReplicationFailoverGroup>),
+    // External Access Integration statements
+    CreateExternalAccessIntegration(Box<AstCreateExternalAccessIntegration>),
+    AlterExternalAccessIntegration(Box<AstAlterExternalAccessIntegration>),
+    DropExternalAccessIntegration(Box<AstDropExternalAccessIntegration>),
+    // Stream statements
+    CreateStream(Box<AstCreateStream>),
+    AlterStream(Box<AstAlterStream>),
+    DropStream(Box<AstDropStream>),
+    // Database and Schema statements
+    CreateDatabase(Box<AstCreateDatabase>),
+    AlterDatabase(Box<AstAlterDatabase>),
+    DropDatabase(Box<AstDropDatabase>),
+    UndropDatabase(Box<AstUndropDatabase>),
+    CreateSchema(Box<AstCreateSchema>),
+    AlterSchema(Box<AstAlterSchema>),
+    DropSchema(Box<AstDropSchema>),
+    UndropSchema(Box<AstUndropSchema>),
+    UndropTable(Box<AstUndropTable>),
+    UndropType(Box<AstUndropType>),
+    Insert(Box<AstInsert>),
+    /// MySQL REPLACE INTO — row-level delete-then-insert by unique key.
+    /// Distinct from Insert so consumers can treat the destructive
+    /// overwrite semantics separately.
+    ReplaceInto(Box<AstReplaceInto>),
+    MultiInsert(Box<AstMultiInsert>),
+    Update(Box<AstUpdate>),
+    Delete(Box<AstDelete>),
+    Merge(Box<AstMerge>),
+    /// EXPLAIN statement (PostgreSQL)
+    /// Wraps an inner statement (SELECT, INSERT, UPDATE, DELETE) with optional analysis options.
+    Explain(Box<AstExplain>),
+    /// A query psql's `\gexec` sends, which runs each value it returns.
+    PsqlGexec(Box<AstPsqlGexec>),
+    /// MySQL `DO expr [, …]`: each expression evaluated, the result discarded.
+    MysqlDo(Box<AstMysqlDo>),
+    /// Snowflake `EXECUTE TASK name [RETRY LAST]`: runs the task now.
+    ExecuteTask(Box<AstExecuteTask>),
+    /// MySQL `CREATE [AGGREGATE] FUNCTION name RETURNS type SONAME 'lib'`: a
+    /// function loaded from a shared library.
+    MysqlCreateLoadableFunction(Box<AstMysqlCreateLoadableFunction>),
+    /// A MySQL administration statement: table maintenance, FLUSH, KILL,
+    /// ALTER INSTANCE, XA, RENAME USER.
+    MysqlAdmin(Box<AstMysqlAdmin>),
+    /// CREATE INDEX statement (PostgreSQL)
+    CreateIndex(Box<AstCreateIndex>),
+    /// CREATE SYNONYM statement (T-SQL): `CREATE SYNONYM name FOR object`
+    CreateSynonym(Box<AstCreateSynonym>),
+    /// COMMENT ON statement (PostgreSQL)
+    CommentOn(Box<AstCommentOn>),
+    /// DO $$ anonymous block (PostgreSQL)
+    DoBlock(Box<AstDoBlock>),
+    /// PL/pgSQL `PERFORM query`: a query run with its rows discarded
+    Perform(Box<AstPerform>),
+    /// VACUUM statement (PostgreSQL)
+    Vacuum(Box<AstVacuum>),
+    /// ANALYZE (utility) statement (PostgreSQL)
+    AnalyzeStmt(Box<AstAnalyzeStmt>),
+    /// CREATE TYPE statement (PostgreSQL)
+    CreateType(Box<AstCreateType>),
+    /// ALTER TYPE statement (PostgreSQL)
+    AlterType(Box<AstAlterType>),
+    /// CREATE EXTENSION statement (PostgreSQL)
+    CreateExtension(Box<AstCreateExtension>),
+    /// CREATE SEQUENCE statement (PostgreSQL)
+    CreateSequence(Box<AstCreateSequence>),
+    /// ALTER SEQUENCE statement (PostgreSQL)
+    AlterSequence(Box<AstAlterSequence>),
+    /// CREATE TRIGGER statement (PostgreSQL)
+    CreatePgTrigger(Box<AstCreatePgTrigger>),
+    /// ALTER TRIGGER statement (PostgreSQL)
+    AlterPgTrigger(Box<AstAlterPgTrigger>),
+    /// `DROP TRIGGER`, in every dialect that has triggers.
+    DropTrigger(Box<AstDropTrigger>),
+    /// CREATE EVENT TRIGGER statement (PostgreSQL)
+    PgCreateEventTrigger(Box<AstPgCreateEventTrigger>),
+    /// PostgreSQL `ALTER EVENT TRIGGER`
+    PgAlterEventTrigger(Box<AstPgAlterEventTrigger>),
+    /// CREATE DOMAIN statement (PostgreSQL)
+    CreateDomain(Box<AstCreateDomain>),
+    /// ALTER DOMAIN statement (PostgreSQL)
+    AlterDomain(Box<AstAlterDomain>),
+    /// DROP DOMAIN statement (PostgreSQL)
+    DropDomain(Box<AstDropDomain>),
+    /// CREATE POLICY statement (PostgreSQL RLS)
+    CreatePgPolicy(Box<AstCreatePgPolicy>),
+    /// ALTER POLICY statement (PostgreSQL RLS)
+    AlterPgPolicy(Box<AstAlterPgPolicy>),
+    /// DROP POLICY statement (PostgreSQL RLS)
+    DropPgPolicy(Box<AstDropPgPolicy>),
+    /// ALTER INDEX statement (PostgreSQL)
+    AlterIndex(Box<AstAlterIndex>),
+    /// REINDEX statement (PostgreSQL)
+    Reindex(Box<AstReindex>),
+    /// PREPARE statement (PostgreSQL prepared statements)
+    PgPrepare(Box<AstPgPrepare>),
+    /// EXECUTE prepared statement (PostgreSQL)
+    PgExecute(Box<AstPgExecute>),
+    /// DEALLOCATE prepared statement (PostgreSQL)
+    PgDeallocate(Box<AstPgDeallocate>),
+    /// COPY statement (PostgreSQL)
+    PgCopy(Box<AstPgCopy>),
+    /// `REFRESH`: a materialized view, streaming table or foreign object
+    /// brought up to date, or the cached data of a table, function or path
+    /// reloaded (PostgreSQL, Redshift, Databricks).
+    Refresh(Box<AstRefresh>),
+    /// LISTEN channel (PostgreSQL pub/sub)
+    PgListen(Box<AstPgListen>),
+    /// NOTIFY channel [, 'payload'] (PostgreSQL pub/sub)
+    PgNotify(Box<AstPgNotify>),
+    /// UNLISTEN channel | * (PostgreSQL pub/sub)
+    PgUnlisten(Box<AstPgUnlisten>),
+    /// LOCK TABLE ... (PostgreSQL explicit locking)
+    PgLockTable(Box<AstPgLockTable>),
+    /// CREATE [OR REPLACE] RULE ... (PostgreSQL rewrite rules)
+    PgCreateRule(Box<AstPgCreateRule>),
+    /// T-SQL `CREATE RULE name AS <condition>`.
+    MssqlCreateRule(Box<AstMssqlCreateRule>),
+    /// CREATE AGGREGATE (PostgreSQL extension authoring)
+    PgCreateAggregate(Box<AstPgSimpleUtility>),
+    /// CREATE OPERATOR (PostgreSQL extension authoring)
+    PgCreateOperator(Box<AstPgSimpleUtility>),
+    /// ALTER SYSTEM SET/RESET (PostgreSQL runtime config)
+    PgAlterSystem(Box<AstPgSimpleUtility>),
+    /// ALTER TABLESPACE (PostgreSQL storage management)
+    PgAlterTablespace(Box<AstPgSimpleUtility>),
+    /// DROP OWNED BY ... (PostgreSQL role management)
+    PgDropOwned(Box<AstPgSimpleUtility>),
+    /// REASSIGN OWNED BY ... TO ... (PostgreSQL role management)
+    PgReassignOwned(Box<AstPgSimpleUtility>),
+    /// DISCARD ALL|PLANS|SEQUENCES|TEMP (PostgreSQL maintenance)
+    PgDiscard(Box<AstPgDiscard>),
+    /// CLUSTER [table [USING index]] (PostgreSQL maintenance)
+    PgCluster(Box<AstPgCluster>),
+    /// CREATE/ALTER/DROP PUBLICATION (PostgreSQL logical replication)
+    PgPublication(Box<AstPgReplicationStmt>),
+    /// CREATE/ALTER/DROP SUBSCRIPTION (PostgreSQL logical replication)
+    PgSubscription(Box<AstPgReplicationStmt>),
+    /// `CREATE { USER | ROLE | LOGIN }` — dialect-neutral principal
+    /// creation. User / Role / Login are distinct objects; the
+    /// [`PrincipalKind`] discriminator inside carries the distinction
+    /// instead of leaking dialect into the variant name.
+    CreatePrincipal(Box<AstCreatePrincipal>),
+    /// `ALTER { USER | ROLE | LOGIN }` — dialect-neutral principal
+    /// mutation. Excludes the narrow Snowflake AUTHENTICATION POLICY
+    /// attachment slice, which lives on [`AstAlterUser`].
+    AlterPrincipal(Box<AstAlterPrincipal>),
+    /// `DROP { USER | ROLE | LOGIN }` — dialect-neutral.
+    DropPrincipal(Box<AstDropPrincipal>),
+    /// DROP EXTENSION [IF EXISTS] name [CASCADE | RESTRICT] (PostgreSQL)
+    PgDropExtension(Box<AstPgDropExtension>),
+    /// ALTER EXTENSION name { UPDATE [TO v] | SET SCHEMA s | ADD obj | DROP obj } (PostgreSQL)
+    PgAlterExtension(Box<AstPgAlterExtension>),
+    /// DROP VIEW [IF EXISTS] name [CASCADE | RESTRICT] (PostgreSQL)
+
+    /// ALTER RULE (PostgreSQL)
+    PgAlterRule(Box<AstPgSimpleUtility>),
+    /// DROP RULE [IF EXISTS] name ON table [CASCADE | RESTRICT] (PostgreSQL)
+    PgDropRule(Box<AstPgDropRule>),
+    /// ALTER TABLE ... ENABLE/DISABLE TRIGGER (PostgreSQL)
+    PgAlterTableTriggerState(Box<AstPgAlterTableTriggerState>),
+    /// SET role / SET search_path / SET SESSION AUTHORIZATION / RESET (PostgreSQL)
+    PgSet(Box<AstPgSet>),
+    /// DROP SEQUENCE [IF EXISTS] name [, ...] [CASCADE | RESTRICT] (PostgreSQL)
+    PgDropSequence(Box<AstPgDropSequence>),
+    /// DROP TYPE [IF EXISTS] name [, ...] [CASCADE | RESTRICT] (PostgreSQL)
+    PgDropType(Box<AstPgDropType>),
+    /// `DROP INDEX [CONCURRENTLY] [IF EXISTS] name [CASCADE | RESTRICT]` (PostgreSQL)
+    PgDropIndex(Box<AstPgDropIndex>),
+    /// CREATE TABLESPACE name LOCATION '/path' (PostgreSQL)
+    PgCreateTablespace(Box<AstPgSimpleUtility>),
+    /// DROP TABLESPACE [IF EXISTS] name (PostgreSQL)
+    PgDropTablespace(Box<AstPgSimpleUtility>),
+    /// EXPORT DATA [WITH CONNECTION conn] OPTIONS(...) AS query (BigQuery)
+    BqExportData(Box<AstBqExportData>),
+    /// A Databricks command read whole: tags on an object, widgets, the
+    /// disk cache, `INSERT OVERWRITE DIRECTORY` and table maintenance.
+    DbxCommand(Box<AstDbxCommand>),
+    /// LOAD DATA INTO/OVERWRITE table ... FROM FILES(...) (BigQuery)
+    BqLoadData(Box<AstBqLoadData>),
+    MysqlLoadData(Box<AstMysqlLoadData>),
+    /// MySQL `RENAME TABLE a TO b [, c TO d, ...]` — atomic multi-table rename.
+    MysqlRenameTable(Box<AstMysqlRenameTable>),
+    /// MySQL `CREATE EVENT` — a scheduled SQL job (the `DO` body runs on a
+    /// schedule). Body-bearing: the body is sub-parsed so its inner SQL is
+    /// visible as statements.
+    CreateEvent(Box<AstCreateEvent>),
+    /// MySQL `ALTER EVENT` — reschedule, enable/disable, rename, or rebind the
+    /// scheduled `DO` body.
+    AlterEvent(Box<AstAlterEvent>),
+    /// MySQL `CREATE TRIGGER` — runs an inline body automatically on a row
+    /// event, under the definer's privileges. Body-bearing: the body is
+    /// sub-parsed so its inner SQL is visible as statements.
+    CreateMysqlTrigger(Box<AstCreateMysqlTrigger>),
+    /// ASSERT expression [AS description] (BigQuery)
+    BqAssert(Box<AstBqAssert>),
+    /// CREATE SNAPSHOT TABLE name CLONE source FOR SYSTEM_TIME AS OF ... (BigQuery)
+    /// CREATE SNAPSHOT TABLE name CLONE source FOR SYSTEM_TIME AS OF ... (BigQuery)
+    BqCreateSnapshotTable(Box<AstBqCreateSnapshotTable>),
+    /// DROP SNAPSHOT TABLE [IF EXISTS] name (BigQuery)
+    BqDropSnapshotTable(Box<AstBqSimpleUtility>),
+    /// CREATE SEARCH INDEX [IF NOT EXISTS] name ON table(...) [OPTIONS(...)] (BigQuery)
+    BqCreateSearchIndex(Box<AstBqCreateSearchIndex>),
+    /// DROP SEARCH INDEX [IF EXISTS] name ON table (BigQuery)
+    BqDropSearchIndex(Box<AstBqDropSearchIndex>),
+    /// CREATE [OR REPLACE] VECTOR INDEX [IF NOT EXISTS] name ON table(...) ... (BigQuery)
+    BqCreateVectorIndex(Box<AstBqCreateVectorIndex>),
+    /// DROP VECTOR INDEX [IF EXISTS] name ON table (BigQuery)
+    BqDropVectorIndex(Box<AstBqDropVectorIndex>),
+    /// ALTER VECTOR INDEX [IF EXISTS] name REBUILD (BigQuery)
+    BqAlterVectorIndex(Box<AstBqSimpleUtility>),
+    /// CREATE [OR REPLACE] MODEL [IF NOT EXISTS] name ... (BigQuery BQML)
+    BqCreateModel(Box<AstBqCreateModel>),
+    /// ALTER MODEL [IF EXISTS] name SET OPTIONS(...) (BigQuery BQML)
+    BqAlterModel(Box<AstBqAlterModel>),
+    /// EXPORT MODEL name OPTIONS(...) (BigQuery BQML)
+    BqExportModel(Box<AstBqExportModel>),
+    /// DROP MODEL [IF EXISTS] name (BigQuery BQML)
+    BqDropModel(Box<AstBqDropModel>),
+    /// `OPTIMIZE table_name [FULL] [WHERE predicate] [ZORDER BY (col1, ...)]` (Databricks)
+    Optimize(Box<AstOptimize>),
+    /// DESCRIBE HISTORY table_name (Databricks / Delta Lake)
+    DescribeHistory(Box<AstDescribeHistory>),
+    /// `RESTORE [TABLE] table_name [TO] {TIMESTAMP AS OF expr | VERSION AS OF int}` (Databricks / Delta Lake)
+    Restore(Box<AstRestore>),
+    /// BACKUP { DATABASE | LOG } name TO { DISK | URL | TAPE } = '...' [WITH ...] (T-SQL)
+    MssqlBackup(Box<AstMssqlBackup>),
+    /// RESTORE { DATABASE | LOG } name FROM { DISK | URL | TAPE } = '...' [WITH ...] (T-SQL)
+    MssqlRestore(Box<AstMssqlRestore>),
+    /// `DBCC <command> [ ( args ) ] [WITH options]` (T-SQL maintenance / admin utility)
+    MssqlDbcc(Box<AstMssqlDbcc>),
+    /// `UPDATE STATISTICS table [ name | ( name, … ) ] [ WITH option, … ]`
+    UpdateStatistics(Box<AstUpdateStatistics>),
+    /// `CREATE STATISTICS …` ([`AstCreateStatistics`])
+    CreateStatistics(Box<AstCreateStatistics>),
+    /// `ALTER STATISTICS name { OWNER TO | RENAME TO | SET SCHEMA | SET STATISTICS } …`
+    AlterStatistics(Box<AstAlterStatistics>),
+    /// `DROP STATISTICS …` ([`AstDropStatistics`])
+    DropStatistics(Box<AstDropStatistics>),
+    /// OPEN/CLOSE { MASTER KEY | SYMMETRIC KEY | ALL SYMMETRIC KEYS } (T-SQL encryption key activation)
+    MssqlKeyManagement(Box<AstMssqlKeyManagement>),
+    /// CREATE/ALTER SECURITY POLICY … (T-SQL Row-Level Security)
+    MssqlSecurityPolicy(Box<AstMssqlSecurityPolicy>),
+    /// BACKUP/RESTORE { SERVICE MASTER KEY | MASTER KEY | CERTIFICATE | ASYMMETRIC KEY } (T-SQL key-material protection)
+    MssqlKeyBackup(Box<AstMssqlKeyBackup>),
+    /// CREATE/ALTER ASSEMBLY … WITH PERMISSION_SET = … (T-SQL CLR assembly)
+    MssqlAssembly(Box<AstMssqlAssembly>),
+    /// `ADD [COUNTER] SIGNATURE TO module BY { CERTIFICATE | ASYMMETRIC KEY }` (T-SQL module signing)
+    MssqlAddSignature(Box<AstMssqlAddSignature>),
+    /// SETUSER ['username'] (T-SQL legacy database-context impersonation)
+    MssqlSetuser(Box<AstMssqlSetuser>),
+    /// `ALTER SERVICE MASTER KEY { [FORCE] REGENERATE | WITH … }` (T-SQL encryption-root rotation)
+    MssqlAlterServiceMasterKey(Box<AstMssqlAlterServiceMasterKey>),
+    /// ALTER DEFAULT PRIVILEGES [FOR ROLE …] [IN SCHEMA …] { GRANT | REVOKE } … (PostgreSQL default-grant policy)
+    PgAlterDefaultPrivileges(Box<AstPgAlterDefaultPrivileges>),
+    /// `CACHE [LAZY] TABLE table_name [OPTIONS (...)] [[AS] query]` (Databricks / Spark)
+    CacheTable(Box<AstCacheTable>),
+    /// UNCACHE TABLE [IF EXISTS] table_name (Databricks / Spark)
+    UncacheTable(Box<AstUncacheTable>),
+    /// `[MSCK] REPAIR TABLE table_identifier [{ADD|DROP|SYNC} PARTITIONS]` (Databricks / Spark)
+    RepairTable(Box<AstRepairTable>),
+    /// `CREATE [FOREIGN] CATALOG [IF NOT EXISTS] catalog_name [...]` (Databricks Unity Catalog)
+    CreateCatalog(Box<AstCreateCatalog>),
+    /// `ALTER CATALOG [catalog_name] { ... }` (Databricks Unity Catalog)
+    AlterCatalog(Box<AstAlterCatalog>),
+    /// DROP CATALOG [IF EXISTS] catalog_name [RESTRICT|CASCADE] (Databricks Unity Catalog)
+    DropCatalog(Box<AstDropCatalog>),
+    /// `CREATE [EXTERNAL] VOLUME [IF NOT EXISTS] volume_name [...]` (Databricks Unity Catalog)
+    CreateVolume(Box<AstCreateVolume>),
+    /// ALTER VOLUME volume_name { action } (Databricks Unity Catalog)
+    AlterVolume(Box<AstAlterVolume>),
+    /// DROP VOLUME [IF EXISTS] volume_name (Databricks Unity Catalog)
+    DropVolume(Box<AstDropVolume>),
+    /// CREATE EXTERNAL LOCATION [IF NOT EXISTS] name URL '...' WITH (STORAGE CREDENTIAL cred) [COMMENT '...']
+    CreateExternalLocation(Box<AstCreateExternalLocation>),
+    /// `ALTER EXTERNAL LOCATION name { RENAME TO | SET URL | SET STORAGE CREDENTIAL | [SET] OWNER TO }`
+    AlterExternalLocation(Box<AstAlterExternalLocation>),
+    /// DROP EXTERNAL LOCATION [IF EXISTS] name
+    DropExternalLocation(Box<AstDropExternalLocation>),
+    /// CREATE [STORAGE | SERVICE] CREDENTIAL [IF NOT EXISTS] name [COMMENT '...']
+    CreateStorageCredential(Box<AstCreateStorageCredential>),
+    /// `ALTER [STORAGE | SERVICE] CREDENTIAL name { RENAME TO | [SET] OWNER TO }`
+    AlterStorageCredential(Box<AstAlterStorageCredential>),
+    /// DROP [STORAGE | SERVICE] CREDENTIAL [IF EXISTS] name
+    DropStorageCredential(Box<AstDropStorageCredential>),
+    /// CREATE CONNECTION [IF NOT EXISTS] name TYPE type OPTIONS (...) [COMMENT '...']
+    CreateConnection(Box<AstCreateConnection>),
+    /// `ALTER CONNECTION name { [SET] OWNER TO principal | RENAME TO new_name | OPTIONS (...) }`
+    AlterConnection(Box<AstAlterConnection>),
+    /// DROP CONNECTION [IF EXISTS] name
+    DropConnection(Box<AstDropConnection>),
+    /// CREATE FLOW flow_name AS {AUTO CDC INTO | APPLY CHANGES INTO} ... (Databricks pipelines)
+    CreateFlow(Box<AstCreateFlow>),
+    /// CREATE [OR REPLACE] EXTERNAL TABLE (BigQuery / Snowflake)
+    CreateExternalTable(Box<AstCreateExternalTable>),
+    /// CREATE EXTERNAL SCHEMA … FROM { DATA CATALOG | HIVE METASTORE | … } (Redshift Spectrum)
+    CreateExternalSchema(Box<AstCreateExternalSchema>),
+    /// SET session variable statement.
+    /// Snowflake syntax:
+    /// - Single: SET variable_name = value
+    /// - Multiple: SET (var1, var2) = (val1, val2)
+    /// - From SELECT: SET variable_name = (SELECT ...)
+    SetVariable {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering the SET keyword
+        set_span: Span,
+        /// Variable names being assigned (one for single, multiple for tuple form)
+        variable_names: Vec<AstIdentifier>,
+        /// Whether this uses tuple syntax: SET (a, b) = (...)
+        is_tuple_form: bool,
+        /// The value expression(s) on the right-hand side
+        /// For single form: one expression
+        /// For tuple form: list of expressions (may be wrapped in parens)
+        /// For SELECT form: a scalar subquery expression
+        /// For T-SQL's mutator form, `SET @x.method(…)`, which writes no
+        /// `=`: the call `@x.method(…)`, the value it leaves `@x`.
+        values: Vec<AstExpr>,
+    },
+    /// Flow pipe chain: stmt1 ->> stmt2 ->> ... ->> stmtN
+    PipeChain {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        stmts: Vec<AstStmt>,
+    },
+    Block(Box<AstBlockStmt>),
+    /// Simple assignment statement inside a Snowflake Scripting block,
+    /// e.g. `x := expr;`. This is a shallow, span-oriented node that
+    /// records the assigned variable name span and the right-hand side
+    /// expression span, along with the full statement span.
+    Assign {
+        node_id: crate::ast::NodeId,
+        /// Optional semicolon token
+        semicolon_token: Option<crate::cst::TokenId>,
+        /// Span covering the entire assignment statement, typically from
+        /// the start of the variable name through the terminating
+        /// semicolon (if present).
+        span: Span,
+        /// Span covering the variable name on the left-hand side.
+        name_span: Span,
+        /// The subscripts written after the name, where any: an element or
+        /// a slice of it is assigned (PL/pgSQL `arr[1] :=`, `js['a'] :=`).
+        subscript_span: Option<Span>,
+        /// Span covering the assignment operator (`:=` or `=`).
+        assign_op_span: Span,
+        /// Snowflake's `ASYNC` before a `RESULTSET`'s value (`r := ASYNC
+        /// (…)`): the query runs as a child job, which `AWAIT` waits for.
+        async_span: Option<Span>,
+        /// Parsed right-hand side expression
+        expr: Box<AstExpr>,
+        /// Span covering the right-hand side expression, from the first
+        /// token after `:=` through the last expression token before the
+        /// semicolon or block terminator.
+        expr_span: Span,
+    },
+    If(Box<AstIfStmt>),
+    CaseStmt(Box<AstCaseStmt>),
+    Declare {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Optional semicolon token
+        semicolon_token: Option<crate::cst::TokenId>,
+        /// Span covering the DECLARE keyword (for standalone DECLARE, not in block header)
+        declare_span: Option<Span>,
+        /// TokenId for the DECLARE keyword
+        declare_token: Option<crate::cst::TokenId>,
+        /// The variables declared, in written order; never empty. T-SQL
+        /// declares several in one statement (`DECLARE @x INT = 1, @c
+        /// CURSOR`); every other dialect's `DECLARE` holds one.
+        variables: Vec<AstDeclaredVariable>,
+    },
+    /// Table variable declaration: DECLARE @t TABLE(col INT, name VARCHAR(50))
+    DeclareTable {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Optional semicolon token
+        semicolon_token: Option<crate::cst::TokenId>,
+        /// Span covering the DECLARE keyword (if present; absent for bare declarations)
+        declare_span: Option<Span>,
+        /// TokenId for the DECLARE keyword
+        declare_token: Option<crate::cst::TokenId>,
+        /// The variable name (e.g. @t)
+        name: AstIdentifier,
+        /// Span covering TABLE keyword
+        table_keyword_span: Span,
+        /// Span covering the column definitions including parentheses: TABLE(...)
+        table_body_span: Span,
+        /// The text of each column's `DEFAULT` value and computed
+        /// expression, as a `CREATE TABLE` column's is read.
+        column_defaults: Vec<Span>,
+        /// Its columns, in order, each read as a `CREATE TABLE`'s is.
+        columns: Vec<AstCreateTableColumn>,
+        /// Its constraints and indexes, read as a `CREATE TABLE`'s are.
+        constraints: Vec<AstCreateTableConstraint>,
+        /// Items a `CREATE TABLE` may have and a table variable may not: a
+        /// `LIKE table`, a `PERIOD FOR`.
+        unread: Vec<UnreadText>,
+    },
+    /// Cursor declaration: `DECLARE cursor_name [option …] CURSOR [option …]
+    /// FOR query`, or T-SQL's `SET @cursor_variable = CURSOR [option …] FOR
+    /// query`, which declares a cursor the variable then holds.
+    DeclareCursor {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Optional semicolon token
+        semicolon_token: Option<crate::cst::TokenId>,
+        /// How the statement names the cursor, and the words it does so with.
+        binding: AstCursorBinding,
+        /// The cursor's name, or the cursor variable that holds it.
+        cursor_name: AstIdentifier,
+        /// Each option written before and after `CURSOR`, in order.
+        options: Vec<AstCursorOption>,
+        /// TokenId for the CURSOR keyword
+        cursor_token: Option<crate::cst::TokenId>,
+        /// TokenId for the FOR keyword
+        for_token: Option<crate::cst::TokenId>,
+        /// Parsed SELECT statement or other query
+        query: Box<AstStmt>,
+        /// Span covering everything after "CURSOR FOR" (the query or RESULTSET reference)
+        query_span: Span,
+        /// The clause after the query that says what a positioned update
+        /// through the cursor may change, where one is written.
+        updatability: Option<AstCursorUpdatability>,
+    },
+    Let {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Optional semicolon token
+        semicolon_token: Option<crate::cst::TokenId>,
+        /// Span covering the LET keyword
+        let_span: Span,
+        /// TokenId for the LET keyword
+        let_token: Option<crate::cst::TokenId>,
+        name: AstIdentifier,
+        /// Span covering the declared type, if present.
+        type_span: Option<Span>,
+        /// Span covering assignment operator token (`:=`, `=`, or `DEFAULT`) if present.
+        assign_op_span: Option<Span>,
+        /// Snowflake's `ASYNC` before a `RESULTSET`'s value (`r := ASYNC
+        /// (…)`): the query runs as a child job, which `AWAIT` waits for.
+        async_span: Option<Span>,
+        expr: Box<AstExpr>,
+    },
+    /// Cursor assignment: LET cursor_name CURSOR FOR query_or_resultset;
+    LetCursor {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Optional semicolon token
+        semicolon_token: Option<crate::cst::TokenId>,
+        /// Span covering the LET keyword
+        let_span: Span,
+        /// TokenId for the LET keyword
+        let_token: Option<crate::cst::TokenId>,
+        cursor_name: AstIdentifier,
+        /// TokenId for the CURSOR keyword
+        cursor_token: Option<crate::cst::TokenId>,
+        /// TokenId for the FOR keyword
+        for_token: Option<crate::cst::TokenId>,
+        /// Span covering everything after "CURSOR FOR" (the query or RESULTSET reference)
+        query_span: Span,
+        /// Optional parsed SQL statement for the cursor query (best-effort)
+        parsed_query: Option<Box<AstStmt>>,
+    },
+    Return {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Optional semicolon token
+        semicolon_token: Option<crate::cst::TokenId>,
+        /// Span covering the RETURN keyword
+        return_span: Span,
+        /// TokenId for the RETURN keyword
+        return_token: Option<crate::cst::TokenId>,
+        /// Optional expression to return (Snowflake requires, BigQuery allows bare RETURN;)
+        expr: Option<Box<AstExpr>>,
+        /// Whether it returns, or adds rows to a set-returning function's
+        /// result and goes on.
+        kind: AstReturnKind,
+    },
+    Raise {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Optional semicolon token
+        semicolon_token: Option<crate::cst::TokenId>,
+        /// Span covering the RAISE keyword
+        raise_span: Span,
+        /// TokenId for the RAISE keyword
+        raise_token: Option<crate::cst::TokenId>,
+        /// Optional exception name to raise (Snowflake). If None, re-raises current exception.
+        exception_name: Option<Span>,
+        /// Optional PostgreSQL severity level keyword (DEBUG/LOG/INFO/
+        /// NOTICE/WARNING/EXCEPTION) directly after RAISE. `None` for the
+        /// Snowflake/BigQuery grammar and for a bare `RAISE;` re-raise.
+        level_span: Option<Span>,
+        /// The level `level_span` writes.
+        level: Option<AstRaiseLevel>,
+        /// Optional PostgreSQL message payload after the level — the
+        /// `'format'` string and its comma-separated argument expressions
+        /// (or a `condition_name` / `SQLSTATE 'x'`). Captured verbatim as a
+        /// span for byte-exact formatting; `None` for non-PG forms.
+        message_span: Option<Span>,
+        /// Optional USING clause span (BigQuery: USING MESSAGE = expr;
+        /// PostgreSQL: USING option = expr [, …]).
+        using_span: Option<Span>,
+        /// Optional message expression (BigQuery: USING MESSAGE = expr)
+        message_expr: Option<Box<AstExpr>>,
+        /// The arguments after a PostgreSQL `'format'` string, in order.
+        /// Empty for every other payload and where an argument does not
+        /// parse.
+        message_args: Vec<AstExpr>,
+        /// PostgreSQL's `USING option = expr [, …]`, in order. Empty where
+        /// an option does not parse; BigQuery's `USING MESSAGE = expr` is
+        /// `message_expr`.
+        using_options: Vec<AstRaiseOption>,
+    },
+    /// Databricks SIGNAL statement: SIGNAL condition_name / SQLSTATE 'value'
+    /// SET MESSAGE_TEXT = '...', MESSAGE_ARGUMENTS = (...)
+    Signal {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering just the SIGNAL keyword
+        signal_span: Span,
+        /// Span covering the condition specification
+        /// (condition_name or SQLSTATE VALUE 'nnnnn')
+        condition_spec_span: Option<Span>,
+        /// The class of the SQLSTATE it writes; `None` for a condition named,
+        /// or a SQLSTATE that is not a 5-character string literal.
+        condition_class: Option<AstConditionClass>,
+        /// Optional SET clause span (SET MESSAGE_TEXT = ..., etc.)
+        set_clause_span: Option<Span>,
+        /// TokenId for the terminating semicolon (if present)
+        semicolon_token: Option<crate::cst::TokenId>,
+    },
+    /// Databricks RESIGNAL statement: re-raises the current condition
+    Resignal {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering just the RESIGNAL keyword
+        resignal_span: Span,
+        /// Optional SET clause span (SET MESSAGE_TEXT = ..., etc.)
+        set_clause_span: Option<Span>,
+        /// TokenId for the terminating semicolon (if present)
+        semicolon_token: Option<crate::cst::TokenId>,
+    },
+    /// `GET [CURRENT | STACKED] DIAGNOSTICS [CONDITION n] var = item, …`:
+    /// Databricks's and MySQL's condition form and PL/pgSQL's statement and
+    /// exception form. The items stay text.
+    GetDiagnostics {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering entire GET DIAGNOSTICS ... assignment list
+        diagnostics_span: Span,
+        /// Each target assigned, in order: a variable or a field of one, as
+        /// written.
+        targets: Vec<Span>,
+        /// TokenId for the terminating semicolon (if present)
+        semicolon_token: Option<crate::cst::TokenId>,
+    },
+    /// Databricks DECLARE condition_name CONDITION FOR SQLSTATE 'value'
+    DeclareCondition {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering condition name
+        condition_name_span: Span,
+        /// Span covering CONDITION FOR SQLSTATE VALUE 'nnnnn'
+        condition_spec_span: Span,
+        /// Optional DECLARE keyword span (if explicit)
+        declare_span: Option<Span>,
+        /// TokenId for the terminating semicolon (if present)
+        semicolon_token: Option<crate::cst::TokenId>,
+    },
+    /// Databricks DECLARE ... HANDLER FOR condition_value statement
+    DeclareHandler(Box<AstDeclareHandlerStmt>),
+    For(Box<AstForStmt>),
+    /// PostgreSQL PL/pgSQL `FOREACH … IN ARRAY … LOOP … END LOOP`.
+    ForEach(Box<AstForEachStmt>),
+    While(Box<AstWhileStmt>),
+    Repeat(Box<AstRepeatStmt>),
+    Loop(Box<AstLoopStmt>),
+    /// Snowflake Scripting's `ASYNC (<statement>)` written as a statement:
+    /// the statement runs as a child job no `RESULTSET` holds, which `AWAIT
+    /// ALL` waits for.
+    Async {
+        node_id: crate::ast::NodeId,
+        semicolon_token: Option<crate::cst::TokenId>,
+        span: Span,
+        /// Span covering the `ASYNC` word.
+        async_span: Span,
+        /// The statement in its parentheses, held as a `RESULTSET`'s
+        /// parenthesised statement is (`AstExpr::ScalarSubquery`).
+        job: Box<AstExpr>,
+    },
+    /// Async job management: `AWAIT <expr>`;
+    Await {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering the job ID expression after AWAIT keyword.
+        job_id_expr_span: Span,
+        /// What it waits for.
+        target: AstAwaitTarget,
+    },
+    /// Async job management: `CANCEL <expr>`;
+    Cancel {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering the job ID expression after CANCEL keyword.
+        job_id_expr_span: Span,
+    },
+    Break {
+        node_id: crate::ast::NodeId,
+        /// Span covering the entire BREAK or EXIT statement, including the
+        /// optional label (if present) and terminating semicolon (if present).
+        span: Span,
+        /// Span covering just the BREAK/EXIT keyword
+        break_span: Span,
+        /// TokenId for the BREAK/EXIT keyword
+        break_token: Option<crate::cst::TokenId>,
+        /// The optional label target as written (`outer` in `LEAVE outer;`,
+        /// Databricks' `IDENTIFIER('outer')`).
+        label_span: Option<Span>,
+        /// The label `label_span` names.
+        label: Option<AstLabel>,
+        /// PL/pgSQL `WHEN`, where written: the loop is left only where
+        /// `condition` holds.
+        when_span: Option<Span>,
+        condition: Option<Box<AstExpr>>,
+        /// TokenId for the terminating semicolon (if present)
+        semicolon_token: Option<crate::cst::TokenId>,
+    },
+    Continue {
+        node_id: crate::ast::NodeId,
+        /// Span covering the entire CONTINUE statement, including the
+        /// terminating semicolon (if present).
+        span: Span,
+        /// Span covering just the CONTINUE keyword
+        continue_span: Span,
+        /// TokenId for the CONTINUE keyword
+        continue_token: Option<crate::cst::TokenId>,
+        /// The optional label target as written (`inner` in `ITERATE inner;`,
+        /// Databricks' `IDENTIFIER('inner')`).
+        label_span: Option<Span>,
+        /// The label `label_span` names.
+        label: Option<AstLabel>,
+        /// PL/pgSQL `WHEN`, where written: the next iteration starts only
+        /// where `condition` holds.
+        when_span: Option<Span>,
+        condition: Option<Box<AstExpr>>,
+        /// TokenId for the terminating semicolon (if present)
+        semicolon_token: Option<crate::cst::TokenId>,
+    },
+    /// NULL statement: a no-op placeholder statement often used in exception handlers
+    Null {
+        node_id: crate::ast::NodeId,
+        /// Span covering the NULL keyword (and optional semicolon if included)
+        span: Span,
+        /// Span covering just the NULL keyword
+        null_span: Span,
+        /// TokenId for the NULL keyword
+        null_token: Option<crate::cst::TokenId>,
+        /// TokenId for the terminating semicolon (if present)
+        semicolon_token: Option<crate::cst::TokenId>,
+    },
+    /// OPEN cursor statement: opens a cursor and executes its query
+    OpenCursor {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering the OPEN keyword
+        open_span: Span,
+        /// Span covering the cursor name identifier
+        cursor_name_span: Span,
+        /// The arguments of a bound cursor, in parentheses after its name
+        /// (PL/pgSQL `OPEN c(42)`, `OPEN c(key := 42)`), where written.
+        args_span: Option<Span>,
+        /// Each of those arguments, read as a `CALL`'s are; `Err` where one
+        /// does not parse: the text inside the parentheses, unread.
+        args: Result<Vec<AstCallArg>, UnreadText>,
+        /// PL/pgSQL's `SCROLL` or `NO SCROLL` before `FOR`.
+        scroll_span: Option<Span>,
+        /// The `FOR` before the query the cursor is opened for.
+        for_span: Option<Span>,
+        /// That query, which `OPEN` runs, read as a body's statement is: a
+        /// query, or PL/pgSQL's `EXECUTE` of a string with its `USING`
+        /// values.
+        query: Option<Box<AstStmt>>,
+        /// Optional USING clause span with bind parameter expressions
+        using_clause_span: Option<Span>,
+        /// TokenId for the terminating semicolon (if present)
+        semicolon_token: Option<crate::cst::TokenId>,
+    },
+    /// FETCH cursor INTO variables statement, and PostgreSQL's `MOVE`,
+    /// which moves the cursor as FETCH does and returns no row.
+    FetchCursor {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering the FETCH keyword (MOVE's, where `move_span` is set)
+        fetch_span: Span,
+        /// The `MOVE` keyword, where the statement is a MOVE.
+        move_span: Option<Span>,
+        /// The rows a `FETCH NEXT | PRIOR | FIRST | LAST | ABSOLUTE n |
+        /// RELATIVE n | ALL | FORWARD … | BACKWARD … FROM c` reads; `None`
+        /// where none is written.
+        orientation: Option<AstFetchOrientation>,
+        /// Span covering the orientation (`NEXT`, `ABSOLUTE 5`), if written.
+        orientation_span: Option<Span>,
+        /// Span covering the cursor name identifier
+        cursor_name_span: Span,
+        /// Span covering the INTO clause with target variables; empty, at
+        /// the end of the cursor name, where no INTO is written (T-SQL
+        /// `FETCH NEXT FROM c` returns the row).
+        into_clause_span: Span,
+        /// Typed list of target variable identifiers (`@x`, `:y`, `z`)
+        /// extracted from the INTO clause. Populated when the parser
+        /// can recognize the targets; empty for unparseable shapes.
+        /// Lets consumers follow values from the cursor to each
+        /// destination variable without text-scanning the span.
+        into_targets: Vec<AstIdentifier>,
+        /// TokenId for the terminating semicolon (if present)
+        semicolon_token: Option<crate::cst::TokenId>,
+    },
+    /// CLOSE cursor statement
+    CloseCursor {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering the CLOSE keyword
+        close_span: Span,
+        /// Span covering the cursor name identifier
+        cursor_name_span: Span,
+        /// TokenId for the terminating semicolon (if present)
+        semicolon_token: Option<crate::cst::TokenId>,
+    },
+    /// CREATE [OR REPLACE] PROCEDURE statement
+    /// Represents a Snowflake Scripting stored procedure definition
+    CreateProcedure(Box<AstCreateProcedureStmt>),
+    /// `CREATE [OR REPLACE] [TEMP | TEMPORARY] [AGGREGATE] FUNCTION [IF NOT EXISTS]` statement
+    /// Represents a user-defined function (UDF) — Snowflake, BigQuery, PostgreSQL
+    CreateFunction(Box<AstCreateFunctionStmt>),
+    /// CREATE [OR REPLACE] [TEMP | TEMPORARY] TABLE FUNCTION [IF NOT EXISTS] statement (BigQuery TVF)
+    CreateTableFunction(Box<AstCreateTableFunctionStmt>),
+    /// EXECUTE IMMEDIATE statement for dynamic SQL execution
+    /// Syntax: EXECUTE IMMEDIATE <string_expr> [USING (bind_vars)]
+    ExecuteImmediate {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering the EXECUTE keyword
+        execute_span: Span,
+        /// Span covering the IMMEDIATE keyword. `None` for the PL/pgSQL
+        /// dynamic-SQL form (`EXECUTE <expr>` without `IMMEDIATE`,
+        /// PostgreSQL / Redshift); `Some` for Snowflake / BigQuery /
+        /// Databricks `EXECUTE IMMEDIATE <expr>`.
+        immediate_span: Option<Span>,
+        /// Parsed SQL expression to execute (typically string/variable/concatenation)
+        sql_expr: Box<AstExpr>,
+        /// Optional span covering USING keyword
+        using_span: Option<Span>,
+        /// Optional span covering INTO keyword
+        into_span: Option<Span>,
+        /// Span covering the `STRICT` modifier in PL/pgSQL
+        /// `EXECUTE <expr> INTO STRICT <tgt>`. `None` when absent.
+        into_strict_span: Option<Span>,
+        /// Optional USING clause with bind arguments (`expr [AS alias]`)
+        using_args: Vec<AstExecuteUsingArg>,
+        /// Span of opening paren in USING clause (Snowflake requires, BigQuery optional)
+        using_lparen_span: Option<Span>,
+        /// Span of closing paren in USING clause
+        using_rparen_span: Option<Span>,
+        /// Optional INTO clause for capturing query results into variables
+        into_vars: Vec<Span>,
+        /// Optional semicolon token ID when EXECUTE IMMEDIATE appears in scripting/Jinja context
+        semicolon_token: Option<crate::cst::TokenId>,
+    },
+    /// Snowflake `EXECUTE IMMEDIATE FROM <file_location> [USING (...)]
+    /// [DRY_RUN = TRUE|FALSE]` — executes SQL loaded from a stage file
+    /// (a supply-chain / external-code-execution surface), distinct from
+    /// the inline `EXECUTE IMMEDIATE <expr>` string-injection surface.
+    ExecuteImmediateFrom(Box<AstExecuteImmediateFrom>),
+    /// Snowflake `CREATE [OR REPLACE] [SECURE] EXTERNAL FUNCTION …` — a UDF
+    /// that ships row data to an external HTTPS endpoint via an API
+    /// integration (a data-egress surface), distinct from a code-bearing UDF.
+    CreateExternalFunction(Box<AstCreateExternalFunction>),
+    /// BEGIN TRANSACTION / START TRANSACTION statement
+    /// Syntax: `BEGIN [WORK | TRANSACTION] [mode [, ...]] [NAME <name>]`
+    /// Syntax: `START TRANSACTION [mode [, ...]] [NAME <name>]`
+    BeginTransaction {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Its transaction modes: PostgreSQL's `ISOLATION LEVEL …`, `READ
+        /// WRITE`, `READ ONLY` and `[NOT] DEFERRABLE`, MySQL's `WITH
+        /// CONSISTENT SNAPSHOT`.
+        characteristics: Vec<Span>,
+    },
+    /// COMMIT statement
+    /// Syntax: `COMMIT [WORK] [AND [NO] CHAIN]`
+    Commit {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// `AND [NO] CHAIN` (PostgreSQL, MySQL).
+        chain: AstChain,
+    },
+    /// ROLLBACK statement, and PostgreSQL's and Redshift's `ABORT`
+    /// Syntax: `ROLLBACK [WORK] [AND [NO] CHAIN]`
+    Rollback {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// What it rolls back to.
+        to: AstRollbackTarget,
+        /// `AND [NO] CHAIN`.
+        chain: AstChain,
+    },
+    /// CALL statement for invoking stored procedures
+    /// Syntax: `CALL procedure_name([args]) [INTO :variable]`
+    Call {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering the CALL keyword
+        call_span: Span,
+        /// Span covering the procedure name (qualified or unqualified identifier)
+        procedure_name_span: Span,
+        /// The name's parts, where one is `IDENTIFIER(…)`: each with its
+        /// argument where the parser read it as one expression.
+        procedure_name: Option<Box<AstIdentifierName>>,
+        /// Optional span covering the argument list in parentheses
+        args_span: Option<Span>,
+        /// Typed argument list, each argument lifted to an `AstExpr`, for
+        /// consumers that need per-argument inspection without
+        /// re-tokenizing `args_span`. `Err` where an argument does not
+        /// parse: the text inside the parentheses, unread.
+        args: Result<Vec<AstCallArg>, UnreadText>,
+        /// The variable the procedure's return value is written to, where
+        /// an `INTO` follows the arguments.
+        into: Option<AstCallInto>,
+        /// Syntax node ID for token-level access (parens, semicolon)
+        syntax_id: Option<crate::syntax::SyntaxCallStmtId>,
+        /// Optional semicolon token ID when CALL appears in scripting context
+        semicolon_token: Option<crate::cst::TokenId>,
+        /// `Some` when written as the ODBC call escape `{call p(...)}` /
+        /// `{? = call p(...)}`; `span` then covers `{`..`}` and the formatter
+        /// re-emits the whole span verbatim. Facts are identical to native CALL.
+        odbc: Option<AstOdbcCallEscape>,
+    },
+    /// `COPY INTO <table>` statement for loading data from stages/files into tables
+    /// Syntax: `COPY INTO [namespace.]table_name FROM stage/location [OPTIONS]`
+    CopyIntoTable {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// The target table, without the column list or `BY POSITION` that
+        /// may follow it. Where the tokens before `FROM` are not a name with
+        /// one of those, a reference with no parts whose span covers them
+        /// all.
+        table_name: AstObjectRef,
+        /// The columns the load writes and what it reads.
+        load: Box<AstLoad>,
+        /// The `FROM`. `None` where the statement loads the table's own stage
+        /// (`COPY INTO t FILE_FORMAT = (TYPE = CSV)`), as `FROM @%t` does.
+        from_keyword: Option<Span>,
+        /// From `FROM`, or the first option where `FROM` is not written, to
+        /// the statement's end. `None` for `COPY INTO t` alone.
+        from_span: Option<Span>,
+        /// Optional span covering all copy options and file format specifications
+        options_span: Option<Span>,
+        /// Typed `NAME = VALUE` copy options (`ON_ERROR`, `PURGE`, `FORCE`,
+        /// `FILE_FORMAT`, …) parsed from the FROM clause. Empty when none are
+        /// present. Populated at parse time so downstream predicates do not
+        /// re-tokenize.
+        copy_options: Vec<AstCopyOption>,
+        /// The stage a load reads from (`FROM @stage[/path]`). `None` for
+        /// a table, query or external-location source, and for a user
+        /// (`@~`) or table (`@%t`) stage, which the `from_span` holds.
+        from_stage: Option<Box<AstStageRef>>,
+        /// The file format `FILE_FORMAT = (FORMAT_NAME = name)` names; for
+        /// a name written as a string, a reference whose span is the string.
+        file_format_name: Option<Box<AstObjectRef>>,
+        /// Decomposed `KEY = VALUE` pairs from any inline
+        /// `CREDENTIALS=(...)` clause on the load, or a Databricks source's
+        /// `WITH (CREDENTIAL (...))` temporary credentials — loading directly
+        /// from an external location embeds credentials on the statement,
+        /// same as the unload direction. Empty when absent (stage-name sources
+        /// carry credentials on the stage object instead). Populated at
+        /// parse time so downstream content predicates do not re-tokenize.
+        credentials: Vec<AstStageCredentialOption>,
+    },
+    /// `COPY INTO <location>` statement for unloading data from tables to stages/files
+    /// Syntax: `COPY INTO stage/location FROM table/query [OPTIONS]`
+    CopyIntoLocation {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering the target location (stage or external location)
+        into_span: Span,
+        /// The stage an unload writes to (`INTO @stage[/path]`). `None` for
+        /// an external location and for a user (`@~`) or table (`@%t`)
+        /// stage, which the `into_span` holds.
+        into_stage: Option<Box<AstStageRef>>,
+        /// The file format `FILE_FORMAT = (FORMAT_NAME = name)` names; for
+        /// a name written as a string, a reference whose span is the string.
+        file_format_name: Option<Box<AstObjectRef>>,
+        /// Span covering the FROM clause (table name or query)
+        from_span: Span,
+        /// Optional span covering all copy options and file format specifications
+        options_span: Option<Span>,
+        /// Parsed location URL when the target is a quoted string literal
+        /// (e.g. `'s3://bucket/path/'`). `None` for stage-name targets and
+        /// for non-string-literal location syntax. Used by content predicates
+        /// (CRED-CONNSTR-LEAK) to match against the URL value.
+        location_url: Option<String>,
+        /// The span of the string literal `location_url` is read from,
+        /// quotes included.
+        location_url_span: Option<Span>,
+        /// Decomposed `KEY = VALUE` pairs from any inline
+        /// `CREDENTIALS=(...)` clause within the statement body. Empty
+        /// when no inline credentials clause is present (e.g. when
+        /// `STORAGE_INTEGRATION=` is used or the location is an internal
+        /// stage). Populated at parse time so downstream content
+        /// predicates do not re-tokenize.
+        credentials: Vec<AstStageCredentialOption>,
+        /// Typed `NAME = VALUE` copy options parsed from the FROM clause,
+        /// same as the LOAD direction. Empty when none are present.
+        copy_options: Vec<AstCopyOption>,
+        /// The unloaded source — a table reference or a parenthesized
+        /// subquery — captured structurally so consumers can see which
+        /// columns leave through the egress point; its text where it did
+        /// not parse.
+        source: Result<AstUnloadSource, UnreadText>,
+    },
+    /// Redshift `UNLOAD ('select-query') TO 's3://...' [auth] [options]`.
+    /// The unload counterpart to COPY: writes query results to an external
+    /// location. Carries inline credentials decomposed into typed
+    /// `KEY = VALUE` options, the same shape `COPY INTO <location>` uses.
+    Unload {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering the `('query')` source-query argument.
+        query_span: Span,
+        /// The query the `('query')` string literal holds, read as SQL in
+        /// the statement's dialect: a `Subquery` whose spans are where its
+        /// text is written in the source. The argument's text, unread, where
+        /// that text is not one statement that parses whole, or a token of it
+        /// is not written in the source as it reads (a quote or escape inside
+        /// an inner literal).
+        source: Result<AstUnloadSource, UnreadText>,
+        /// Span covering the `TO 'location'` destination clause.
+        to_span: Span,
+        /// Parsed destination URL when the `TO` target is a string literal
+        /// (e.g. `'s3://bucket/path/'`), quotes stripped. `None` otherwise.
+        location_url: Option<String>,
+        /// The span of the string literal `location_url` is read from,
+        /// quotes included.
+        location_url_span: Option<Span>,
+        /// Inline credentials decomposed into typed `KEY = VALUE` pairs from
+        /// `CREDENTIALS '...'` blobs or `ACCESS_KEY_ID`/`IAM_ROLE`/… options.
+        /// Empty when the statement carries no inline secrets.
+        credentials: Vec<AstStageCredentialOption>,
+    },
+    /// Redshift `COPY table FROM 's3://...' [auth] [options]`.
+    /// The load counterpart to `UNLOAD`: bulk-loads an external object store
+    /// (S3/EMR/SSH) into a table. Distinct from `PgCopy` (PostgreSQL's
+    /// server-side `COPY`) because Redshift COPY carries an inline cloud
+    /// authorization clause; its credentials are decomposed into typed
+    /// `KEY = VALUE` options, the same shape `COPY INTO <location>` and UNLOAD
+    /// use.
+    RedshiftCopy {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        /// Span covering the loaded-into `table_name [ (cols) ]`.
+        table_span: Span,
+        /// Span covering the loaded-into `table_name`.
+        name_span: Span,
+        /// Span covering the `FROM 'source'` clause.
+        from_span: Span,
+        /// Parsed data-source URL when the `FROM` target is a string literal
+        /// (e.g. `'s3://bucket/path/'`), quotes stripped. `None` otherwise.
+        location_url: Option<String>,
+        /// The span of the string literal `location_url` is read from,
+        /// quotes included.
+        location_url_span: Option<Span>,
+        /// Inline credentials decomposed into typed `KEY = VALUE` pairs from
+        /// `CREDENTIALS '...'` blobs or `ACCESS_KEY_ID`/`IAM_ROLE`/… options.
+        /// Empty when the statement carries no inline secrets.
+        credentials: Vec<AstStageCredentialOption>,
+    },
+    /// Jinja template placeholder at statement level
+    /// Used for dbt templates like {% set %}, {% if %}, {% for %}, {{ config() }}
+    JinjaPlaceholder {
+        node_id: crate::ast::NodeId,
+        span: Span,
+        kind: JinjaKind,
+        /// Optional parsed Jinja expression
+        /// For {{ expression }} blocks
+        /// None means expression was not parsed or parsing failed
+        expr: Option<crate::ast::JinjaExpr>,
+        /// Optional parsed Jinja statement (for {% set %}, {% do %})
+        /// For {% statement %} blocks that aren't control flow
+        /// None for {{ expression }} and control flow blocks
+        stmt: Option<crate::ast::JinjaStmt>,
+    },
+    /// Jinja conditional block wrapping full SQL statements
+    /// Used for patterns like: {% if target.name != 'dev' %}SELECT...{% else %}SELECT...{% endif %}
+    JinjaConditionalStmt(Box<JinjaStmtBlock>),
+    /// `GRANT ...` — privileges, role grants, ownership transfers.
+    Grant(Box<AstGrant>),
+    /// `REVOKE ...` — privileges, role revocations.
+    Revoke(Box<AstRevoke>),
+    /// `DENY ...` — MSSQL T-SQL privilege denial. Typed parallel to
+    /// `GRANT` / `REVOKE`.
+    Deny(Box<AstDeny>),
+    /// `ALTER AUTHORIZATION ON [class::]securable TO <principal>` —
+    /// T-SQL ownership transfer. Typed parallel to `GRANT OWNERSHIP`.
+    AlterAuthorization(Box<AstAlterAuthorization>),
+
+    /// Error recovery placeholder for LSP tolerant parsing.
+    ///
+    /// When the parser encounters invalid syntax and is in tolerant mode,
+    /// it creates an Error node to represent the unparseable region and
+    /// continues parsing from the next recovery point (semicolon or
+    /// statement-starting keyword).
+    ///
+    /// This allows LSP features (hover, completion, go-to-definition) to
+    /// work on the successfully parsed portions of the document while
+    /// the user is mid-edit.
+    ///
+    /// # Fields
+    /// * `node_id` - Unique identifier for this error node
+    /// * `span` - The source region that could not be parsed
+    /// * `message` - Human-readable error description
+    /// * `partial_tokens` - Token kinds encountered in the error region (for diagnostics)
+    Error {
+        node_id: crate::ast::NodeId,
+        /// Span covering the unparseable source region
+        span: Span,
+        /// Human-readable error message describing what went wrong
+        message: String,
+        /// Summary of tokens encountered in this error region (helps with diagnostics)
+        /// Limited to first ~10 tokens to avoid memory bloat
+        partial_tokens: Vec<String>,
+    },
+}
+
+/// Generates `span()`, `node_id()` and `unread()` accessors for an AST enum.
+///
+/// Eliminates ~350 lines of boilerplate match arms by declaring the access
+/// pattern once. Each variant falls into one of these categories:
+///
+/// - `struct_variants`: `Variant(inner)` where inner has `.span` and `.node_id` fields
+/// - `unread_struct_variants`: as `struct_variants`, whose inner type holds
+///   [`UnreadText`] ([`HoldsUnread`])
+/// - `inline_variants`: `Variant { span, node_id, .. }` with fields destructured directly
+/// - `unread_inline_variants`: as `inline_variants`, with the fields that hold
+///   [`UnreadText`]
+/// - `custom_span`: variants needing a custom expression for `span()` (but standard `node_id`)
+macro_rules! impl_ast_accessors {
+    (
+        $Enum:ident,
+        struct_variants: [ $( $sv:ident ),* $(,)? ],
+        unread_struct_variants: [ $( $uv:ident ),* $(,)? ],
+        inline_variants: [ $( $iv:ident ),* $(,)? ],
+        unread_inline_variants: [ $( $uiv:ident { $( $uf:ident ),+ } ),* $(,)? ],
+        custom_span: { $( $cv:ident ($cb:ident) => $cexpr:expr ),* $(,)? } $(,)?
+    ) => {
+        impl $Enum {
+            /// Returns the span covering this entire node.
+            pub fn span(&self) -> Span {
+                match self {
+                    $( $Enum::$sv(s) => s.span, )*
+                    $( $Enum::$uv(s) => s.span, )*
+                    $( $Enum::$iv { span, .. } => *span, )*
+                    $( $Enum::$uiv { span, .. } => *span, )*
+                    $( $Enum::$cv($cb) => $cexpr, )*
+                }
+            }
+
+            /// Returns the unique node ID for this node.
+            ///
+            /// All variants have an explicit `node_id` field assigned during parsing.
+            /// This is the canonical source of truth for node identity.
+            pub fn node_id(&self) -> crate::ast::NodeId {
+                match self {
+                    $( $Enum::$sv(s) => s.node_id, )*
+                    $( $Enum::$uv(s) => s.node_id, )*
+                    $( $Enum::$iv { node_id, .. } => *node_id, )*
+                    $( $Enum::$uiv { node_id, .. } => *node_id, )*
+                    $( $Enum::$cv(s) => s.node_id, )*
+                }
+            }
+
+            /// The span of each text the statement holds that the parser
+            /// kept as written and the analysis does not read, in written
+            /// order: empty where it was read whole. A statement it runs as
+            /// part of itself ([`Self::bodies`]) answers for its own.
+            pub fn unread(&self) -> Vec<Span> {
+                let mut out = Vec::new();
+                match self {
+                    $( $Enum::$sv(_) => {} )*
+                    $( $Enum::$uv(s) => HoldsUnread::push_unread(s, &mut out), )*
+                    $( $Enum::$iv { .. } => {} )*
+                    $( $Enum::$uiv { $( $uf, )+ .. } => {
+                        $( HoldsUnread::push_unread($uf, &mut out); )+
+                    } )*
+                    $( $Enum::$cv(_) => {} )*
+                }
+                out
+            }
+        }
+    };
+}
+
+impl_ast_accessors!(AstStmt,
+    struct_variants: [
+        // DML / queries
+        ReplaceInto, MultiInsert, Update, Delete, Merge, PipeQuery,
+        // DDL
+
+        CreateIndex, CreateSynonym, CommentOn, Perform, Vacuum, AnalyzeStmt, Explain, PsqlGexec, MysqlDo, ExecuteTask, MysqlCreateLoadableFunction, MysqlAdmin,
+        // Policies (create)
+        CreateRowAccessPolicy, CreateMaskingPolicy,
+
+
+
+        CreateStorageIntegration, CreateNotificationIntegration,
+        // Policies (alter)
+        AlterRowAccessPolicy, AlterMaskingPolicy,
+        AlterSessionPolicy, AlterAuthenticationPolicy, AlterApiIntegration,
+        AlterNotificationIntegration,
+        AlterPasswordPolicy, AlterAggregationPolicy, AlterProjectionPolicy,
+        AlterStorageIntegration, AlterExternalAccessIntegration,
+        // Session-parameter mutation (Snowflake): ALTER SESSION SET/UNSET
+        AlterSession,
+        // Snowflake share / security integration / replication & failover groups
+        CreateShare,
+        // Redshift datashare (cross-account data sharing)
+        CreateDatashare,
+        CreateSecurityIntegration,
+        CreateCatalogIntegration, AlterCatalogIntegration,
+        CreateMcpServer, CreateExternalMcpServer,
+
+        // Principal attachment (Snowflake): ALTER USER/ACCOUNT { SET | UNSET } AUTHENTICATION POLICY
+        AlterUser, AlterAccount,
+        // Policies (drop)
+        DropRowAccessPolicy, DropAllRowAccessPolicies, DropMaskingPolicy,
+        DropNetworkPolicy, DropSessionPolicy, DropAuthenticationPolicy,
+        DropApiIntegration, DropNotificationIntegration,
+        DropPasswordPolicy, DropAggregationPolicy,
+        DropProjectionPolicy, DropStorageIntegration, DropExternalAccessIntegration,
+        // DDL (alter/drop)
+
+        DropTask,
+        // Warehouse
+        DropWarehouse,
+        // Pipe
+        DropPipe,
+        // Tag
+        AlterTag, UndropTag,
+        CreateFileFormat, AlterFileFormat,
+        // Secret
+        CreateSecret, AlterSecret,
+        // Network rule
+        CreateNetworkRule, AlterNetworkRule,
+        // Resource monitor
+        CreateResourceMonitor, AlterResourceMonitor,
+        // Compute pool
+        CreateComputePool, AlterComputePool,
+        // Git repository
+        CreateGitRepository, AlterGitRepository,
+        // Image repository
+        CreateImageRepository, AlterImageRepository,
+        // Streamlit
+        CreateStreamlit, AlterStreamlit,
+        // Service (SPCS)
+        CreateService, AlterService,
+        // Notebook
+        CreateNotebook, AlterNotebook, CreateSnapshot, AlterSnapshot, CreateContact, AlterContact,
+        // Semantic view
+        CreateSemanticView, AlterSemanticView,
+        // Cortex search service
+        AlterCortexSearchService,
+        // Native Apps
+        CreateApplication, AlterApplication,
+        CreateApplicationPackage, AlterApplicationPackage,
+        // Listing
+        CreateListing, AlterListing,
+        // Account provisioning
+        CreateManagedAccount, CreateAccount,
+        ExecuteImmediateFrom,
+        CreateExternalFunction,
+        // Alert
+
+        // Join policy
+        CreateJoinPolicy, AlterJoinPolicy, DropJoinPolicy,
+        // Replication / failover group
+        CreateReplicationFailoverGroup,
+        // Stream
+        CreateStream, AlterStream, DropStream,
+        // Database / Schema
+        DropDatabase, UndropDatabase,
+        DropSchema, UndropSchema,
+        UndropTable, UndropType,
+        // Utility
+        Show, Describe, Use,
+        // Scripting (struct)
+        Block, If, CaseStmt, For, ForEach, While, Repeat, Loop, DeclareHandler,
+        // Jinja
+        JinjaConditionalStmt,
+        // PostgreSQL
+        CreateType, AlterType, CreateExtension, CreateSequence, AlterSequence,
+        CreateTableFunction,
+        CreatePgTrigger, AlterPgTrigger, DropTrigger, PgCreateEventTrigger, PgAlterEventTrigger,
+        CreateDomain, AlterDomain, DropDomain,
+        CreatePgPolicy, AlterPgPolicy, DropPgPolicy,
+        AlterIndex, Reindex,
+        PgPrepare, PgDeallocate, PgCopy,
+        PgListen, PgNotify, PgUnlisten, PgLockTable,
+        MssqlCreateRule, PgCreateAggregate, PgCreateOperator,
+        PgAlterSystem, PgAlterTablespace, PgDropOwned, PgReassignOwned,
+        PgDiscard, PgCluster, PgPublication, PgSubscription,
+        CreatePrincipal, AlterPrincipal, DropPrincipal,
+        PgDropExtension,
+        PgAlterExtension,
+        PgAlterRule, PgDropRule, PgAlterTableTriggerState,
+        PgSet, PgDropSequence, PgDropType, PgDropIndex,
+        PgCreateTablespace, PgDropTablespace,
+        BqExportData, BqLoadData, MysqlLoadData, MysqlRenameTable, CreateEvent, AlterEvent, CreateMysqlTrigger, BqAssert,
+        BqCreateSnapshotTable, BqDropSnapshotTable,
+        BqCreateSearchIndex, BqDropSearchIndex,
+        BqCreateVectorIndex, BqDropVectorIndex, BqAlterVectorIndex,
+        BqCreateModel, BqAlterModel, BqExportModel, BqDropModel,
+        CreateExternalSchema,
+        // Databricks
+        Optimize,
+        DescribeHistory,
+        Restore,
+        MssqlBackup,
+        MssqlRestore,
+        MssqlDbcc,
+        UpdateStatistics,
+        CreateStatistics,
+        AlterStatistics,
+        DropStatistics,
+        MssqlKeyManagement,
+        MssqlSecurityPolicy,
+        MssqlKeyBackup,
+        MssqlAssembly,
+        MssqlAddSignature,
+        MssqlSetuser,
+        MssqlAlterServiceMasterKey,
+        PgAlterDefaultPrivileges,
+        CacheTable,
+        UncacheTable,
+        RepairTable,
+        CreateCatalog,
+        AlterCatalog,
+        DropCatalog,
+        CreateVolume,
+        AlterVolume,
+        DropVolume,
+        CreateExternalLocation,
+        AlterExternalLocation,
+        DropExternalLocation,
+        CreateStorageCredential,
+        AlterStorageCredential,
+        DropStorageCredential,
+        CreateConnection,
+        AlterConnection,
+        DropConnection,
+        // MSSQL
+        MssqlTryCatch,
+        MssqlIf,
+        MssqlWhile,
+        MssqlPrint,
+        MssqlThrow,
+        MssqlRaiserror,
+        MssqlSetOption,
+        MysqlSet,
+        MysqlUnlockTables,
+        MssqlWaitfor,
+        MssqlReceive,
+        MssqlGoto,
+        MssqlLabel,
+        CreateMssqlTrigger,
+        MssqlTriggerState,
+        Savepoint,
+        MssqlBulkInsert,
+        MssqlCreateExternalModel,
+        MssqlCreateExternalDataSource,
+        MssqlAlterExternalDataSource,
+        CreateForeignServer,
+        AlterForeignServer,
+        MssqlAlterServerConfiguration,
+        CreateUserMapping,
+        AlterUserMapping,
+        DropUserMapping,
+        CreateForeignTable,
+        ImportForeignSchema,
+        MssqlAlterExternalModel,
+        MssqlDropExternalModel,
+        MssqlCreateVectorIndex,
+        // GRANT / REVOKE — typed boxed-struct variants.
+        Deny, AlterAuthorization,
+        MssqlExecuteAs, MssqlAuditDdl, MssqlEventDdl, MssqlSecurityObjectDdl,
+    ],
+    // Their inner types hold unread text (`HoldsUnread`).
+    unread_struct_variants: [
+        Insert, Grant, Revoke, AlterTable, AlterView, AlterMaterializedView, CreateTable, CreateView, CreateDynamicTable, CreateTask, AlterTask, CreateAlert, AlterAlert, CreateExternalTable,
+        CreateStage, CreateNetworkPolicy, CreateSessionPolicy, CreateAuthenticationPolicy, CreateApiIntegration, CreatePasswordPolicy, CreateAggregationPolicy, CreateProjectionPolicy, AlterNetworkPolicy, AlterShare, AlterDatashare, AlterSecurityIntegration, AlterReplicationGroup, AlterFailoverGroup, AlterDynamicTable, AlterFunction, AlterProcedure, AlterStage, CreateWarehouse, AlterWarehouse, CreatePipe, AlterPipe, CreateTag, CreateExternalAccessIntegration, CreateDatabase, AlterDatabase, CreateSchema, AlterSchema,
+        PgCreateRule,
+        DbxCommand,
+        Refresh,
+        CreateFlow,
+        CreateFunction, CreateDataMetricFunction, CreateProcedure, DoBlock,
+        MssqlExec,
+        PgExecute,
+        StageFileCommand,
+        CreateCortexSearchService,
+        CreateClassInstance,
+        Drop,
+        Truncate,
+    ],
+    inline_variants: [
+        // Inline struct variants (destructured by field name)
+        SetVariable, PipeChain, Assign,
+        Declare, DeclareCursor, Let, LetCursor,
+        Return, Raise,
+        Signal, Resignal, GetDiagnostics, DeclareCondition,
+        Break, Continue, Null,
+        FetchCursor, CloseCursor,
+        Async, Await, Cancel,
+        ExecuteImmediate, BeginTransaction, Commit, Rollback,
+        RedshiftCopy,
+        JinjaPlaceholder,
+        Error, OpaqueContent, GoBatchSeparator, SqlcmdCommand, ClauseFragment,
+        Reconfigure, MssqlServerCommand, MssqlRevert,
+    ],
+    // Inline variants with the fields that hold unread text.
+    unread_inline_variants: [
+        Unload { source },
+        Call { args },
+        OpenCursor { args },
+        CopyIntoTable { load },
+        CopyIntoLocation { source },
+        DeclareTable { columns, constraints, unread },
+    ],
+    custom_span: {
+        // A parenthesised query spans its parentheses (and a `WITH` before
+        // them), and a tail after its `)` through the tail.
+        Select(s) => s
+            .outer_tail
+            .as_ref()
+            .map_or(with_parens(s.span, s.paren_span), |tail| {
+                with_parens(tail.query_span, s.paren_span)
+            }),
+        ValuesQuery(s) => s
+            .outer_tail
+            .as_ref()
+            .map_or(with_parens(s.span, s.paren_span), |tail| {
+                with_parens(tail.query_span, s.paren_span)
+            }),
+        // SetSelect computes span from its first and last queries, extended to
+        // cover any trailing ORDER BY / LIMIT / OFFSET / FETCH on the whole
+        // set operation.
+        SetSelect(s) => {
+            if let Some(tail) = &s.outer_tail {
+                return with_parens(tail.query_span, s.paren_span);
+            }
+            let mut end = s.last().span().end;
+            if let Some(ob) = &s.order_by {
+                end = end.max(ob.span.end);
+            }
+            if let Some(l) = &s.limit {
+                end = end.max(l.span().end);
+            }
+            if let Some(o) = &s.offset {
+                end = end.max(o.span().end);
+            }
+            for sp in [s.limit_keyword_span, s.fetch_clause_span, s.offset_keyword_span].into_iter().flatten() {
+                end = end.max(sp.end);
+            }
+            with_parens(Span { start: s.first.span().start, end }, s.paren_span)
+        }
+    },
+);
+
+/// `span` widened to the parentheses around its query, where its parser
+/// read them.
+pub(super) fn with_parens(span: Span, parens: Option<Span>) -> Span {
+    parens.map_or(span, |parens| Span {
+        start: span.start.min(parens.start),
+        end: span.end.max(parens.end),
+    })
+}
+
+/// Where a body a statement holds sits in it ([`AstStmt::bodies`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyRole {
+    /// A block's declarations: its `DECLARE` section.
+    Declarations,
+    /// A block's statements, or a T-SQL `TRY` block's.
+    Block,
+    /// The statements of a pipe chain (`a ->> b`), each run in turn and
+    /// reading the result of the one before.
+    Pipe,
+    /// One branch of a conditional: an `IF` or `ELSEIF`, a `CASE`'s `WHEN`,
+    /// a T-SQL `IF`'s statement.
+    Branch,
+    /// A conditional's `ELSE`.
+    Else,
+    /// The body of a `WHILE`, `FOR`, `FOREACH`, `LOOP` or `REPEAT` loop.
+    Loop,
+    /// The query a `FOR` loop iterates, run before its body.
+    LoopQuery,
+    /// A T-SQL `CATCH` block.
+    Catch,
+    /// The statements of a handler of a block's `EXCEPTION` section.
+    ExceptionHandler,
+    /// The statement a `DECLARE … HANDLER` runs.
+    HandlerAction,
+    /// The body of a procedure, function, trigger, event, task, pipe or `DO`
+    /// block, an alert's action, or the commands of a PostgreSQL rule.
+    Routine,
+    /// The `EXEC` a T-SQL `INSERT … EXEC` takes its rows from.
+    InsertExec,
+    /// The query a statement runs as part of itself: `CACHE SELECT`'s, a
+    /// widget's `CHOICES`, `INSERT OVERWRITE DIRECTORY`'s, the statement an
+    /// alert's condition runs, the statement `EXPLAIN ANALYZE` runs, the
+    /// query an `OPEN … FOR` opens its cursor for.
+    Query,
+}
+
+/// A body a statement holds: its statements, and where it sits.
+#[derive(Debug, Clone, Copy)]
+pub struct StatementBody<'a> {
+    pub role: BodyRole,
+    pub stmts: &'a [AstStmt],
+    /// The procedure, function or MySQL event whose body it is, where the
+    /// statement defines one.
+    pub routine: Option<DefinedRoutine>,
+    /// The statement whose body it is.
+    pub holder: BodyHolder,
+}
+
+/// The statement a body belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyHolder {
+    Procedure {
+        name_span: Span,
+    },
+    Function {
+        name_span: Span,
+    },
+    Trigger {
+        name_span: Span,
+    },
+    Event {
+        name_span: Span,
+    },
+    Task {
+        name_span: Span,
+    },
+    Pipe {
+        name_span: Span,
+    },
+    /// A PostgreSQL rule's commands.
+    Rule {
+        name_span: Span,
+    },
+    Block,
+    /// A `DECLARE … HANDLER`'s action.
+    Handler,
+    If,
+    Case,
+    While,
+    /// `FOR` and `FOREACH`.
+    For,
+    Loop,
+    Repeat,
+    /// T-SQL `TRY … CATCH`.
+    TryCatch,
+    /// A pipe chain (`a ->> b`).
+    PipeChain,
+    DoBlock,
+    /// A Databricks flow's insert.
+    Flow,
+    /// An `ALTER TASK … MODIFY AS`'s body.
+    AlteredTask,
+    /// An alert's condition and action.
+    Alert,
+    /// A statement it runs as part of itself (`CACHE SELECT`'s query,
+    /// `EXPLAIN ANALYZE`'s statement, `OPEN … FOR`'s query).
+    StatementQuery,
+    /// An `INSERT … EXEC`'s `EXEC`.
+    InsertExec,
+}
+
+/// A procedure, function or MySQL event a statement defines.
+#[derive(Debug, Clone, Copy)]
+pub struct DefinedRoutine {
+    pub kind: DefinedRoutineKind,
+    /// The span of its name: the new one an `ALTER EVENT … RENAME TO`
+    /// gives.
+    pub name_span: Span,
+    /// The rights its body runs with, where the statement writes them.
+    pub rights: Option<ExecuteAsMode>,
+}
+
+/// Which kind of routine a statement defines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefinedRoutineKind {
+    Procedure,
+    Function,
+    /// A MySQL event's `DO` body.
+    Event,
+}
+
+impl AstStmt {
+    /// The statement bodies this statement holds, in the order written:
+    /// the blocks, branches, loops and handlers of a scripting statement,
+    /// the body of a routine, trigger, event, task or `DO` block, the
+    /// commands of a PostgreSQL rule, and the
+    /// statement a statement runs as part of itself. A body that is a list
+    /// is given even where it is empty; one that was not parsed is not
+    /// given. A query a statement defines or holds as a value (a view's, a
+    /// cursor's, a prepared statement's) is no body.
+    pub fn bodies(&self) -> Vec<StatementBody<'_>> {
+        self.bodies_held().1
+    }
+
+    /// The name of the `RESULTSET` a cursor is declared over, in place of a
+    /// query: `c CURSOR FOR rs`, `LET c CURSOR FOR rs`.
+    pub fn cursor_result_set(&self) -> Option<Span> {
+        if let AstStmt::DeclareCursor { query, .. } = self {
+            if let AstStmt::Null { span, .. } = query.as_ref() {
+                return Some(*span);
+            }
+        }
+        if let AstStmt::LetCursor {
+            parsed_query: None,
+            query_span,
+            ..
+        } = self
+        {
+            return Some(*query_span);
+        }
+        None
+    }
+
+    /// The statement whose bodies this statement's are, where it holds any
+    /// kind of body, whether or not each was parsed.
+    pub fn body_holder(&self) -> Option<BodyHolder> {
+        self.bodies_held().0
+    }
+
+    /// [`Self::body_holder`] and [`Self::bodies`].
+    fn bodies_held(&self) -> (Option<BodyHolder>, Vec<StatementBody<'_>>) {
+        let mut found: Vec<(BodyRole, &[AstStmt])> = Vec::new();
+        let mut defined = None;
+        let mut push = |role: BodyRole, stmts| found.push((role, stmts));
+        // Each arm that gives bodies says what holds them.
+        let holder = match self {
+            AstStmt::PipeChain { stmts, .. } => {
+                push(BodyRole::Pipe, stmts);
+                Some(BodyHolder::PipeChain)
+            }
+            AstStmt::Block(b) => {
+                push(BodyRole::Declarations, &b.decls);
+                push(BodyRole::Block, &b.body);
+                for handler in b.exception.iter().flat_map(|e| &e.handlers) {
+                    push(BodyRole::ExceptionHandler, &handler.body);
+                }
+                Some(BodyHolder::Block)
+            }
+            AstStmt::DeclareHandler(h) => {
+                push(
+                    BodyRole::HandlerAction,
+                    std::slice::from_ref(&*h.handler_action),
+                );
+                Some(BodyHolder::Handler)
+            }
+            AstStmt::If(i) => {
+                for branch in &i.branches {
+                    push(BodyRole::Branch, &branch.body);
+                }
+                push(BodyRole::Else, &i.else_body);
+                Some(BodyHolder::If)
+            }
+            AstStmt::CaseStmt(c) => {
+                for branch in &c.branches {
+                    push(BodyRole::Branch, &branch.body);
+                }
+                push(BodyRole::Else, &c.else_body);
+                Some(BodyHolder::Case)
+            }
+            AstStmt::MssqlIf(i) => {
+                push(BodyRole::Branch, &i.then_body);
+                push(BodyRole::Else, &i.else_body);
+                Some(BodyHolder::If)
+            }
+            AstStmt::For(f) => {
+                match &f.iterates {
+                    AstForIterable::Query(query) => {
+                        push(BodyRole::LoopQuery, std::slice::from_ref(&**query))
+                    }
+                    AstForIterable::Range { .. } | AstForIterable::Expr(_) => {}
+                }
+                push(BodyRole::Loop, &f.body);
+                Some(BodyHolder::For)
+            }
+            AstStmt::While(w) => {
+                push(BodyRole::Loop, &w.body);
+                Some(BodyHolder::While)
+            }
+            AstStmt::ForEach(f) => {
+                push(BodyRole::Loop, &f.body);
+                Some(BodyHolder::For)
+            }
+            AstStmt::Loop(l) => {
+                push(BodyRole::Loop, &l.body);
+                Some(BodyHolder::Loop)
+            }
+            AstStmt::Repeat(r) => {
+                push(BodyRole::Loop, &r.body);
+                Some(BodyHolder::Repeat)
+            }
+            AstStmt::MssqlWhile(w) => {
+                push(BodyRole::Loop, &w.body);
+                Some(BodyHolder::While)
+            }
+            AstStmt::MssqlTryCatch(t) => {
+                push(BodyRole::Block, &t.try_body);
+                push(BodyRole::Catch, &t.catch_body);
+                Some(BodyHolder::TryCatch)
+            }
+            AstStmt::CreateProcedure(p) => {
+                push_routine(
+                    &mut push,
+                    p.code.body().and_then(|body| body.stmt.as_deref()),
+                );
+                push(BodyRole::Routine, p.code.statements());
+                defined = Some(DefinedRoutine {
+                    kind: DefinedRoutineKind::Procedure,
+                    name_span: p.name_span,
+                    rights: p.execute_as_mode,
+                });
+                Some(BodyHolder::Procedure {
+                    name_span: p.name_span,
+                })
+            }
+            AstStmt::CreateFunction(f) => {
+                push_routine(&mut push, f.body().and_then(|body| body.stmt.as_deref()));
+                push(BodyRole::Routine, f.statements());
+                defined = Some(DefinedRoutine {
+                    kind: DefinedRoutineKind::Function,
+                    name_span: f.name_span,
+                    rights: f.routine().and_then(|routine| routine.execute_as_mode),
+                });
+                Some(BodyHolder::Function {
+                    name_span: f.name_span,
+                })
+            }
+            // BigQuery `CREATE TABLE FUNCTION f(…) AS <query>`.
+            AstStmt::CreateTableFunction(f) => {
+                push_routine(&mut push, f.body_stmt.as_deref());
+                defined = Some(DefinedRoutine {
+                    kind: DefinedRoutineKind::Function,
+                    name_span: f.name_span,
+                    rights: None,
+                });
+                Some(BodyHolder::Function {
+                    name_span: f.name_span,
+                })
+            }
+            AstStmt::CreateDataMetricFunction(f) => {
+                push_routine(&mut push, f.body.as_ref().and_then(|b| b.stmt.as_deref()));
+                defined = Some(DefinedRoutine {
+                    kind: DefinedRoutineKind::Function,
+                    name_span: f.name_span,
+                    rights: None,
+                });
+                Some(BodyHolder::Function {
+                    name_span: f.name_span,
+                })
+            }
+            AstStmt::DoBlock(d) => {
+                push_routine(&mut push, d.body_stmt.as_deref());
+                Some(BodyHolder::DoBlock)
+            }
+            AstStmt::CreateFlow(f) => {
+                match &f.mode {
+                    AstFlowMode::Insert(insert) => push_routine(&mut push, Some(insert)),
+                    AstFlowMode::AutoCdc { .. } | AstFlowMode::ApplyChanges(_) => {}
+                }
+                Some(BodyHolder::Flow)
+            }
+            AstStmt::DbxCommand(c) => {
+                let query = match &c.kind {
+                    AstDbxCommandKind::CreateWidget { choices, .. } => choices.as_deref(),
+                    AstDbxCommandKind::CacheSelect { query } => Some(query.as_ref()),
+                    AstDbxCommandKind::InsertDirectory { source, .. } => source.as_deref(),
+                    AstDbxCommandKind::Tag { .. }
+                    | AstDbxCommandKind::RemoveWidget { .. }
+                    | AstDbxCommandKind::ClearCache
+                    | AstDbxCommandKind::ConvertToDelta { .. }
+                    | AstDbxCommandKind::Reorg { .. }
+                    | AstDbxCommandKind::CreateRecipient { .. }
+                    | AstDbxCommandKind::AlterRecipient { .. }
+                    | AstDbxCommandKind::AlterProvider { .. }
+                    | AstDbxCommandKind::AddResource { .. }
+                    | AstDbxCommandKind::ListResources { .. }
+                    | AstDbxCommandKind::Analyze { .. }
+                    | AstDbxCommandKind::FsckRepair { .. }
+                    | AstDbxCommandKind::RepairPrivileges { .. }
+                    | AstDbxCommandKind::LoadData { .. }
+                    | AstDbxCommandKind::CreatePolicy(_)
+                    | AstDbxCommandKind::DropPolicy { .. }
+                    | AstDbxCommandKind::Sync { .. }
+                    | AstDbxCommandKind::Generate { .. }
+                    | AstDbxCommandKind::CreateBloomFilterIndex { .. }
+                    | AstDbxCommandKind::DropBloomFilterIndex { .. } => None,
+                };
+                if let Some(query) = query {
+                    push(BodyRole::Query, std::slice::from_ref(query));
+                }
+                Some(BodyHolder::StatementQuery)
+            }
+            AstStmt::CreateEvent(e) => {
+                push_routine(&mut push, e.body_stmt.as_deref());
+                defined = Some(DefinedRoutine {
+                    kind: DefinedRoutineKind::Event,
+                    name_span: e.name_span,
+                    rights: None,
+                });
+                Some(BodyHolder::Event {
+                    name_span: e.name_span,
+                })
+            }
+            AstStmt::AlterEvent(e) => {
+                push_routine(&mut push, e.body_stmt.as_deref());
+                // `RENAME TO` may move the event to another schema, whose
+                // the body then is (MySQL: "The schema to which an event
+                // belongs is the default schema for table references in the
+                // DO clause").
+                defined = Some(DefinedRoutine {
+                    kind: DefinedRoutineKind::Event,
+                    name_span: e.rename_to.unwrap_or(e.name_span),
+                    rights: None,
+                });
+                Some(BodyHolder::Event {
+                    name_span: e.name_span,
+                })
+            }
+            AstStmt::CreateMysqlTrigger(t) => {
+                push_routine(&mut push, t.body_stmt.as_deref());
+                Some(BodyHolder::Trigger {
+                    name_span: t.name_span,
+                })
+            }
+            AstStmt::CreateTask(t) => {
+                if let Some(Ok(body)) = t.body.as_ref() {
+                    push_routine(&mut push, Some(&**body))
+                }
+                Some(BodyHolder::Task {
+                    name_span: t.name_span,
+                })
+            }
+            AstStmt::CreatePipe(pipe) => {
+                if let Some(Ok(copy)) = pipe.copy.as_ref() {
+                    push_routine(&mut push, Some(&**copy))
+                }
+                Some(BodyHolder::Pipe {
+                    name_span: pipe.name_span,
+                })
+            }
+            // A task's body an `ALTER TASK … MODIFY AS` sets.
+            AstStmt::AlterTask(t) => {
+                match &t.action.kind {
+                    AstAlterTaskActionKind::ModifyAs { body: Ok(body), .. } => {
+                        push_routine(&mut push, Some(&**body))
+                    }
+                    AstAlterTaskActionKind::ModifyAs { body: Err(_), .. }
+                    | AstAlterTaskActionKind::Resume { .. }
+                    | AstAlterTaskActionKind::Suspend { .. }
+                    | AstAlterTaskActionKind::AddAfter { .. }
+                    | AstAlterTaskActionKind::RemoveAfter { .. }
+                    | AstAlterTaskActionKind::Set { .. }
+                    | AstAlterTaskActionKind::SetTag { .. }
+                    | AstAlterTaskActionKind::SetFinalize { .. }
+                    | AstAlterTaskActionKind::Unset { .. }
+                    | AstAlterTaskActionKind::UnsetTag { .. }
+                    | AstAlterTaskActionKind::UnsetFinalize { .. }
+                    | AstAlterTaskActionKind::ModifyWhen { .. }
+                    | AstAlterTaskActionKind::RemoveWhen { .. }
+                    | AstAlterTaskActionKind::Unknown { .. } => {}
+                }
+                Some(BodyHolder::AlteredTask)
+            }
+            // An alert runs its condition's statement each time it is
+            // checked, and its action where that statement returns a row.
+            AstStmt::CreateAlert(a) => {
+                if let Some(Ok(condition)) = a.condition.as_ref() {
+                    push(BodyRole::Query, std::slice::from_ref(&**condition));
+                }
+                if let Some(Ok(action)) = a.action.as_ref() {
+                    push_routine(&mut push, Some(&**action))
+                }
+                Some(BodyHolder::Alert)
+            }
+            AstStmt::AlterAlert(a) => {
+                match &a.action.kind {
+                    AstAlterAlertActionKind::ModifyAction { body: Ok(body), .. } => {
+                        push_routine(&mut push, Some(&**body))
+                    }
+                    AstAlterAlertActionKind::ModifyCondition {
+                        condition: Ok(condition),
+                        ..
+                    } => push(BodyRole::Query, std::slice::from_ref(&**condition)),
+                    AstAlterAlertActionKind::ModifyAction { body: Err(_), .. }
+                    | AstAlterAlertActionKind::ModifyCondition {
+                        condition: Err(_), ..
+                    }
+                    | AstAlterAlertActionKind::Resume { .. }
+                    | AstAlterAlertActionKind::Suspend { .. }
+                    | AstAlterAlertActionKind::Set { .. }
+                    | AstAlterAlertActionKind::Unset { .. } => {}
+                }
+                Some(BodyHolder::Alert)
+            }
+            AstStmt::CreateMssqlTrigger(t) => {
+                push(BodyRole::Routine, &t.body);
+                Some(BodyHolder::Trigger {
+                    name_span: t.name_span,
+                })
+            }
+            AstStmt::PgCreateRule(r) => {
+                if let Ok(actions) = &r.actions {
+                    push(BodyRole::Routine, actions)
+                }
+                Some(BodyHolder::Rule {
+                    name_span: r.rule_name,
+                })
+            }
+            // `OPEN … FOR` runs the query it opens the cursor for.
+            AstStmt::OpenCursor { query, .. } => {
+                if let Some(query) = query.as_deref() {
+                    push(BodyRole::Query, std::slice::from_ref(query));
+                }
+                query.as_ref().map(|_| BodyHolder::StatementQuery)
+            }
+            // `EXPLAIN ANALYZE` runs the statement it explains; without it
+            // the statement is only planned.
+            AstStmt::Explain(e) => {
+                if e.runs_statement() {
+                    push(BodyRole::Query, std::slice::from_ref(&*e.inner_stmt));
+                }
+                Some(BodyHolder::StatementQuery)
+            }
+            AstStmt::Insert(i) => {
+                if let Some(exec) = i.execute.as_deref() {
+                    push(BodyRole::InsertExec, std::slice::from_ref(exec));
+                }
+                Some(BodyHolder::InsertExec)
+            }
+            AstStmt::Select(_)
+            | AstStmt::Perform(_)
+            | AstStmt::SetSelect(_)
+            | AstStmt::PipeQuery(_)
+            | AstStmt::ValuesQuery(_)
+            | AstStmt::ReplaceInto(_)
+            | AstStmt::MultiInsert(_)
+            | AstStmt::Update(_)
+            | AstStmt::Delete(_)
+            | AstStmt::Merge(_)
+            | AstStmt::PsqlGexec(_)
+            | AstStmt::MysqlDo(_)
+            | AstStmt::ExecuteTask(_)
+            | AstStmt::MysqlCreateLoadableFunction(_)
+            | AstStmt::MysqlAdmin(_)
+            | AstStmt::ExecuteImmediate { .. }
+            | AstStmt::ExecuteImmediateFrom(_)
+            | AstStmt::OpaqueContent { .. }
+            | AstStmt::ClauseFragment { .. }
+            | AstStmt::JinjaPlaceholder { .. }
+            | AstStmt::JinjaConditionalStmt(_)
+            | AstStmt::Error { .. }
+            | AstStmt::GoBatchSeparator { .. }
+            | AstStmt::SqlcmdCommand { .. }
+            | AstStmt::AlterAccount(_)
+            | AstStmt::AlterAggregationPolicy(_)
+            | AstStmt::AlterApiIntegration(_)
+            | AstStmt::AlterNotificationIntegration(_)
+            | AstStmt::CreateShare(_)
+            | AstStmt::AlterShare(_)
+            | AstStmt::CreateDatashare(_)
+            | AstStmt::AlterDatashare(_)
+            | AstStmt::CreateSecurityIntegration(_)
+            | AstStmt::AlterSecurityIntegration(_)
+            | AstStmt::CreateCatalogIntegration(_)
+            | AstStmt::AlterCatalogIntegration(_)
+            | AstStmt::CreateMcpServer(_)
+            | AstStmt::CreateExternalMcpServer(_)
+            | AstStmt::AlterReplicationGroup(_)
+            | AstStmt::AlterFailoverGroup(_)
+            | AstStmt::AlterAuthenticationPolicy(_)
+            | AstStmt::AlterCatalog(_)
+            | AstStmt::AlterConnection(_)
+            | AstStmt::AlterDatabase(_)
+            | AstStmt::AlterDomain(_)
+            | AstStmt::AlterDynamicTable(_)
+            | AstStmt::AlterExternalAccessIntegration(_)
+            | AstStmt::AlterExternalLocation(_)
+            | AstStmt::AlterFunction(_)
+            | AstStmt::AlterIndex(_)
+            | AstStmt::AlterMaterializedView(_)
+            | AstStmt::AlterMaskingPolicy(_)
+            | AstStmt::AlterNetworkPolicy(_)
+            | AstStmt::AlterPasswordPolicy(_)
+            | AstStmt::AlterPgPolicy(_)
+            | AstStmt::AlterPgTrigger(_)
+            | AstStmt::AlterPipe(_)
+            | AstStmt::AlterProcedure(_)
+            | AstStmt::AlterProjectionPolicy(_)
+            | AstStmt::AlterJoinPolicy(_)
+            | AstStmt::AlterRowAccessPolicy(_)
+            | AstStmt::AlterSchema(_)
+            | AstStmt::AlterSequence(_)
+            | AstStmt::AlterSessionPolicy(_)
+            | AstStmt::AlterSession(_)
+            | AstStmt::AlterStage(_)
+            | AstStmt::AlterStorageCredential(_)
+            | AstStmt::AlterStorageIntegration(_)
+            | AstStmt::AlterStream(_)
+            | AstStmt::AlterTable(_)
+            | AstStmt::AlterType(_)
+            | AstStmt::AlterUser(_)
+            | AstStmt::AlterView(_)
+            | AstStmt::AlterVolume(_)
+            | AstStmt::AlterWarehouse(_)
+            | AstStmt::AnalyzeStmt(_)
+            | AstStmt::Async { .. }
+            | AstStmt::Await { .. }
+            | AstStmt::BeginTransaction { .. }
+            | AstStmt::BqAlterModel(_)
+            | AstStmt::BqAlterVectorIndex(_)
+            | AstStmt::BqAssert(_)
+            | AstStmt::BqCreateModel(_)
+            | AstStmt::BqCreateSearchIndex(_)
+            | AstStmt::BqCreateSnapshotTable(_)
+            | AstStmt::BqCreateVectorIndex(_)
+            | AstStmt::BqDropModel(_)
+            | AstStmt::BqDropSearchIndex(_)
+            | AstStmt::BqDropSnapshotTable(_)
+            | AstStmt::BqDropVectorIndex(_)
+            | AstStmt::BqExportData(_)
+            | AstStmt::BqExportModel(_)
+            | AstStmt::BqLoadData(_)
+            | AstStmt::MysqlLoadData(_)
+            | AstStmt::MysqlRenameTable(_)
+            | AstStmt::Break { .. }
+            | AstStmt::CacheTable(_)
+            | AstStmt::Call { .. }
+            | AstStmt::Cancel { .. }
+            | AstStmt::CloseCursor { .. }
+            | AstStmt::CommentOn(_)
+            | AstStmt::Commit { .. }
+            | AstStmt::Continue { .. }
+            | AstStmt::CopyIntoLocation { .. }
+            | AstStmt::Unload { .. }
+            | AstStmt::RedshiftCopy { .. }
+            | AstStmt::CopyIntoTable { .. }
+            | AstStmt::CreateAggregationPolicy(_)
+            | AstStmt::CreateApiIntegration(_)
+            | AstStmt::CreateNotificationIntegration(_)
+            | AstStmt::CreateAuthenticationPolicy(_)
+            | AstStmt::CreateCatalog(_)
+            | AstStmt::AlterUserMapping(_)
+            | AstStmt::DropUserMapping(_)
+            | AstStmt::CreateUserMapping(_)
+            | AstStmt::CreateForeignTable(_)
+            | AstStmt::ImportForeignSchema(_)
+            | AstStmt::CreateForeignServer(_)
+            | AstStmt::AlterForeignServer(_)
+            | AstStmt::MssqlAlterServerConfiguration(_)
+            | AstStmt::MssqlCreateExternalDataSource(_)
+            | AstStmt::MssqlAlterExternalDataSource(_)
+            | AstStmt::CreateConnection(_)
+            | AstStmt::CreateDatabase(_)
+            | AstStmt::CreateDomain(_)
+            | AstStmt::CreateDynamicTable(_)
+            | AstStmt::CreateExtension(_)
+            | AstStmt::CreateExternalAccessIntegration(_)
+            | AstStmt::CreateExternalLocation(_)
+            | AstStmt::CreateExternalSchema(_)
+            | AstStmt::CreateIndex(_)
+            | AstStmt::CreateSynonym(_)
+            | AstStmt::CreateMaskingPolicy(_)
+            | AstStmt::CreateNetworkPolicy(_)
+            | AstStmt::CreatePasswordPolicy(_)
+            | AstStmt::CreatePgPolicy(_)
+            | AstStmt::CreatePgTrigger(_)
+            | AstStmt::PgCreateEventTrigger(_)
+            | AstStmt::PgAlterEventTrigger(_)
+            | AstStmt::CreateProjectionPolicy(_)
+            | AstStmt::CreateJoinPolicy(_)
+            | AstStmt::CreateRowAccessPolicy(_)
+            | AstStmt::CreateSchema(_)
+            | AstStmt::CreateSequence(_)
+            | AstStmt::CreateSessionPolicy(_)
+            | AstStmt::CreateStage(_)
+            | AstStmt::CreateStorageCredential(_)
+            | AstStmt::CreateStorageIntegration(_)
+            | AstStmt::CreateStream(_)
+            | AstStmt::CreateTable(_)
+            | AstStmt::CreateType(_)
+            | AstStmt::CreateView(_)
+            | AstStmt::CreateVolume(_)
+            | AstStmt::CreateWarehouse(_)
+            | AstStmt::DeclareCondition { .. }
+            | AstStmt::DeclareCursor { .. }
+            | AstStmt::DeclareTable { .. }
+            | AstStmt::Deny(_)
+            | AstStmt::AlterAuthorization(_)
+            | AstStmt::MssqlExecuteAs(_)
+            | AstStmt::MssqlRevert { .. }
+            | AstStmt::MssqlAuditDdl(_)
+            | AstStmt::MssqlEventDdl(_)
+            | AstStmt::MssqlSecurityObjectDdl(_)
+            | AstStmt::Describe(_)
+            | AstStmt::DescribeHistory(_)
+            | AstStmt::Drop(_)
+            | AstStmt::DropAggregationPolicy(_)
+            | AstStmt::DropAllRowAccessPolicies(_)
+            | AstStmt::DropApiIntegration(_)
+            | AstStmt::DropNotificationIntegration(_)
+            | AstStmt::DropAuthenticationPolicy(_)
+            | AstStmt::DropCatalog(_)
+            | AstStmt::DropConnection(_)
+            | AstStmt::DropDatabase(_)
+            | AstStmt::DropDomain(_)
+            | AstStmt::DropExternalAccessIntegration(_)
+            | AstStmt::DropExternalLocation(_)
+            | AstStmt::DropMaskingPolicy(_)
+            | AstStmt::MssqlTriggerState(_)
+            | AstStmt::DropNetworkPolicy(_)
+            | AstStmt::DropPasswordPolicy(_)
+            | AstStmt::DropPgPolicy(_)
+            | AstStmt::DropTrigger(_)
+            | AstStmt::DropPipe(_)
+            | AstStmt::DropProjectionPolicy(_)
+            | AstStmt::DropJoinPolicy(_)
+            | AstStmt::DropRowAccessPolicy(_)
+            | AstStmt::DropSchema(_)
+            | AstStmt::DropSessionPolicy(_)
+            | AstStmt::DropStorageCredential(_)
+            | AstStmt::DropStorageIntegration(_)
+            | AstStmt::DropStream(_)
+            | AstStmt::DropTask(_)
+            | AstStmt::DropVolume(_)
+            | AstStmt::DropWarehouse(_)
+            | AstStmt::FetchCursor { .. }
+            | AstStmt::GetDiagnostics { .. }
+            | AstStmt::Grant(_)
+            | AstStmt::LetCursor { .. }
+            | AstStmt::MssqlAlterExternalModel(_)
+            | AstStmt::MssqlBulkInsert(_)
+            | AstStmt::MssqlCreateExternalModel(_)
+            | AstStmt::MssqlCreateVectorIndex(_)
+            | AstStmt::MssqlDropExternalModel(_)
+            | AstStmt::MssqlExec(_)
+            | AstStmt::MssqlGoto(_)
+            | AstStmt::MssqlLabel(_)
+            | AstStmt::MssqlPrint(_)
+            | AstStmt::MssqlRaiserror(_)
+            | AstStmt::MssqlSetOption(_)
+            | AstStmt::Reconfigure { .. }
+            | AstStmt::MssqlServerCommand { .. }
+            | AstStmt::MysqlUnlockTables(_)
+            | AstStmt::MssqlThrow(_)
+            | AstStmt::MssqlWaitfor(_)
+            | AstStmt::MssqlReceive(_)
+            | AstStmt::Null { .. }
+            | AstStmt::Optimize(_)
+            | AstStmt::AlterPrincipal(_)
+            | AstStmt::PgAlterRule(_)
+            | AstStmt::PgAlterSystem(_)
+            | AstStmt::PgAlterTableTriggerState(_)
+            | AstStmt::PgAlterTablespace(_)
+            | AstStmt::PgCluster(_)
+            | AstStmt::PgCopy(_)
+            | AstStmt::PgCreateAggregate(_)
+            | AstStmt::PgCreateOperator(_)
+            | AstStmt::CreatePrincipal(_)
+            | AstStmt::PgCreateTablespace(_)
+            | AstStmt::PgDeallocate(_)
+            | AstStmt::PgDiscard(_)
+            | AstStmt::PgDropExtension(_)
+            | AstStmt::PgAlterExtension(_)
+            | AstStmt::PgDropIndex(_)
+            | AstStmt::PgDropOwned(_)
+            | AstStmt::DropPrincipal(_)
+            | AstStmt::PgDropRule(_)
+            | AstStmt::MssqlCreateRule(_)
+            | AstStmt::PgDropSequence(_)
+            | AstStmt::PgDropTablespace(_)
+            | AstStmt::PgDropType(_)
+            | AstStmt::PgExecute(_)
+            | AstStmt::PgListen(_)
+            | AstStmt::PgLockTable(_)
+            | AstStmt::PgNotify(_)
+            | AstStmt::PgPrepare(_)
+            | AstStmt::PgPublication(_)
+            | AstStmt::PgReassignOwned(_)
+            | AstStmt::Refresh(_)
+            | AstStmt::PgSet(_)
+            | AstStmt::PgSubscription(_)
+            | AstStmt::PgUnlisten(_)
+            | AstStmt::Raise { .. }
+            | AstStmt::Reindex(_)
+            | AstStmt::RepairTable(_)
+            | AstStmt::Resignal { .. }
+            | AstStmt::Restore(_)
+            | AstStmt::MssqlBackup(_)
+            | AstStmt::MssqlRestore(_)
+            | AstStmt::MssqlDbcc(_)
+            | AstStmt::UpdateStatistics(_)
+            | AstStmt::CreateStatistics(_)
+            | AstStmt::DropStatistics(_)
+            | AstStmt::AlterStatistics(_)
+            | AstStmt::MssqlKeyManagement(_)
+            | AstStmt::MssqlSecurityPolicy(_)
+            | AstStmt::MssqlKeyBackup(_)
+            | AstStmt::MssqlAssembly(_)
+            | AstStmt::MssqlAddSignature(_)
+            | AstStmt::MssqlSetuser(_)
+            | AstStmt::MssqlAlterServiceMasterKey(_)
+            | AstStmt::PgAlterDefaultPrivileges(_)
+            | AstStmt::Revoke(_)
+            | AstStmt::Rollback { .. }
+            | AstStmt::Savepoint(_)
+            | AstStmt::Show(_)
+            | AstStmt::Signal { .. }
+            | AstStmt::Truncate(_)
+            | AstStmt::UncacheTable(_)
+            | AstStmt::UndropDatabase(_)
+            | AstStmt::UndropSchema(_)
+            | AstStmt::UndropTable(_)
+            | AstStmt::UndropType(_)
+            | AstStmt::CreateTag(_)
+            | AstStmt::AlterTag(_)
+            | AstStmt::UndropTag(_)
+            | AstStmt::CreateFileFormat(_)
+            | AstStmt::AlterFileFormat(_)
+            | AstStmt::CreateSecret(_)
+            | AstStmt::AlterSecret(_)
+            | AstStmt::CreateNetworkRule(_)
+            | AstStmt::AlterNetworkRule(_)
+            | AstStmt::CreateResourceMonitor(_)
+            | AstStmt::AlterResourceMonitor(_)
+            | AstStmt::CreateComputePool(_)
+            | AstStmt::AlterComputePool(_)
+            | AstStmt::CreateGitRepository(_)
+            | AstStmt::CreateExternalFunction(_)
+            | AstStmt::AlterGitRepository(_)
+            | AstStmt::CreateImageRepository(_)
+            | AstStmt::AlterImageRepository(_)
+            | AstStmt::CreateStreamlit(_)
+            | AstStmt::AlterStreamlit(_)
+            | AstStmt::CreateService(_)
+            | AstStmt::AlterService(_)
+            | AstStmt::CreateNotebook(_)
+            | AstStmt::CreateSnapshot(_)
+            | AstStmt::CreateClassInstance(_)
+            | AstStmt::AlterSnapshot(_)
+            | AstStmt::CreateContact(_)
+            | AstStmt::AlterContact(_)
+            | AstStmt::AlterNotebook(_)
+            | AstStmt::CreateSemanticView(_)
+            | AstStmt::AlterSemanticView(_)
+            | AstStmt::CreateCortexSearchService(_)
+            | AstStmt::AlterCortexSearchService(_)
+            | AstStmt::CreateApplication(_)
+            | AstStmt::AlterApplication(_)
+            | AstStmt::CreateApplicationPackage(_)
+            | AstStmt::AlterApplicationPackage(_)
+            | AstStmt::CreateListing(_)
+            | AstStmt::AlterListing(_)
+            | AstStmt::CreateManagedAccount(_)
+            | AstStmt::CreateAccount(_)
+            | AstStmt::StageFileCommand(_)
+            | AstStmt::CreateReplicationFailoverGroup(_)
+            | AstStmt::Use(_)
+            | AstStmt::Vacuum(_)
+            | AstStmt::CreateExternalTable(_)
+            | AstStmt::Assign { .. }
+            | AstStmt::Let { .. }
+            | AstStmt::Declare { .. }
+            | AstStmt::SetVariable { .. }
+            | AstStmt::MysqlSet(_)
+            | AstStmt::Return { .. } => None,
+        };
+        // Every body of a routine's definition is its body.
+        let Some(held_by) = holder else {
+            return (None, Vec::new());
+        };
+        let bodies = found
+            .into_iter()
+            .map(|(role, stmts)| StatementBody {
+                role,
+                stmts,
+                routine: defined,
+                holder: held_by,
+            })
+            .collect();
+        (holder, bodies)
+    }
+}
+
+/// Give `body`, a routine's body of one statement, where it was parsed.
+pub(super) fn push_routine<'a>(
+    push: &mut impl FnMut(BodyRole, &'a [AstStmt]),
+    body: Option<&'a AstStmt>,
+) {
+    if let Some(body) = body {
+        push(BodyRole::Routine, std::slice::from_ref(body));
+    }
+}

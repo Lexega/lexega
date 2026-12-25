@@ -696,21 +696,16 @@ fn mysql_objects_are_typed_with_the_written_kind_only() {
         ),
     ] {
         let objects = privilege_objects(src, mysql());
-        let [AstGrantObject::AllInScope {
+        let [AstGrantObject::DatabaseLevel {
             kind: read,
             kind_span,
-            scope:
-                AstObjectScope::Database {
-                    keyword_span,
-                    name_span,
-                },
+            database: Some(name_span),
         }] = objects.as_slice()
         else {
             panic!("{src}: {objects:?}");
         };
         assert_eq!(*read, kind, "{src}");
         assert_eq!(kind_span.map(|span| text(src, span)), kind_word, "{src}");
-        assert!(keyword_span.is_none(), "{src}");
         assert_eq!(text(src, *name_span), "db", "{src}");
     }
 }

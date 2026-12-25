@@ -28,7 +28,7 @@ use crate::ir::plan::RelPlan;
 use crate::ir::FunctionCatalog;
 use crate::lexer::token::Span;
 
-use super::catalog::{Nullability, TaintLabel, ValueExposure};
+use super::catalog::{LineageHopKind, Nullability, TaintLabel, ValueExposure};
 use super::ddl::ExportedColumn;
 use super::privilege::{ObjectGrantImpactFacts, RoleGrantImpactFacts};
 use super::query::{
@@ -52,7 +52,8 @@ pub struct ScriptInputs<'a> {
     pub script: &'a AstScript,
     pub source: &'a str,
     pub dialect_name: &'a str,
-    pub fold: &'a crate::context_fold::ScriptContextFold,
+    /// The fold the script was read with.
+    pub fold: &'a dyn ScriptFold,
     pub catalog: Option<&'a crate::catalog::CatalogIndex>,
     pub model_catalog: Option<&'a ModelCatalog>,
     /// The SQL text the script runs, as the engine read it for the run:
@@ -66,17 +67,29 @@ pub struct ScriptInputs<'a> {
     /// renamed away ([`EarlierRemovals`]); none for a script read on its
     /// own.
     pub earlier: &'a EarlierRemovals,
-    /// The spans of the script's statements that drop a temporary table,
-    /// on every path into them, which a table of its name may stand
-    /// behind: after one the name names what it named before the
+    /// Of SQL text, what the script running it holds removed there
+    /// ([`ScriptReasoning::removed_at`]).
+    pub removed_here: Option<&'a crate::script_reader::ReadingState>,
+    /// What each of the script's statements that drops a table drops, by
+    /// the statement's span.
+    pub table_drops: &'a std::collections::HashMap<crate::lexer::Span, TableDrop>,
+}
+
+/// What a statement that drops a table drops, wherever it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableDrop {
+    /// A temporary table, on every path into it.
+    pub temporary: bool,
+    /// Where it drops a temporary table, a table of its name may stand
+    /// behind that one: the name then names what it named before the
     /// temporary table was made.
-    pub temporary_drops: &'a [crate::lexer::Span],
+    pub behind: bool,
 }
 
 /// A table's name as a script's schema changes name it: each part
 /// normalized, its database and schema where the statement or the session
 /// gave them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TableIdentity {
     pub database: Option<IdentKey>,
     pub schema: Option<IdentKey>,
@@ -84,6 +97,11 @@ pub struct TableIdentity {
 }
 
 impl TableIdentity {
+    /// The identity of `table` by the parts it is named by.
+    pub fn of(table: &crate::context::node_metadata::TableRef) -> Self {
+        Self::from_components(table.db.as_deref(), table.schema.as_deref(), &table.name)
+    }
+
     /// The identity of the parts written, each normalized.
     pub fn from_components(database: Option<&str>, schema: Option<&str>, name: &str) -> Self {
         Self {
@@ -206,17 +224,19 @@ pub struct ParameterRun {
     /// How the routine runs the text of the argument written to it; `None`
     /// where it runs none of it.
     pub run: Option<ArgumentRun>,
-    /// Whether the routine writes the argument, or passes it on, where a
-    /// secret's value goes, by the evidence a reading of its own script
-    /// finds: an argument bound to it is a secret.
-    pub secret: bool,
+    /// How what the routine writes the argument into, or passes it on to,
+    /// names a secret, by the evidence a reading of its own script finds: an
+    /// argument bound to it is that secret.
+    pub secret: lexega_syntax::secrets::Naming,
+    /// Whether the routine runs it, whole, as an operating-system command.
+    pub command: bool,
     /// How its mode takes a call's argument in the dialect
     /// ([`crate::dialect::Dialect::parameter_binding`]).
     pub binding: crate::dialect::ParameterBinding,
 }
 
-/// A column whose values a script reads back and runs as SQL text
-/// ([`crate::run_scripts::columns_run`]): the table it is of, as the script names it,
+/// A column whose values a script reads back and runs as SQL text:
+/// the table it is of, as the script names it,
 /// and its name as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunColumn {
@@ -293,7 +313,7 @@ pub struct GrantImpacts {
 
 /// What analysing the SQL text a script runs gave, placed in the script
 /// ([`crate::run_bodies::analyze_run_bodies`]).
-pub(crate) struct DynamicBodyOutcome {
+pub struct DynamicBodyOutcome {
     /// Each finding, with the span of the statement that runs the body.
     pub(crate) findings: Vec<(crate::lexer::token::Span, crate::analyzer::RuleMatch)>,
     pub(crate) tables_read: std::collections::HashSet<String>,
@@ -308,10 +328,12 @@ pub(crate) struct DynamicBodyOutcome {
     /// The span in the script's text of each variable or parameter whose
     /// value a body's text takes where one of its statements takes a
     /// secret: what it holds is the secret.
-    pub(crate) secret_references: Vec<crate::lexer::token::Span>,
+    pub(crate) secret_references: Vec<lexega_syntax::secrets::SecretPlace>,
     /// Why SQL each statement runs was not read, by the statement's span.
     pub(crate) runs_not_read:
         std::collections::BTreeMap<(u32, u32), Vec<crate::analyzer::RunUnread>>,
+    /// Each statement of a body with its facts, where the run keeps them.
+    pub(crate) traces: Vec<crate::analyzer::StatementTrace>,
 }
 
 impl DynamicBodyOutcome {
@@ -324,6 +346,7 @@ impl DynamicBodyOutcome {
             secrets: Vec::new(),
             secret_references: Vec::new(),
             runs_not_read: std::collections::BTreeMap::new(),
+            traces: Vec::new(),
         }
     }
 }
@@ -340,6 +363,7 @@ pub const REASONING_FIELDS: &[(&str, &str)] = &[
     ("routine_calls", "reading"),
     // Nullability of a column at its use site.
     ("*", "nullability"),
+    ("*", "nullability_from"),
     ("aggregates", "on_nullable_argument"),
     ("*", "null_effects"),
     ("joins", "dropped_padded_columns"),
@@ -376,6 +400,14 @@ pub const REASONING_FIELDS: &[(&str, &str)] = &[
     ("projections", "value_exposure"),
     ("written_columns", "value_taint_labels"),
     ("written_columns", "value_exposure"),
+    // Where a column comes from.
+    ("projections", "sources"),
+    ("written_columns", "sources"),
+    ("projections", "direct_sources"),
+    ("written_columns", "direct_sources"),
+    ("projections", "complete"),
+    ("written_columns", "complete"),
+    ("*", "lineage"),
     ("stage", "exported_columns"),
     // Dynamic-SQL argument resolution.
     ("dynamic_sql_calls", "argument"),
@@ -390,6 +422,52 @@ pub const REASONING_FIELDS: &[(&str, &str)] = &[
     ("privilege", "role_grant_impact"),
     ("privilege", "object_grant_impact"),
 ];
+
+/// Fact fields a build that reads a script along its paths supplies or
+/// refines ([`Reasoning::fold_reader`]): what the statements before a
+/// statement make or leave in force, and what a call runs. `*` matches any
+/// enclosing key, as in [`REASONING_FIELDS`]. A build that reads in plain
+/// order fills each from the statement alone and the catalog, so a rule
+/// that reads one sees less there.
+pub const PATH_FIELDS: &[(&str, &str)] = &[
+    // What each call runs: the definition in force on the paths to it.
+    ("script_context", "routine_calls"),
+    // What the relations the script's statements make say: the columns a
+    // statement writes, a star expanded over one, a table temporary or
+    // known to the run.
+    ("query", "written_columns"),
+    ("query", "references_column"),
+    ("scopes", "projections"),
+    ("star_projections", "expanded_count"),
+    ("writes_table", "temporary"),
+    ("reads_table", "temporary"),
+    ("tables_used", "temporary"),
+    ("tables", "temporary"),
+    ("table", "temporary"),
+    ("*", "in_catalog"),
+    ("*", "column_count"),
+    ("*", "table_kind"),
+    ("*", "searched_as"),
+    // The type a table's `CREATE` or `ALTER` gives a column, and how the
+    // types of two joined columns compare.
+    ("*", "data_type"),
+    ("*", "data_type_from"),
+    ("on_columns", "type_compatibility"),
+    // What the statements before leave in force on an object: a table's
+    // properties, a network rule's mode, whether a grantee written by name
+    // alone is a user or a role.
+    ("script_context", "target_properties"),
+    ("network_rule", "mode_in_effect"),
+    ("grantees", "kind"),
+];
+
+/// Whether `field`, directly under the key `enclosing`, is one of
+/// [`PATH_FIELDS`].
+pub fn is_path_field(enclosing: &str, field: &str) -> bool {
+    PATH_FIELDS
+        .iter()
+        .any(|(e, f)| *f == field && (*e == "*" || *e == enclosing))
+}
 
 /// Whether `field`, directly under the key `enclosing`, is one of
 /// [`REASONING_FIELDS`].
@@ -440,6 +518,12 @@ pub trait Reasoning {
     /// not leaves every fact in [`REASONING_FIELDS`] at its default, and
     /// the report counts the rules that read them.
     fn provides_analysis(&self) -> bool;
+
+    /// The reader this provider's build reads a script's statements with
+    /// along its paths, each body in each context that runs it and each
+    /// call followed; `None` reads them in plain order, the session a `USE`
+    /// or `SET` gives carried to the statements after it.
+    fn fold_reader(&self) -> Option<&'static dyn crate::script_reader::FoldReader>;
 
     fn for_query<'a>(&'a self, inputs: QueryInputs<'a>) -> Box<dyn QueryReasoning + 'a>;
 
@@ -499,6 +583,25 @@ pub trait Reasoning {
     ) -> IrColumnConstraints;
 }
 
+/// The column another column is, unchanged, and the queries of the statement
+/// it was read through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnIdentity {
+    /// The column of a table, a model or the statement's target.
+    pub end: ColumnId,
+    /// The queries it was read through, the outermost first.
+    pub hops: Vec<IdentityHop>,
+}
+
+/// A query a column was read through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityHop {
+    pub kind: LineageHopKind,
+    /// Its name as a lookup compares it, and where the statement writes it.
+    /// `None` for a derived table with no alias.
+    pub name: Option<(IdentKey, Span)>,
+}
+
 /// Reasoning over one relational plan, consulted by the facts walk.
 pub trait QueryReasoning {
     /// The reasoning of the scope rooted at `root`, a plan nested in this
@@ -512,6 +615,33 @@ pub trait QueryReasoning {
     /// Base-source columns the column's value is drawn from, through
     /// every CTE / derived-table / set-op pass-through.
     fn lineage_roots(&self, col: ColumnId) -> Option<&BTreeSet<ColumnId>>;
+
+    /// The column a select item of output `col` gives the rows of the
+    /// statement: the set operation's column where the item is a branch's,
+    /// `col` where no set operation reads it.
+    fn result_column(&self, col: ColumnId) -> ColumnId;
+
+    /// The columns the column's value is drawn from: those
+    /// [`Self::lineage_roots`] gives, a `VALUES` list's and a table function's
+    /// by what they are computed from, and each column on the way whose own
+    /// source is not known. `None` where reasoning has no answer.
+    fn column_sources(&self, col: ColumnId) -> Option<Vec<ColumnId>>;
+
+    /// Whether the column's value is made from one the script does not show
+    /// ([`crate::ir::ScalarExpr::is_a_value_not_shown`]) or from what a
+    /// user's function returns: those [`Self::column_sources`] gives may lack
+    /// some. One that only picks
+    /// rows does not count. False where reasoning has no answer.
+    fn made_from_value_not_shown(&self, col: ColumnId) -> bool;
+
+    /// The columns that pick which of the statement's rows there are: those
+    /// its predicates read. A value taken from one row of it is drawn from
+    /// them too. Empty where reasoning has no answer.
+    fn row_sources(&self) -> Vec<ColumnId>;
+
+    /// The one column the column is, unchanged. `None` where it is computed
+    /// or holds one of several columns, and where reasoning has no answer.
+    fn column_identity(&self, col: ColumnId) -> Option<ColumnIdentity>;
 
     /// The source columns the column's value is made from: those
     /// [`Self::lineage_roots`] gives, but for the clauses that only pick or
@@ -595,6 +725,13 @@ pub trait ScriptReasoning {
     /// runs.
     fn dynamic_sql(&self) -> &dyn DynamicSqlClassifier;
 
+    /// The reasoning the SQL text the script runs is analysed with, where the
+    /// script gives it more than [`Reasoning::for_body`] does: what the
+    /// routines that text may call do.
+    fn for_run_text(&self) -> Option<Box<dyn Reasoning>> {
+        None
+    }
+
     /// Classifier of one routine body: each call reads its variables as the
     /// body has assigned them where it runs, a parameter the caller's value
     /// until the body assigns it.
@@ -613,11 +750,15 @@ pub trait ScriptReasoning {
 
     /// The text `relay` names ([`Self::run_answer`]), analysed under
     /// `config` and placed in the script's text at the statement that runs
-    /// it; why not, where it was not read.
+    /// it; why not, where it was not read. `run` is where it runs, `config`
+    /// started in the session there, and `beside` what the script holds
+    /// there.
     fn read_relay(
         &self,
         relay: crate::run_bodies::RelayHandle,
+        run: crate::script_reader::TextRun,
         config: &crate::analyzer::AnalysisConfig,
+        beside: crate::run_bodies::Beside<'_>,
     ) -> Result<crate::run_bodies::BodyRead, crate::dynamic_bodies::BodyNotRead>;
 
     /// Dynamic-SQL sinks reached inside routines that `body` calls, each
@@ -646,6 +787,21 @@ pub trait ScriptReasoning {
     /// Columns an unload exports, from `query`, the facts of the query it
     /// reads: each classified by the taint reaching it.
     fn exported_columns(&self, query: &QueryFacts) -> Vec<ExportedColumn>;
+
+    /// The statements of the script, by span, at which reading its loops and
+    /// calls reached a limit
+    /// ([`crate::analyzer::RunUnread::LoopsAndCallsInPart`]).
+    fn cut_short(&self) -> std::collections::BTreeSet<(u32, u32)>;
+
+    /// What the script leaves the next script of a run to find removed, the
+    /// script being the file `file`; `None` where the reasoning reads none.
+    fn removals_left(&self, file: Option<&str>) -> Option<EarlierRemovals>;
+
+    /// What SQL text the statement at `runner` runs finds removed, as this
+    /// reasoning keeps it for the text's own
+    /// ([`ScriptInputs::removed_here`]): what the statements before left so,
+    /// on the paths that reach it. `None` where they left nothing.
+    fn removed_at(&self, runner: Span) -> Option<crate::script_reader::ReadingState>;
 }
 
 /// Classifies the SQL-string argument of a dynamic-SQL call.
@@ -680,8 +836,8 @@ pub trait DynamicSqlClassifier {
     }
 }
 
-/// Argument classification from the expression's own shape, with
-/// variables left unresolved and no splice recovery.
+/// Argument classification from the expression's own shape, with variables left
+/// unresolved and no splice recovery.
 pub struct SyntacticClassifier;
 
 impl DynamicSqlClassifier for SyntacticClassifier {
@@ -702,12 +858,165 @@ impl DynamicSqlClassifier for SyntacticClassifier {
     }
 }
 
+/// What a script's statements are read with from the statements around
+/// them, each asked at a byte offset of the script's text or at a statement's
+/// span: the session in force, the values variables hold, the contexts that
+/// run a statement, and what earlier statements put in force. Masking's own
+/// inputs (the literals a variable holds, a secret's parameters, a prepared
+/// statement's executions) are asked here too, from the script as written.
+pub trait ScriptFold {
+    /// The fold itself, for the reading that made it to read back.
+    fn as_any(&self) -> &dyn std::any::Any;
+
+    /// The session in force at `position`, for qualifying a bare name:
+    /// a search path the dialect searches by default included.
+    fn session_context_at(&self, position: u32) -> crate::ir::SessionContext;
+    /// The session in force at `position` as the script states it, with no
+    /// default search path.
+    fn stated_session_at(&self, position: u32) -> crate::ir::SessionContext;
+    /// The database and schema a bare name resolves under at `position`.
+    fn namespace_at(
+        &self,
+        position: u32,
+    ) -> (
+        Option<&crate::facts::IdentName>,
+        Option<&crate::facts::IdentName>,
+    );
+    /// The role active at `position`.
+    fn role_at(&self, position: u32) -> Option<&crate::facts::IdentName>;
+    /// The role the script leaves active.
+    fn last_role(&self) -> Option<&crate::facts::IdentName>;
+    /// What the script leaves the database and schema as.
+    fn namespace_left(&self) -> crate::analyzer::NamespaceLeft;
+    /// The script context overlaid on the facts of the statement at `span`.
+    fn context_for(&self, span: Span) -> crate::facts::ScriptContext;
+    /// The values the script's variables hold at the statement starting at
+    /// `position`, in force while the guard lives.
+    fn enter_statement(&self, position: u32) -> crate::ir::statement_values::StatementValues;
+    /// The readings of the statement at `span`: each context that runs it
+    /// apart from where it is written; none where it is read where written.
+    fn readings_of(&self, span: Span) -> Vec<Reading>;
+    /// The reading open now ([`ReadingScope`]); `None` reads each statement
+    /// where it is written.
+    fn reading(&self) -> Option<Reading>;
+    /// Open `reading`, or none.
+    fn set_reading(&self, reading: Option<Reading>);
+    /// Whether statements are read where they are written: no reading is
+    /// open.
+    fn reads_where_written(&self) -> bool {
+        self.reading().is_none()
+    }
+    /// Whether the statement at `span` is read in part: a path's state cut
+    /// what it says.
+    fn is_cut(&self, span: Span) -> bool;
+    /// The principal a statement created before `at` under `name`, written at
+    /// `name` of `sql`, in `namespace`.
+    fn created_principal_at(
+        &self,
+        sql: &str,
+        name: Span,
+        at: u32,
+        namespace: crate::ir::privilege_plan::PrincipalNamespace,
+    ) -> Option<crate::ir::privilege_plan::CreatedPrincipal>;
+    /// Whether the mode of the network rule `plan`, at `statement`, alters,
+    /// is known there.
+    fn network_rule_mode(
+        &self,
+        plan: &crate::ir::NetworkRulePlan,
+        statement: Span,
+    ) -> crate::ir::NetworkRuleModeKnown;
+    /// The names declared where `position` stands.
+    fn declared_at(&self, position: u32) -> crate::ir::lower::DeclaredNames;
+    /// The tables declared in the batch at `at`, with their columns.
+    fn declared_tables_at(&self, at: u32) -> Vec<(IdentKey, Vec<String>)>;
+    /// The functions the script's top-level statements define.
+    fn declared_functions(&self) -> &[(u32, String, crate::ast::AstFunctionReturns)];
+    /// The parameters of the routine whose body holds `span`.
+    fn parameters_at(&self, span: Span) -> &[IdentKey];
+    /// The place of the routine whose body holds `span`.
+    fn routine_holding(&self, span: Span) -> Option<usize>;
+    /// The synonyms the script defines.
+    fn synonyms(&self) -> &crate::ir::dynamic_sql::ScriptSynonyms;
+    /// The literals the variable written at `reference` of `sql` holds there.
+    fn literals_held_at(
+        &self,
+        sql: &str,
+        dialect: &dyn crate::dialect::Dialect,
+        reference: Span,
+    ) -> Vec<Span>;
+    /// The passwords the operating-system commands the script runs write.
+    fn command_passwords(&self) -> &crate::secrets::CommandPasswords;
+    /// The routine parameters the references at `places` read that take a
+    /// secret, and those run as operating-system commands.
+    fn secret_parameters(
+        &self,
+        sql: &str,
+        places: &[lexega_syntax::secrets::SecretPlace],
+    ) -> Vec<crate::SecretParameter>;
+    /// The literals of the arguments bound to parameters that take a secret.
+    fn secret_parameter_arguments(
+        &self,
+        sql: &str,
+        dialect: &dyn crate::dialect::Dialect,
+    ) -> Vec<Span>;
+    /// The values each execution of the statement prepared from the text at
+    /// `text` binds.
+    fn executions_of(&self, text: Span) -> Vec<Vec<(Option<IdentKey>, Span)>>;
+    /// The session the SQL text the statement at `owner` runs starts in;
+    /// `None` where it runs elsewhere or runs none.
+    fn text_session_at(&self, owner: Span) -> Option<crate::ir::SessionContext>;
+}
+
+/// A context that runs a statement apart from where it is written
+/// ([`ScriptFold::readings_of`]), as the provider numbers its contexts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Reading(u32);
+
+impl Reading {
+    /// The reading the provider numbers `index`.
+    pub fn new(index: u32) -> Self {
+        Reading(index)
+    }
+
+    /// Its number.
+    pub fn index(self) -> u32 {
+        self.0
+    }
+}
+
+/// A reading of statements in a context that runs them
+/// ([`ScriptFold::readings_of`]); the reading before it is back in force
+/// when it ends.
+pub struct ReadingScope<'f> {
+    fold: &'f dyn ScriptFold,
+    before: Option<Reading>,
+}
+
+impl<'f> ReadingScope<'f> {
+    /// Read statements in `reading` until the scope ends.
+    pub fn open(fold: &'f dyn ScriptFold, reading: Reading) -> Self {
+        let before = fold.reading();
+        fold.set_reading(Some(reading));
+        ReadingScope { fold, before }
+    }
+}
+
+impl Drop for ReadingScope<'_> {
+    fn drop(&mut self) {
+        self.fold.set_reading(self.before);
+    }
+}
+
 /// The provider that performs no reasoning.
 pub struct RecognitionOnly;
 
 impl Reasoning for RecognitionOnly {
     fn provides_analysis(&self) -> bool {
         false
+    }
+
+    fn fold_reader(&self) -> Option<&'static dyn crate::script_reader::FoldReader> {
+        None
     }
 
     fn for_query<'a>(&'a self, _inputs: QueryInputs<'a>) -> Box<dyn QueryReasoning + 'a> {
@@ -717,7 +1026,9 @@ impl Reasoning for RecognitionOnly {
     }
 
     fn for_script<'a>(&'a self, _inputs: ScriptInputs<'a>) -> Box<dyn ScriptReasoning + 'a> {
-        Box::new(NoScriptReasoning)
+        Box::new(NoScriptReasoning {
+            classifier: SyntacticClassifier,
+        })
     }
 
     fn for_body(&self) -> Box<dyn Reasoning> {
@@ -797,6 +1108,26 @@ impl QueryReasoning for NoQueryReasoning {
         None
     }
 
+    fn result_column(&self, col: ColumnId) -> ColumnId {
+        col
+    }
+
+    fn column_sources(&self, _col: ColumnId) -> Option<Vec<ColumnId>> {
+        None
+    }
+
+    fn made_from_value_not_shown(&self, _col: ColumnId) -> bool {
+        false
+    }
+
+    fn row_sources(&self) -> Vec<ColumnId> {
+        Vec::new()
+    }
+
+    fn column_identity(&self, _col: ColumnId) -> Option<ColumnIdentity> {
+        None
+    }
+
     fn value_sources(&self, _col: ColumnId) -> Option<BTreeSet<ColumnId>> {
         None
     }
@@ -866,11 +1197,25 @@ impl QueryReasoning for NoQueryReasoning {
     }
 }
 
-struct NoScriptReasoning;
+pub(crate) struct NoScriptReasoning {
+    pub(crate) classifier: SyntacticClassifier,
+}
 
 impl ScriptReasoning for NoScriptReasoning {
+    fn cut_short(&self) -> std::collections::BTreeSet<(u32, u32)> {
+        std::collections::BTreeSet::new()
+    }
+
+    fn removals_left(&self, _file: Option<&str>) -> Option<EarlierRemovals> {
+        None
+    }
+
+    fn removed_at(&self, _runner: Span) -> Option<crate::script_reader::ReadingState> {
+        None
+    }
+
     fn dynamic_sql(&self) -> &dyn DynamicSqlClassifier {
-        &SyntacticClassifier
+        &self.classifier
     }
 
     fn dynamic_sql_for_body<'b>(
@@ -904,7 +1249,9 @@ impl ScriptReasoning for NoScriptReasoning {
     fn read_relay(
         &self,
         _relay: crate::run_bodies::RelayHandle,
+        _run: crate::script_reader::TextRun,
         _config: &crate::analyzer::AnalysisConfig,
+        _beside: crate::run_bodies::Beside<'_>,
     ) -> Result<crate::run_bodies::BodyRead, crate::dynamic_bodies::BodyNotRead> {
         // It gives no relay to read.
         Err(crate::dynamic_bodies::BodyNotRead::NotMet)

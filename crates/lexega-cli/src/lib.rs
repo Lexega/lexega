@@ -17,6 +17,7 @@ pub mod cmd_fmt;
 pub mod cmd_review;
 pub mod color;
 pub mod coverage;
+pub mod definition_store;
 pub mod extension;
 pub mod git;
 pub mod io;

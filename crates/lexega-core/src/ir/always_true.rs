@@ -23,7 +23,6 @@ use super::scalar::{
     BinOpKind, ComparisonOp, FieldPath, FieldStep, IsPredicate, Lit, QuantifiedRhs, ScalarExpr,
     SqlType,
 };
-use crate::ast::{AstExpr, NodeId};
 use crate::context::node_metadata::{IdentKey, TableRef};
 use crate::facts::catalog::Nullability;
 use crate::facts::reasoning::{QueryReasoning, ReadAt, ReadSite};
@@ -299,28 +298,6 @@ fn some_bounding_predicate(
     }
 }
 
-/// Whether a policy body or predicate holds for every row. Policy
-/// parameters carry no non-null proof, so the verdict rests on
-/// constants, structure and domain exhaustion alone.
-///
-/// `node_id` and `parameters` are the policy statement's parameter scope,
-/// as [`super::lower::with_lowered_policy_predicate`] takes them.
-pub fn policy_body_is_always_true(
-    expr: &AstExpr,
-    source: &str,
-    node_id: NodeId,
-    parameters: &[(IdentKey, Span)],
-) -> bool {
-    super::lower::with_lowered_policy_predicate(
-        expr,
-        source,
-        node_id,
-        parameters,
-        |scalar, bindings| is_always_true(scalar, source, None, bindings, None),
-    )
-    .unwrap_or(false)
-}
-
 /// Flatten an OR-chain (`Or(Or(a, b), c)` and any associativity) into
 /// its disjunct leaves.
 fn collect_or_leaves<'a>(expr: &'a ScalarExpr, out: &mut Vec<&'a ScalarExpr>) {
@@ -442,7 +419,7 @@ fn or_chain_domain_exhaustion(
 
 /// True iff `predicate` is a syntactic tautology — a SQL always-true
 /// shape, including the disjunctive domain-exhaustion arm below.
-/// Both [`has_tautology_where`] and [`policy_body_is_always_true`]
+/// Both [`has_tautology_where`] and the facts of a policy's condition
 /// consume this answer.
 ///
 /// The check is **structural**: it matches specific syntactic shapes:
@@ -538,6 +515,7 @@ fn constant_truth(
             | Lit::Integer(_)
             | Lit::Float(_)
             | Lit::Str(_)
+            | Lit::Interval { .. }
             | Lit::Bytes { .. }
             | Lit::Typed { .. }
             | Lit::Variant(_)
@@ -847,6 +825,7 @@ fn fold(expr: &ScalarExpr, source: &str) -> Option<Const> {
                 }),
             Lit::Str(raw) => string_text(raw).map(Const::Str),
             Lit::Default
+            | Lit::Interval { .. }
             | Lit::Bytes { .. }
             | Lit::Typed { .. }
             | Lit::Variant(_)
@@ -1365,7 +1344,7 @@ fn equality_is_always_true(
         },
     ) = (left, right)
     {
-        return literals_equal(lv, *ls, rv, *rs, source);
+        return literals_equal(lv, *ls, rv, *rs, source) || reflexive_holds(left, right, nulls);
     }
 
     if coalesce_equality_always_true(left, right, source) {
@@ -1381,8 +1360,18 @@ fn equality_is_always_true(
 /// Whether `x = x`, `x <= x` or `x >= x` holds on every row counted.
 /// Under three-valued logic `NULL = NULL` is UNKNOWN, so the NULL row is
 /// unmatched: it holds only when `x` is *proven* non-null, or the rows
-/// where `x` is NULL are not counted.
+/// where `x` is NULL are not counted. `x` is a column or a script's variable.
 fn reflexive_holds(left: &ScalarExpr, right: &ScalarExpr, nulls: Nulls<'_>) -> bool {
+    if let (
+        ScalarExpr::Lit {
+            value: value @ Lit::Variable { .. },
+            ..
+        },
+        ScalarExpr::Lit { value: other, .. },
+    ) = (left, right)
+    {
+        return value == other && nulls.compared_null_rows_spared(value.held_column());
+    }
     if let (ScalarExpr::Column { column: lcol, .. }, ScalarExpr::Column { column: rcol, .. }) =
         (left, right)
     {
@@ -1412,6 +1401,7 @@ fn literals_equal(l: &Lit, l_span: Span, r: &Lit, r_span: Span, source: &str) ->
         Lit::Integer(_) => matches!(r, Lit::Integer(_)) && same_text(),
         Lit::Float(_) => matches!(r, Lit::Float(_)) && same_text(),
         Lit::Str(_) => matches!(r, Lit::Str(_)) && same_text(),
+        Lit::Interval { .. } => matches!(r, Lit::Interval { .. }) && same_text(),
         Lit::Null
         | Lit::Default
         | Lit::Bytes { .. }
@@ -1593,6 +1583,7 @@ fn numeric_lit_f64(v: &Lit, span: Span, source: &str) -> Option<f64> {
         | Lit::Default
         | Lit::Bool(_)
         | Lit::Str(_)
+        | Lit::Interval { .. }
         | Lit::Bytes { .. }
         | Lit::Typed { .. }
         | Lit::Variant(_)
@@ -1656,7 +1647,8 @@ fn compared_name(origin: &ColumnOrigin) -> Option<(Vec<IdentKey>, ColumnKey)> {
         | ColumnOrigin::Merged { .. }
         | ColumnOrigin::SetOp { .. }
         | ColumnOrigin::OuterRef { .. }
-        | ColumnOrigin::RecursiveRef { .. } => None,
+        | ColumnOrigin::RecursiveRef { .. }
+        | ColumnOrigin::Variable { .. } => None,
     }
 }
 

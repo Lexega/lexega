@@ -154,9 +154,23 @@ fn accessor_list(source: &str, list: &str) -> String {
     enclosed(source, at + head.len() - 1)
 }
 
+/// The source of the AST types: every file of their module.
+fn ast_types_source() -> String {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ast/types");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .expect("the AST types' module")
+        .map(|entry| entry.expect("an entry of the AST types' module").path())
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .map(|file| std::fs::read_to_string(file).expect("an AST types source file"))
+        .collect()
+}
+
 #[test]
 fn every_unread_text_reaches_its_statement() {
-    let source = include_str!("../src/ast/types.rs");
+    let source = &ast_types_source();
     let defs = definitions(source);
     // Nested statements and expressions are counted on their own.
     let boundary = ["AstStmt", "AstExpr", "UnreadText"];

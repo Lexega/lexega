@@ -4,11 +4,11 @@
 //! What a statement sets of the session's role and namespace: `USE`, `SET`,
 //! `set_config`, `EXECUTE AS` and the search path.
 
-use crate::{ast, dialect, driver, facts, ir, lexer, IdentKey};
+use crate::{ast, dialect, facts, ir, lexer, IdentKey};
 
 /// What a change of the session sets one of its parts to.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum PartSet<T> {
+pub enum PartSet<T> {
     /// The value the statement names.
     To(T),
     /// A value the run does not know: the statement may not run, may run
@@ -29,7 +29,7 @@ impl<T> PartSet<T> {
 /// through text the run does not know (a value built into the text), where
 /// each part, object and routine it names may be any.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Naming {
+pub enum Naming {
     #[default]
     Known,
     ThroughUnknown,
@@ -48,20 +48,22 @@ impl Naming {
 
 /// What one statement sets the session's role and namespace to.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct NamespaceSet {
-    pub(crate) role: Option<PartSet<facts::IdentName>>,
-    pub(crate) db: Option<PartSet<facts::IdentName>>,
+pub struct NamespaceSet {
+    #[doc(hidden)]
+    pub role: Option<PartSet<facts::IdentName>>,
+    #[doc(hidden)]
+    pub db: Option<PartSet<facts::IdentName>>,
     /// `To(None)`: no schema, from a reset of the search path.
-    pub(crate) schema: Option<PartSet<Option<facts::IdentName>>>,
-    pub(crate) search_path: Option<Vec<facts::IdentName>>,
+    pub schema: Option<PartSet<Option<facts::IdentName>>>,
+    pub search_path: Option<Vec<facts::IdentName>>,
     /// Whether a path set names the session's user, whose schema the run
     /// does not know.
-    pub(crate) user_path: Option<bool>,
+    pub user_path: Option<bool>,
     /// A `USE` written with `IDENTIFIER(…)`, read at its statement.
-    pub(crate) pending: Option<PendingUse>,
+    pub pending: Option<PendingUse>,
     /// How it changes the session's user, where it does: the schema the
     /// path takes from the user is not known after it.
-    pub(crate) user: Option<UserChange>,
+    pub user: Option<UserChange>,
     /// Each execution context a T-SQL `EXECUTE AS` of it opened that no
     /// later `REVERT` of it has ended, the last opened last.
     pub(crate) reverted_to: Vec<OpenedContext>,
@@ -69,7 +71,7 @@ pub(crate) struct NamespaceSet {
     /// later statement follows it ([`Self::follow`]).
     pub(crate) context: ContextStep,
     /// How long what it sets lasts.
-    pub(crate) scope: SetScope,
+    pub scope: SetScope,
 }
 
 /// What `parts`, each what one text sets of a part of the session, set of
@@ -147,7 +149,7 @@ pub(crate) enum OpenedContext {
 /// How a statement changes the session's user. Ordered by how long the
 /// change lasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum UserChange {
+pub enum UserChange {
     /// The execution context, which ends with the routine or the text that
     /// makes it where the dialect says so: T-SQL `EXECUTE AS`, `REVERT`.
     Context,
@@ -160,7 +162,7 @@ pub(crate) enum UserChange {
 impl UserChange {
     /// Whether it lasts past a boundary that keeps `kept` of a body's
     /// changes to the session.
-    pub(super) fn lasts(self, kept: dialect::SessionChangesKept) -> bool {
+    pub fn lasts(self, kept: dialect::SessionChangesKept) -> bool {
         match self {
             UserChange::Context => kept.keeps_context(),
             UserChange::Session => kept.keeps_session_user(),
@@ -170,7 +172,7 @@ impl UserChange {
 
 /// How long a setting a statement makes lasts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum SetScope {
+pub enum SetScope {
     /// The session.
     #[default]
     Session,
@@ -182,14 +184,43 @@ pub(crate) enum SetScope {
 
 /// A `USE` whose target is written with `IDENTIFIER(…)`: what it sets is
 /// read at its statement, under the values its variables and the caller's
-/// markers hold there on its path ([`ContextDomain`]).
+/// markers hold there on its path.
 #[derive(Debug, Clone)]
-pub(crate) struct PendingUse {
+pub struct PendingUse {
     pub(super) kind: ir::UseKind,
     /// The target's text.
     pub(super) text: String,
     pub(super) schema_after_catalog: dialect::SchemaAfterCatalogChange,
     pub(super) database_level: dialect::DatabaseLevel,
+}
+
+impl PendingUse {
+    /// The database and schema the `USE` sets, its target read under the
+    /// values in force on the thread; each not known where the target does
+    /// not read as a name.
+    pub fn used(&self) -> crate::context_fold::session::UsedNamespace {
+        match ir::utils::identifier_string_name(&self.text) {
+            Some(name) => {
+                let parts: Vec<facts::IdentName> = ir::lower_ddl::split_qualified(&name)
+                    .iter()
+                    .map(|part| {
+                        facts::IdentName::plain_as(
+                            part.as_str(),
+                            crate::dialect::NameKind::Relation,
+                        )
+                    })
+                    .collect();
+                let (db, schema) = use_namespace(
+                    self.kind,
+                    &parts,
+                    self.schema_after_catalog,
+                    self.database_level,
+                );
+                (db.map(PartSet::To), schema.map(PartSet::To))
+            }
+            None => (Some(PartSet::Unknown), Some(PartSet::Unknown)),
+        }
+    }
 }
 
 /// The database and schema a `USE` of `kind` naming `parts` sets, as the
@@ -288,7 +319,7 @@ impl NamespaceSet {
     /// What it sets where it names what it sets through text the run does
     /// not know ([`Naming::ThroughUnknown`]): each part it sets, the role
     /// among them, not known; how it changes the user, as written.
-    pub(crate) fn named_unknown(&self) -> Self {
+    pub fn named_unknown(&self) -> Self {
         let parts = self.parts();
         NamespaceSet {
             role: self.role.as_ref().map(|_| PartSet::Unknown),
@@ -307,7 +338,7 @@ impl NamespaceSet {
 
     /// The parts of the namespace it sets; both, for a `USE` whose text is
     /// read at its statement.
-    pub(crate) fn parts(&self) -> Vec<ir::SessionPart> {
+    pub fn parts(&self) -> Vec<ir::SessionPart> {
         let mut parts = Vec::new();
         if self.db.is_some() || self.pending.is_some() {
             parts.push(ir::SessionPart::Database);
@@ -449,7 +480,7 @@ impl NamespaceSet {
 
 /// Where a statement [`namespace_set`] reads stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StatementPlace {
+pub enum StatementPlace {
     /// A statement of the script, at any depth.
     Script,
     /// A statement of SQL text a statement runs.
@@ -460,7 +491,7 @@ pub(crate) enum StatementPlace {
 /// to: `USE`, `SET search_path`, `set_config` and their resets, `DISCARD
 /// ALL`, and a change of the session's user. A `USE` the dialect refuses in
 /// SQL text ([`dialect::TextUse::Refused`]) changes nothing there.
-pub(crate) fn namespace_set(
+pub fn namespace_set(
     stmt: &ast::AstStmt,
     sql: &str,
     dialect: &dyn dialect::Dialect,
@@ -533,7 +564,7 @@ pub(crate) fn namespace_set(
         | ast::AstStmt::MssqlGoto(_)
         | ast::AstStmt::MssqlLabel(_)
         | ast::AstStmt::CreateMssqlTrigger(_)
-        | ast::AstStmt::DropMssqlTrigger(_)
+        | ast::AstStmt::DropTrigger(_)
         | ast::AstStmt::MssqlTriggerState(_)
         | ast::AstStmt::Savepoint(_)
         | ast::AstStmt::MssqlBulkInsert(_)
@@ -648,6 +679,7 @@ pub(crate) fn namespace_set(
         | ast::AstStmt::AlterService(_)
         | ast::AstStmt::CreateNotebook(_)
         | ast::AstStmt::CreateSnapshot(_)
+        | ast::AstStmt::CreateClassInstance(_)
         | ast::AstStmt::AlterSnapshot(_)
         | ast::AstStmt::CreateContact(_)
         | ast::AstStmt::AlterContact(_)
@@ -717,8 +749,8 @@ pub(crate) fn namespace_set(
         | ast::AstStmt::AlterSequence(_)
         | ast::AstStmt::CreatePgTrigger(_)
         | ast::AstStmt::PgCreateEventTrigger(_)
+        | ast::AstStmt::PgAlterEventTrigger(_)
         | ast::AstStmt::AlterPgTrigger(_)
-        | ast::AstStmt::DropPgTrigger(_)
         | ast::AstStmt::CreateDomain(_)
         | ast::AstStmt::AlterDomain(_)
         | ast::AstStmt::DropDomain(_)
@@ -1122,6 +1154,7 @@ fn literal_argument(arg: &ast::AstFunctionArg) -> Option<&ast::AstLiteral> {
         | ast::AstFunctionArg::Table { .. }
         | ast::AstFunctionArg::DataType { .. }
         | ast::AstFunctionArg::NonValue { .. }
+        | ast::AstFunctionArg::Stage { .. }
         | ast::AstFunctionArg::Introduced { .. } => None,
     }
 }
@@ -1256,9 +1289,9 @@ fn set_config_call(expr: &ast::AstExpr, sql: &str) -> Option<(ConfigSet, SetScop
 /// unknown where the statement computes the name when it runs; `None` for a
 /// part the session gives where the routine is created, at `created_at`.
 #[derive(Debug, Clone)]
-pub(crate) struct RoutineNamespace {
-    pub(super) db: Option<PartSet<facts::IdentName>>,
-    pub(super) schema: Option<PartSet<facts::IdentName>>,
+pub struct RoutineNamespace {
+    pub db: Option<PartSet<facts::IdentName>>,
+    pub schema: Option<PartSet<facts::IdentName>>,
     pub(super) created_at: u32,
     /// Where the schema it does not write comes from.
     pub(super) schema_from: OwnSchema,
@@ -1267,56 +1300,152 @@ pub(crate) struct RoutineNamespace {
 /// Where the body of a routine that runs in its own namespace takes a
 /// schema its name does not write ([`RoutineNamespace::schema_from`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OwnSchema {
+pub enum OwnSchema {
     /// The session's where the routine is created.
     Created,
-    /// The session's where the routine runs, its name's ignored: SQL
-    /// Server's.
-    Running,
+    /// A query's or a write's names in the routine's own schema, then in this
+    /// one; any other statement's in the session's where the routine runs:
+    /// SQL Server's.
+    OwnThen(&'static str),
 }
 
-/// The namespace `routine`'s body runs in, created by `stmt`, where
-/// `meaning` puts it in the routine's own; not known where the routine's
-/// rights may or may not put it there.
+/// What puts a routine's body in the routine's own namespace
+/// ([`routine_namespace`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnNamespaceBy {
+    /// The dialect, for every run of the routine.
+    Dialect,
+    /// The routine's rights where it is created. A call runs it with the
+    /// rights in force there, which the paths hold at the call.
+    Rights,
+}
+
+/// The namespace `routine`'s body runs in, created by `stmt` in `dialect`,
+/// where the dialect puts it in the routine's own, with what puts it there;
+/// not known where the routine's rights may or may not put it there.
 pub(super) fn routine_namespace(
     routine: ast::DefinedRoutine,
     stmt: &ast::AstStmt,
     sql: &str,
-    meaning: dialect::RoutineBodyNamespace,
-) -> Option<RoutineNamespace> {
+    dialect: &dyn dialect::Dialect,
+) -> Option<(RoutineNamespace, OwnNamespaceBy)> {
+    use crate::statement_runs::Rights;
+    let meaning = dialect.syntax_meaning().routine_body_namespace;
+    let rights = crate::statement_runs::procedure_rights(stmt, dialect);
     let schema_from = OwnSchema::of(meaning);
     // Whether it is the routine's own: `None` for either.
-    let own = match (meaning, routine.kind) {
+    let (own, by) = match (meaning, routine.kind) {
         (
             dialect::RoutineBodyNamespace::RoutineDatabase
-            | dialect::RoutineBodyNamespace::RoutineDatabaseOnly,
+            | dialect::RoutineBodyNamespace::RoutineSchemaThen(_),
             ast::DefinedRoutineKind::Procedure
             | ast::DefinedRoutineKind::Function
             | ast::DefinedRoutineKind::Event,
-        ) => Some(true),
+        ) => (Some(true), OwnNamespaceBy::Dialect),
         (
             dialect::RoutineBodyNamespace::OwnersRightsProcedure,
             ast::DefinedRoutineKind::Procedure,
-        ) => match driver::procedure_rights(stmt) {
-            Some(driver::Rights::Owners) => Some(true),
-            Some(driver::Rights::NotKnown) => None,
-            Some(driver::Rights::Callers) | None => Some(false),
-        },
+        ) => (
+            match rights {
+                Some(Rights::Owners) => Some(true),
+                Some(Rights::NotKnown) => None,
+                Some(Rights::Callers) | None => Some(false),
+            },
+            OwnNamespaceBy::Rights,
+        ),
+        // Where the body is written, the session it is created in is the one
+        // it runs in with either's rights.
+        (dialect::RoutineBodyNamespace::CreationSession, ast::DefinedRoutineKind::Procedure) => (
+            Some(match rights {
+                Some(Rights::Owners) => true,
+                Some(Rights::Callers | Rights::NotKnown) | None => false,
+            }),
+            OwnNamespaceBy::Rights,
+        ),
         (
-            dialect::RoutineBodyNamespace::OwnersRightsProcedure,
-            ast::DefinedRoutineKind::Function | ast::DefinedRoutineKind::Event,
+            dialect::RoutineBodyNamespace::OwnersRightsProcedure
+            | dialect::RoutineBodyNamespace::CreationSession,
+            ast::DefinedRoutineKind::Function,
+        ) => (Some(true), OwnNamespaceBy::Dialect),
+        (
+            dialect::RoutineBodyNamespace::OwnersRightsProcedure
+            | dialect::RoutineBodyNamespace::CreationSession,
+            ast::DefinedRoutineKind::Event,
         )
         | (
             dialect::RoutineBodyNamespace::NotStated,
             ast::DefinedRoutineKind::Procedure
             | ast::DefinedRoutineKind::Function
             | ast::DefinedRoutineKind::Event,
-        ) => Some(false),
+        ) => (Some(false), OwnNamespaceBy::Dialect),
     };
-    match own {
+    let own = match own {
         Some(false) => None,
-        Some(true) => written_namespace(routine, stmt, sql, schema_from),
+        Some(true) => own_namespace(routine, stmt, sql, meaning),
         None => Some(RoutineNamespace::unknown(stmt.span().start, schema_from)),
+    };
+    own.map(|own| (own, by))
+}
+
+/// The namespace of `routine`'s own that `meaning` runs its body in: the one
+/// its name writes, or the session's where `stmt` creates it.
+pub(super) fn own_namespace(
+    routine: ast::DefinedRoutine,
+    stmt: &ast::AstStmt,
+    sql: &str,
+    meaning: dialect::RoutineBodyNamespace,
+) -> Option<RoutineNamespace> {
+    let schema_from = OwnSchema::of(meaning);
+    match meaning {
+        dialect::RoutineBodyNamespace::CreationSession => Some(RoutineNamespace {
+            db: None,
+            schema: None,
+            created_at: stmt.span().start,
+            schema_from,
+        }),
+        dialect::RoutineBodyNamespace::RoutineDatabase
+        | dialect::RoutineBodyNamespace::OwnersRightsProcedure
+        | dialect::RoutineBodyNamespace::RoutineSchemaThen(_)
+        | dialect::RoutineBodyNamespace::NotStated => {
+            written_namespace(routine.name_span, stmt, sql, schema_from)
+        }
+    }
+}
+
+/// The namespace the body of the trigger `stmt` creates runs in, where
+/// `meaning` puts a module's query in the module's own schema: a trigger is in
+/// that of the table it is on.
+pub(super) fn trigger_namespace(
+    stmt: &ast::AstStmt,
+    sql: &str,
+    meaning: dialect::RoutineBodyNamespace,
+) -> Option<(RoutineNamespace, OwnNamespaceBy)> {
+    let schema_from = OwnSchema::of(meaning);
+    let (ast::AstStmt::CreateMssqlTrigger(trigger), OwnSchema::OwnThen(_)) = (stmt, schema_from)
+    else {
+        return None;
+    };
+    // A database's or the server's is in no schema.
+    if trigger.ddl_scope.is_some() {
+        return None;
+    }
+    let own = written_namespace(trigger.target_span, stmt, sql, schema_from)?;
+    Some((own, OwnNamespaceBy::Dialect))
+}
+
+/// Whether the names `stmt` writes are of what it runs, makes, alters or
+/// drops, not of a query, a write or a value.
+pub(super) fn names_no_query(stmt: &ast::AstStmt) -> bool {
+    use ir::lower_dispatch::StatementRoute;
+    match ir::lower_dispatch::route(stmt) {
+        StatementRoute::Ddl => {
+            matches!(stmt, ast::AstStmt::MssqlExec(_))
+                || facts::secrets::script_values(stmt).is_empty()
+        }
+        StatementRoute::Relational
+        | StatementRoute::Session
+        | StatementRoute::Opaque
+        | StatementRoute::Separator => false,
     }
 }
 
@@ -1325,9 +1454,10 @@ impl OwnSchema {
     /// `meaning`.
     pub(super) fn of(meaning: dialect::RoutineBodyNamespace) -> Self {
         match meaning {
-            dialect::RoutineBodyNamespace::RoutineDatabaseOnly => OwnSchema::Running,
+            dialect::RoutineBodyNamespace::RoutineSchemaThen(then) => OwnSchema::OwnThen(then),
             dialect::RoutineBodyNamespace::RoutineDatabase
             | dialect::RoutineBodyNamespace::OwnersRightsProcedure
+            | dialect::RoutineBodyNamespace::CreationSession
             | dialect::RoutineBodyNamespace::NotStated => OwnSchema::Created,
         }
     }
@@ -1338,27 +1468,24 @@ impl RoutineNamespace {
     fn unknown(created_at: u32, schema_from: OwnSchema) -> Self {
         RoutineNamespace {
             db: Some(PartSet::Unknown),
-            schema: match schema_from {
-                OwnSchema::Created => Some(PartSet::Unknown),
-                OwnSchema::Running => None,
-            },
+            schema: Some(PartSet::Unknown),
             created_at,
             schema_from,
         }
     }
 }
 
-/// The namespace the name of `routine`, created by `stmt`, writes: each
-/// part it writes, the schema taken as `schema_from` says; every part not
-/// known where the name is built at run time or is not one to three parts.
-pub(super) fn written_namespace(
-    routine: ast::DefinedRoutine,
+/// The namespace the name at `name` of an object `stmt` creates writes: each
+/// part it writes; every part not known where the name is built at run time
+/// or is not one to three parts.
+fn written_namespace(
+    name: lexer::token::Span,
     stmt: &ast::AstStmt,
     sql: &str,
     schema_from: OwnSchema,
 ) -> Option<RoutineNamespace> {
     let created_at = stmt.span().start;
-    let raw = ir::utils::slice_span(sql, routine.name_span)?.trim();
+    let raw = ir::utils::slice_span(sql, name)?.trim();
     let unknown = RoutineNamespace::unknown(created_at, schema_from);
     if ir::utils::written_at_run_time(raw) {
         return Some(unknown);
@@ -1377,10 +1504,7 @@ pub(super) fn written_namespace(
     };
     Some(RoutineNamespace {
         db: db.map(PartSet::To),
-        schema: match schema_from {
-            OwnSchema::Created => schema.map(PartSet::To),
-            OwnSchema::Running => None,
-        },
+        schema: schema.map(PartSet::To),
         created_at,
         schema_from,
     })
@@ -1482,7 +1606,7 @@ pub(super) fn use_target_components(sql: &str, span: lexer::token::Span) -> Vec<
 }
 
 /// Whether two names are one as the session holds them.
-pub(super) fn same_name(a: &facts::IdentName, b: &facts::IdentName) -> bool {
+pub fn same_name(a: &facts::IdentName, b: &facts::IdentName) -> bool {
     a.raw == b.raw && a.normalized == b.normalized
 }
 

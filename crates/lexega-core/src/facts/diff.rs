@@ -209,17 +209,31 @@ pub enum DiffEvent {
 
     // ───────────── Projection ─────────────
     /// A column the head's result has that the baseline's has under no
-    /// name and with no equal value. `table` is the relation the
-    /// statement makes, empty for a query.
+    /// name and with no equal value, or one the head's `CREATE TABLE` lists
+    /// and the baseline's does not. `table` is the relation the statement
+    /// makes, empty for a query.
     ColumnProjected {
         table: TableRef,
         column: ColumnRef,
     },
     /// A column the baseline's result has that the head's has under no
-    /// name and with no equal value.
+    /// name and with no equal value, or one the baseline's `CREATE TABLE`
+    /// lists and the head's does not.
     ColumnUnprojected {
         table: TableRef,
         column: ColumnRef,
+    },
+    /// A column both sides' `CREATE TABLE` lists, by name, with another
+    /// type; two names the dialect gives one type (Snowflake's `INT` and
+    /// `NUMBER(38, 0)`) are no change. `column` is the head's.
+    ColumnTypeChanged {
+        table: TableRef,
+        column: ColumnRef,
+        baseline: DataType,
+        head: DataType,
+        /// The head's type holds every value the baseline's does
+        /// (`VARCHAR(20)` to `VARCHAR(50)`, `INT` to `BIGINT`).
+        widens: bool,
     },
     /// A result column the head gives another name, its value unchanged.
     ColumnRenamed {
@@ -678,6 +692,7 @@ impl DiffEvent {
             | DiffEvent::JoinConditionChanged { .. }
             | DiffEvent::ColumnProjected { .. }
             | DiffEvent::ColumnUnprojected { .. }
+            | DiffEvent::ColumnTypeChanged { .. }
             | DiffEvent::ColumnRenamed { .. }
             | DiffEvent::StarProjectionAdded { .. }
             | DiffEvent::StarProjectionRemoved { .. }
@@ -738,7 +753,8 @@ impl DiffEvent {
             return block.source_span;
         }
         match self {
-            DiffEvent::ColumnProjected { column, .. } => column.source_span,
+            DiffEvent::ColumnProjected { column, .. }
+            | DiffEvent::ColumnTypeChanged { column, .. } => column.source_span,
             DiffEvent::ColumnRenamed { head, .. } => head.source_span,
             DiffEvent::ProjectionItemChanged { output, .. } => {
                 output.as_ref().and_then(|output| output.source_span)
@@ -926,6 +942,11 @@ pub struct DiffStatementSnapshot {
 
     /// LIMIT literal value if present and statically known.
     pub limit_value: Option<u64>,
+
+    /// The facts of each query nested in an expression of this side, each
+    /// once. A subquery's `inner_facts` holds its query's place here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_queries: Vec<super::query::QueryFacts>,
 }
 
 /// Clauses that may be present in a SELECT scope; used by

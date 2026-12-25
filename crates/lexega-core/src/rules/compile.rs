@@ -30,7 +30,7 @@ use super::predicate::{
     FieldName, FieldPath, NumericOp, ParseError, Predicate, PredicateLiteral, Quantifier,
     ScalarMatch, ScalarOp,
 };
-use crate::facts::{LiteralValue, RuleCategory, StatementKind};
+use crate::facts::{FactValue, LiteralValue, RuleCategory, StatementKind};
 // Only the test-gated `matches`/`evaluate_with_explain` take typed facts.
 #[cfg(test)]
 use crate::facts::StatementFacts;
@@ -173,6 +173,9 @@ pub struct CompiledPredicate {
     /// Whether the predicate reads a fact a reasoning provider supplies
     /// (see `super::depth::reads_reasoning`).
     reads_reasoning: bool,
+    /// Whether it reads a fact a build that reads a script along its paths
+    /// supplies (see `super::depth::reads_path_facts`).
+    reads_path_facts: bool,
 }
 
 /// Engine-internal witness during predicate evaluation.
@@ -194,7 +197,7 @@ pub struct CompiledPredicate {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WitnessCandidate<'v> {
     pub(crate) path: String,
-    pub(crate) value: &'v Value,
+    pub(crate) value: FactValue<'v>,
     pub(crate) from_each: bool,
 }
 
@@ -246,7 +249,8 @@ impl CompiledPredicate {
 
     fn run<'v>(&self, value: &'v Value, trace: Option<&mut ExplainTrace>) -> EvalResult<'v> {
         let mut witnesses = Vec::new();
-        if evaluate_node(&self.eval, value, &mut witnesses, Prefix::Root, trace) {
+        let facts = FactValue::of(value);
+        if evaluate_node(&self.eval, facts, &mut witnesses, Prefix::Root, trace) {
             EvalResult::Match { witnesses }
         } else {
             EvalResult::NoMatch
@@ -271,11 +275,19 @@ impl CompiledPredicate {
         self.category
     }
 
-    /// Whether this rule reads a fact a reasoning provider supplies.
-    /// Under recognition alone such a rule evaluates that fact at its
-    /// default, so it can stay silent or report more coarsely than it
-    /// would with a provider.
+    /// Whether this rule reads a fact a reasoning provider supplies: one
+    /// analysis gives ([`Self::reads_analysis`]), or one a build that reads
+    /// a script along its paths gives. Under recognition alone such a rule
+    /// evaluates that fact as the statement and the catalog give it, so it
+    /// can stay silent or report more coarsely than it would with a
+    /// provider.
     pub fn reads_reasoning(&self) -> bool {
+        self.reads_reasoning || self.reads_path_facts
+    }
+
+    /// Whether this rule reads a fact analysis gives
+    /// ([`crate::facts::reasoning::REASONING_FIELDS`]).
+    pub fn reads_analysis(&self) -> bool {
         self.reads_reasoning
     }
 
@@ -367,6 +379,7 @@ fn build_compiled(
     let kind_gate = predicate_kind_gate(predicate);
     let category = super::category::category_of_rule(predicate);
     let reads_reasoning = super::depth::reads_reasoning(predicate);
+    let reads_path_facts = super::depth::reads_path_facts(predicate);
     let eval = Arc::new(build_evaluator(predicate, lists)?);
     Ok(CompiledPredicate {
         eval,
@@ -374,6 +387,7 @@ fn build_compiled(
         kind_gate,
         category,
         reads_reasoning,
+        reads_path_facts,
     })
 }
 
@@ -1389,7 +1403,7 @@ impl Prefix<'_> {
 
 fn evaluate_node<'v>(
     eval: &Evaluator,
-    value: &'v Value,
+    value: FactValue<'v>,
     witnesses: &mut Vec<WitnessCandidate<'v>>,
     prefix: Prefix<'_>,
     mut trace: Option<&mut ExplainTrace>,
@@ -1518,11 +1532,11 @@ fn fold_string_literal(
 fn evaluate_scalar(
     s: &ScalarMatch,
     lists: &[ValueList],
-    root: &Value,
+    root: FactValue<'_>,
     prefix: Prefix<'_>,
     mut trace: Option<&mut ExplainTrace>,
 ) -> bool {
-    let resolved = resolve_path(root, &s.path);
+    let resolved = resolve_path(root, &s.path).map(FactValue::value);
     // The composed path string is only ever read inside the explain
     // trace branches below; scalars never emit witnesses. Build it
     // lazily so the hot path (`trace: None`) skips the allocation —
@@ -1592,7 +1606,7 @@ fn evaluate_scalar(
             }
         }
         (ScalarOp::AllInField(field), left) => {
-            pass = all_in(*left, resolve_path(root, field));
+            pass = all_in(*left, resolve_path(root, field).map(FactValue::value));
             if let Some(t) = trace.as_deref_mut() {
                 let actual = left.map_or_else(|| "absent".to_string(), |v| t.render_actual(v));
                 if pass {
@@ -1861,7 +1875,7 @@ fn render_literal_for_trace(lit: &PredicateLiteral) -> String {
 fn evaluate_relational<'v>(
     path: &FieldPath,
     quantified: &Quantified,
-    root: &'v Value,
+    root: FactValue<'v>,
     witnesses: &mut Vec<WitnessCandidate<'v>>,
     prefix: Prefix<'_>,
     mut trace: Option<&mut ExplainTrace>,
@@ -1874,9 +1888,9 @@ fn evaluate_relational<'v>(
     } else {
         String::new()
     };
-    let arr = match resolved {
-        Some(Value::Array(arr)) => arr,
-        Some(_) => {
+    let items = match resolved.map(FactValue::items) {
+        Some(Some(items)) => items,
+        Some(None) => {
             // Path resolves but isn't an array. `count: { eq: 0 }` on a
             // non-array still falls through to the array-shape check
             // below — treat as zero-length collection for count only.
@@ -1916,10 +1930,10 @@ fn evaluate_relational<'v>(
         }
     };
 
-    let total = arr.len();
+    let total = items.len();
     match quantified {
         Quantified::Exists(inner_eval) => {
-            for (i, item) in arr.iter().enumerate() {
+            for (i, item) in items.enumerate() {
                 let mut local = Vec::new();
                 let item_prefix = Prefix::Item(&field, i);
                 if evaluate_node(
@@ -1968,13 +1982,13 @@ fn evaluate_relational<'v>(
             // available as `none: !P` and already returns true on
             // empty — using that there is the principled way to
             // express vacuous-on-empty.
-            if arr.is_empty() {
+            if total == 0 {
                 if let Some(t) = trace.as_deref_mut() {
                     t.record_unmatched(&path_text, UnmatchReason::AllEmpty);
                 }
                 return false;
             }
-            for (i, item) in arr.iter().enumerate() {
+            for (i, item) in items.enumerate() {
                 let mut local = Vec::new();
                 if !evaluate_node(
                     inner_eval,
@@ -2007,7 +2021,7 @@ fn evaluate_relational<'v>(
             true
         }
         Quantified::None(inner_eval) => {
-            for (i, item) in arr.iter().enumerate() {
+            for (i, item) in items.enumerate() {
                 let mut discard = Vec::new();
                 if evaluate_node(
                     inner_eval,
@@ -2047,7 +2061,7 @@ fn evaluate_relational<'v>(
             // only over these — not the intermediate `exists:`
             // witnesses gathered along the predicate path.
             let mut witness_count = 0usize;
-            for (i, item) in arr.iter().enumerate() {
+            for (i, item) in items.enumerate() {
                 let mut local = Vec::new();
                 let item_prefix = Prefix::Item(&field, i);
                 if evaluate_node(
@@ -2088,7 +2102,7 @@ fn evaluate_relational<'v>(
             any
         }
         Quantified::Count(op) => {
-            let actual = arr.len() as u64;
+            let actual = total as u64;
             let pass = numeric_match(op, actual);
             if let Some(t) = trace {
                 if pass {
@@ -2106,20 +2120,13 @@ fn evaluate_relational<'v>(
 // Path resolution.
 // ─────────────────────────────────────────────────────────────────────
 
-fn resolve_path<'a>(root: &'a Value, path: &FieldPath) -> Option<&'a Value> {
-    let mut current = root;
-    for seg in &path.segments {
-        match (current, seg) {
-            (Value::Object(map), FieldName::Named(name)) => {
-                current = map.get(name)?;
-            }
-            (Value::Array(arr), FieldName::Index(i)) => {
-                current = arr.get(*i as usize)?;
-            }
-            _ => return None,
-        }
-    }
-    Some(current)
+fn resolve_path<'a>(root: FactValue<'a>, path: &FieldPath) -> Option<FactValue<'a>> {
+    path.segments
+        .iter()
+        .try_fold(root, |current, seg| match seg {
+            FieldName::Named(name) => current.field(name),
+            FieldName::Index(i) => current.item(*i as usize),
+        })
 }
 
 fn compose_path(prefix: &str, path: &FieldPath) -> String {
@@ -2412,6 +2419,7 @@ mod tests {
             script_context: ScriptContext::default(),
             diff: None,
             locations: Vec::new(),
+            nested_queries: Vec::new(),
         }
     }
 
@@ -3038,7 +3046,7 @@ any_of:
             };
             let got: Vec<(&str, bool, &Value)> = witnesses
                 .iter()
-                .map(|w| (w.path.as_str(), w.from_each, w.value))
+                .map(|w| (w.path.as_str(), w.from_each, w.value.value()))
                 .collect();
             let want: Vec<(&str, bool, &Value)> =
                 expected.iter().map(|(p, e, v)| (*p, *e, v)).collect();

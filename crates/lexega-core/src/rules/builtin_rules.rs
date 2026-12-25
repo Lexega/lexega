@@ -181,6 +181,8 @@ mod tests {
             "credential_references": {"patterns": [
                 "${*}", "{{*}}", "$(*)", "vault:*", "arn:aws:secretsmanager:*", "arn:aws:ssm:*"
             ]},
+            "rebuilt_schemas": {"values": ["<none>"]},
+            "rebuilt_tables": {"values": ["<none>"]},
         }))
         .expect("list entries deserialize");
         let expected = define_builtin_lists(entries).expect("lists define");
@@ -188,12 +190,17 @@ mod tests {
         assert_eq!(lists, &expected);
         assert_eq!(
             lists.names().collect::<Vec<_>>(),
-            ["credential_dummies", "credential_references"]
+            [
+                "credential_dummies",
+                "credential_references",
+                "rebuilt_schemas",
+                "rebuilt_tables"
+            ]
         );
     }
 
     #[test]
-    fn builtin_list_rule_ids_are_the_twenty_four() {
+    fn builtin_list_rule_ids_are_the_rules_that_test_a_list() {
         let expected: BTreeSet<String> = [
             "CRED-AWS-LEAK",
             "CRED-PWD-LEAK",
@@ -219,6 +226,14 @@ mod tests {
             "MSSQL-SIGNATURE-INLINE-PASSWORD",
             "MSSQL-SERVICE-MASTER-KEY-INLINE-PASSWORD",
             "MSSQL-LINKEDSRV-LOGIN-CRED",
+            "DBX-LOAD-OVERWRITE",
+            "DML-WRITE-UNBOUNDED",
+            "TBL-DROP",
+            "TBL-OVERWRITE",
+            "TBL-OVERWRITE-PARTITION",
+            "TBL-OVERWRITE-WHERE",
+            "TBL-REPLACE",
+            "TBL-TRUNCATE",
         ]
         .into_iter()
         .map(String::from)

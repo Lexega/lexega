@@ -50,7 +50,7 @@ fn snowflake_block_union() {
         "BEGIN SELECT 1 FROM a UNION SELECT 2 FROM b; END;",
         snowflake(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Union));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
 }
 
 #[test]
@@ -59,8 +59,8 @@ fn snowflake_block_union_all() {
         "BEGIN SELECT 1 FROM a UNION ALL SELECT 2 FROM b; END;",
         snowflake(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Union));
-    assert!(matches!(set.modifier, AstSetModifier::All));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
+    assert!(matches!(set.rest[0].modifier, AstSetModifier::All));
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn snowflake_block_intersect() {
         "BEGIN SELECT 1 FROM a INTERSECT SELECT 2 FROM b; END;",
         snowflake(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Intersect));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Intersect));
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn snowflake_block_except() {
         "BEGIN SELECT 1 FROM a EXCEPT SELECT 2 FROM b; END;",
         snowflake(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Except));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Except));
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn snowflake_block_minus() {
         "BEGIN SELECT 1 FROM a MINUS SELECT 2 FROM b; END;",
         snowflake(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Minus));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Minus));
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn snowflake_block_parenthesised_branch() {
         "BEGIN SELECT 1 FROM a UNION (SELECT 2 FROM b); END;",
         snowflake(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Union));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
 }
 
 #[test]
@@ -115,8 +115,8 @@ fn snowflake_block_chain_of_three() {
         "BEGIN SELECT 1 FROM a UNION SELECT 2 FROM b UNION ALL SELECT 3 FROM c; END;",
         snowflake(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Union));
-    assert!(matches!(&*set.left, AstStmt::SetSelect(_)));
+    assert_eq!(set.rest.len(), 2);
+    assert!(matches!(set.rest[1].op, AstSetOpKind::Union));
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn postgres_do_block_union() {
         "DO $$ BEGIN SELECT 1 FROM a UNION ALL SELECT 2 FROM b; END $$;",
         postgres(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Union));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
 }
 
 #[test]
@@ -142,7 +142,7 @@ fn postgres_do_block_except_with_order_by() {
         "DO $$ BEGIN SELECT x FROM a EXCEPT SELECT x FROM b ORDER BY x; END $$;",
         postgres(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Except));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Except));
     assert!(set.order_by.is_some());
 }
 
@@ -152,7 +152,7 @@ fn bigquery_block_union() {
         "BEGIN SELECT 1 FROM a UNION ALL SELECT 2 FROM b; END;",
         bigquery(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Union));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn bigquery_block_intersect_distinct() {
         "BEGIN SELECT 1 FROM a INTERSECT DISTINCT SELECT 2 FROM b; END;",
         bigquery(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Intersect));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Intersect));
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn databricks_block_union() {
         "BEGIN SELECT 1 FROM a UNION SELECT 2 FROM b; END;",
         databricks(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Union));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
 }
 
 #[test]
@@ -179,7 +179,7 @@ fn databricks_block_except() {
         "BEGIN SELECT 1 FROM a EXCEPT SELECT 2 FROM b; END;",
         databricks(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Except));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Except));
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn mysql_routine_body_union() {
         "CREATE PROCEDURE p() BEGIN SELECT 1 FROM a UNION SELECT 2 FROM b; END;",
         mysql(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Union));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn mysql_routine_body_union_all_limit() {
 #[test]
 fn mssql_begin_end_union() {
     let set = body_set_select("BEGIN SELECT 1 FROM a UNION SELECT 2 FROM b; END", mssql());
-    assert!(matches!(set.op, AstSetOpKind::Union));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
 }
 
 #[test]
@@ -212,5 +212,5 @@ fn mssql_procedure_body_except() {
         "CREATE PROCEDURE p AS BEGIN SELECT 1 FROM a EXCEPT SELECT 2 FROM b; END",
         mssql(),
     );
-    assert!(matches!(set.op, AstSetOpKind::Except));
+    assert!(matches!(set.rest[0].op, AstSetOpKind::Except));
 }

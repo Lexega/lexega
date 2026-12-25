@@ -6273,7 +6273,7 @@ fn take_leading_with(query: &mut AstStmt, tokens: &[Token]) -> Option<AstWithCla
         if set.paren_span.is_some() {
             return None;
         }
-        return take_leading_with(&mut set.left, tokens);
+        return take_leading_with(&mut set.first, tokens);
     }
     let AstStmt::Select(select) = query else {
         return None;

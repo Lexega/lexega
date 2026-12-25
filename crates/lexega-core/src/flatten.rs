@@ -47,11 +47,7 @@ pub fn flatten_stmts_for_rules<'a>(stmt: &'a ast::AstStmt, out: &mut Vec<&'a ast
 /// The writes a `WITH` clause runs: each CTE whose body is an `INSERT`,
 /// `UPDATE`, `DELETE` or `MERGE`, flattened as a statement held by
 /// `parent`. A CTE that queries is read as part of its statement's query.
-fn flatten_writing_ctes<'a>(
-    with: Option<&'a ast::AstWithClause>,
-    parent: Option<usize>,
-    out: &mut Vec<(&'a ast::AstStmt, Option<usize>)>,
-) {
+fn writing_ctes<'a>(with: Option<&'a ast::AstWithClause>, held: &mut Vec<&'a ast::AstStmt>) {
     for item in with.into_iter().flat_map(|with| &with.ctes) {
         match item {
             ast::CteItem::Cte(cte) => {
@@ -62,7 +58,7 @@ fn flatten_writing_ctes<'a>(
                         | ast::AstStmt::Delete(_)
                         | ast::AstStmt::Merge(_)
                 ) {
-                    flatten_statement_tree(&cte.query, parent, out);
+                    held.push(&cte.query);
                 }
             }
             // A template block's CTEs are read once it is rendered.
@@ -175,7 +171,7 @@ pub(crate) fn with_ctes_around(
 
 /// [`flatten_stmts_for_rules`], each statement with the index in `out` of
 /// the statement that holds it: in a body, or in a value it evaluates.
-pub(crate) fn flatten_statement_tree<'a>(
+pub fn flatten_statement_tree<'a>(
     stmt: &'a ast::AstStmt,
     parent: Option<usize>,
     out: &mut Vec<(&'a ast::AstStmt, Option<usize>)>,
@@ -191,6 +187,15 @@ pub(crate) fn flatten_statement_tree<'a>(
             flatten_statement_tree(s, me, out);
         }
     }
+    for held in held_statements(stmt) {
+        flatten_statement_tree(held, me, out);
+    }
+}
+
+/// The statements `stmt` holds beside its bodies, each a statement of its
+/// own run where `stmt` runs, in order.
+pub(crate) fn held_statements(stmt: &ast::AstStmt) -> Vec<&ast::AstStmt> {
+    let mut held: Vec<&ast::AstStmt> = Vec::new();
     match stmt {
         // T-SQL CETAS (`CREATE EXTERNAL TABLE … AS <query>`): recurse the egress
         // query so its reads/predicates are rule-evaluated — the query's results
@@ -198,13 +203,13 @@ pub(crate) fn flatten_statement_tree<'a>(
         // no `AS` query (`None`) and are leaves.
         ast::AstStmt::CreateExternalTable(c) => {
             if let Some(Ok(q)) = c.as_query.as_ref() {
-                flatten_statement_tree(q, me, out);
+                held.push(q);
             }
         }
         // Redshift `UNLOAD ('<query>')`: the query its literal holds, where it
         // was read, is a statement of its own, as CETAS's is.
         ast::AstStmt::Unload { source, .. } => match source {
-            Ok(ast::AstUnloadSource::Subquery(q)) => flatten_statement_tree(q, me, out),
+            Ok(ast::AstUnloadSource::Subquery(q)) => held.push(q),
             Ok(ast::AstUnloadSource::Table { .. }) | Err(_) => {}
         },
         // PostgreSQL `PREPARE name AS <stmt>`: the statement it holds is
@@ -212,7 +217,7 @@ pub(crate) fn flatten_statement_tree<'a>(
         // SQL text, read as the SQL text a script runs.
         ast::AstStmt::PgPrepare(p) => {
             if p.from_expr.is_none() {
-                flatten_statement_tree(&p.body, me, out);
+                held.push(&p.body);
             }
         }
         // The value an assignment or a DECLARE default takes runs the
@@ -222,22 +227,22 @@ pub(crate) fn flatten_statement_tree<'a>(
         ast::AstStmt::Assign { expr, .. }
         | ast::AstStmt::Let { expr, .. }
         | ast::AstStmt::Async { job: expr, .. } => {
-            flatten_statements_held_in(expr, me, out);
+            held.extend(ir::dynamic_sql::collect_inner_stmts_from_expr(expr));
         }
         ast::AstStmt::Declare { variables, .. } => {
             for expr in variables.iter().filter_map(|v| v.default_expr.as_deref()) {
-                flatten_statements_held_in(expr, me, out);
+                held.extend(ir::dynamic_sql::collect_inner_stmts_from_expr(expr));
             }
         }
         ast::AstStmt::SetVariable { values, .. } => {
             for expr in values {
-                flatten_statements_held_in(expr, me, out);
+                held.extend(ir::dynamic_sql::collect_inner_stmts_from_expr(expr));
             }
         }
         ast::AstStmt::MysqlSet(s) => match &s.kind {
             ast::AstMysqlSetKind::Assignments(assignments) => {
                 for a in assignments {
-                    flatten_statements_held_in(&a.value, me, out);
+                    held.extend(ir::dynamic_sql::collect_inner_stmts_from_expr(&a.value));
                 }
             }
             ast::AstMysqlSetKind::Names(_)
@@ -249,17 +254,17 @@ pub(crate) fn flatten_statement_tree<'a>(
         },
         ast::AstStmt::Return { expr, .. } => {
             if let Some(expr) = expr.as_deref() {
-                flatten_statements_held_in(expr, me, out);
+                held.extend(ir::dynamic_sql::collect_inner_stmts_from_expr(expr));
             }
         }
         // A data-modifying CTE (PostgreSQL `WITH d AS (DELETE … RETURNING
         // *) SELECT …`) runs its write whatever the statement around it
         // reads: the write is a statement of its own.
-        ast::AstStmt::Select(s) => flatten_writing_ctes(s.with_clause.as_deref(), me, out),
-        ast::AstStmt::Insert(s) => flatten_writing_ctes(s.with_clause.as_ref(), me, out),
-        ast::AstStmt::Update(s) => flatten_writing_ctes(s.with_clause.as_ref(), me, out),
-        ast::AstStmt::Delete(s) => flatten_writing_ctes(s.with_clause.as_ref(), me, out),
-        ast::AstStmt::Merge(s) => flatten_writing_ctes(s.with_clause.as_ref(), me, out),
+        ast::AstStmt::Select(s) => writing_ctes(s.with_clause.as_deref(), &mut held),
+        ast::AstStmt::Insert(s) => writing_ctes(s.with_clause.as_ref(), &mut held),
+        ast::AstStmt::Update(s) => writing_ctes(s.with_clause.as_ref(), &mut held),
+        ast::AstStmt::Delete(s) => writing_ctes(s.with_clause.as_ref(), &mut held),
+        ast::AstStmt::Merge(s) => writing_ctes(s.with_clause.as_ref(), &mut held),
         // No statement held beside the bodies read above.
         ast::AstStmt::Block(_)
         | ast::AstStmt::DeclareHandler(_)
@@ -417,6 +422,7 @@ pub(crate) fn flatten_statement_tree<'a>(
         | ast::AstStmt::CreatePgPolicy(_)
         | ast::AstStmt::CreatePgTrigger(_)
         | ast::AstStmt::PgCreateEventTrigger(_)
+        | ast::AstStmt::PgAlterEventTrigger(_)
         | ast::AstStmt::CreatePipe(_)
         | ast::AstStmt::CreateProjectionPolicy(_)
         | ast::AstStmt::CreateJoinPolicy(_)
@@ -459,12 +465,11 @@ pub(crate) fn flatten_statement_tree<'a>(
         | ast::AstStmt::DropExternalAccessIntegration(_)
         | ast::AstStmt::DropExternalLocation(_)
         | ast::AstStmt::DropMaskingPolicy(_)
-        | ast::AstStmt::DropMssqlTrigger(_)
+        | ast::AstStmt::DropTrigger(_)
         | ast::AstStmt::MssqlTriggerState(_)
         | ast::AstStmt::DropNetworkPolicy(_)
         | ast::AstStmt::DropPasswordPolicy(_)
         | ast::AstStmt::DropPgPolicy(_)
-        | ast::AstStmt::DropPgTrigger(_)
         | ast::AstStmt::DropPipe(_)
         | ast::AstStmt::DropProjectionPolicy(_)
         | ast::AstStmt::DropJoinPolicy(_)
@@ -591,6 +596,7 @@ pub(crate) fn flatten_statement_tree<'a>(
         | ast::AstStmt::AlterService(_)
         | ast::AstStmt::CreateNotebook(_)
         | ast::AstStmt::CreateSnapshot(_)
+        | ast::AstStmt::CreateClassInstance(_)
         | ast::AstStmt::AlterSnapshot(_)
         | ast::AstStmt::CreateContact(_)
         | ast::AstStmt::AlterContact(_)
@@ -615,18 +621,7 @@ pub(crate) fn flatten_statement_tree<'a>(
         | ast::AstStmt::Use(_)
         | ast::AstStmt::Vacuum(_) => {}
     }
-}
-
-/// Push every statement `expr` holds: a query (scalar, `EXISTS`, `IN`) and
-/// dynamic SQL (`EXECUTE IMMEDIATE …`).
-fn flatten_statements_held_in<'a>(
-    expr: &'a ast::AstExpr,
-    parent: Option<usize>,
-    out: &mut Vec<(&'a ast::AstStmt, Option<usize>)>,
-) {
-    for inner in ir::dynamic_sql::collect_inner_stmts_from_expr(expr) {
-        flatten_statement_tree(inner, parent, out);
-    }
+    held
 }
 
 /// Recursively walk an [`ast::AstStmt`] subtree, collecting every

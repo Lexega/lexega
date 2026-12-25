@@ -110,7 +110,7 @@ pub(crate) struct IrStorageLocation {
 /// The public-facts equivalent in
 /// `src/facts/ddl.rs::VolumeAlterAction` is projected from this enum at
 /// the single boundary point in
-/// `src/facts/extract.rs::project_volume_alter_action`. The two shapes
+/// `src/facts/extract/databricks.rs::project_volume_alter_action`. The two shapes
 /// are 1:1 today; the IR-side type stays `pub(crate)` so future
 /// engine-internal divergence does not leak into the public schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

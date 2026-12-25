@@ -155,7 +155,7 @@ fn records(sql: &str) -> Vec<lexega_core::facts::StatementFacts> {
         .expect("analyzes")
         .statement_traces
         .into_iter()
-        .filter_map(|trace| trace.facts)
+        .filter_map(|trace| trace.facts.map(|facts| *facts))
         .collect()
 }
 

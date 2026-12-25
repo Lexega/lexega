@@ -568,9 +568,9 @@ pub struct SyntaxCreatePgTriggerStmtId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SyntaxAlterPgTriggerStmtId(pub u32);
 
-/// ID for a DROP TRIGGER statement syntax node (PostgreSQL)
+/// ID for a DROP TRIGGER statement syntax node
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SyntaxDropPgTriggerStmtId(pub u32);
+pub struct SyntaxDropTriggerStmtId(pub u32);
 
 /// ID for a CREATE DOMAIN statement syntax node (PostgreSQL)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2926,23 +2926,28 @@ pub struct SyntaxAlterPgTriggerStmt {
     pub span: Span,
 }
 
-/// PostgreSQL DROP TRIGGER statement CST
+/// DROP TRIGGER statement CST
 #[derive(Debug, Clone)]
-pub struct SyntaxDropPgTriggerStmt {
+pub struct SyntaxDropTriggerStmt {
     /// DROP keyword token
     pub drop_keyword: TokenId,
+    /// EVENT keyword token (`DROP EVENT TRIGGER`)
+    pub event_keyword: Option<TokenId>,
     /// TRIGGER keyword token
     pub trigger_keyword: TokenId,
     /// IF keyword token (if IF EXISTS)
     pub if_keyword: Option<TokenId>,
     /// EXISTS keyword token (if IF EXISTS)
     pub exists_keyword: Option<TokenId>,
-    /// Trigger name span
-    pub trigger_name_span: Span,
+    /// The trigger names, from the first's start to the last's end
+    pub names_span: Span,
     /// ON keyword token
-    pub on_keyword: TokenId,
-    /// Table name span
-    pub table_name_span: Span,
+    pub on_keyword: Option<TokenId>,
+    /// The words after `ON` that name no table: `DATABASE`, or `ALL` and
+    /// `SERVER`
+    pub on_scope_keywords: Vec<TokenId>,
+    /// CASCADE or RESTRICT keyword token
+    pub cascade_keyword: Option<TokenId>,
     /// Entire statement span
     pub span: Span,
 }
@@ -3206,7 +3211,7 @@ pub struct SyntaxArena {
     pub alter_sequence_stmts: Vec<SyntaxAlterSequenceStmt>,
     pub create_pg_trigger_stmts: Vec<SyntaxCreatePgTriggerStmt>,
     pub alter_pg_trigger_stmts: Vec<SyntaxAlterPgTriggerStmt>,
-    pub drop_pg_trigger_stmts: Vec<SyntaxDropPgTriggerStmt>,
+    pub drop_trigger_stmts: Vec<SyntaxDropTriggerStmt>,
     pub create_domain_stmts: Vec<SyntaxCreateDomainStmt>,
     pub alter_domain_stmts: Vec<SyntaxAlterDomainStmt>,
     pub drop_domain_stmts: Vec<SyntaxDropDomainStmt>,
@@ -5001,20 +5006,17 @@ impl SyntaxArena {
         &self.alter_pg_trigger_stmts[id.0 as usize]
     }
 
-    pub fn alloc_drop_pg_trigger_stmt(
+    pub fn alloc_drop_trigger_stmt(
         &mut self,
-        node: SyntaxDropPgTriggerStmt,
-    ) -> SyntaxDropPgTriggerStmtId {
-        let id = SyntaxDropPgTriggerStmtId(self.drop_pg_trigger_stmts.len() as u32);
-        self.drop_pg_trigger_stmts.push(node);
+        node: SyntaxDropTriggerStmt,
+    ) -> SyntaxDropTriggerStmtId {
+        let id = SyntaxDropTriggerStmtId(self.drop_trigger_stmts.len() as u32);
+        self.drop_trigger_stmts.push(node);
         id
     }
 
-    pub fn get_drop_pg_trigger_stmt(
-        &self,
-        id: SyntaxDropPgTriggerStmtId,
-    ) -> &SyntaxDropPgTriggerStmt {
-        &self.drop_pg_trigger_stmts[id.0 as usize]
+    pub fn get_drop_trigger_stmt(&self, id: SyntaxDropTriggerStmtId) -> &SyntaxDropTriggerStmt {
+        &self.drop_trigger_stmts[id.0 as usize]
     }
 
     pub fn alloc_create_domain_stmt(

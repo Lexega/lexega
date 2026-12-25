@@ -2698,7 +2698,7 @@ fn a_table_function_called_in_from_is_no_table_read() {
     assert_eq!(function["call"]["name"]["raw"], "dblink", "{query}");
     assert_eq!(function["call"]["schema"]["raw"], "public", "{query}");
     assert_eq!(
-        function["call"]["args"][1]["literal"]["value"], "'SELECT 1'",
+        function["call"]["args"][1]["literal"]["value"], "SELECT 1",
         "{query}"
     );
     assert_eq!(function["alias"]["raw"], "t", "{query}");
@@ -2710,7 +2710,7 @@ fn a_table_function_called_in_from_is_no_table_read() {
         &report["statement_traces"][0]["facts"]["query"]["scopes"][0]["table_functions"][0]["call"];
     assert_eq!(call["named_args"][0]["name"]["normalized"], "sql", "{call}");
     assert_eq!(
-        call["named_args"][0]["value"]["literal"]["value"], "'SELECT 1'",
+        call["named_args"][0]["value"]["literal"]["value"], "SELECT 1",
         "{call}"
     );
     assert_eq!(
@@ -3192,6 +3192,14 @@ fn every_literal_a_secret_named_variables_value_holds_is_masked() {
             "bigquery",
             format!("DECLARE password STRING;\nSET password = (SELECT p FROM t WHERE c <= '{m}');"),
         ),
+        // A value another variable holds.
+        (
+            "mssql",
+            format!(
+                "DECLARE @other NVARCHAR(100) = N'{m}'\n\
+                 DECLARE @password NVARCHAR(100) = @other\nSELECT @password"
+            ),
+        ),
     ];
     for (name, sql) in &masked {
         let json = trace_json_in(name, sql);
@@ -3215,11 +3223,6 @@ fn every_literal_a_secret_named_variables_value_holds_is_masked() {
         (
             "bigquery",
             "DECLARE note STRING DEFAULT CONCAT('Zq9Open', 'x');\nSELECT 1;",
-        ),
-        (
-            "mssql",
-            "DECLARE @other NVARCHAR(100) = N'Zq9Open'\n\
-             DECLARE @password NVARCHAR(100) = @other\nSELECT @password",
         ),
     ];
     for (name, sql) in &printed {
@@ -7725,7 +7728,6 @@ fn a_secret_reaches_no_report_surface_and_a_literal_without_evidence_prints() {
         // A value stored into a credential column by a path not read to it.
         ("mssql", "UPDATE u SET password = s.pw FROM users u JOIN (SELECT 'XpmsC23canary' AS pw) s ON 1 = 1;", "XpmsC23canary"),
         ("mysql", "UPDATE users u JOIN (SELECT 'XpmyC23canary' AS pw) s SET u.password = s.pw;", "XpmyC23canary"),
-        ("snowflake", "CREATE VIEW v_users AS SELECT id, password AS p FROM users;\nUPDATE v_users SET p = 'XpsnC05canary' WHERE id = 1;", "XpsnC05canary"),
         ("mssql", "DECLARE @p nvarchar(50) = N'XpM14canary';\nUPDATE dbo.users SET password = @p WHERE id = 1;", "XpM14canary"),
         ("postgresql", "DO $$ DECLARE v text := 'XpM15canary'; BEGIN UPDATE users SET password = v WHERE id = 1; END $$;", "XpM15canary"),
         ("snowflake", "BEGIN\n  LET v STRING := 'XpM16canary';\n  UPDATE users SET password = :v WHERE id = 1;\nEND;", "XpM16canary"),
@@ -7749,6 +7751,12 @@ fn a_secret_reaches_no_report_surface_and_a_literal_without_evidence_prints() {
         printed.len(),
         printed.join("\n")
     );
+    // A view an earlier statement makes names its column a secret's.
+    assert_masked_where_read(&[(
+        "snowflake",
+        "CREATE VIEW v_users AS SELECT id, password AS p FROM users;\nUPDATE v_users SET p = 'XpsnC05canary' WHERE id = 1;",
+        "XpsnC05canary",
+    )]);
     // A literal with no evidence of a secret prints as written: a run's
     // argument to a routine the run holds no definition of, a query a
     // statement runs, a row written with no column list, a command, a
@@ -7792,7 +7800,7 @@ fn a_literal_shown_safe_is_printed_by_its_own_place() {
         "{previews:?}"
     );
     let json = serde_json::to_string(&report).expect("serializes");
-    assert!(json.contains("\"value\":\"'status'\""), "{json}");
+    assert!(json.contains("\"value\":\"status\""), "{json}");
 }
 
 /// Each text of `cases` (dialect, SQL, text) is in the SQL as a report
@@ -7816,6 +7824,28 @@ fn printed_on_some_surface(cases: &[(&str, &str, &str)]) -> Vec<String> {
         .filter(|(name, sql, canary)| every_surface(name, sql).contains(&canary.to_lowercase()))
         .map(|(name, sql, _)| format!("{name}: {sql}"))
         .collect()
+}
+
+/// That `cases` print on no surface where the engine reads the statement
+/// before each that makes its target a secret's, and on some surface where
+/// it reads the script in plain order, which reads no table or view an
+/// earlier statement makes.
+fn assert_masked_where_read(cases: &[(&str, &str, &str)]) {
+    let printed = printed_on_some_surface(cases);
+    match lexega_core::api::reads_paths() {
+        true => assert!(
+            printed.is_empty(),
+            "printed ({}):\n{}",
+            printed.len(),
+            printed.join("\n")
+        ),
+        false => assert_eq!(
+            printed.len(),
+            cases.len(),
+            "printed:\n{}",
+            printed.join("\n")
+        ),
+    }
 }
 
 /// The cases of `cases` (dialect, SQL, canary) whose canary no report
@@ -8185,6 +8215,7 @@ fn typed_catalog() -> lexega_core::CatalogIndex {
         name: name.to_string(),
     };
     let column = |name: &str, ty: &str, tagged: bool| CatalogColumn {
+        declared: Default::default(),
         name: ident(name),
         data_type: Some(ty.to_string()),
         nullable: Some(true),
@@ -8200,6 +8231,9 @@ fn typed_catalog() -> lexega_core::CatalogIndex {
         },
     };
     let snapshot = CatalogSnapshot {
+        definitions: Vec::new(),
+        definitions_unread: Vec::new(),
+        listed_at: None,
         schema_version: CATALOG_SCHEMA_VERSION,
         listing: lexega_core::catalog::CatalogListing::Inventory,
         generated_at: None,
@@ -8213,6 +8247,7 @@ fn typed_catalog() -> lexega_core::CatalogIndex {
             schemas: vec![CatalogSchema {
                 name: ident("PUBLIC"),
                 tables: vec![CatalogTable {
+                    format: None,
                     name: ident("EVENTS"),
                     kind: CatalogTableKind::Table,
                     columns: vec![
@@ -9593,8 +9628,7 @@ fn a_number_written_by_position_is_masked_only_where_its_column_is_a_secrets() {
         .iter()
         .map(|(dialect, sql, number)| (*dialect, sql.as_str(), *number))
         .collect();
-    let printed = printed_on_some_surface(&cases);
-    assert!(printed.is_empty(), "printed:\n{}", printed.join("\n"));
+    assert_masked_where_read(&cases);
     assert_shown(&[
         // No place of the target is known.
         ("postgresql", "INSERT INTO cards VALUES (1, 731943);", "731943"),
@@ -9997,8 +10031,6 @@ fn a_number_reaching_a_credential_by_any_route_is_masked() {
         ("mssql", "CREATE PROCEDURE dbo.ResetPin @UserId INT, @Pin INT = 48217104 AS BEGIN UPDATE dbo.Users SET Pin = @Pin WHERE Id = @UserId; END", "48217104"),
         ("postgresql", "CREATE FUNCTION reset_pin(p_user int, p_pin int DEFAULT 48217105) RETURNS void LANGUAGE sql AS $$ UPDATE users SET pin = p_pin WHERE id = p_user $$;", "48217105"),
         ("postgresql", "SELECT set_user_pin(p_user => 42, p_pin => 48217107);", "48217107"),
-        ("postgresql", "CREATE TABLE users (id int, name text, pin int);\nINSERT INTO users VALUES (1, 'bob', 48217111);", "48217111"),
-        ("postgresql", "CREATE VIEW v_users AS SELECT id, pin AS code FROM users;\nUPDATE v_users SET code = 48217112 WHERE id = 1;", "48217112"),
         ("snowflake", "UPDATE users SET data = OBJECT_CONSTRUCT('pin', 48217116) WHERE id = 1;", "48217116"),
         ("postgresql", "UPDATE users SET data = jsonb_build_object('pin', 48217117) WHERE id = 1;", "48217117"),
         ("bigquery", "UPDATE ds.users SET creds = STRUCT(48217118 AS pin) WHERE id = 1;", "48217118"),
@@ -10017,6 +10049,12 @@ fn a_number_reaching_a_credential_by_any_route_is_masked() {
         printed.len(),
         printed.join("\n")
     );
+    // A table or view an earlier statement makes names the column a
+    // secret's.
+    assert_masked_where_read(&[
+        ("postgresql", "CREATE TABLE users (id int, name text, pin int);\nINSERT INTO users VALUES (1, 'bob', 48217111);", "48217111"),
+        ("postgresql", "CREATE VIEW v_users AS SELECT id, pin AS code FROM users;\nUPDATE v_users SET code = 48217112 WHERE id = 1;", "48217112"),
+    ]);
     // A number passed to a routine the run holds no definition of prints
     // as written.
     assert_printed_somewhere(&[

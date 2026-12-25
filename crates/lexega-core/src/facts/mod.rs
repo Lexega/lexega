@@ -21,6 +21,7 @@
 //! - [`diff`]          — `DiffFacts`, `DiffEvent`, `DiffContext`.
 //! - [`script_context`]— `ScriptContext`, `EnclosingKind`.
 //! - [`statement`]     — `StatementFacts`, `StatementKind`, `RiskLevel`.
+//! - [`value`]         — `FactValue`, serialized facts read by path.
 //! - [`extract`]       — the plan-to-facts projections and `CatalogCtx`.
 //! - [`reasoning`]     — `Reasoning` and the per-plan / per-script handles the
 //!   fold consults for semantic analyses.
@@ -28,7 +29,8 @@
 /// Fixed mask written over credential values in the facts copies that
 /// leave the engine on an output surface. Fixed-width, so neither
 /// content nor length leaks.
-pub(crate) const MASKED_VALUE: &str = "****";
+#[doc(hidden)]
+pub const MASKED_VALUE: &str = "****";
 
 pub mod add_signature;
 pub mod algebra;
@@ -57,12 +59,15 @@ pub mod query;
 pub mod reasoning;
 pub mod restore;
 pub mod script_context;
-pub(crate) mod secrets;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // hidden: its docs link the private items beside them
+pub mod secrets;
 pub mod security_policy;
 pub mod service_master_key;
 pub mod statement;
 pub mod url;
 pub mod use_stmt;
+pub mod value;
 
 // ─────────────────────────────────────────────────────────────────────
 // Top-level re-exports — the customer-API entry surface.
@@ -172,3 +177,4 @@ pub use service_master_key::{
 pub use statement::{LocationAccess, NamedLocation, RiskLevel, StatementFacts, StatementKind};
 pub use url::UrlFacts;
 pub use use_stmt::{UseFacts, UseStatementKind, UseTargetFacts};
+pub use value::FactValue;

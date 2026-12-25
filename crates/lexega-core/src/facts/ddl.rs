@@ -85,8 +85,9 @@ pub struct DdlFacts {
     /// dynamic-SQL call sites; `execute_as_mode` the mode its `WITH EXECUTE AS` names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_body: Option<ProcedureBodyFacts>,
-    /// Present for CREATE / ALTER / DROP TABLE, TRUNCATE, and DROP ALL ROW ACCESS
-    /// POLICIES statements. Contains CREATE-time properties and ALTER actions
+    /// Present for CREATE / ALTER / DROP TABLE, TRUNCATE, DROP ALL ROW ACCESS
+    /// POLICIES and `RENAME TABLE` statements, and for a T-SQL `EXEC sp_rename`
+    /// that renames a table. Contains CREATE-time properties and ALTER actions
     /// (column changes, policy attachments, tags).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table: Option<TableFacts>,
@@ -170,7 +171,8 @@ pub struct DdlFacts {
     /// Present for ALTER INDEX statements. Contains the action type (rename, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<IndexFacts>,
-    /// Present for PostgreSQL ALTER TRIGGER statements.
+    /// Present for PostgreSQL ALTER TRIGGER statements, and for ALTER EVENT
+    /// TRIGGER … RENAME TO and OWNER TO.
     /// Contains the action type (rename, etc.). DROP TRIGGER … CASCADE is
     /// indicated by `ddl.options.cascade`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -378,11 +380,17 @@ pub struct DdlFacts {
     /// preserve flag, and the enable state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<EventFacts>,
-    /// Present for MySQL `CREATE TRIGGER` — an inline-body trigger that runs
-    /// automatically on a row event. Carries the timing, the event, the target
-    /// table, and the definer (the account the body runs as).
+    /// Present for a statement that defines a trigger: `CREATE TRIGGER`,
+    /// T-SQL's `ALTER TRIGGER`, PostgreSQL's `CREATE EVENT TRIGGER`. Carries
+    /// the table it is on, when it runs and for which events, and MySQL's
+    /// definer (the account the body runs as).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_trigger: Option<CreateTriggerFacts>,
+    /// Present for a `DROP TRIGGER` that writes `ON`: what it names, the
+    /// table the trigger is on, or the database or the server of a T-SQL
+    /// DDL or logon trigger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_trigger: Option<DropTriggerFacts>,
     /// Present for MySQL `CREATE VIEW` with a security-context prelude. Carries
     /// the `DEFINER` account and the `SQL SECURITY { DEFINER | INVOKER }` mode
     /// that together decide whose privileges the view's query runs under.
@@ -394,6 +402,10 @@ pub struct DdlFacts {
     /// HTTPS service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_function: Option<ExternalFunctionFacts>,
+    /// The class the object made or dropped is an instance of (Snowflake
+    /// `CREATE SNOWFLAKE.ML.FORECAST m ( … )`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_of: Option<ObjectRef>,
 }
 
 impl DdlFacts {
@@ -484,8 +496,10 @@ impl DdlFacts {
             mysql_load_data: None,
             event: None,
             create_trigger: None,
+            drop_trigger: None,
             view: None,
             external_function: None,
+            instance_of: None,
             also_changes: Vec::new(),
         }
     }
@@ -1343,6 +1357,12 @@ pub struct CallArgumentFacts {
     /// `None` for any other value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_number: Option<f64>,
+    /// Where the routine runs the argument as an operating-system command
+    /// (`xp_cmdshell`'s, a CmdExec job step's), each password it writes after
+    /// the `-P` of `sqlcmd`, `bcp`, `osql` or `isql`, in the argument itself or
+    /// in a variable it is built from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_password_literals: Vec<super::key_management::PasswordLiteral>,
     /// Where the source writes the value.
     #[serde(skip, default = "super::identity::TextOrigin::printed")]
     pub(crate) value_origin: super::identity::TextOrigin,
@@ -1356,7 +1376,7 @@ impl Serialize for CallArgumentFacts {
         let number = self
             .value_number
             .filter(|number| !self.value_origin.masked_in_print(&number.to_string()));
-        let mut out = serializer.serialize_struct("CallArgumentFacts", 6)?;
+        let mut out = serializer.serialize_struct("CallArgumentFacts", 7)?;
         match &self.name {
             Some(name) => out.serialize_field("name", name)?,
             None => out.skip_field("name")?,
@@ -1380,6 +1400,12 @@ impl Serialize for CallArgumentFacts {
             }
             Some(number) => out.serialize_field("value_number", &number)?,
             None => out.skip_field("value_number")?,
+        }
+        match self.command_password_literals.is_empty() {
+            true => out.skip_field("command_password_literals")?,
+            false => {
+                out.serialize_field("command_password_literals", &self.command_password_literals)?
+            }
         }
         out.end()
     }
@@ -2494,6 +2520,10 @@ pub struct SynonymFacts {
     /// on a linked or remote server rather than the local database.
     #[serde(default, skip_serializing_if = "is_false")]
     pub referent_server_qualified: bool,
+    /// The object the synonym stands for, by the parts of its name, those
+    /// it leaves out as the session gives them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stands_for: Option<TableRef>,
 }
 
 /// Snowflake CREATE / ALTER TAG statement properties. DROP TAG and
@@ -2764,11 +2794,15 @@ pub enum IndexAlterAction {
 }
 
 /// ALTER TRIGGER statement properties. Each ALTER TRIGGER statement carries exactly one action.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct TriggerFacts {
     pub action: TriggerAlterAction,
+    /// The table the trigger is on (`ON <table>`), none for an event trigger;
+    /// the trigger itself is `ddl.target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<TableRef>,
 }
 
 /// An action applied by an ALTER TRIGGER statement.
@@ -2778,7 +2812,8 @@ pub struct TriggerFacts {
 pub enum TriggerAlterAction {
     /// `ALTER TRIGGER … RENAME TO …`.
     RenameTo,
-    /// Any other ALTER TRIGGER action (`[NO] DEPENDS ON EXTENSION …`).
+    /// Any other ALTER TRIGGER action (`[NO] DEPENDS ON EXTENSION …`, an
+    /// event trigger's `OWNER TO …`).
     Other,
 }
 
@@ -2794,12 +2829,36 @@ pub struct StatisticsFacts {
 }
 
 /// ENABLE/DISABLE TRIGGER statement properties: PostgreSQL ALTER TABLE …
-/// ENABLE/DISABLE TRIGGER and T-SQL ENABLE/DISABLE TRIGGER … ON ….
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// ENABLE/DISABLE TRIGGER and ALTER EVENT TRIGGER … ENABLE/DISABLE, and T-SQL
+/// ENABLE/DISABLE TRIGGER … ON ….
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct TriggerStateFacts {
     pub action: TriggerStateAction,
+    /// Whether it names the triggers or takes them all.
+    pub which: TriggersNamed,
+    /// Each trigger it names, in order; none where it names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<TableRef>,
+    /// What the triggers are of where they are on no table: the database, or
+    /// the server. The table they are on is `ddl.target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<TriggerScope>,
+}
+
+/// Which triggers an ENABLE or DISABLE TRIGGER statement takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TriggersNamed {
+    /// Those it names.
+    Named,
+    /// `ALL`: every trigger of the table, the database or the server.
+    All,
+    /// PostgreSQL's `USER`: every trigger of the table but those that check
+    /// its foreign keys and constraints.
+    User,
 }
 
 /// The trigger enable/disable action.
@@ -2807,10 +2866,11 @@ pub struct TriggerStateFacts {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TriggerStateAction {
-    /// `ALTER TABLE … DISABLE TRIGGER …` or T-SQL `DISABLE TRIGGER … ON …`.
+    /// `ALTER TABLE … DISABLE TRIGGER …`, `ALTER EVENT TRIGGER … DISABLE` or
+    /// T-SQL `DISABLE TRIGGER … ON …`.
     Disable,
-    /// `ALTER TABLE … ENABLE [ALWAYS | REPLICA] TRIGGER …` or T-SQL
-    /// `ENABLE TRIGGER … ON …`.
+    /// `ALTER TABLE … ENABLE [ALWAYS | REPLICA] TRIGGER …`, `ALTER EVENT
+    /// TRIGGER … ENABLE [ALWAYS | REPLICA]` or T-SQL `ENABLE TRIGGER … ON …`.
     Enable,
 }
 
@@ -3444,6 +3504,65 @@ pub struct ViewFacts {
     /// BigQuery `OPTIONS(privacy_policy = '…')`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privacy_policy: Option<PrivacyPolicyFacts>,
+    /// The view is a temporary view, which the session that made it holds:
+    /// one it creates `TEMP` / `TEMPORARY`, or one written as a temporary
+    /// object's name (Redshift `#v`). `ddl.options.temporary` is the keyword
+    /// alone.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub temporary: bool,
+    /// Databricks `CREATE GLOBAL TEMPORARY VIEW`: a temporary view every
+    /// session sees, in the `global_temp` schema.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub global_temporary: bool,
+    /// Databricks `WITH SCHEMA …`: how the view follows changes to the
+    /// columns its query reads. Absent where not written (`compensation`
+    /// applies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_mode: Option<ViewSchemaMode>,
+    /// Databricks `NOCOPY *` of `CREATE OR REPLACE VIEW`: the replaced
+    /// view's grants, comments and tags are dropped. `COPY *` keeps them:
+    /// `ddl.options.copy_grants`, `copy_comments` and `copy_tags`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub nocopy: bool,
+    /// BigQuery `AS REPLICA OF source`: the materialized view whose rows
+    /// this one replicates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica_of: Option<TableRef>,
+    /// Databricks `WITH METRICS`: a metric view, whose body is a YAML
+    /// document, not a query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric: Option<MetricViewFacts>,
+    /// The text of the view's `COMMENT [=] '…'`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<WrittenText>,
+    /// Where a materialized view's files are: Redshift's `LOCATION '…'`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<super::url::UrlFacts>,
+    /// Each `CLUSTER BY` key of a materialized view, as written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_by: Vec<WrittenText>,
+    /// Each partition key of a materialized view, as written: BigQuery's
+    /// `PARTITION BY expr`, a column or a transform (`DAY(placed_at)`) of
+    /// `PARTITIONED BY (…)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partition_by: Vec<WrittenText>,
+    /// Redshift `DISTSTYLE` of a materialized view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dist_style: Option<DistStyle>,
+    /// Redshift `DISTKEY (col)` of a materialized view.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dist_key_present: bool,
+    /// Redshift `SORTKEY` strategy of a materialized view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_key: Option<SortKeySpec>,
+    /// Redshift `BACKUP { YES | NO }` of a materialized view: whether it is
+    /// in the cluster's snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupMode>,
+    /// The collation the view's query takes unless it writes one: Databricks
+    /// `DEFAULT COLLATION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_collation: Option<WrittenText>,
     /// The view properties the statement sets or removes, in order, as a
     /// table's are: the entries of `TBLPROPERTIES (…)` on `CREATE
     /// [MATERIALIZED] VIEW`, then its options written `KEY = value`
@@ -3558,6 +3677,8 @@ pub enum ViewAlterActionKind {
 pub enum TriggerTiming {
     Before,
     After,
+    /// `INSTEAD OF`: the write itself does not happen; the trigger's do.
+    InsteadOf,
 }
 
 /// The DML event a trigger fires on.
@@ -3568,26 +3689,100 @@ pub enum TriggerEvent {
     Insert,
     Update,
     Delete,
+    Truncate,
 }
 
-/// MySQL `CREATE TRIGGER` — an inline-body trigger that runs automatically on a
-/// row event, under the definer's privileges. The body's inner SQL is analyzed
-/// independently, so a trigger that grants privileges or drops a table on write
-/// surfaces through the normal rule corpus.
+/// Whether a trigger runs for each row or once for each statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerForEach {
+    Row,
+    Statement,
+}
+
+/// What a trigger that is on no table is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerScope {
+    /// The database: T-SQL's `ON DATABASE`, a PostgreSQL event trigger.
+    Database,
+    /// The server: T-SQL's `ON ALL SERVER`.
+    Server,
+}
+
+/// What a statement that defines a trigger says: what it is on, when it runs
+/// and for which events. The body's inner SQL is analyzed independently, so a
+/// trigger that grants privileges or drops a table on write surfaces through
+/// the normal rule corpus.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct CreateTriggerFacts {
-    /// `BEFORE` / `AFTER` the row change.
-    pub timing: TriggerTiming,
-    /// The row event the trigger fires on.
-    pub event: TriggerEvent,
+    /// When it runs against the change that fires it. T-SQL's `FOR` is
+    /// `after`. Absent for a PostgreSQL event trigger, whose event says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<TriggerTiming>,
+    /// The event a trigger on a table fires on, where it is one alone;
+    /// `events` lists them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<TriggerEvent>,
+    /// Every event a trigger on a table or a view fires on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<TriggerEvent>,
+    /// The columns of PostgreSQL's `UPDATE OF a, b`: an update that assigns
+    /// none of them does not fire it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub update_columns: Vec<IdentName>,
+    /// Whether it runs for each row or once for each statement: T-SQL's for
+    /// each statement, MySQL's for each row. Absent for one on no table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_each: Option<TriggerForEach>,
     /// The `DEFINER =` security context, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definer: Option<DefinerFacts>,
     /// An inline body is present.
     #[serde(default, skip_serializing_if = "is_false")]
     pub body_present: bool,
+    /// The table or view the trigger is on (`ON <table>`); the trigger
+    /// itself is `ddl.target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<TableRef>,
+    /// What a trigger on no table is of: the database, or the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<TriggerScope>,
+    /// The events of a trigger on no table: T-SQL's DDL and logon events and
+    /// event groups (`DROP_TABLE`, `LOGON`), a PostgreSQL event trigger's
+    /// (`ddl_command_end`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_events: Vec<IdentName>,
+}
+
+/// What a `DROP TRIGGER` names besides the triggers it drops, which are
+/// `ddl.targets`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct DropTriggerFacts {
+    /// What its `ON` names: the table the trigger is on (PostgreSQL), or
+    /// the database or the server a DDL or logon trigger is of (T-SQL's `ON
+    /// DATABASE`, `ON ALL SERVER`).
+    pub on: TriggerOnFacts,
+}
+
+/// What a `DROP TRIGGER`'s `ON` names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TriggerOnFacts {
+    /// `ON <table>`: the table the trigger is on.
+    Table { table: TableRef },
+    /// `ON DATABASE`: a DDL trigger of the database the statement runs in; also
+    /// PostgreSQL's `DROP EVENT TRIGGER`, which writes no `ON`.
+    Database,
+    /// `ON ALL SERVER`: a DDL or logon trigger of the server.
+    Server,
 }
 
 /// MySQL `CREATE EVENT` / `ALTER EVENT` — a scheduled SQL job that runs its
@@ -4114,6 +4309,9 @@ pub enum DynamicSqlSpliceQuoting {
     IdentifierQuoted,
     /// Wrapped by a string-literal-quoting function (escapes string contents).
     LiteralQuoted,
+    /// Each single quote in the value is written twice (`REPLACE`): inside a
+    /// quoted string the value stays text, and anywhere else it is raw.
+    QuotesDoubled,
 }
 
 /// A single point where an untrusted value is placed into a dynamically
@@ -4452,7 +4650,24 @@ pub struct TableRenamePair {
     pub to: TableRef,
 }
 
-/// CREATE / ALTER / DROP TABLE, TRUNCATE, and DROP ALL ROW ACCESS POLICIES statement properties.
+/// A column's name before and after the statement renames it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct ColumnRenamePair {
+    /// The column's name before.
+    pub from: IdentName,
+    /// Its name after.
+    pub to: IdentName,
+    /// The table the column is of, where the statement's target is not it:
+    /// T-SQL's `EXEC sp_rename`, whose target is the procedure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<TableRef>,
+}
+
+/// CREATE / ALTER / DROP TABLE, TRUNCATE, DROP ALL ROW ACCESS POLICIES and
+/// RENAME TABLE statement properties, and the table or the column a T-SQL
+/// `EXEC sp_rename` renames.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -4467,9 +4682,22 @@ pub struct TableFacts {
     /// `ALTER TABLE … ADD COLUMN …` action present.
     #[serde(default, skip_serializing_if = "is_false")]
     pub column_added: bool,
+    /// The name of each column an `ALTER TABLE … ADD COLUMN` adds, in the
+    /// order written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_columns: Vec<IdentName>,
     /// `ALTER TABLE … DROP COLUMN …` action present.
     #[serde(default, skip_serializing_if = "is_false")]
     pub column_dropped: bool,
+    /// The name of each column an `ALTER TABLE … DROP COLUMN` drops, in the
+    /// order written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_columns: Vec<IdentName>,
+    /// Each column the statement renames, in the order written: `ALTER TABLE
+    /// … RENAME COLUMN a TO b`, MySQL's `CHANGE COLUMN a b …`, or T-SQL's
+    /// `EXEC sp_rename 'dbo.t.a', 'b', 'COLUMN'`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renamed_columns: Vec<ColumnRenamePair>,
     /// A column's `NOT NULL` is dropped (`ALTER COLUMN c DROP NOT NULL`, or
     /// a column redefined without it): the column may now hold NULL.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -4489,6 +4717,10 @@ pub struct TableFacts {
     /// are moved into this one, leaving it empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appended_from: Option<TableRef>,
+    /// Each `ENABLE` or `DISABLE TRIGGER` an `ALTER TABLE` writes among other
+    /// actions, in order. One that writes nothing else is `ddl.trigger_state`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_states: Vec<TriggerStateFacts>,
     /// The text of the table's `COMMENT '…'`, or of BigQuery's `OPTIONS
     /// (description = '…')`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4518,14 +4750,88 @@ pub struct TableFacts {
     /// column of T-SQL's `ON scheme (column)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partition_by: Vec<super::identity::WrittenText>,
+    /// The tables PostgreSQL's `INHERITS (…)` names: the table takes their
+    /// columns, and a query of one of them reads this table's rows too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherits: Vec<TableRef>,
+    /// The composite type PostgreSQL's `CREATE TABLE t OF type` takes its
+    /// columns from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of_type: Option<TableRef>,
+    /// PostgreSQL's `PARTITION OF parent …`: the table is a partition of
+    /// `parent`, holding the rows written to it within its bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_of: Option<PartitionOfFacts>,
+    /// The tables MySQL's `UNION = (a, b)` names: a `MERGE` table holds
+    /// their rows as one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub union_of: Vec<TableRef>,
+    /// The number of partitions MySQL's `PARTITIONS n` asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_count: Option<u64>,
+    /// Each key of MySQL's `SUBPARTITION BY …`, as written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subpartition_by: Vec<super::identity::WrittenText>,
+    /// The number of subpartitions MySQL's `SUBPARTITIONS n` asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpartition_count: Option<u64>,
+    /// The partitions MySQL's partition clause defines, in order:
+    /// `PARTITION p0 VALUES LESS THAN (2026)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partitions: Vec<PartitionFacts>,
+    /// Each `PERIOD FOR name (start, end)` of the column list: T-SQL's
+    /// `PERIOD FOR SYSTEM_TIME (ValidFrom, ValidTo)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub periods: Vec<PeriodFacts>,
+    /// A temporary table every session can read and write: T-SQL `##t`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub global_temporary: bool,
+    /// Databricks `REPLACE TABLE`, written without `CREATE OR`.
+    /// `ddl.options.or_replace` is true as for `CREATE OR REPLACE`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace_without_create: bool,
+    /// `CREATE EXTERNAL TABLE`: dropping the table leaves the files at its
+    /// `LOCATION`. A Databricks table with a `LOCATION` is external whether
+    /// or not it says so.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub external: bool,
+    /// Snowflake `CREATE … READ ONLY TABLE … CLONE …`: the clone refuses
+    /// inserts, updates and deletes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
+    /// Snowflake `USING TEMPLATE (query)`: the table's columns are what
+    /// the query returns. What the query reads is in the statement's
+    /// `query` facts.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_template: bool,
+    /// Databricks / Hive `CLUSTERED BY (…) [SORTED BY (…)] INTO n BUCKETS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucketing: Option<BucketingFacts>,
+    /// Hive's `ROW FORMAT …`: how the table's files hold its rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_format: Option<RowFormatFacts>,
+    /// Hive's `STORED AS …` or `STORED BY …`: the table's file format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_as: Option<StoredAsFacts>,
+    /// MySQL's `CREATE TABLE … START TRANSACTION AS SELECT …`: the statement
+    /// runs in a transaction the session commits; it commits nothing itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub start_transaction: bool,
+    /// What the column list's `LIKE` copies of `ddl.options.like_source`:
+    /// its `INCLUDING` and `EXCLUDING` options, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub like_options: Vec<LikeOptionFacts>,
     /// Each column a `CREATE TABLE` declares, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<TableColumnFacts>,
-    /// `ALTER TABLE … RENAME TO …`.
+    /// The statement renames the table: `ALTER TABLE … RENAME TO …`,
+    /// `RENAME TABLE`, or T-SQL's `EXEC sp_rename 'dbo.orders', 'orders_old'`
+    /// with no type or the type `OBJECT`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub renamed: bool,
     /// `RENAME TABLE` pairs, in statement order: each entry renames
-    /// `from` to `to`. Empty for other table statements.
+    /// `from` to `to`. A T-SQL `EXEC sp_rename` of a table gives one pair,
+    /// whose `to` keeps the schema of `from`. Empty for other table statements.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub renames: Vec<TableRenamePair>,
     /// `ALTER TABLE … ADD ROW ACCESS POLICY …` (Snowflake) or
@@ -4643,6 +4949,12 @@ pub struct TableFacts {
     /// The remote table a MySQL `FEDERATED` table's `CONNECTION` names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<RemoteConnectionFacts>,
+    /// The collation the table's text columns take unless they write one, as
+    /// written: BigQuery `DEFAULT COLLATE`, Databricks `DEFAULT COLLATION`,
+    /// MySQL `COLLATE =`, Snowflake `DEFAULT_DDL_COLLATION` and
+    /// `ICEBERG_DEFAULT_DDL_COLLATION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_collation: Option<WrittenText>,
     /// PostgreSQL `UNLOGGED`: the table's writes skip the write-ahead log;
     /// its rows are not replicated and are emptied after a crash.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -4777,6 +5089,234 @@ pub struct TableColumnFacts {
     /// T-SQL `HIDDEN`, MySQL `INVISIBLE`: `SELECT *` leaves the column out.
     #[serde(default, skip_serializing_if = "is_false")]
     pub hidden: bool,
+    /// The expression of the column's `DEFAULT`. Absent where it is not one
+    /// expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<super::expr::Expr>,
+    /// The expression a generated or computed column is computed from.
+    /// Absent where it is not one expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<super::expr::Expr>,
+    /// The column's `COLLATE`, as written: how its values compare and sort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collation: Option<WrittenText>,
+    /// Whether an identity column takes a value an `INSERT` supplies:
+    /// `GENERATED ALWAYS` or `GENERATED BY DEFAULT AS IDENTITY`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_generation: Option<IdentityGeneration>,
+    /// T-SQL `IDENTITY … NOT FOR REPLICATION`: replication agents' inserts
+    /// keep their own values.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub identity_not_for_replication: bool,
+    /// The system time or ledger value the database writes to the column:
+    /// T-SQL `GENERATED ALWAYS AS ROW START` and the like.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_period: Option<GeneratedPeriod>,
+    /// The entries of the column's `OPTIONS (…)` (BigQuery), in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<SettingFacts>,
+}
+
+/// What a T-SQL `GENERATED ALWAYS AS … { START | END }` column holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GeneratedPeriod {
+    /// `ROW START`: when the row version became current.
+    RowStart,
+    /// `ROW END`: when it stopped being current.
+    RowEnd,
+    /// `TRANSACTION_ID START` of a ledger table.
+    TransactionIdStart,
+    /// `TRANSACTION_ID END` of a ledger table.
+    TransactionIdEnd,
+    /// `SEQUENCE_NUMBER START` of a ledger table.
+    SequenceNumberStart,
+    /// `SEQUENCE_NUMBER END` of a ledger table.
+    SequenceNumberEnd,
+}
+
+/// How a Databricks view follows changes to the columns its query reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ViewSchemaMode {
+    /// `BINDING`: the view becomes invalid when the query's columns change,
+    /// except for an added column under `*` and a type that casts back
+    /// implicitly.
+    Binding,
+    /// `COMPENSATION`: as `BINDING`, but a type that casts back explicitly
+    /// is allowed too.
+    Compensation,
+    /// `TYPE EVOLUTION`: the view takes on the new types of the query's
+    /// columns.
+    TypeEvolution,
+    /// `EVOLUTION`: the view takes on new types, names and comments, and
+    /// added or dropped columns where it lists none.
+    Evolution,
+}
+
+/// What a Databricks metric view's YAML document defines. Each value is
+/// the text the document writes.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MetricViewFacts {
+    /// `source`: the table, view or query the metric view reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<WrittenText>,
+    /// `filter`: the condition every query of the view applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<WrittenText>,
+    /// `joins`: the tables joined to the source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joins: Vec<MetricJoinFacts>,
+    /// `fields` (or `dimensions`): the columns a query groups by.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dimensions: Vec<MetricFieldFacts>,
+    /// `measures`: the aggregates a query computes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measures: Vec<MetricFieldFacts>,
+}
+
+/// A dimension or a measure of a metric view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MetricFieldFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<WrittenText>,
+    /// Its SQL expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<WrittenText>,
+}
+
+/// A join of a metric view: the table it joins, on what, and the joins
+/// that table has in turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MetricJoinFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<WrittenText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<WrittenText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<WrittenText>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joins: Vec<MetricJoinFacts>,
+}
+
+/// The buckets of a Databricks / Hive table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BucketingFacts {
+    /// The columns whose hash picks a row's bucket.
+    pub columns: Vec<IdentName>,
+    /// The order of the rows in each bucket: `SORTED BY (…)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sorted_by: Vec<BucketSortFacts>,
+    /// The number of buckets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckets: Option<u64>,
+}
+
+/// A column of `SORTED BY (…)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BucketSortFacts {
+    pub column: IdentName,
+    /// `DESC`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub descending: bool,
+}
+
+/// Hive's `ROW FORMAT …`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RowFormatFacts {
+    /// `ROW FORMAT DELIMITED`: each delimiter it sets, in order.
+    Delimited { delimiters: Vec<DelimiterFacts> },
+    /// `ROW FORMAT SERDE 'class'`, and the entries of its `WITH
+    /// SERDEPROPERTIES (…)`.
+    Serde {
+        class: WrittenText,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        properties: Vec<SettingFacts>,
+    },
+}
+
+/// A delimiter of `ROW FORMAT DELIMITED`: what it separates and the string
+/// it is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct DelimiterFacts {
+    pub separates: DelimiterKind,
+    pub value: WrittenText,
+}
+
+/// What a delimiter of `ROW FORMAT DELIMITED` separates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DelimiterKind {
+    /// `FIELDS TERMINATED BY`
+    Fields,
+    /// `ESCAPED BY`: the escape character.
+    Escape,
+    /// `COLLECTION ITEMS TERMINATED BY`
+    CollectionItems,
+    /// `MAP KEYS TERMINATED BY`
+    MapKeys,
+    /// `LINES TERMINATED BY`
+    Lines,
+    /// `NULL DEFINED AS`: the text that stands for NULL.
+    Null,
+}
+
+/// Hive's `STORED AS …` or `STORED BY …`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StoredAsFacts {
+    /// `STORED AS TEXTFILE`, `PARQUET`, …
+    Format { format: IdentName },
+    /// `STORED AS INPUTFORMAT 'class' OUTPUTFORMAT 'class'`.
+    InputOutput {
+        input: WrittenText,
+        output: WrittenText,
+    },
+    /// `STORED BY 'handler'`, and the entries of its `WITH SERDEPROPERTIES
+    /// (…)`.
+    Handler {
+        class: WrittenText,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        properties: Vec<SettingFacts>,
+    },
+}
+
+/// A `PERIOD FOR name (start, end)` of a table: the columns that hold each
+/// row's validity interval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct PeriodFacts {
+    /// `SYSTEM_TIME`.
+    pub name: IdentName,
+    /// Absent where the parentheses do not hold two names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<IdentName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<IdentName>,
+}
+
+/// Whether an identity column takes a value an `INSERT` supplies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityGeneration {
+    /// `GENERATED ALWAYS`: it refuses one, unless the `INSERT` says
+    /// `OVERRIDING SYSTEM VALUE`.
+    Always,
+    /// `GENERATED BY DEFAULT`: a supplied value replaces the generated one.
+    ByDefault,
 }
 
 /// A policy an object is created with, and the columns it is given.
@@ -5335,10 +5875,9 @@ pub enum CloneShape {
     Standard,
 }
 
-/// The Snowflake table variant declared via
-/// `CREATE { ICEBERG | HYBRID | EVENT } TABLE`. Absent for an ordinary
-/// table. Rules predicate via
-/// `ddl.table.variant.kind: { iceberg | hybrid | event }`.
+/// The kind of table a statement makes: Snowflake's `CREATE { ICEBERG |
+/// HYBRID | EVENT } TABLE`, T-SQL's `AS { FILETABLE | NODE | EDGE }`. Absent
+/// for an ordinary table. Rules predicate via `ddl.table.variant.kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -5352,6 +5891,13 @@ pub enum CreateTableKind {
     /// `CREATE EVENT TABLE` — captures log and trace events emitted by
     /// procedures, functions, and sessions.
     Event,
+    /// T-SQL `AS FILETABLE`: its rows are the files and directories of a
+    /// Windows share.
+    FileTable,
+    /// T-SQL `AS NODE`: a graph's node table.
+    Node,
+    /// T-SQL `AS EDGE`: a graph's edge table.
+    Edge,
 }
 
 /// Redshift `DISTSTYLE` table distribution strategy. Rules predicate via
@@ -5368,6 +5914,67 @@ pub enum DistStyle {
     All,
     /// `DISTSTYLE AUTO` — Redshift-managed distribution.
     Auto,
+}
+
+/// The table a partition is a partition of, and its bound.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct PartitionOfFacts {
+    pub parent: TableRef,
+    /// Which of the parent's rows the partition holds; absent where the
+    /// statement writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<PartitionBoundFacts>,
+}
+
+/// The bound of a partition: which of its parent's rows it holds. Each
+/// value is a string's text, or as written (`MINVALUE`, `2026`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PartitionBoundFacts {
+    /// `DEFAULT`: the rows no other partition holds.
+    Default,
+    /// `FOR VALUES IN (…)`: the rows whose key is one of the values.
+    In { values: Vec<WrittenText> },
+    /// `FOR VALUES FROM (…) TO (…)`: the rows whose key is from the first
+    /// bound, included, to the second, excluded.
+    Range {
+        from: Vec<WrittenText>,
+        to: Vec<WrittenText>,
+    },
+    /// `FOR VALUES WITH (MODULUS m, REMAINDER r)`: the rows whose key's
+    /// hash leaves remainder `r` divided by `m`.
+    Hash {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        modulus: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remainder: Option<u64>,
+    },
+    /// MySQL's `VALUES LESS THAN (…)`: the rows whose key is below the
+    /// values and not in an earlier partition; `MAXVALUE` takes the rest.
+    LessThan { values: Vec<WrittenText> },
+}
+
+/// A partition a partition clause defines, and which rows it holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct PartitionFacts {
+    pub name: IdentName,
+    /// Absent where it writes no `VALUES`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<PartitionBoundFacts>,
+}
+
+/// An `INCLUDING` or `EXCLUDING` option of a `LIKE`: what it copies of its
+/// source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct LikeOptionFacts {
+    /// `INCLUDING`; `false` for `EXCLUDING`.
+    pub including: bool,
+    /// The property, upper case: `DEFAULTS`, `IDENTITY`, `STORAGE`, `ALL`, …
+    pub property: String,
 }
 
 /// Redshift `SORTKEY` strategy. Rules predicate via
@@ -5406,6 +6013,12 @@ pub struct StreamFacts {
     /// `CREATE STREAM … INSERT_ONLY = …` clause present (any value).
     #[serde(default, skip_serializing_if = "is_false")]
     pub insert_only: bool,
+    /// What the stream follows the changes of: the table, view, external
+    /// table, dynamic table or stage its `ON` names. A column of a table it
+    /// follows is a column of the stream. Omitted for a stream made by
+    /// `CLONE`, whose `options.clone_source` is the stream copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ObjectRef>,
 }
 
 /// Amazon Redshift CREATE / ALTER DATASHARE statement properties.

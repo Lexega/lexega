@@ -21,7 +21,10 @@ use crate::lexer::token::Span;
 /// of it, or two words of it written together, name a credential: `pw`,
 /// `pin`, `otp_seed`, `auth_header`, `authentication_string`, `credentials`,
 /// `salt`, `stored_hash`, `jwt`, `dsn`, `conn_string`, `db_url`,
-/// `session_cookie`, `cvv`, `ssn`, `webhook_url`; not `pass` before `fail`.
+/// `session_cookie`, `cvv`, `ssn`, `webhook_url`; not a `pass` that is a result
+/// or a turn (`pass_rate`, `first_pass`), nor what is about tokens
+/// (`total_tokens`, `token_type`), nor any name that ends in a count
+/// (`FailedPasswordAttemptCount`).
 /// A name's words are written apart by any character
 /// that is not a letter or a digit, by a lower-case letter followed by an
 /// upper-case one (`userPw`), by the last capital of a run of them before a
@@ -29,28 +32,26 @@ use crate::lexer::token::Span;
 /// Over-masking is safe: masking only affects what is displayed, never what
 /// is read.
 pub fn is_secret_name(name: &str) -> bool {
-    let naming = SecretNaming::of(name);
-    naming.credential || naming.key
+    Naming::of(name) != Naming::Plain
 }
 
-/// Whether `name` names a secret ([`is_secret_name`]) only by its last word
-/// `key`: nothing else of it names one, so the key may as well be a row's
-/// (`order_line_key`, `customerKey`).
-pub fn is_secret_only_as_key(name: &str) -> bool {
-    let naming = SecretNaming::of(name);
-    naming.key && !naming.credential
-}
-
-/// How a name names a secret ([`is_secret_name`]).
-struct SecretNaming {
+/// How a name, or the one of several that says most, names a secret
+/// ([`is_secret_name`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Naming {
+    /// It names none.
+    #[default]
+    Plain,
+    /// Only by its last word `key`: nothing else of it names one, so the key
+    /// may as well be a row's (`order_line_key`, `customerKey`).
+    Key,
     /// By a word, a fragment or a whole name that names a credential.
-    credential: bool,
-    /// By its last word `key`, not a key of a table's structure.
-    key: bool,
+    Secret,
 }
 
-impl SecretNaming {
-    fn of(name: &str) -> Self {
+impl Naming {
+    /// How `name`, as written, names a secret.
+    pub fn of(name: &str) -> Self {
         let k = name.to_ascii_lowercase();
         let words = name_words(name);
         // The last run of letters and digits, and the last word of it.
@@ -67,11 +68,30 @@ impl SecretNaming {
                 .checked_sub(2)
                 .and_then(|at| words.get(at))
                 .is_some_and(|before| STRUCTURAL_KEYS.contains(&before.as_str()));
-        // `pass` before `fail` is a result, not a password.
+        // `pass` beside a word of a result or a turn is not a password.
         let result = |at: usize| {
             words.get(at).is_some_and(|word| word == "pass")
-                && words.get(at + 1).is_some_and(|next| next == "fail")
+                && (words
+                    .get(at + 1)
+                    .is_some_and(|next| AFTER_A_PASS.contains(&next.as_str()))
+                    || at
+                        .checked_sub(1)
+                        .and_then(|before| words.get(before))
+                        .is_some_and(|before| BEFORE_A_PASS.contains(&before.as_str())))
         };
+        // The word before a last `key` says it is a credential's, whatever
+        // number is between them (`aes_256_key`).
+        let credential_key = words.split_last().is_some_and(|(last, before)| {
+            last == "key"
+                && before
+                    .iter()
+                    .rfind(|word| !word.starts_with(|c: char| c.is_ascii_digit()))
+                    .is_some_and(|before| CREDENTIAL_KEYS.contains(&before.as_str()))
+        });
+        // A name that ends in a count says how many, whatever of.
+        if last_word.is_some_and(counts) {
+            return Self::Plain;
+        }
         let credential = words
             .iter()
             .enumerate()
@@ -90,7 +110,6 @@ impl SecretNaming {
                 "secret",
                 "private_key",
                 "privatekey",
-                "token",
                 "access_key",
                 "accesskey",
                 "api_key",
@@ -100,6 +119,8 @@ impl SecretNaming {
             ]
             .iter()
             .any(|fragment| k.contains(fragment))
+            || (k.contains("token") && !about_tokens(&words))
+            || credential_key
             || k.ends_with("pwd")
             || matches!(last_word, Some("sig"))
             || matches!(
@@ -108,8 +129,301 @@ impl SecretNaming {
             );
         let key = (matches!(last_word, Some("key")) || matches!(last_run, Some("key")))
             && !structural_key;
-        Self { credential, key }
+        if credential {
+            Self::Secret
+        } else if key {
+            Self::Key
+        } else {
+            Self::Plain
+        }
     }
+
+    /// Whether `text`, a string's text or a number written as the value of a
+    /// column, a variable or a parameter so named, is a secret: under a name
+    /// that says only `key`, not where it is plainly a value rows are looked
+    /// up by.
+    pub fn holds(self, text: &str) -> bool {
+        match self {
+            Self::Plain => false,
+            Self::Key => !is_lookup_value(text),
+            Self::Secret => true,
+        }
+    }
+
+    /// [`Self::holds`] of the literal of `source` whose content is at
+    /// `content`; no row is looked up by a binary one (`0xCAFE`, `X'CAFE'`).
+    pub fn holds_literal(self, source: &str, content: Span) -> bool {
+        let written = source
+            .get(..content.start as usize)
+            .zip(source.get(content.start as usize..content.end as usize));
+        match written {
+            Some((before, text)) if !is_binary(before, text) => self.holds(text),
+            Some(_) | None => self != Self::Plain,
+        }
+    }
+}
+
+/// Whether the literal whose content `text` follows `before` is a binary one
+/// (`0xCAFE`, `X'CAFE'`, `B'01'`), its prefix in `before` or in `text`.
+fn is_binary(before: &str, text: &str) -> bool {
+    let quote = |c: char| c == '\'' || c == '"';
+    let kind = |c: char| matches!(c, 'x' | 'X' | 'b' | 'B');
+    before.ends_with("0x")
+        || before.ends_with("0X")
+        || text
+            .strip_prefix(kind)
+            .is_some_and(|rest| rest.starts_with(quote))
+        || before
+            .strip_suffix(quote)
+            .and_then(|before| before.strip_suffix(kind))
+            .is_some_and(|before| !before.ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+}
+
+/// Where a variable, a placeholder or an argument is written in place of the
+/// value of what `naming` names: what it holds is that value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecretPlace {
+    pub at: Span,
+    pub naming: Naming,
+}
+
+/// Whether `word`, the last of a name, says the name is a number of something
+/// (`FailedPasswordAttemptCount`, `mfa_fail_counter`, `pin_ratio`), written
+/// apart from the word before it or not.
+fn counts(word: &str) -> bool {
+    [
+        "count",
+        "counts",
+        "counter",
+        "counters",
+        "ratio",
+        "pct",
+        "percent",
+        "percentage",
+    ]
+    .contains(&word)
+        || (["count", "counter"]
+            .iter()
+            .any(|count| word.ends_with(count))
+            && !["account", "discount", "encounter"]
+                .iter()
+                .any(|other| word.ends_with(other)))
+}
+
+/// The words that, written right after `pass`, make it a test's or a run's
+/// result (`pass_rate`, `pass_fail`), and right before it, one of several
+/// turns (`first_pass`).
+const AFTER_A_PASS: &[&str] = &[
+    "fail",
+    "failed",
+    "rate",
+    "rates",
+    "count",
+    "counts",
+    "ratio",
+    "pct",
+    "percent",
+    "percentage",
+    "yield",
+    "threshold",
+    "score",
+];
+const BEFORE_A_PASS: &[&str] = &["one", "single", "first", "second", "third", "two", "multi"];
+
+/// The words that, written before a last `key`, name a credential's key: what
+/// it does, what it opens, or whose service it is.
+const CREDENTIAL_KEYS: &[&str] = &[
+    "encryption",
+    "encrypt",
+    "decryption",
+    "decrypt",
+    "signing",
+    "sign",
+    "signature",
+    "master",
+    "symmetric",
+    "hmac",
+    "aes",
+    "rsa",
+    "cipher",
+    "crypto",
+    "license",
+    "licence",
+    "activation",
+    "storage",
+    "account",
+    "service",
+    "server",
+    "client",
+    "consumer",
+    "app",
+    "application",
+    "admin",
+    "root",
+    "deploy",
+    "developer",
+    "subscription",
+    "integration",
+    "shared",
+    "write",
+    "ingest",
+    "ingestion",
+    "recovery",
+    "ssh",
+    "sas",
+    "priv",
+    "enc",
+    "sec",
+    "webhook",
+    "security",
+    "session",
+    "wallet",
+    "gpg",
+    "pgp",
+    "pem",
+    "tls",
+    "ssl",
+    "vapid",
+    "aws",
+    "azure",
+    "gcp",
+    "google",
+    "stripe",
+    "openai",
+    "anthropic",
+    "sendgrid",
+    "mailgun",
+    "twilio",
+    "slack",
+    "github",
+    "gitlab",
+    "datadog",
+];
+
+/// What a name holds before `tokens`, and after it, where it counts or prices
+/// them (`total_tokens`, `tokens_used`): not one of them.
+const BEFORE_TOKENS: &[&str] = &[
+    "total",
+    "sum",
+    "count",
+    "num",
+    "number",
+    "avg",
+    "average",
+    "min",
+    "max",
+    "remaining",
+    "prompt",
+    "completion",
+    "input",
+    "output",
+    "cached",
+    "reasoning",
+    "context",
+];
+const AFTER_TOKENS: &[&str] = &[
+    "used",
+    "usage",
+    "remaining",
+    "consumed",
+    "limit",
+    "budget",
+    "count",
+    "total",
+    "cost",
+    "per",
+];
+
+/// What a name holds after `token` where it is about one: its kind, its
+/// lifetime, how many there are (`token_type`, `token_expires_at`).
+const AFTER_A_TOKEN: &[&str] = &[
+    "count",
+    "type",
+    "limit",
+    "status",
+    "timezone",
+    "expiry",
+    "expiration",
+    "expires",
+    "created",
+    "issued",
+    "length",
+    "usage",
+    "cost",
+    "price",
+    "rate",
+];
+
+/// Whether a name of these `words` that holds `token` is about tokens and
+/// names none: their number or cost, or a token's kind or lifetime. The last
+/// `token` in it decides, by the whole word on either side of it
+/// (`admin_tokens` counts none), written apart or together (`totaltokens`).
+fn about_tokens(words: &[String]) -> bool {
+    let Some((at, word)) = words
+        .iter()
+        .enumerate()
+        .rfind(|(_, word)| word.contains("token"))
+    else {
+        return false;
+    };
+    let Some((before, rest)) = word.rsplit_once("token") else {
+        return false;
+    };
+    let next = words.get(at + 1).map(String::as_str);
+    let after = |rest: &str, about: &[&str]| {
+        if rest.is_empty() {
+            next.is_some_and(|next| about.contains(&next))
+        } else {
+            about.contains(&rest)
+        }
+    };
+    let counted = if before.is_empty() {
+        // `number_of_tokens`.
+        words[..at]
+            .iter()
+            .rfind(|word| *word != "of")
+            .is_some_and(|word| BEFORE_TOKENS.contains(&word.as_str()))
+    } else {
+        BEFORE_TOKENS.contains(&before)
+    };
+    after(rest, AFTER_A_TOKEN)
+        || rest
+            .strip_prefix('s')
+            .is_some_and(|rest| counted || after(rest, AFTER_TOKENS))
+}
+
+/// The longest value read as one a row is looked up by, and its longest word.
+const LOOKUP_VALUE_LENGTH: usize = 64;
+const LOOKUP_WORD_LENGTH: usize = 24;
+
+/// Whether `text`, written where a name ends in `key` and says no more
+/// ([`Naming::Key`]), is plainly a value rows are looked up by, not
+/// a secret: a few words or numbers (`revenue`, `CountryId`, `care_team_history`,
+/// `ICD9`), none that mixes letters and digits as a generated key does.
+fn is_lookup_value(text: &str) -> bool {
+    text.len() <= LOOKUP_VALUE_LENGTH
+        && text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .all(lookup_word)
+}
+
+/// Whether `word` is a number, or a word with a few digits at its end,
+/// written as words are: its capitals start words of it, or it is all one
+/// case.
+fn lookup_word(word: &str) -> bool {
+    let letters = word.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = word.len() - letters.len();
+    if letters.is_empty() {
+        // As long as a 64-bit number is written.
+        return digits <= 19;
+    }
+    let count = letters.chars().count();
+    let capitals = letters.chars().filter(|c| c.is_uppercase()).count();
+    letters.chars().all(char::is_alphabetic)
+        && count <= LOOKUP_WORD_LENGTH
+        && digits <= 4
+        && (capitals == count || capitals * 3 <= count.max(3))
 }
 
 /// The words that, written before `key`, name a key of a table's
@@ -418,6 +732,84 @@ pub(crate) fn connection_string_secret_values(text: &str) -> Vec<std::ops::Range
 /// only white space, and no value written without delimiters writes a `=`
 /// past its first word: SQL text read as entries fails one or the other
 /// (`BEGIN SET password = p; END`, `UPDATE t SET password = ? WHERE k = 2`).
+/// What stands in a command's text for a value that is not known
+/// ([`command_passwords`]).
+pub const UNKNOWN_TEXT: char = '\u{FFFC}';
+
+/// How deep a command written as an argument of another is read
+/// ([`command_passwords`]).
+const NESTED_COMMANDS: usize = 4;
+
+/// The byte range in `text`, an operating-system command, of each password
+/// written after the `-P` of a program that takes it there: `sqlcmd`, `bcp`,
+/// `osql`, `isql`, by its file name, with a path or `.exe` or not, wherever
+/// the command names it (`cmd /c sqlcmd …`), in a command given as one quoted
+/// argument too (`cmd /c "sqlcmd …"`). A variable's name (`$(pw)`, `%PW%`,
+/// `$pw`) is no password.
+pub fn command_passwords(text: &str) -> Vec<std::ops::Range<usize>> {
+    use crate::parser::core::{is_sqlcmd_variable, password_options, sqlcmd_words, unquoted};
+    let mut found = Vec::new();
+    let mut commands = vec![(0..text.len(), 0)];
+    while let Some((at, depth)) = commands.pop() {
+        let command = &text[at.clone()];
+        // The client whose options the words since are, and those words.
+        let mut client: Option<Vec<std::ops::Range<usize>>> = None;
+        let mut read_to = 0;
+        for word in sqlcmd_words(command, true) {
+            // `&` and `|` write commands apart.
+            let apart = command[read_to..word.start].contains(['&', '|']);
+            read_to = word.end;
+            let inner = unquoted(command, word.clone());
+            if inner != word
+                && depth < NESTED_COMMANDS
+                && command[inner.clone()].contains(char::is_whitespace)
+            {
+                commands.push((at.start + inner.start..at.start + inner.end, depth + 1));
+            }
+            let names_client = names_password_client(&command[inner]);
+            if apart || names_client {
+                let options = client.take().unwrap_or_default();
+                found.extend(
+                    password_options(command, &options)
+                        .into_iter()
+                        .map(|range| at.start + range.start..at.start + range.end),
+                );
+            }
+            match &mut client {
+                Some(options) => options.push(word),
+                None if names_client => client = Some(Vec::new()),
+                None => {}
+            }
+        }
+        found.extend(
+            password_options(command, &client.unwrap_or_default())
+                .into_iter()
+                .map(|range| at.start + range.start..at.start + range.end),
+        );
+    }
+    let names_variable = |value: &str| {
+        is_sqlcmd_variable(value)
+            || value.starts_with('$')
+            || (value.len() > 2 && value.starts_with('%') && value.ends_with('%'))
+    };
+    found.retain(|range| !range.is_empty() && !names_variable(&text[range.clone()]));
+    found.sort_by_key(|range| (range.start, range.end));
+    found.dedup();
+    found
+}
+
+/// Whether `word`, a word of a command, names a program that takes a password
+/// after `-P`, by its file name; what is not known of it may be its path.
+fn names_password_client(word: &str) -> bool {
+    word.rsplit(['\\', '/']).next().is_some_and(|file| {
+        file.split(UNKNOWN_TEXT).any(|file| {
+            let file = file.to_ascii_lowercase();
+            let file = file.strip_suffix(".exe").unwrap_or(&file);
+            ["sqlcmd", "bcp", "osql", "isql"].contains(&file)
+        })
+    })
+}
+
 /// The secrets a literal's text writes, whatever statement holds it: the
 /// password of each URL it holds with user information
 /// ([`url_password_ranges`]), and, where the text reads as a connection
@@ -439,9 +831,20 @@ pub(crate) fn written_connection_string_secret_values(text: &str) -> Vec<std::op
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':'))
     };
-    let keys_are_keywords = entries
+    // A word no connection keyword holds, one of a SQL statement's
+    // (`SELECT 1 FROM t WHERE password = @p`).
+    let of_sql = |word: &str| {
+        [
+            "select", "from", "where", "and", "or", "on", "set", "with", "when", "having", "join",
+            "values", "update", "insert", "delete", "merge", "begin",
+        ]
         .iter()
-        .all(|entry| text[entry.key.clone()].split(' ').all(is_word));
+        .any(|sql| word.eq_ignore_ascii_case(sql))
+    };
+    let keys_are_keywords = entries.iter().all(|entry| {
+        let key = &text[entry.key.clone()];
+        key.split(' ').all(is_word) && !(key.contains(' ') && key.split(' ').any(of_sql))
+    });
     let a_value_is_sql_string = entries
         .iter()
         .any(|entry| text[entry.written.start..].starts_with('\''));

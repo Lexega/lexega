@@ -965,12 +965,16 @@ fn a_long_pipe_chain_is_analyzed_whole() {
 }
 
 /// The query facts of `sql` in `dialect`, with every field that places
-/// text in the statement left out.
+/// text in the statement left out, and the derived tables a column's lineage
+/// passes through, which a pipe writes none of.
 fn query_facts_apart_from_places(sql: &str, dialect: &lexega_core::dialect::DialectRef) -> String {
     fn strip(value: &mut serde_json::Value) {
         match value {
             serde_json::Value::Object(fields) => {
                 fields.retain(|key, _| !key.contains("span"));
+                if let Some(serde_json::Value::Array(hops)) = fields.get_mut("transitive_chain") {
+                    hops.retain(|hop| hop["kind"] != "derived_table");
+                }
                 fields.values_mut().for_each(strip);
             }
             serde_json::Value::Array(items) => items.iter_mut().for_each(strip),

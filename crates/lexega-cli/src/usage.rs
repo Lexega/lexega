@@ -352,6 +352,7 @@ pub fn analyze_help(program: &str, ext: &dyn Extension) -> String {
             AnalyzeOption::Detail,
             AnalyzeOption::CrossScript,
             AnalyzeOption::ScanEmbedded,
+            AnalyzeOption::Exclude,
         ],
     );
     h.blank();
@@ -651,8 +652,12 @@ pub fn print_rule_syntax(program: &str, ext: &dyn Extension) {
     println!("    credential_dummies:          # or swap its contents");
     println!("      replace:");
     println!("        values: [\"\", CHANGEME]");
+    println!("    rebuilt_schemas:             # schemas your jobs empty and refill");
+    println!("      extend:");
+    println!("        values: [STG]");
     println!();
-    println!("Built-in lists: credential_dummies, credential_references.");
+    println!("Built-in lists: credential_dummies, credential_references, rebuilt_schemas,");
+    println!("rebuilt_tables.");
     println!("Against a `normalized` or `canonical` name each item folds as a literal");
     println!("does (quote it to keep its case); against any other field a list ignores");
     println!("case.");

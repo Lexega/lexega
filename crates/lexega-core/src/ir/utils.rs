@@ -23,7 +23,7 @@ pub(crate) fn relation_written_parts(written: Vec<Option<String>>) -> Vec<Option
 /// of the source: a dot inside quotes (`"…"`, `` `…` ``, `[…]`) separates
 /// nothing. Each part is as written, untrimmed; an empty last part (a
 /// trailing dot) is dropped. The one reading of where a dotted name splits.
-pub(crate) fn dotted_name_segments(raw: &str, start: u32) -> Vec<Span> {
+pub fn dotted_name_segments(raw: &str, start: u32) -> Vec<Span> {
     let mut out = Vec::new();
     let mut from = 0usize;
     let mut close: Option<char> = None;
@@ -67,7 +67,8 @@ pub fn slice_span(source: &str, span: Span) -> Option<&str> {
 /// names, the others as written, joined by `.`. `None` for a name with no
 /// such part, and for one a part of which the statement computes when it
 /// runs.
-pub(crate) fn identifier_string_name(raw: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn identifier_string_name(raw: &str) -> Option<String> {
     match text_name(raw) {
         TextName::Names(name) => Some(name),
         TextName::AtRunTime | TextName::NoCall => None,
@@ -288,8 +289,10 @@ fn identifier_argument_text(source: &str, argument: &crate::ast::AstExpr) -> Opt
                 variable_text(session, slice_span(source, name)?)?
             }
             TextPiece::QuotedLiteral(_)
+            | TextPiece::QuotedName(_)
             | TextPiece::TemplateText { .. }
             | TextPiece::Verbatim(_)
+            | TextPiece::Character { .. }
             | TextPiece::Value { .. }
             | TextPiece::Rewritten { .. }
             | TextPiece::Choice { .. }
@@ -400,7 +403,7 @@ fn variable_text(session: bool, written: &str) -> Option<String> {
 /// it (`s1."MyFn"` of `s1."MyFn"(INT)`, `IDENTIFIER('f')` of
 /// `IDENTIFIER('f')(INT)`); `None` where `raw` is not one name followed by
 /// one argument list.
-fn name_before_argument_list(raw: &str) -> Option<&str> {
+pub(crate) fn name_before_argument_list(raw: &str) -> Option<&str> {
     use crate::lexer::{Punctuation, TokenKind};
     let dialect = crate::ir::normalize::dialect_in_force();
     let lexed = crate::ir::normalize::tokenize_in_force(raw, dialect.as_ref());
@@ -466,9 +469,9 @@ pub(crate) fn routine_name_parts(
 /// written ([`relation_written_parts`]); `None` for none or more than three.
 pub(crate) fn text_name_parts(written: &str) -> Option<(Option<String>, Option<String>, String)> {
     match crate::ir::lower_ddl::relation_parts_written(written).as_slice() {
-        [n] => Some((None, None, n.clone())),
-        [s, n] => Some((None, Some(s.clone()), n.clone())),
-        [d, s, n] => Some((Some(d.clone()), Some(s.clone()), n.clone())),
+        [Some(n)] => Some((None, None, n.clone())),
+        [s, Some(n)] => Some((None, s.clone(), n.clone())),
+        [d, s, Some(n)] => Some((d.clone(), s.clone(), n.clone())),
         _ => None,
     }
 }

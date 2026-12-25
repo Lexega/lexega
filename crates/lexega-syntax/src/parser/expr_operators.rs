@@ -476,7 +476,10 @@ impl<'a> Parser<'a> {
                         if column_ref.qualifier.is_none() {
                             // Find the token at the identifier's span position
                             let ident_span = column_ref.name.span;
-                            self.tokens.iter().any(|t| {
+                            let at = self
+                                .tokens
+                                .partition_point(|t| t.span.start < ident_span.start);
+                            self.tokens.get(at).is_some_and(|t| {
                                 t.span == ident_span
                                     && t.lexeme(self.source).eq_ignore_ascii_case("ARRAY")
                             })

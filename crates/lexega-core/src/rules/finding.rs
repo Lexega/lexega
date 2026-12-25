@@ -149,11 +149,12 @@ pub enum EmissionMode {
     /// default for a rule whose `triggers` use no `each:`.
     #[default]
     Once,
-    /// One finding per item an `each:` matches, placed at that item.
+    /// One finding per item an `each:` matches, placed at that item, or at
+    /// the statement when that item has no place.
     /// When one `each:` is inside another, the inner one's items are the
     /// findings. Items found by `exists` or `all` are evidence only. A
     /// match with no `each:` item, such as an `each:` under `not` or
-    /// `none`, raises one finding. The default for a rule whose
-    /// `triggers` use `each:`.
+    /// `none`, raises one finding, placed as under `once`. The default for
+    /// a rule whose `triggers` use `each:`.
     PerWitness,
 }

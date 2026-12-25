@@ -15,6 +15,13 @@ use crate::rules::Finding;
 use crate::template::RenderArtifacts;
 use crate::Engine;
 
+/// Whether these entry points read a script along its paths: the
+/// recognition engine reads it in plain order
+/// ([`crate::facts::reasoning::Reasoning::fold_reader`]).
+pub fn reads_paths() -> bool {
+    Engine::recognition().reasoning().fold_reader().is_some()
+}
+
 /// Analyse SQL with the built-in rule corpus and default configuration.
 pub fn analyze_risk(src: &str) -> Result<AnalysisReport, RiskError> {
     Engine::recognition().analyze_risk(src)

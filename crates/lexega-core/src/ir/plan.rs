@@ -340,11 +340,9 @@ pub enum RelPlan {
         partition_values: Vec<PartitionValue>,
         /// Databricks `INSERT REPLACE INTO`.
         replace_into: bool,
-        /// Databricks `BY NAME`, or a load that matches columns by name:
-        /// each column the source returns is written to the target's column
-        /// of its name; `target_columns` are the source's names where it
-        /// names every column it places.
-        by_name: bool,
+        /// How it places the columns it writes, and so what
+        /// `target_columns` are.
+        placement: InsertPlacement,
         /// PostgreSQL `OVERRIDING { SYSTEM | USER } VALUE`.
         overriding: Option<OverridingValue>,
         /// The insert may add the columns its source returns that the
@@ -613,6 +611,10 @@ pub enum RelPlan {
         /// `ChangeFlow` reads, the one form whose source is read. `None`
         /// for `Plain`, `UsingTemplate`, `FromArchive`, `FromSnapshotSet`.
         source: Option<TableRef>,
+        /// The query of a `UsingTemplate` (Snowflake `USING TEMPLATE
+        /// (query)`), where it parsed: the node's one input. Its rows
+        /// describe the table's columns; none of them enters the table.
+        template: Option<Box<RelPlan>>,
         /// What the statement does where the object exists.
         disposition: CreateDisposition,
         /// Per-node `/*+ ... */` directives. Default empty.
@@ -1153,13 +1155,69 @@ impl RelPlan {
         }
     }
 
+    /// Whether the query yields one value made from every column it
+    /// selects: one that ends in a T-SQL `FOR JSON` or `FOR XML`.
+    #[doc(hidden)]
+    pub fn is_one_document(&self) -> bool {
+        let mut cursor = self;
+        loop {
+            match cursor {
+                RelPlan::WithScope { body, .. } => cursor = body.as_ref(),
+                RelPlan::Sort { input, .. } | RelPlan::Limit { input, .. } => {
+                    cursor = input.as_ref()
+                }
+                RelPlan::SetOp { inputs, .. } => {
+                    return inputs.iter().any(|input| input.is_one_document())
+                }
+                RelPlan::Project { tail, .. } => {
+                    return tail
+                        .as_ref()
+                        .and_then(|tail| tail.result_format.as_ref())
+                        .is_some_and(|format| match format.format {
+                            ResultFormatKind::Json | ResultFormatKind::Xml => true,
+                            ResultFormatKind::Browse => false,
+                        })
+                }
+                RelPlan::Scan { .. }
+                | RelPlan::Values { .. }
+                | RelPlan::CteRef { .. }
+                | RelPlan::ModelRef { .. }
+                | RelPlan::Filter { .. }
+                | RelPlan::Aggregate { .. }
+                | RelPlan::Window { .. }
+                | RelPlan::Join { .. }
+                | RelPlan::Insert { .. }
+                | RelPlan::Update { .. }
+                | RelPlan::Delete { .. }
+                | RelPlan::Merge { .. }
+                | RelPlan::MultiInsert { .. }
+                | RelPlan::Explain { .. }
+                | RelPlan::CreateAsQuery { .. }
+                | RelPlan::CreateTableForm { .. }
+                | RelPlan::DerivedTable { .. }
+                | RelPlan::TableFunction { .. }
+                | RelPlan::Lockstep { .. }
+                | RelPlan::Unnest { .. }
+                | RelPlan::Pivot { .. }
+                | RelPlan::Unpivot { .. }
+                | RelPlan::MatchRecognize { .. }
+                | RelPlan::ConnectBy { .. }
+                | RelPlan::TableSample { .. }
+                | RelPlan::InvalidInput { .. }
+                | RelPlan::ParseRecovery { .. }
+                | RelPlan::Opaque { .. } => return false,
+            }
+        }
+    }
+
     /// The select list that names the columns of the query this plan is,
     /// under any `WithScope`, `Sort` or `Limit`: its outermost `Project`'s
     /// items, or those of a set operation's first branch, which name its
     /// columns by position; and that `Project`'s input. `None` for any
     /// other plan, and for a set operation that pairs its branches'
     /// columns by name (`CORRESPONDING`).
-    pub(crate) fn naming_select_at_root(&self) -> Option<(&RelPlan, &[ProjectItem])> {
+    #[doc(hidden)]
+    pub fn naming_select_at_root(&self) -> Option<(&RelPlan, &[ProjectItem])> {
         let mut cursor = self;
         loop {
             match cursor {
@@ -1563,6 +1621,10 @@ pub struct ProjectStar {
     /// one per column it yields that the plan lists. Zero for a star the
     /// plan does not expand.
     pub produced: usize,
+    /// The output of each item its expansion produced that reads a column
+    /// it yields as it yields it: no item a `REPLACE` expression holds.
+    /// Such an item reads no column by a name the statement writes.
+    pub listed: Vec<ColumnId>,
     pub span: Span,
 }
 
@@ -1738,6 +1800,9 @@ pub struct ScanModifier {
     pub options: Vec<ReadOption>,
     /// MySQL `PARTITION ( … )`: the partitions read, as written.
     pub partitions: Vec<(String, Span)>,
+    /// The name stands for rows the statement's body is given, and is no
+    /// table: T-SQL's `inserted`, a data metric function's argument.
+    pub given_rows: bool,
     /// Databricks `STREAM`: the table is read as a stream.
     pub streaming: Option<Span>,
     /// MySQL index hints, in written order.
@@ -1747,6 +1812,28 @@ pub struct ScanModifier {
     /// Snowflake `RESAMPLE ( … )`: rows added for the time points the table
     /// has none for.
     pub resample: Option<Box<Resample>>,
+    /// Snowflake `TABLE(f(…) OVER ( … ))`, on a table function alone: which
+    /// of the rows read before it the function is given together.
+    pub partitioned: Option<Box<PartitionedInput>>,
+}
+
+/// The `OVER ( [PARTITION BY …] [ORDER BY …] )` of a table function's call:
+/// the rows of one partition are given to one run of the function, in this
+/// order. With no keys, every row is.
+#[derive(Debug, Clone)]
+pub struct PartitionedInput {
+    pub partition_by: Vec<ScalarExpr>,
+    pub order_by: Vec<SortKey>,
+    pub span: Span,
+}
+
+impl PartitionedInput {
+    /// Each key's expression, in the order written.
+    pub fn keys(&self) -> impl Iterator<Item = &ScalarExpr> {
+        self.partition_by
+            .iter()
+            .chain(self.order_by.iter().map(|key| &key.expr))
+    }
 }
 
 /// Snowflake `RESAMPLE ( USING col INCREMENT BY step [PARTITION BY cols] )`.
@@ -2121,6 +2208,11 @@ pub enum ResolvedFunc {
     Unresolved {
         raw_name: String,
         namespace: Option<String>,
+        /// The function `raw_name` names, placed in the session, where it is
+        /// a user's: not one the dialect builds in, nor syntax read as a
+        /// call (`EXTRACT(YEAR FROM d)`, a method). Boxed: a call is in
+        /// every expression.
+        function: Option<Box<TableRef>>,
         span: Span,
     },
 }
@@ -2133,7 +2225,17 @@ impl ResolvedFunc {
         ResolvedFunc::Unresolved {
             raw_name: raw_name.into(),
             namespace,
+            function: None,
             span,
+        }
+    }
+
+    /// The user's function called, placed in the session; `None` for one the
+    /// dialect builds in and for syntax read as a call.
+    pub fn users(&self) -> Option<&TableRef> {
+        match self {
+            ResolvedFunc::Unresolved { function, .. } => function.as_deref(),
+            ResolvedFunc::Resolved { .. } => None,
         }
     }
 
@@ -3010,8 +3112,17 @@ pub struct Assignment {
     pub parts: Vec<WrittenPart>,
     pub value: AssignedValue,
     /// T-SQL's `SET @v = …` and `SET @v = column = …`: each variable the
-    /// assignment sets, by its name as written.
-    pub variables: Vec<Span>,
+    /// assignment sets.
+    pub variables: Vec<AssignedVariable>,
+}
+
+/// A variable an assignment sets to the value of its first position.
+#[derive(Debug, Clone)]
+pub struct AssignedVariable {
+    /// Its name as written.
+    pub name: Span,
+    /// The value it is given, defined by the statement's node.
+    pub column: ColumnId,
 }
 
 /// The part of a column an assignment sets.
@@ -3292,6 +3403,24 @@ pub enum InsertSource {
     FromClient,
 }
 
+/// How an insert places the columns it writes ([`RelPlan::Insert`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertPlacement {
+    /// The columns it lists (`INSERT INTO t (a, b) …`, a MySQL `SET`
+    /// list): `target_columns`, in the list's order.
+    Listed,
+    /// It lists none: the source's first column is written to the
+    /// target's first, and so on. Where it writes no column list,
+    /// `target_columns` are the target's columns the catalog lists, in
+    /// their order; else none.
+    ByPosition,
+    /// Databricks `BY NAME`, or a load that matches columns by name: each
+    /// column the source returns is written to the target's column of its
+    /// name. `target_columns` are the source's names where it names every
+    /// column it places.
+    ByName,
+}
+
 /// PostgreSQL `OVERRIDING { SYSTEM | USER } VALUE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverridingValue {
@@ -3457,6 +3586,10 @@ pub struct ReturnedStar {
     /// one, what is none of its columns: a name read through it that
     /// it does not list, a `REPLACE` of a name it does not list.
     pub unplaced: usize,
+    /// The output of each item made for it that reads a column it yields
+    /// as it yields it ([`ProjectStar::listed`]): no item a `REPLACE`
+    /// expression holds, nor one made for a name read through it.
+    pub listed: Vec<ColumnId>,
     pub span: Span,
 }
 
@@ -3502,6 +3635,9 @@ pub enum ReturningItem {
 pub struct DmlOutput {
     pub items: Vec<ReturningItem>,
     pub into_target: Option<TableRef>,
+    /// The columns of `into_target` the rows go into, each the item's at its
+    /// position ([`DmlOutput::positional_columns`]): those listed, else the
+    /// table's first ones in its order. Empty where neither is known.
     pub into_columns: Vec<ColumnId>,
     /// The rows go to the caller: an `OUTPUT` with no `INTO`, or the one
     /// after it.

@@ -1461,6 +1461,9 @@ fn customers_catalog() -> lexega_core::CatalogIndex {
         name: name.to_string(),
     };
     lexega_core::CatalogIndex::from_snapshot(CatalogSnapshot {
+        definitions: Vec::new(),
+        definitions_unread: Vec::new(),
+        listed_at: None,
         schema_version: CATALOG_SCHEMA_VERSION,
         listing: lexega_core::catalog::CatalogListing::Inventory,
         generated_at: None,
@@ -1474,9 +1477,11 @@ fn customers_catalog() -> lexega_core::CatalogIndex {
             schemas: vec![CatalogSchema {
                 name: ident("PUBLIC"),
                 tables: vec![CatalogTable {
+                    format: None,
                     name: ident("CUSTOMERS"),
                     kind: CatalogTableKind::Table,
                     columns: vec![CatalogColumn {
+                        declared: Default::default(),
                         name: ident("ID"),
                         data_type: Some("NUMBER".to_string()),
                         nullable: Some(false),

@@ -216,6 +216,22 @@ impl RelPlan {
         out
     }
 
+    /// Whether this is a row of values of no source, as a condition a
+    /// statement tests is, that queries of their own read tables for, each
+    /// with a `WHERE`.
+    pub fn values_read_filtered(&self) -> bool {
+        let RelPlan::Values { rows, .. } = self else {
+            return false;
+        };
+        let mut held = HeldQueries(Vec::new());
+        for value in rows.iter().flatten() {
+            held.visit_scalar_expr(value);
+        }
+        let reads = |plan: &RelPlan| any_anywhere(plan, |p| matches!(p, RelPlan::Scan { .. }));
+        let mut reading = held.0.into_iter().filter(|plan| reads(plan)).peekable();
+        reading.peek().is_some() && reading.all(every_branch_has_where)
+    }
+
     /// True iff a `WHERE`-shaped predicate is present somewhere in the
     /// immediate scope, in any branch of a set operation:
     ///
@@ -477,7 +493,8 @@ impl<'p> LeftRows<'p> {
                 | ColumnOrigin::Merged { .. }
                 | ColumnOrigin::SetOp { .. }
                 | ColumnOrigin::RecursiveRef { .. }
-                | ColumnOrigin::Unattributed { .. },
+                | ColumnOrigin::Unattributed { .. }
+                | ColumnOrigin::Variable { .. },
             )
             | None => false,
         }
@@ -827,6 +844,28 @@ fn any_anywhere<F: FnMut(&RelPlan) -> bool>(plan: &RelPlan, mut pred: F) -> bool
     found
 }
 
+/// Whether each branch of `plan` has a `WHERE`, or it has one itself: as
+/// [`DerivedFacts::has_where`](super::derived_facts::DerivedFacts::has_where)
+/// is of a statement.
+fn every_branch_has_where(plan: &RelPlan) -> bool {
+    if let RelPlan::SetOp { inputs, .. } = plan {
+        return inputs.iter().all(|branch| every_branch_has_where(branch));
+    }
+    if let RelPlan::WithScope { body, .. } = plan {
+        return every_branch_has_where(body);
+    }
+    plan.some_branch_has_where() || !plan.feeding_filters().is_empty()
+}
+
+/// Collects the queries values hold, and none those hold.
+struct HeldQueries<'a>(Vec<&'a RelPlan>);
+
+impl<'a> RelPlanVisitor<'a> for HeldQueries<'a> {
+    fn visit_rel_plan(&mut self, plan: &'a RelPlan) {
+        self.0.push(plan);
+    }
+}
+
 /// Visitor that observes every plan node in the immediate scope only.
 /// Skips scope boundaries:
 /// - `visit_subquery` is overridden to no-op (don't enter subqueries).
@@ -1076,6 +1115,7 @@ mod tests {
                 unordered: 0,
                 unplaced: 0,
                 produced: 0,
+                listed: Vec::new(),
                 span: span(),
             })],
             distinct: true,

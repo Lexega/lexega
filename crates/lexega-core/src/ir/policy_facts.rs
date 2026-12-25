@@ -184,10 +184,4 @@ pub struct PgPolicyFact {
     /// Lowered `WITH CHECK (...)` predicate. `None` when
     /// omitted.
     pub with_check: Option<ScalarExpr>,
-    /// Per-target-column `ColumnId`s allocated during lowering
-    /// when the catalog supplied the table's schema. Empty
-    /// when the catalog is absent or the target table is
-    /// unresolved — predicates referencing unbound columns
-    /// lower to `ScalarExpr::Opaque`.
-    pub target_columns: Vec<ColumnId>,
 }

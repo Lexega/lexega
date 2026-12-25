@@ -14,9 +14,10 @@
 //!
 //! `priv_level` cardinalities:
 //! - `*.*` — server-wide. Projected to [`AstGrantObject::Account`].
-//! - `db.*` — all objects in a database. Projected to
-//!   [`AstGrantObject::AllInScope`] of the object type, a table where none
-//!   is written (MySQL's default object type).
+//! - `db.*` and `*` — the level of a database: every object in it, those
+//!   created later included; `*` is the database the statement runs in.
+//!   Projected to [`AstGrantObject::DatabaseLevel`] of the object type, a
+//!   table where none is written (MySQL's default object type).
 //! - `db.tbl` or `tbl` — single named object. Projected to
 //!   [`AstGrantObject::Single`] of the object type, a table where none is
 //!   written.
@@ -40,9 +41,8 @@
 
 use crate::ast::{
     AstAllPrivileges, AstGrant, AstGrantObject, AstGrantShape, AstGrantee, AstGrantor,
-    AstObjectKind, AstObjectScope, AstPrivilege, AstPrivilegeGrantBody, AstPrivilegeKind,
-    AstPrivilegeList, AstPrivilegeRevokeBody, AstRevoke, AstRevokeShape, AstRoleMembership,
-    AstStmt,
+    AstObjectKind, AstPrivilege, AstPrivilegeGrantBody, AstPrivilegeKind, AstPrivilegeList,
+    AstPrivilegeRevokeBody, AstRevoke, AstRevokeShape, AstRoleMembership, AstStmt,
 };
 use crate::error::{ExpectInvariant, ParseResult};
 use crate::lexer::token::{Span, TokenKind};
@@ -479,27 +479,28 @@ fn parse_mysql_grant_object(p: &mut Parser<'_>, proxy: bool) -> ParseResult<AstG
         None => (AstObjectKind::Table, None),
     };
     let first = p.peek_non_trivia().ok_or_else(|| eof_err(p))?;
-    let first_span = first.span;
     let first_kind = first.kind.clone();
 
-    // `*.*` (server-wide) or `*` (any-table).
+    // `*.*` (server-wide) or `*` (the database the statement runs in).
     if matches!(first_kind, TokenKind::Operator(Operator::Star)) {
         let star_tok = p.advance().expect_invariant("star");
-        let mut span_end = star_tok.span.end;
-
-        // Optional `.*` suffix for `*.*`.
-        if peek_token_kind(p, TokenKind::Punctuation(Punctuation::Dot)) {
-            let _ = p.advance(); // .
-            if peek_token_kind(p, TokenKind::Operator(Operator::Star)) {
-                let star2 = p.advance().expect_invariant("trailing star");
-                span_end = star2.span.end;
-            }
+        let server_wide = peek_token_kind(p, TokenKind::Punctuation(Punctuation::Dot))
+            && p.peek_ahead(1)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Operator(Operator::Star)));
+        if !server_wide {
+            return Ok(AstGrantObject::DatabaseLevel {
+                kind: object_kind,
+                kind_span,
+                database: None,
+            });
         }
+        let _ = p.advance(); // .
+        let star2 = p.advance().expect_invariant("trailing star");
         // Server-wide grant → Account tier.
         return Ok(AstGrantObject::Account {
             keyword_span: Span {
-                start: first_span.start,
-                end: span_end,
+                start: star_tok.span.start,
+                end: star2.span.end,
             },
         });
     }
@@ -512,14 +513,10 @@ fn parse_mysql_grant_object(p: &mut Parser<'_>, proxy: bool) -> ParseResult<AstG
     if wildcard {
         p.advance(); // .
         p.advance(); // *
-                     // `db.*` — every object of the type in the database.
-        return Ok(AstGrantObject::AllInScope {
+        return Ok(AstGrantObject::DatabaseLevel {
             kind: object_kind,
             kind_span,
-            scope: AstObjectScope::Database {
-                keyword_span: None,
-                name_span,
-            },
+            database: Some(name_span),
         });
     }
 

@@ -3,6 +3,323 @@
 The rule corpus is versioned in lockstep with the Lexega engine. Entries
 describe rules added, removed or renamed, and changes in what a rule matches.
 
+## 3.5.0
+
+The `lexega` command reads a script's statements in the order they are written. It doesn't use the tables, views and procedures that earlier statements create, so an entry below that depends on them doesn't apply to it. It also leaves `script_context.routine_calls` empty, which it used to fill. A custom rule on that fact doesn't fire there. `crates/lexega-cli/CHANGELOG.md` says more.
+
+**Added.** Two new rules. Lexega now has 1,040 built-in rules. Like every `DIFF-*` rule, the new rules need a license key.
+
+*Medium*
+- `DIFF-COL-TYPE-CHG`: a change gives a column of a `CREATE TABLE` a type that can't hold every old value, such as `email VARCHAR(90)` changed to `email VARCHAR(40)`.
+
+*Info*
+- `DIFF-COL-TYPE-WIDER`: the new type holds every old value, such as `email VARCHAR(40)` changed to `email VARCHAR(90)`.
+
+Neither rule fires when the database treats the two types as one. On Snowflake, `BIGINT`, `INT` and `NUMBER(38,0)` are one type. On PostgreSQL, SQL Server, MySQL, Databricks and Redshift, `BIGINT` changed to `INT` fires `DIFF-COL-TYPE-CHG`.
+
+Both rules check `diff.events` of the new kind `column_type_changed`. Each event has the `column`, its type before (`baseline`) and after (`head`), and `widens`, which is true when the new type holds every old value.
+
+### Rules that fire on more statements
+
+**Reviews.** `DIFF-COL-RMV` (low) and `DIFF-COL-ADD` (info) now fire when a change takes a column out of a `CREATE TABLE` or adds one. They used to check only a view or a `CREATE TABLE … AS`.
+
+**Passwords.** `CRED-PWD-LEAK` (critical) fires on a password in a command that a script runs: `EXEC xp_cmdshell 'sqlcmd -S srv -U admin -P <password>'`, or the same command in a SQL Server Agent job step. It checks the `-P` of `sqlcmd`, `bcp`, `osql` and `isql`. `CRED-DUMMY-VALUE` (medium) fires when the password is a placeholder such as `changeme`.
+
+**Tables your files create.** `Q-JOIN-NULL-CENH` (low), `Q-NULL-COUNT-CENH` (low) and `Q-JOIN-TYPEMIS-CENH` (medium) used to need a catalog. They now also use the columns of a `CREATE TABLE` or `ADD COLUMN` in the files you check. The two low rules need a license key for this. After `CREATE TABLE orders (id INT NOT NULL, customer_id INT)`, `SELECT COUNT(customer_id) FROM orders` fires `Q-NULL-COUNT-CENH`.
+
+**Joins of tables with dates.** With a license key, `Q-JOIN-TEMPORAL-CENH` (low) and `Q-MULTI-TEMPORAL-CENH` (low) also use the date columns of a `CREATE TABLE` or `ADD COLUMN` in the files you check. Both used to need a catalog.
+- They fire on a join that no date filter limits: `Q-MULTI-TEMPORAL-CENH` when two or more of the tables have a date column, and `Q-JOIN-TEMPORAL-CENH` when only one has.
+- `Q-MULTI-TEMPORAL-CENH` no longer fires when nothing joins the tables: `SELECT id FROM orders UNION ALL SELECT id FROM returns`.
+- A temporary table with a date column counts too. When your catalog has `orders` and a script joins it to its own `#sent`, `Q-MULTI-TEMPORAL-CENH` now fires where `Q-JOIN-TEMPORAL-CENH` used to.
+- They don't fire when every table with a date column is temporary.
+- `smalldatetime`, `time(7)` and `timetz` now count as dates. SQL Server's `timestamp` no longer does.
+
+**Triggers.**
+- `PG-TRIG-OFF` (high) and `INFO-PG-TRIG-ON` (info) fire on PostgreSQL's `ALTER EVENT TRIGGER audit_ddl DISABLE` and `ENABLE`. They also fire when an `ALTER TABLE` turns a trigger off or on beside another action, as in `ALTER TABLE t DROP COLUMN c, DISABLE TRIGGER a`.
+- `PG-TRIG-NAME-CHG` (low) and `TRIG-CHG` (low) fire on `ALTER EVENT TRIGGER`. `TRIG-DROP` (high) fires on `DROP EVENT TRIGGER`.
+
+**Grants.**
+- `PRIV-ON-FUTURE` (medium) fires on MySQL's `GRANT SELECT ON shop.* TO app` and `ON *`, because the grant also covers tables created later.
+- `GRT-TO-SHARE` (critical) fires on Snowflake's `GRANT USAGE ON DATABASE db TO SHARE IN APPLICATION PACKAGE p`.
+
+**Renames.** `TBL-RENAME` (low) fires on MySQL's `RENAME TABLE orders TO orders_old` and on SQL Server's `EXEC sp_rename 'dbo.orders', 'orders_old'`. It stays quiet on an `sp_rename` of a column or an index.
+
+**Snowflake.**
+- `TBL-MASK-RMV` (critical) fires on `ALTER ICEBERG TABLE t MODIFY COLUMN email UNSET MASKING POLICY`, and `TBL-RAP-RMV` (critical) on `ALTER ICEBERG TABLE t DROP ROW ACCESS POLICY p`.
+- `TBL-TAG-ADD` (info) fires on `ALTER TABLE t ADD TAG g('EMAIL') ON COLUMN email`. It used to fire `TBL-COL-ADD`.
+- `SNW-TAG-ALLOWED-RMV` (low) fires on `ALTER TAG t DROP ALLOWED_VALUES ('a')`, with the values in parentheses.
+- `SNW-ACCT-RETENTION-ZERO` (high) fires on the lowercase `alter account set min_data_retention_time_in_days = 1, data_retention_time_in_days = 0`. `SNW-SECINTG-SCIM-SYNC-PASSWORD` (medium) fires on `sync_password = true` in a lowercase `create security integration`.
+
+**Writes without a filter.** `DML-WRITE-UNBOUNDED` (critical) fires on a `WHERE` that compares a variable with itself, such as SQL Server's `DELETE FROM users WHERE @id = @id`.
+
+**Values that may be NULL.** With a license key, `Q-NULL-NEQ` (low) fires on `k <> 'a'` when a subquery takes `k` from JSON, as in `SELECT v->>'kind' AS k`. The lookup gives NULL when the JSON has no such key.
+
+**Dynamic SQL.**
+- With a license key, `DYNSQL-CONCAT` fires on `CAST(@quoted AS nvarchar(20))`, and on `DECLARE @short nvarchar(20) = QUOTENAME(@name)`. The shorter type can cut off the closing quote of a quoted name.
+- With a license key, `DYNSQL-CONCAT` fires on a template of the script's that is filled with an unsafe value, such as `REPLACE(N'SELECT 1 FROM {t}', N'{t}', @name)`. `DYNSQL-PARAM-TEXT` (critical) or `PROC-DYNSQL` (high) used to fire. `DYNSQL-PARAM-TEXT` still fires when the script rewrites the parameter itself: `REPLACE(@sql, N'a', N'b')`.
+- `DYNSQL-CONCAT` fires when the joined text is converted before it runs, such as `CONVERT(nvarchar(max), N'SELECT 1 FROM ' + @name)` or `('SELECT 1 FROM ' || name)::text`. `DYNSQL-PARAM-TEXT` or `PROC-DYNSQL` used to fire.
+- With a license key, `DYNSQL-CONCAT` fires when a query joins an unquoted name into the text, such as `(SELECT TOP (1) N'DROP TABLE ' + name FROM sys.tables)`. `PROC-DYNSQL` used to fire.
+- With a license key, `DYNSQL` (high) fires on `EXEC sp_executesql N'EXEC dbo.run_it @a', …` when `dbo.run_it` runs its parameter as SQL.
+
+**Classified values.** With a catalog that tags `customers.email`, `Q-FLOW-TAINT` (info) now fires on the column in:
+- SQL text written as a string: `EXECUTE IMMEDIATE 'SELECT email FROM customers'`.
+- A whole row: Snowflake's `OBJECT_CONSTRUCT(*)` and `HASH(*)`, Databricks' `to_json(struct(*))`, PostgreSQL's `to_jsonb(c)`, BigQuery's `TO_JSON_STRING(c)`, and SQL Server's `FOR JSON` and `FOR XML` in a subquery.
+
+With a license key, `Q-FLOW-TAINT` and `Q-FLOW-TAINT-WRITE` (medium) also follow the value through:
+- A table the script filled first: `INSERT INTO stage (contact) SELECT email FROM customers`, then `INSERT INTO report (contact) SELECT contact FROM stage`. The same goes for a table that only one branch of an `IF` fills.
+- A temporary table or table variable filled by `UPDATE`, `MERGE`, `SELECT … INTO` or `OUTPUT … INTO`.
+
+With a license key, `Q-FLOW-TAINT-WRITE` also fires on an `INSERT` without a column list, when the catalog lists the table's columns.
+
+**Dropped and renamed tables.** With a license key, `Q-FLOW-DROP-REF`, `Q-FLOW-RENAME-REF` and `Q-FLOW-COL-DROP` (all high) now follow procedures:
+- After `EXEC dbo.cleanup`, whose body runs `DROP TABLE dbo.staging`, `SELECT id FROM dbo.staging` fires `Q-FLOW-DROP-REF`. With `--cross-script`, the `SELECT` can be in a later file. 3.3.0 said Lexega doesn't track a table that a procedure's body drops.
+- After `DROP TABLE dbo.x`, `EXEC dbo.reads_x` fires the rule on the statement in `reads_x` that reads `dbo.x`. When a script calls a procedure twice, Lexega checks the body at both calls.
+- The rules now count a drop after a label when a `GOTO` jumps back to that label.
+
+They now follow SQL text too:
+- After `EXECUTE IMMEDIATE 'DROP TABLE staging'`, `SELECT id FROM staging` fires `Q-FLOW-DROP-REF`. So does `EXECUTE IMMEDIATE 'SELECT id FROM staging'` after a plain `DROP TABLE staging`.
+- The text can also be in a variable, `EXEC (…)`, `sp_executesql` or a prepared statement.
+- After `EXEC (N'CREATE TABLE #work (id int)')`, a read of `#work` raises nothing. SQL Server removes `#work` when the text ends, and no statement dropped it.
+
+### Rules that fire on fewer statements
+
+**Dynamic SQL.** With a license key, `DYNSQL-CONCAT` and `DYNSQL-PARAM-TEXT` (both critical) no longer fire when each part of the text is the script's own, a number or a quoted name. `DYNSQL-PARAM-CLEAN` (info) reports these statements instead. Examples:
+- A value from a column of numbers, dates or ids, such as `N'KILL ' + CONVERT(nvarchar(20), s.id)` when the script or the catalog says that `s.id` is an `int`.
+- A template value in the text, such as `EXEC ('SELECT 1 FROM {{ tbl }}')`, or a `$$` block with `&{deployment_db}`. Lexega now treats the text like the same SQL written plainly. `DYNSQL-CONCAT` still fires when the script joins an unsafe value into that text.
+- Fixed text in a variable: `@head + N'SELECT 1'` after `DECLARE @head nvarchar(100) = N'SET NOCOUNT ON; '`.
+- A character written by its code: `CHAR(39)`, `NCHAR(10)`.
+- Repeated fixed text: `REPLICATE('A', 4000)`, `SPACE(4)`, MySQL's `REPEAT('0', 3)`.
+- A number: `CONVERT(nvarchar(10), @n)`, or a parameter declared `int`.
+- A date or an id: `CONVERT(nvarchar(30), GETDATE(), 121)`, `CAST(NEWID() AS nvarchar(36))`, or a parameter declared `datetime`.
+- Text cut inside the script's own words: `LEFT(@cols, LEN(@cols) - 1)` when `@cols` ends with the script's comma. Cutting into a quoted name still fires.
+- Quoted names gathered from rows: `STRING_AGG(QUOTENAME(name), N',')`, or the same with `FOR XML PATH('')`.
+- What a built-in function makes of the script's own text: `UPPER('main')`, or an element of an array of fixed names.
+- Text that an `IF` or a `CASE` picks, when every choice is safe.
+- A fixed template filled with quoted names: `REPLACE(@template, N'{t}', QUOTENAME(@t))`.
+- A list of quoted names: `SELECT @cols += QUOTENAME(name) + N',' FROM sys.columns`.
+- A value with its quotes doubled, inside a quoted string of SQL Server: `N'… ''' + REPLACE(@v, N'''', N'''''') + N''' …'`. Inside a string within that string, the quotes must be doubled twice: `REPLACE(@v, N'''', REPLICATE(N'''', 4))`. `DYNSQL-CONCAT` still fires when they are doubled too few times.
+- Any of these converted to a type that keeps the whole text: `CONVERT(nvarchar(max), N'SELECT 1 FROM ' + QUOTENAME(@t))`.
+- A parameter passed to a procedure that quotes it.
+
+**Dropped and renamed tables.** With a license key, `Q-FLOW-DROP-REF`, `Q-FLOW-RENAME-REF` and `Q-FLOW-COL-DROP` no longer fire on these reads:
+- A read after a `ROLLBACK` that undoes the drop: `BEGIN; DROP TABLE t; ROLLBACK; SELECT id FROM t`. The rules still fire on Snowflake, where a `ROLLBACK` doesn't undo a `DROP`.
+- A read that a drop can't reach, because the drop's branch ends in `RETURN`, `BREAK` or an error.
+- A read behind a check that the table exists: `IF EXISTS (SELECT * FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'v') SELECT id FROM dbo.v`.
+- A read of a table that SQL text created again: `DROP TABLE staging`, `EXECUTE IMMEDIATE 'CREATE TABLE staging (id INT)'`, then `SELECT id FROM staging`.
+- A read of a table on a linked server, such as `reports.sales.dbo.orders`, after `DROP TABLE dbo.orders`.
+- A read of `orders` after MySQL's `DROP TEMPORARY TABLE IF EXISTS orders`, which drops only a temporary table.
+- The query of a PostgreSQL or BigQuery `FOR` loop whose body drops the table, because the query runs once, before the loop. On Databricks this needs a catalog that says the table is a Delta table.
+- With `--cross-script`, a read of a table that an earlier file renamed to the name it already had: `EXEC sp_rename N'dbo.Banners', N'Banners'`.
+
+**Catalog.**
+- `CAT-TBL-UNKNOWN` (medium) no longer fires on system views such as `sys.objects`, `INFORMATION_SCHEMA.TABLES`, `pg_class` and `msdb.dbo.sysjobs`, or on `inserted` and `deleted` in a SQL Server trigger.
+- `CAT-COL-UNKNOWN` (medium) no longer fires on `float32` in `CONVERT(vector(4, float32), x)`, or on `c` in PostgreSQL's `to_jsonb(c)`.
+- `Q-JOIN-FANOUT-CENH` (low) and `Q-JOIN-DISTINCT-MASK-CENH` (medium) fire only when the catalog or your files define both tables of the join.
+- `Q-JOIN-FKVIOL-CENH` (medium) no longer fires on a join that follows a foreign key on a quoted column, such as `c."Parent Ref" = p."Parent Id"`.
+
+**Temporary tables.**
+- `TBL-DROP` (critical) no longer fires on `DROP TABLE #a, #b` when every table in the list is temporary.
+- With a license key, `Q-NULL-NEQ` (low) and `Q-NULL-NOTIN` (high) use the columns a script declares for a SQL Server temporary table. After `CREATE TABLE #specs (option_id int NOT NULL)`, `WHERE option_id <> 4` raises nothing.
+
+**Aggregates.** `Q-AGG-NOFILT` (low) fires only when the statement reads a table. `SELECT ARRAY_AGG(OBJECT_CONSTRUCT(*)) FROM TABLE(INFER_SCHEMA(…))` raises nothing. `Q-SCAN-1TBL` and `Q-AGG-NOFILT` don't fire on the rows a trigger or a Snowflake data metric function is given.
+
+**Grants.** With a license key, `GRT-TO-USER` (low) no longer fires on a grant to a role that SQL text created: `EXEC (N'CREATE ROLE reader')`, then `GRANT SELECT ON dbo.t TO reader`.
+
+**Tables your jobs empty and refill.** Two new lists, `rebuilt_schemas` and `rebuilt_tables`, are empty until you add names to them. `TBL-DROP`, `TBL-TRUNCATE`, `TBL-REPLACE`, `TBL-OVERWRITE`, `TBL-OVERWRITE-PARTITION`, `TBL-OVERWRITE-WHERE` and `DBX-LOAD-OVERWRITE` no longer fire on a table you list. `DML-WRITE-UNBOUNDED` no longer fires on a `DELETE` from one. For example, `rebuilt_schemas: { extend: { values: [STG] } }` stops them from firing on `TRUNCATE TABLE stg.orders`. They still fire when the statement also changes a table you didn't list.
+
+### Rules with a new message
+
+- `PRIV-ON-FUTURE`: "Grant expands to objects not yet created: ON FUTURE, or a database-level grant such as MySQL's ON shop.*."
+- `TBL-RENAME`: starts "Table renamed."
+- `Q-NULL-COUNT-CENH`: says that the catalog or the table's definition declares the column nullable.
+- `PG-TRIG-CASCADE-DROP`: starts "Trigger dropped with CASCADE. Its function no longer runs on its events".
+- `DYNSQL-PARAM-CLEAN`: says that a value written into the text may also be a number, a date or an id.
+
+### New facts
+
+**SQL text in a procedure.** `script_context.enclosing` now also lists the procedure, function, block or `IF` that runs the text. A custom rule that finds `DROP TABLE` in a procedure now also finds the `DROP TABLE` that `EXECUTE IMMEDIATE 'DROP TABLE t'` runs there. When that text runs more SQL text, `PROC-DYNSQL` (high) now fires on it where `DYNSQL-NO-PARAM` used to.
+
+**Where a value comes from.** These facts need a license key. For `INSERT INTO report (contact) SELECT LOWER(email) FROM customers`:
+- `query.written_columns[].sources` lists `customers.email`. Each entry of `query.scopes[].projections` has the same `sources`.
+- `direct_sources` gives the column the statement itself reads, when that differs. When the `INSERT` reads the view `active_customers`, `direct_sources` gives `active_customers.email` and `sources` gives `customers.email`.
+- `complete: false` marks a list where a source may be missing, for example when the value comes from a procedure's parameter, a loaded file or a function you wrote. A built-in function such as `LOWER` doesn't set it.
+- `lineage` is filled for a column that is read unchanged. `base_table` and `base_column` give the table column, and `transitive_chain` gives the CTEs and derived tables between them.
+- For a value from a variable or a subquery, `sources` also lists the columns that the subquery filters on. `(SELECT email FROM customers WHERE id = 1)` gives `customers.email` and `customers.id`.
+
+**A column's type and whether it may be NULL.** Lexega now also takes a column's type from a `CREATE TABLE` or `ADD COLUMN` in your files. With a license key, it takes from there whether the column may be NULL. `data_type_from` and `nullability_from` say where they come from: `catalog` or `statement`.
+
+**Type names.** `data_type.kind` is now right for a type written in quotes or with the schema of the database's own types. SQL Server's `[int]`, `"int"` and `[sys].[int]` have the kind `integer`, where they had `other`. So does PostgreSQL's `pg_catalog.int4`. `raw` still has the type as written.
+- These types now have a kind too: `timetz`, `bytea`, `ntext`, `longtext`, `mediumtext`, `tinytext`, `longblob`, `mediumblob`, `tinyblob`, `varbyte`, `macaddr8`, and each other name your database documents for a type, such as Databricks' `short` and `dec`.
+- SQL Server's `timestamp` now has the kind `other`, as `rowversion` has. It contains a row version, not a date.
+
+**Tables with dates.** With a license key, `query.temporal_join_tables` also lists tables whose `CREATE TABLE` in your files declares a date or time column. `temporary` is true for a temporary table. `joined` is true when the statement joins the table to another one in the list.
+
+**Functions and procedures.**
+- `query.function_calls[].function`, `query.reads_function[].function` and `script_context.routine_calls[].routine` give the full name of a function or procedure you wrote. After `USE SCHEMA db.s`, the call `f(id)` has `function.canonical: DB.S.F`.
+- `func_call.stages` lists each Snowflake stage passed to a function, with its `position`, `stage` and `path`: `get_presigned_url(@s/a, d.path)` gives the path `a`.
+- `query.scopes[].table_functions[].over` gives the `partition_by` and `order_by` of `TABLE(f(t.a) OVER (PARTITION BY t.k ORDER BY t.d))`.
+
+**Conditions.** The `query` facts of an `IF`, `WHILE`, `REPEAT`, `CASE` or `CALL` now show what its condition or arguments read. `IF EXISTS (SELECT 1 FROM dbo.t WHERE email = 'x')` has `dbo.t` in `query.reads_table`.
+
+**Columns that an `ALTER TABLE` changes.** `ddl.table.added_columns`, `dropped_columns` and `renamed_columns` list them. MySQL's `CHANGE COLUMN a b INT` and SQL Server's `EXEC sp_rename 'dbo.t.a', 'b', 'COLUMN'` give a renamed column `from` `a` `to` `b`. This rule fires when a change drops `email`:
+
+```yaml
+rules:
+  - id: EMAIL-DROPPED
+    risk_level: high
+    message: "The email column is dropped."
+    triggers:
+      ddl.table.dropped_columns:
+        exists:
+          normalized: { in: [email] }
+```
+
+**Triggers.**
+- `ddl.create_trigger` is now filled for SQL Server and PostgreSQL too. `table` is the table the trigger is on. `events` lists every event, `update_columns` the columns of `UPDATE OF email`, `timing` is `before`, `after` or `instead_of`, and `for_each` is `row` or `statement`.
+- A trigger on a database or a server has `scope` (`database` or `server`) and `named_events`, such as `ddl_command_start`.
+- `ddl.trigger_state` says which triggers a statement turns on or off. `which` is `named`, `all` or `user`, `triggers` lists them, and `scope` is set for a trigger on a database or a server. `ddl.table.trigger_states` gives the same for each such action of an `ALTER TABLE` that has other actions.
+- `ddl.trigger.table` is the table of PostgreSQL's `ALTER TRIGGER tr ON orders`.
+- `ddl.drop_trigger.on` gives what a `DROP TRIGGER` writes after `ON`: `kind: table` with the `table` in PostgreSQL, or `kind: database` or `kind: server` for SQL Server's `ON DATABASE` and `ON ALL SERVER`.
+
+**Column definitions.** Each entry of `ddl.table.columns` has these new facts:
+- `default_value` is the expression of its `DEFAULT`. `ddl.table.columns: { exists: { default_value.kind: func_call } }` fires on `placed_at timestamptz DEFAULT now()`.
+- `generation` is the expression of a generated or computed column, such as `round(amount * 0.2, 2)`.
+- `collation` is the collation as written, such as `utf8mb4_bin` for `COLLATE utf8mb4_bin`.
+- `identity_generation` is `always` or `by_default`. `identity_not_for_replication` is true for SQL Server's `IDENTITY(1, 1) NOT FOR REPLICATION`.
+- `options` lists BigQuery's column `OPTIONS (…)`.
+- `generated_period` says what a SQL Server `GENERATED ALWAYS AS … START` or `END` column contains: `row_start`, `row_end`, `transaction_id_start`, `transaction_id_end`, `sequence_number_start` or `sequence_number_end`.
+- `data_type.xml_schema` is for SQL Server's typed `xml`. `collection` is the schema collection the values must match, and `content` is `document` for `XML (DOCUMENT sales.OrderSchema)` and `content` otherwise.
+
+**Views.** `ddl.view` has these new facts:
+- `comment` is the text of `COMMENT 'orders per region'`. A view column's BigQuery `OPTIONS (description = '…')` is that column's `comment`.
+- A materialized view has `partition_by`, `cluster_by` and `location`, as a table has. On Redshift it also has `dist_style`, `dist_key_present`, `sort_key` and `backup`. `ddl.view.backup.kind: no` fires on `CREATE MATERIALIZED VIEW daily_totals BACKUP NO AS …`.
+- `temporary` is true for a temporary view, including a Redshift view whose name starts with `#`. `global_temporary` is true for Databricks' `CREATE GLOBAL TEMPORARY VIEW`.
+- `schema_mode` is `binding`, `compensation`, `type_evolution` or `evolution` for Databricks' `WITH SCHEMA …`. `nocopy` is true for `NOCOPY *`.
+- `replica_of` is the materialized view in BigQuery's `AS REPLICA OF`.
+- `metric` holds a Databricks metric view's YAML as written: its `source` and `filter`, its `joins` with `name`, `source` and `on`, and its `dimensions` and `measures` with `name` and `expr`. Lexega doesn't count a metric view's `source` among the tables the statement reads.
+
+**Where a table gets its columns.** `ddl.table` has these new facts:
+- `inherits` lists the tables of PostgreSQL's `INHERITS (…)`. `of_type` is the type of `CREATE TABLE t OF order_row`.
+- `like_options` lists what a `LIKE` copies. `INCLUDING DEFAULTS` gives `{ including: true, property: DEFAULTS }`.
+- `from_template` is true for Snowflake's `CREATE TABLE t USING TEMPLATE (query)`. The statement's `query` facts show what the template query reads, so a custom rule on `query` facts can now fire on it.
+- `union_of` lists the tables of a MySQL `MERGE` table's `UNION = (…)`.
+- `start_transaction` is true for MySQL's `CREATE TABLE … START TRANSACTION AS SELECT …`.
+
+**Partitions.**
+- `ddl.table.partition_of` has the `parent` of PostgreSQL's `PARTITION OF` and the partition's `bound`. The bound's `kind` is `in` with its `values`, `range` with `from` and `to`, `hash` with `modulus` and `remainder`, or `default`. `FOR VALUES IN ('emea')` gives `kind: in` with `values: [emea]`.
+- `ddl.table.partitions` lists the partitions of a MySQL `PARTITION BY`, each with its `name` and `bound`. `VALUES LESS THAN (2026)` gives `kind: less_than` with `values: [2026]`. `partition_count` and `subpartition_count` give `PARTITIONS 8` and `SUBPARTITIONS 4`, and `subpartition_by` gives the keys of `SUBPARTITION BY`.
+
+**How a table is stored.**
+- `ddl.table.bucketing` has the `columns` and number of `buckets` of `CLUSTERED BY (customer_id) SORTED BY (id DESC) INTO 16 BUCKETS`. Each entry of its `sorted_by` has a `column` and `descending`.
+- `ddl.table.row_format.kind` is `delimited` or `serde`. `delimited` lists its `delimiters`, such as `separates: fields` with `value: ","`. `serde` has a `class` and `properties`.
+- `ddl.table.stored_as.kind` is `format` for `STORED AS TEXTFILE`, `input_output` for an input and an output format, or `handler` for `STORED BY`.
+- `ddl.table.default_collation` and `ddl.view.default_collation` give the collation that text columns take when they don't write one. It comes from BigQuery's `DEFAULT COLLATE`, Databricks' `DEFAULT COLLATION`, MySQL's `COLLATE =`, or Snowflake's `DEFAULT_DDL_COLLATION` and `ICEBERG_DEFAULT_DDL_COLLATION`. For a view, only Databricks has one.
+- `ddl.table.external` is true for `CREATE EXTERNAL TABLE`, and for a Databricks table with a `LOCATION`.
+
+**Kinds of table.**
+- `ddl.table.variant.kind` can be `file_table`, `node` or `edge`, for SQL Server's `AS FILETABLE`, `AS NODE` and `AS EDGE`.
+- `ddl.table.periods` lists each `PERIOD FOR SYSTEM_TIME (ValidFrom, ValidTo)` with its `name`, `start` and `end`.
+- `ddl.table.global_temporary` is true for a SQL Server `##` table. It isn't set for PostgreSQL's or Snowflake's `GLOBAL TEMPORARY`, which means the same as `TEMPORARY`.
+- `ddl.table.read_only` is true for Snowflake's `CREATE READ ONLY TABLE … CLONE`. `ddl.table.replace_without_create` is true for Databricks' `REPLACE TABLE`, which also sets `ddl.options.or_replace`.
+- Databricks' `COPY *` sets `ddl.options.copy_grants`, `copy_comments` and `copy_tags`.
+
+**Snowflake objects.**
+- `ddl.stream.source` is the table or view a stream follows: `CREATE STREAM st ON TABLE orders`. `ddl.synonym.stands_for` is the object behind a synonym, on SQL Server too: `CREATE SYNONYM dbo.o FOR srv.archive.dbo.orders`.
+- `CREATE SNOWFLAKE.ML.FORECAST m (…)` has the new kind `create_class_instance`. `ddl.instance_of` gives the class, for the `DROP` too.
+- A grantee of `TO SHARE IN APPLICATION PACKAGE p` has `application_package: true`.
+
+**Other new facts.**
+- `mssql_exec.args[].command_password_literals` lists each password written on a command line. Printed facts show it as `****`. Custom rules still see it.
+- `dynamic_sql_calls[].argument_parameter` is no longer set when a script joins the text from pieces, as in `SET @s = N'DROP TABLE ' + @name`. It names a parameter only when the call runs that parameter's own text.
+- `dynamic_sql_calls[].taint_splices[].quoting` can be `quotes_doubled`: the script doubled the value's quotes and wrote it inside a quoted string.
+- `query.reads_table[].given_rows` is true for a name that stands for the rows a trigger or a Snowflake data metric function is given, such as `inserted`.
+- `query.reads_table[].temporary` is also true for a table that an earlier statement made temporary. It was set only on a table that a statement writes.
+
+### Changed facts
+
+**Names.**
+- SQL Server's `archive..orders` is `orders` in the database `archive`. It was in a schema named `archive`.
+- A SQL Server temporary table such as `#work` is in `tempdb.dbo`, whatever database is in use. A PostgreSQL temporary table is in `pg_temp`.
+- A table written without a schema is looked for in the schema of the SQL Server procedure, function, trigger or view that contains the statement, and then in `dbo`. In a Snowflake view, function or dynamic table, it is looked for in that object's own schema.
+- For a MySQL trigger, `ddl.target` is now the trigger. Its table is in `ddl.create_trigger.table`.
+- A trigger's name includes the schema of its table, and the database in use: `public.trg_a`, where it was `trg_a`. A Snowflake stream's name and a synonym's name include the database and schema in use.
+- A MySQL `CREATE TRIGGER`'s `ddl.target` is the trigger, such as `shop.trg_ai`. It was the table the trigger is on.
+- On Redshift, a name in double quotes is in lowercase: `public."Users"` is `public.users`. That is how Redshift reads names unless `enable_case_sensitive_identifier` is on. A quoted user name, such as `"Ana"`, keeps its case.
+- A quoted column keeps its case in filters, joins and select items. Snowflake's `"email"` was `EMAIL` there. List both to match both: `{ in: [email, '"email"'] }`.
+- A quote written twice in a quoted name counts once: `"a""b"` is `a"b`.
+- `query.column_constraints` uses the table's column, not the name a CTE gives it. After `WITH c AS (SELECT id AS cid FROM a)`, a filter on `cid` is on `a.id`.
+- `privilege.grantees[].name` holds the whole grantee: `'app'@'10.0.%'` for MySQL's `TO 'app'@'10.0.%'`, and `user:ana@example.com` for BigQuery's `TO "user:ana@example.com"`. It was only the part after the last dot.
+
+**Kinds.**
+- Every `DROP TRIGGER` has kind `drop_trigger`. `pg_drop_trigger` and `mssql_drop_trigger` are gone. `ddl.targets` lists each trigger of `DROP TRIGGER dbo.trg_a, dbo.trg_b`, where it listed only the first.
+- `ALTER EVENT TRIGGER` has kind `pg_alter_event_trigger`, where it was `alter_event`. `DROP EVENT TRIGGER` has kind `drop_trigger`, where it was `drop_object`.
+- `ALTER TABLE t DISABLE TRIGGER a, DROP COLUMN c` has kind `alter_table`. An `ALTER TABLE` that only turns a trigger on or off keeps kind `pg_alter_table_trigger_state`.
+- SQL Server's `SELECT … INTO #t … UNION ALL …` has kind `create_table`, and `#t` holds the rows of every query. It had kind `set_select`.
+
+**Values.**
+- `nested_queries` is new. It lists the facts of each query nested in an expression of the statement, such as the `SELECT` in `EXISTS (SELECT …)`. In the output of `--explain-facts`, a subquery's `inner_facts` is now a number that says which query of the list it is, where 0 is the first. A rule's path through `inner_facts` works as before: `root.subquery.inner_facts.scopes`.
+- `query.scopes` listed the scopes of a subquery in a join's `ON` twice, as in `JOIN plans p ON p.rank = (SELECT max(rank) FROM ranks)`. It now lists them once, so a custom rule that counts scopes can match less.
+- A subquery's `inner_facts.references_column` lists only the columns that the subquery reads. It used to list the columns of the whole statement, so a custom rule on it can match less. For `SELECT id FROM orders o WHERE total > 5 AND EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = o.id)`, the list no longer has `total`.
+- `query.written_columns` lists the catalog's columns for an `INSERT` that has no column list. It also lists the columns that SQL Server's `OUTPUT … INTO` fills.
+- `query.has_distinct`, `has_having`, `has_limit` and `has_qualify` now also describe the query of an `INSERT … SELECT`. They were false.
+- `ddl.table.partition_by` holds the whole expression: `PARTITIONED BY (days(placed_at))` gives `days(placed_at)`, where it gave `days`.
+- `ddl.table.properties` no longer lists `ALGORITHM` for MySQL's `PARTITION BY KEY ALGORITHM = 2 (id)`.
+- A Snowflake property written in lowercase is its own entry. `alter account set min_data_retention_time_in_days = 1, data_retention_time_in_days = 0` gives two entries in `ddl.account.parameters_set`, where it gave one.
+- `sp_rename` of a table sets `ddl.table.renamed`, and `ddl.table.renames` gives the old and the new name.
+- A MySQL grant `ON shop.*` is on the database `shop`, with `privilege.on_all` and `privilege.on_future` true and no `target_plural_kind`. It was a grant on all tables that exist now.
+- An expression has the same facts wherever a script writes it: in a query, a policy, a `CHECK`, a column default, a computed column, an expectation or the value of a SQL function. The next entries say what that changes.
+- A string literal's `value` is the text without its quotes. For `region = 'US'` in a query, it was `'US'` with the quotes, and is now `US`. This also applies to the literals in `cross_scope_effects`, where a number is now a literal of kind `integer` or `float`.
+- `DATE '2024-01-01'` is a literal of kind `date` with the value `2024-01-01`. `TIME '10:20:30'` has kind `time`, and a `TIMESTAMP` that gives a time zone offset has kind `timestamp`. They were of kind `other`, with the quotes doubled.
+- `INTERVAL '30 days'` is a literal of kind `interval` with `days: 30`. In a query, it was a string.
+- A cast's `target_type` has the type's `kind`, `length`, `precision` and `scale`. In a query, `CAST(total AS NUMERIC(10,2))` had kind `other`. Its `raw` is now the type as the script writes it. `SAFE_CAST` has the `cast_kind` `safe`, where a query had `try`.
+- A function's `name.raw` is the name as the script writes it, such as `lower`. In a query, it was `LOWER` for a function Lexega knows. `name.normalized` is the same as before.
+- In a policy, a `CHECK`, a default and a function's value, a call to `dbo.net_of(…)` has the name `net_of` and the schema `dbo`. It had the name `dbo.net_of`. `CURRENT_TIMESTAMP` is a function call there, where it was a column. `catalog_resolved`, `is_temporal` and `is_deterministic` now say what they say in a query.
+- A subquery in a policy, a `CHECK` or a default is in the facts. A rule can go on through it, as in `policy.variant.using_predicate.body.subquery.inner_facts.reads_table`. The facts had only the text of the condition, of kind `opaque`.
+- A column of a `VALUES` list without an alias has the name that the database gives it: `column1` in Snowflake and PostgreSQL, `col1` in Databricks, `column_0` in MySQL. The facts of a query that reads it now say what the list holds.
+- `cross_scope_effects.upstream_constraint` is `not_equals_literal` or `not_in_set` when the inner query only says what a column isn't, as in `WHERE a <> 'y'`. It was `equals_literal` with an empty value.
+- `ARRAY(SELECT …)` in PostgreSQL is no longer listed in `script_context.routine_calls`, and its `function_calls` entry has no `function`. It was listed as a function of the user's.
+- In a subquery in a policy, a parameter's name is the parameter: `r` in `EXISTS (SELECT 1 FROM managers WHERE region = r)`. It was a column of `managers`. It is still the table's column when the catalog says that the table has it, or when the subquery itself writes it, as in `WHERE ac.id = id`.
+- A name in a query with no `FROM`, such as `owner` in `SELECT owner`, has a `nullability` of kind `unknown`. It was `derived_nullable`.
+- `DEFAULT` as a function's argument, as in `dbo.report_rows(DEFAULT, 1)`, is a literal of kind `default`. It was a column named `DEFAULT`.
+- With a license key, a call inside a procedure that isn't called in the files you checked has `reading: walked` in `script_context.routine_calls`. It was `summarised`.
+
+### Statements Lexega now reads
+
+Lexega couldn't read these statements, or read only part of them. Rules now check them.
+- A statement in a procedure's quoted body that holds an escaped quote: `DELETE FROM orders WHERE note = \'x\'` inside Snowflake's or PostgreSQL's `AS '…'`.
+- A PL/pgSQL block with an empty `DECLARE`: `DECLARE BEGIN … END`.
+- Every action of an `ALTER TABLE`: the second action in `ADD COLUMN c text, DISABLE ROW LEVEL SECURITY`, in `DISABLE TRIGGER a, DROP COLUMN c`, and in MySQL's `ADD COLUMN c INT, ALGORITHM=INPLACE`.
+- T-SQL's `RESTORE HEADERONLY`, `FILELISTONLY`, `LABELONLY`, `VERIFYONLY` and `REWINDONLY`. They only read a backup, so no rule on `RESTORE DATABASE` fires on them.
+- The body of a BigQuery `CREATE TABLE FUNCTION` and of a Snowflake `CREATE DATA METRIC FUNCTION`.
+- Snowflake's `ALTER ICEBERG TABLE`, `OBJECT_CONSTRUCT(* EXCLUDE (ssn))`, `get_presigned_url(@s/a, d.path)`, `TABLE(f(t.a) OVER (PARTITION BY t.k))`, `response_format => TYPE OBJECT(a STRING)`, `CREATE TAG t ALLOWED_VALUES ('a', 'b')`, and queries on the stages `@~/x` and `@%t/2024/b.csv`.
+- SQL text with a template value in it: `EXECUTE IMMEDIATE 'DROP TABLE {{ db }}.sales.orders'` now fires `TBL-DROP`. So does a `DROP TABLE` in a `$$` block that has `&{deployment_db}` anywhere in it.
+- With a license key, SQL text that a `CASE` picks: `EXECUTE IMMEDIATE CASE WHEN … THEN 'DELETE FROM orders' ELSE 'SELECT 1' END`. Lexega checks each text.
+- The text of `EXEC @p N'DELETE FROM dbo.orders'`, when `@p` holds `sp_executesql`.
+- With a license key, SQL text built from a value the script set earlier. After `DECLARE @t sysname = N'orders'`, `EXEC (N'DELETE FROM dbo.' + QUOTENAME(@t))` deletes from `dbo.orders`. After `EXECUTE IMMEDIATE 'SET t = ''customers'''`, Snowflake's `EXECUTE IMMEDIATE 'DELETE FROM ' || $t` deletes from `customers`.
+
+A SQL Server trigger written without `BEGIN … END` now has every statement up to `GO` as its body. Lexega used to treat all but the first as if the script ran them itself.
+
+### Tables and sessions a script changes
+
+- With a license key, after `ALTER COLUMN id SET NOT NULL`, SQL Server's `ALTER COLUMN id int NOT NULL` or MySQL's `MODIFY id int NOT NULL`, Lexega knows that `id` isn't NULL. After `DROP NOT NULL`, it knows that `id` may be NULL, unless `id` is in the primary key.
+- With a license key, Lexega uses a matching `EXISTS` as proof that a column isn't NULL: after `WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id)`, `o.user_id` isn't NULL.
+- Changes made by SQL text now count for the statements after it. After PostgreSQL's `EXECUTE 'CREATE TEMPORARY TABLE staged (id int)'`, `TRUNCATE staged` no longer fires `TBL-TRUNCATE`. With a license key, after `EXECUTE IMMEDIATE 'ALTER TABLE t ALTER COLUMN id DROP NOT NULL'`, `WHERE id <> 8` treats `id` as nullable.
+- With a license key, changes made by a procedure, function or trigger count from each call. After `CALL mk()`, whose body runs `CREATE TEMPORARY TABLE scratch (x int)`, `INSERT INTO scratch` writes a temporary table. Lexega used to list such a call as read in part. A SQL Server `#temp` table that a procedure or SQL text makes is gone after the call or the text ends.
+- With a license key, Lexega checks a procedure's body against the tables as they are at each call. It used the tables as they were where the script defines the procedure.
+- With a license key, a statement after an `IF` uses only what every branch leaves. A column counts as `NOT NULL`, and a table as temporary, only when that holds on each branch.
+- With a license key, a `SET` or `USE` in SQL text holds for the statements after it. When a variable holds `CALL pa()` from either branch of a `CASE`, `EXECUTE IMMEDIATE $q` runs `pa`, and a `USE` in `pa` holds afterwards.
+- With a license key, a SQL Server batch after one that ends in an uncaught error starts from what the error left. When a trigger's `ROLLBACK` undoes a `DROP TABLE`, the next batch can read the table.
+- In a large script with many procedures, Lexega could stop working out what the later procedures do. It now reads every procedure's statements. If a script repeats so many loops and calls that Lexega follows them only in part, the report's coverage section says so.
+
+### Other fixes
+
+- A custom rule whose only `each:` is under `not:` or `none:` raised one finding for the whole file, without a line. It now raises one finding at each statement that matches.
+- An exception with `objects` can now cover a statement that runs SQL text, when the objects in that text are all in its scope: `EXECUTE IMMEDIATE 'DELETE FROM lex.c.t1'` with `objects: ["lex.c.*"]`.
+- `--explain-facts` and `--trace` use less memory on a file with many subqueries.
+- `--explain-facts` listed each SQL Server `GO` line as a statement. It printed an error for a file that holds only comments, and with `--no-builtin` and no custom rules. It now lists the statements that run.
+- `--explain-facts` lists each statement inside SQL text that the script runs, with `in_sql_text: true`.
+- With `--cross-script`, migrations that drop a table and create it again are no longer reported as a circular dependency. `batch_summary.cross_script.read_after` lists the files that Lexega read later, in JSON. Lexega doesn't read a file later for a table that only a procedure's body uses.
+
 ## 3.4.0
 
 ### Changed facts

@@ -14,27 +14,67 @@ use crate::context_fold::objects::{NetworkRuleEvent, PropertyChange, PropertyCha
 use crate::context_fold::text_effects::{RunnableCall, TextBody, TextRoutineName};
 use crate::context_fold::touches::{CarriedIn, Leaves, PlaceLayout, RoutineTouches, ScriptTouches};
 use crate::context_fold::variables::{FlowVariable, VariableScope};
-use crate::routines::{bound_argument, BoundArgument, ParameterPlace};
-use crate::{dialect, driver, facts, ir, lexer, IdentKey};
+use crate::{dialect, facts, ir, lexer, IdentKey};
 
 /// The statements of SQL text a statement runs, as the text's own fold
-/// reads them, where the walk of the script's paths reads them where the
-/// text runs ([`ContextDomain::text_statement`]).
+/// reads them, where a reading along the script's paths reads them where the
+/// text runs.
 #[derive(Debug, Clone)]
-pub(crate) struct TextSteps {
-    pub(crate) body: std::sync::Arc<driver::OwnBody>,
-    pub(crate) place: TextPlace,
+pub struct TextSteps {
+    pub body: std::sync::Arc<crate::statement_runs::OwnBody>,
+    pub place: TextPlace,
     /// What each of its statements does, by its step in the text's fold.
-    pub(crate) steps: std::sync::Arc<Vec<StatementStep>>,
+    pub steps: std::sync::Arc<Vec<StatementStep>>,
     /// The keys of the text's fold.
-    pub(crate) keys: std::sync::Arc<StaticKeys>,
+    pub keys: std::sync::Arc<StaticKeys>,
+    /// The names it declares.
+    pub declared: std::sync::Arc<crate::context_fold::variables::DeclaredScopes>,
     /// Where it holds a value the run does not know.
-    pub(crate) holes: std::sync::Arc<[lexer::token::Span]>,
+    pub holes: std::sync::Arc<[lexer::token::Span]>,
+}
+
+/// The texts a script's statements run whose statements a reading along
+/// the paths reads ([`TextSteps`]), in order, each also found by the
+/// address of its text.
+#[derive(Debug, Clone, Default)]
+pub struct TextReadings {
+    list: Vec<TextSteps>,
+    /// The first of `list` each text's address finds.
+    by_address: std::collections::HashMap<usize, usize>,
+}
+
+impl TextReadings {
+    pub fn new(list: Vec<TextSteps>) -> Self {
+        let mut by_address = std::collections::HashMap::new();
+        for (at, text) in list.iter().enumerate() {
+            by_address
+                .entry(text.body.text.as_ptr() as usize)
+                .or_insert(at);
+        }
+        TextReadings { list, by_address }
+    }
+
+    /// The statements of the text whose body's text is `text`: that very
+    /// text, not one that reads the same.
+    pub fn of(&self, text: &str) -> Option<&TextSteps> {
+        self.by_address
+            .get(&(text.as_ptr() as usize))
+            .and_then(|at| self.list.get(*at))
+            .filter(|steps| std::ptr::eq(steps.body.text.as_str(), text))
+    }
+}
+
+impl std::ops::Deref for TextReadings {
+    type Target = [TextSteps];
+
+    fn deref(&self) -> &[TextSteps] {
+        &self.list
+    }
 }
 
 /// What SQL text with [`TextSteps`] is.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum TextPlace {
+pub enum TextPlace {
     /// A string literal run whole, by its span.
     Literal((u32, u32)),
     /// Text built of pieces, run by the statement starting at `at`: its
@@ -42,186 +82,182 @@ pub(crate) enum TextPlace {
     Built { at: u32, text: String },
 }
 
-/// What a statement runs that the walk opens no context for.
+/// What a statement runs that a reading along the paths opens no context for.
 #[derive(Debug, Clone)]
-pub(super) enum CallReach {
+pub enum CallReach {
     /// The routines its calls run ([`StatementStep::routine_calls`]): of
     /// the script, those in force where a path runs it; of SQL text it runs,
     /// those of their names.
     Routines,
     /// Those of its own calls; SQL text it runs, read, calls a name a
-    /// routine of the run answers ([`TextCalls::called`]): the walk of the
-    /// text resolves each of those calls where it reads it.
+    /// routine of the run answers ([`TextCalls::called`](crate::context_fold::text_effects::TextCalls::called)):
+    /// a reading along the paths resolves each of those calls where it
+    /// reads the text.
     Text,
 }
 
 /// A variable a statement assigns ([`StatementStep::assigned`]).
 #[derive(Debug, Clone)]
-pub(super) struct StepAssignment {
-    pub(super) variable: VarId,
-    /// The pieces of the text it writes; none for a value that is one of
-    /// several texts.
-    pub(super) pieces: Option<Vec<ir::dynamic_sql::TextPiece>>,
+pub struct StepAssignment {
+    pub variable: VarId,
+    /// The pieces of the text it writes: for a value that is one of several
+    /// texts, a [`TextPiece::Choice`](ir::dynamic_sql::TextPiece::Choice) of
+    /// theirs; none for a text SQL text assigns.
+    pub pieces: Option<Vec<ir::dynamic_sql::TextPiece>>,
     /// How many times the statement assigns it.
-    pub(super) rows: ir::dynamic_sql::SelectedRows,
+    pub rows: ir::dynamic_sql::SelectedRows,
     /// The SQL text the statement runs assigns it, not the statement.
-    pub(super) by_text: bool,
+    pub by_text: bool,
     /// Its place among the arguments of the statement's own call (`CALL`,
     /// `EXEC`), where it is one: the routine run may give it back.
-    pub(super) argument: Option<usize>,
+    pub argument: Option<usize>,
     /// The statement marks it written by the routine it runs (T-SQL
     /// `OUTPUT`): written, to a value not known, wherever the run does not
     /// read that routine. An argument not marked is written only by a
     /// routine read whose parameter gives it back.
-    pub(super) marked: bool,
+    pub marked: bool,
 }
 
 /// What one statement, by its place in the flatten order, does to the
-/// state its paths carry ([`ContextDomain`]).
+/// state its paths carry.
 #[derive(Debug, Clone)]
-pub(crate) struct StatementStep {
+pub struct StatementStep {
     /// Where the variables it assigns live.
-    pub(super) scope: VariableScope,
+    pub scope: VariableScope,
     /// What it sets the session's role and namespace to, the SQL text it
     /// runs read; `None` for nothing.
     pub(super) namespace: Option<Box<NamespaceSet>>,
     /// Each variable it assigns.
-    pub(super) assigned: Vec<StepAssignment>,
+    pub assigned: Vec<StepAssignment>,
     /// What it runs with no context opened for it.
-    pub(super) calls: CallReach,
+    pub calls: CallReach,
     /// It runs only code the run does not read (a routine nothing the run
-    /// reads defines, SQL text not read): the walk opens a context of this
+    /// reads defines, SQL text not read): a reading along the paths opens a context of this
     /// kind with no body at it, which changes nothing.
-    pub(super) unread_run: Option<driver::ContextKind>,
+    pub unread_run: Option<crate::statement_runs::ContextKind>,
     /// What of the changes to the session that SQL text it runs, and the
     /// routines that text runs, make lasts past it; all where it runs none.
-    pub(super) text_keeps: dialect::SessionChangesKept,
+    pub text_keeps: dialect::SessionChangesKept,
     /// The SQL text it runs may not run: it calls by value a routine that
     /// runs it, and the value may name another.
-    pub(super) text_may_not_run: bool,
+    pub text_may_not_run: bool,
     /// The `SET search_path` clause of the routine it creates.
-    pub(super) path_clause: Option<PathClause>,
+    pub path_clause: Option<PathClause>,
     /// The routine it creates runs as another user, until it returns.
-    pub(super) runs_as_other: bool,
+    pub runs_as_other: bool,
     /// The routine it creates runs no body where an argument is NULL.
-    pub(super) null_skips: bool,
+    pub null_skips: bool,
     /// What it does to objects; `None` for nothing.
     pub(super) objects: Option<Box<StepObjects>>,
     /// The routine it creates, by its place among the routines.
-    pub(super) routine: Option<usize>,
+    pub routine: Option<usize>,
     /// The scheduled body it runs now (`EXECUTE TASK`), by its kind and its
     /// own name: in SQL text, one of the script's.
-    pub(super) runs_now: Option<(BodyKind, IdentKey)>,
+    pub runs_now: Option<(BodyKind, IdentKey)>,
     /// The context its routine body opens: its definition, or a `DO`
     /// block's run where it is written.
-    pub(super) opens: Option<driver::ContextKind>,
+    pub opens: Option<crate::statement_runs::ContextKind>,
     /// Each text the SQL text it runs may be, with its statements where the
     /// walk reads them: none for a text not read, or whose statements the
     /// walk does not read.
-    pub(super) walks: Vec<Option<std::sync::Arc<driver::OwnBody>>>,
+    pub walks: Vec<Option<std::sync::Arc<crate::statement_runs::OwnBody>>>,
     /// Each routine it calls ([`facts::ScriptContext::routine_calls`]),
-    /// resolved where a path runs it ([`ContextDomain::resolve_call`]).
-    pub(super) routine_calls: Vec<StepCall>,
+    /// resolved where a path runs it.
+    pub routine_calls: Vec<StepCall>,
     /// What it does to the routines in force; `None` for nothing.
-    pub(super) routine_change: Option<Box<RoutineChange>>,
+    pub routine_change: Option<Box<RoutineChange>>,
     /// The routines the SQL text it runs calls by name, reads as a table or
     /// runs now, with what of their changes to the session lasts past the
     /// text (`None`: objects alone).
     pub(super) text_runs: Vec<(RoutinePlace, Option<dialect::SessionChangesKept>)>,
     /// The routines SQL text it runs defines, by their places among the
     /// text's ([`RoutinePlace::Text`]).
-    pub(super) text_routines: std::ops::Range<usize>,
+    pub text_routines: std::ops::Range<usize>,
     /// Whose child job runs it, where it runs as one.
-    pub(super) job: Option<JobOf>,
+    pub job: Option<JobOf>,
     /// What it waits for, where it is an `AWAIT`.
-    pub(super) awaits: Option<Awaited>,
-    /// The variable whose whole text the SQL text it runs is.
-    pub(super) runs_whole: Option<Box<WholeRun>>,
+    pub awaits: Option<Awaited>,
+    /// The run of SQL text variables' text is written into; `None` where the
+    /// text it runs, if any, holds none.
+    pub runs_variables: Option<Box<VariablesRun>>,
     /// The parameters of the routine it creates, in order.
-    pub(super) parameters: Vec<StepParameter>,
-    /// The namespace the name of the routine it creates writes.
-    pub(super) written_namespace: Option<Box<RoutineNamespace>>,
+    pub parameters: Vec<StepParameter>,
+    /// The own namespace of the routine it creates: what its name writes, or
+    /// none of it where the dialect runs the body in the session it is
+    /// created in.
+    pub own_namespace: Option<Box<RoutineNamespace>>,
     /// How it names what it changes, as a statement of SQL text.
-    pub(crate) named: crate::context_fold::namespace::Naming,
+    pub named: crate::context_fold::namespace::Naming,
     /// The function a trigger it creates runs, by its name as written.
-    pub(super) bound_function: Option<Box<BoundFunction>>,
+    pub bound_function: Option<Box<BoundFunction>>,
     /// The writes it makes into tables, each as written: where a trigger
     /// or a rule on one runs ([`crate::relations::writes::statement_writes`]).
-    pub(crate) writes: Vec<crate::relations::writes::TableWrite>,
+    pub writes: Vec<crate::relations::writes::TableWrite>,
     /// It creates a routine whose body the run does not read: one in a
     /// language Lexega does not read, which changes nothing it reads.
-    pub(super) body_unread: bool,
+    pub body_unread: bool,
 }
 
 /// The function a trigger a statement creates runs
 /// ([`StatementStep::bound_function`]).
 #[derive(Debug, Clone)]
-pub(super) struct BoundFunction {
-    pub(super) name: facts::reasoning::TableIdentity,
+pub struct BoundFunction {
+    pub name: facts::reasoning::TableIdentity,
     /// Its own name as written ([`facts::RoutineCallFacts::name`]).
-    pub(super) written: facts::IdentName,
+    pub written: facts::IdentName,
 }
 
-/// A statement that runs the whole text of a variable
-/// ([`StatementStep::runs_whole`]).
+/// A statement that runs SQL text the text of variables is written into
+/// ([`StatementStep::runs_variables`]).
 #[derive(Debug, Clone)]
-pub(super) struct WholeRun {
-    pub(super) variable: VarId,
+pub struct VariablesRun {
+    /// The variable, where the text is the whole of its.
+    pub whole: Option<VarId>,
     /// What the statement sets of the session apart from the text it runs;
     /// `None` for nothing.
-    pub(super) apart: Option<Box<NamespaceSet>>,
+    pub apart: Option<Box<NamespaceSet>>,
 }
 
 /// A parameter of the routine a statement creates
 /// ([`StatementStep::parameters`]).
 #[derive(Debug, Clone)]
-pub(super) struct StepParameter {
+pub struct StepParameter {
     /// Its key; `None` for one with no name.
-    pub(super) name: Option<IdentKey>,
+    pub name: Option<IdentKey>,
     /// It holds the value of the call's argument where the body begins
     /// ([`dialect::EntryValue::Argument`]).
-    pub(super) takes_argument: bool,
+    pub takes_argument: bool,
     /// How its mode takes a call's argument, in the dialect.
-    pub(super) binding: dialect::ParameterBinding,
+    pub binding: dialect::ParameterBinding,
     /// The pieces of the text of its `DEFAULT`, which a call that passes no
     /// argument to it binds.
-    pub(super) default: Option<Vec<ir::dynamic_sql::TextPiece>>,
+    pub default: Option<Vec<ir::dynamic_sql::TextPiece>>,
     /// Its type, as a signature reads it; `None` where none is written.
-    pub(super) type_key: Option<crate::routines::ParamType>,
+    pub type_key: Option<crate::routines::ParamType>,
     /// Whether the value a call that passes no argument to it binds is
     /// NULL: its `DEFAULT`'s.
-    pub(super) default_null: ArgumentNull,
+    pub default_null: ArgumentNull,
     /// It gives the caller's argument the value it holds where the routine
     /// returns (`OUT`, `INOUT`, `OUTPUT`).
-    pub(super) passes_back: bool,
+    pub passes_back: bool,
 }
 
 /// An argument a call passes ([`StepCall::arguments`]).
 #[derive(Debug, Clone)]
-pub(super) struct StepArgument {
+pub struct StepArgument {
     /// The parameter it is written to by name, where it is.
-    pub(super) name: Option<IdentKey>,
+    pub name: Option<IdentKey>,
     /// The pieces of its text; `None` where it is not an expression.
-    pub(super) pieces: Option<Vec<ir::dynamic_sql::TextPiece>>,
+    pub pieces: Option<Vec<ir::dynamic_sql::TextPiece>>,
     /// Whether its value is NULL.
-    pub(super) null: ArgumentNull,
-}
-
-/// Whether a call's argument may hold, after the call, what the routine
-/// left its parameter ([`StepCall::passes_back`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PassedBack {
-    /// The parameter at this place takes it and gives it back.
-    From(usize),
-    /// No parameter gives it back.
-    No,
-    /// Not known.
-    NotKnown,
+    pub null: ArgumentNull,
+    /// Where its value is written, where it is an expression.
+    pub at: Option<lexer::token::Span>,
 }
 
 /// Whether a value a call passes is NULL ([`StepArgument::null`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum ArgumentNull {
+pub enum ArgumentNull {
     /// A literal other than `NULL`.
     IsNot,
     /// Any other value, or none written: it may be NULL.
@@ -294,69 +330,22 @@ impl StepParameter {
 }
 
 impl StepCall {
-    /// Whether the argument at `argument` holds, after a run of the routine
-    /// whose parameters are `parameters`, what it left the parameter the
-    /// argument binds.
-    pub(super) fn passes_back(&self, parameters: &[StepParameter], argument: usize) -> PassedBack {
-        let mut known = true;
-        for (position, parameter) in parameters.iter().enumerate() {
-            match self.bound_at(parameters, position) {
-                BoundArgument::At(at) if at == argument => {
-                    return match parameter.passes_back {
-                        true => PassedBack::From(position),
-                        false => PassedBack::No,
-                    };
-                }
-                BoundArgument::At(_) | BoundArgument::Unbound => {}
-                BoundArgument::NotKnown => known = false,
-            }
+    /// The call in SQL text whose values not known stand at `unknown`: where
+    /// its name holds one, it names no routine the run knows.
+    pub fn in_text(mut self, unknown: &[lexer::token::Span]) -> Self {
+        if unknown.iter().any(|hole| hole.overlaps(self.name_at)) {
+            self.of = CalledOf::NotKnown;
+            self.named.clear();
+            self.text_named.clear();
         }
-        match known {
-            true => PassedBack::No,
-            false => PassedBack::NotKnown,
-        }
-    }
-
-    /// The place among the call's arguments of the one bound to the
-    /// parameter at `position` of `parameters` ([`bound_argument`]).
-    fn bound_at(&self, parameters: &[StepParameter], position: usize) -> BoundArgument<usize> {
-        let places: Vec<ParameterPlace<'_>> = parameters
-            .iter()
-            .map(|parameter| ParameterPlace {
-                name: parameter.name.as_ref(),
-                place: parameter.binding.place(self.statement),
-            })
-            .collect();
-        let names: Vec<Option<&IdentKey>> = self
-            .arguments
-            .iter()
-            .map(|argument| argument.name.as_ref())
-            .collect();
-        bound_argument(&places, position, &names)
-    }
-
-    /// The argument bound to the parameter at `position` of `parameters`
-    /// ([`bound_argument`]).
-    pub(super) fn argument_for(
-        &self,
-        parameters: &[StepParameter],
-        position: usize,
-    ) -> BoundArgument<&StepArgument> {
-        match self.bound_at(parameters, position) {
-            BoundArgument::At(at) => match self.arguments.get(at) {
-                Some(argument) => BoundArgument::At(argument),
-                None => BoundArgument::Unbound,
-            },
-            BoundArgument::Unbound => BoundArgument::Unbound,
-            BoundArgument::NotKnown => BoundArgument::NotKnown,
-        }
+        self
     }
 }
 
 /// A routine's `SET search_path` clause ([`StatementStep::path_clause`]):
 /// the path its body runs under, the caller's given back at its return.
 #[derive(Debug, Clone)]
-pub(super) enum PathClause {
+pub enum PathClause {
     /// The path it lists.
     Listed(Box<NamespaceSet>),
     /// `FROM CURRENT`: the path where the routine is created.
@@ -365,18 +354,18 @@ pub(super) enum PathClause {
 
 /// What an `AWAIT` waits for ([`StatementStep::awaits`]).
 #[derive(Debug, Clone)]
-pub(super) enum Awaited {
+pub enum Awaited {
     /// Every child job running.
     All,
     /// The child job of this `RESULTSET`.
     Job(FlowVariable),
-    /// A job the walk does not know.
+    /// A job a reading along the paths does not know.
     NotKnown,
 }
 
-/// Whose a child job that may be running is ([`PathContext::jobs`]).
+/// Whose a child job that may be running is.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum JobOf {
+pub enum JobOf {
     /// The job a `RESULTSET` holds: the one its last `ASYNC` assignment
     /// started.
     Held(FlowVariable),
@@ -388,81 +377,120 @@ pub(super) enum JobOf {
 
 /// A call a statement makes of a routine ([`StatementStep::routine_calls`]).
 #[derive(Debug, Clone)]
-pub(super) struct StepCall {
+pub struct StepCall {
     /// The name it calls, each part normalized: the routine a synonym in
     /// force at the statement stands for, else as written.
-    pub(super) name: facts::reasoning::TableIdentity,
+    pub name: facts::reasoning::TableIdentity,
+    pub of: CalledOf,
+    /// The span of the name it calls.
+    pub name_at: lexer::token::Span,
     /// Its own name as written ([`facts::RoutineCallFacts::name`]).
-    pub(super) written: facts::IdentName,
+    pub written: facts::IdentName,
     /// The routines of its name the script defines, wherever, and those
     /// carried. One SQL text the script runs defines is in force from the
-    /// statement of the text defining it, on the paths through it: the walk
-    /// resolves a call of it there ([`ContextDomain::resolve_call`]).
-    pub(super) named: Vec<RoutinePlace>,
+    /// statement of the text defining it, on the paths through it: a reading
+    /// along them resolves a call of it there.
+    pub named: Vec<RoutinePlace>,
+    /// The routines of its name SQL text the script runs defines, wherever.
+    pub(super) text_named: Vec<RoutinePlace>,
     /// What of their changes reach past it.
-    pub(super) leaves: Leaves,
+    pub leaves: Leaves,
     /// How many times it runs in one run of the statement.
-    pub(super) runs: driver::SiteRuns,
+    pub runs: crate::statement_runs::SiteRuns,
     /// The call, among the statement's, whose argument holds it; it runs
     /// before that call.
-    pub(super) within: Option<usize>,
+    pub within: Option<usize>,
     /// Each argument it passes, in order.
-    pub(super) arguments: Vec<StepArgument>,
+    pub arguments: Vec<StepArgument>,
     /// It is a statement (`CALL`, `EXEC`), not a function call.
-    pub(super) statement: bool,
+    pub statement: bool,
     /// Its span ([`ir::dynamic_sql::RoutineCall::span`]).
-    pub(super) span: lexer::token::Span,
+    pub span: lexer::token::Span,
     /// The value naming the routine it calls, where a value does: read where
-    /// a path runs it ([`ContextDomain::resolve_call`]).
-    pub(super) by_value: Option<CalledValue>,
+    /// a path runs it.
+    pub by_value: Option<CalledValue>,
     /// A function's call of a name the dialect builds in, in SQL text whose
     /// own fold no routine answers it in: the routine of its name in force
     /// where the text runs, else the dialect's own function, which runs no
     /// statement and is no routine call.
-    pub(super) builtin: bool,
+    pub builtin: bool,
+    /// A call naming no schema of a name the dialect builds in, which a
+    /// routine of the run may answer: where the dialect picks between them
+    /// by the arguments' types ([`dialect::BuiltinNamesake`]), it may run
+    /// the dialect's function, which runs no statement.
+    pub namesake: bool,
+}
+
+/// Whose routine a call names ([`StepCall::of`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CalledOf {
+    /// One the run may define.
+    Run,
+    /// The linked server's its name names ([`ir::lower::routine_server`]).
+    Server(IdentKey),
+    /// Its name holds a value the run does not know: none the run knows.
+    NotKnown,
+}
+
+impl CalledOf {
+    /// The name a routine of the run may answer.
+    pub fn is_run(&self) -> bool {
+        match self {
+            CalledOf::Run => true,
+            CalledOf::Server(_) | CalledOf::NotKnown => false,
+        }
+    }
+
+    /// The linked server it names.
+    pub fn server(&self) -> Option<&IdentKey> {
+        match self {
+            CalledOf::Server(server) => Some(server),
+            CalledOf::Run | CalledOf::NotKnown => None,
+        }
+    }
 }
 
 /// The value naming the routine a call runs (`CALL IDENTIFIER($p)()`,
 /// T-SQL `EXEC @p`; [`StepCall::by_value`]).
 #[derive(Debug, Clone)]
-pub(super) struct CalledValue {
+pub struct CalledValue {
     /// The name as written.
-    pub(super) written: String,
+    pub written: String,
     /// The variable whose whole text is the name, where it is one's.
-    pub(super) variable: Option<VarId>,
+    pub variable: Option<VarId>,
 }
 
 /// What a statement does to objects ([`StatementStep`]).
 #[derive(Debug, Clone, Default)]
-pub(super) struct StepObjects {
-    pub(super) network: Option<NetworkRuleEvent>,
+pub struct StepObjects {
+    pub network: Option<NetworkRuleEvent>,
     /// Each with where its name is written.
-    pub(super) principals: Vec<(
+    pub principals: Vec<(
         PrincipalId,
         Option<ir::privilege_plan::CreatedPrincipal>,
         lexer::token::Span,
     )>,
-    pub(super) properties: Vec<PropertyChange>,
+    pub properties: Vec<PropertyChange>,
     /// What it does to the tables whose rows are rows of another.
-    pub(super) links: Vec<crate::relations::triggers::LinkRead>,
+    pub links: Vec<crate::relations::triggers::LinkRead>,
     /// What it does to the tables a schema or a database holds, each part
     /// its names omit not filled ([`crate::relations::namespace_change`]).
-    pub(super) namespaces: Vec<crate::catalog::NamespaceChange>,
+    pub namespaces: Vec<crate::catalog::NamespaceChange>,
     /// Every trigger of a table, as written, of the session's database or
     /// of the server, enabled or disabled (`ALTER TABLE … ENABLE | DISABLE
     /// TRIGGER ALL | USER`, T-SQL `ENABLE | DISABLE TRIGGER ALL ON`).
-    pub(super) trigger_states: Vec<(crate::context_fold::bodies::TriggerScope, bool)>,
+    pub trigger_states: Vec<(crate::context_fold::bodies::TriggerScope, bool)>,
     /// What it does to the bodies that run with no call.
-    pub(super) bodies: Vec<BodyChange>,
+    pub bodies: Vec<BodyChange>,
     /// The routines of the scheduled bodies it runs now (`EXECUTE TASK`).
-    pub(super) executes: Vec<RoutinePlace>,
+    pub executes: Vec<RoutinePlace>,
 }
 
 impl StepObjects {
     /// Whether it moves, ends, links, enables or disables the triggers and
     /// rules of tables: a table renamed or dropped, a schema or database
     /// changed, tables linked, a table's triggers enabled or disabled.
-    pub(super) fn moves_hooks(&self) -> bool {
+    pub fn moves_hooks(&self) -> bool {
         !self.namespaces.is_empty()
             || !self.links.is_empty()
             || !self.trigger_states.is_empty()
@@ -470,18 +498,6 @@ impl StepObjects {
                 PropertyChangeKind::Rename { .. } | PropertyChangeKind::Clear => true,
                 PropertyChangeKind::Replace(_) | PropertyChangeKind::Update(_) => false,
             })
-    }
-
-    /// What of it moves, ends, links, enables or disables the triggers and
-    /// rules of tables ([`Self::moves_hooks`]), all named as written.
-    pub(super) fn hooks_part(&self) -> Self {
-        Self {
-            properties: self.properties.clone(),
-            links: self.links.clone(),
-            namespaces: self.namespaces.clone(),
-            trigger_states: self.trigger_states.clone(),
-            ..Self::default()
-        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -497,18 +513,29 @@ impl StepObjects {
 }
 
 impl StatementStep {
+    /// Whether the SQL text it runs runs in another session or on another
+    /// server.
+    pub fn runs_text_elsewhere(&self) -> bool {
+        match self.text_keeps {
+            dialect::SessionChangesKept::Apart => true,
+            dialect::SessionChangesKept::End
+            | dialect::SessionChangesKept::ContextLasts
+            | dialect::SessionChangesKept::Last => false,
+        }
+    }
+
     /// What it sets the session's role and namespace to.
-    pub(super) fn namespace(&self) -> Option<&NamespaceSet> {
+    pub fn namespace(&self) -> Option<&NamespaceSet> {
         self.namespace.as_deref()
     }
 
     /// What it does to objects.
-    pub(super) fn objects(&self) -> Option<&StepObjects> {
+    pub fn objects(&self) -> Option<&StepObjects> {
         self.objects.as_deref()
     }
 
     /// What it does to the bodies that run with no call.
-    pub(super) fn bodies(&self) -> &[BodyChange] {
+    pub fn bodies(&self) -> &[BodyChange] {
         self.objects()
             .map_or(&[], |objects| objects.bodies.as_slice())
     }
@@ -530,20 +557,22 @@ impl StatementStep {
 /// call, what SQL text it runs, read, calls and puts in force, and the
 /// routine whose body holds it.
 #[derive(Clone)]
-pub(super) struct PendingStep {
+pub struct PendingStep {
     pub(super) calls: Vec<PendingCall>,
-    pub(super) runs: Option<driver::ContextKind>,
+    pub(super) runs: Option<crate::statement_runs::ContextKind>,
     pub(super) text_run: Option<lexer::token::Span>,
     pub(super) text_read: bool,
     /// The calls the text read makes reading a procedure as a table
-    /// ([`TextCalls::table_called`]).
+    /// ([`TextCalls::table_called`](crate::context_fold::text_effects::TextCalls::table_called)).
     pub(super) text_table_called: Vec<RunnableCall>,
     pub(super) bodies: BodyStatement,
     pub(super) in_text: Vec<TextBody>,
     pub(super) text_called: Vec<RunnableCall>,
-    /// The scheduled bodies the text read runs now ([`TextCalls::executes`]).
+    /// The scheduled bodies the text read runs now
+    /// ([`TextCalls::executes`](crate::context_fold::text_effects::TextCalls::executes)).
     pub(super) text_executes: Vec<(BodyKind, IdentKey)>,
-    /// The routines the text read gives rights ([`TextCalls::rights`]).
+    /// The routines the text read gives rights
+    /// ([`TextCalls::rights`](crate::context_fold::text_effects::TextCalls::rights)).
     pub(super) text_rights: Vec<IdentKey>,
     pub(super) holder: Option<usize>,
     /// Where the statement starts.
@@ -555,6 +584,9 @@ pub(super) struct PendingStep {
 #[derive(Clone)]
 pub(super) struct PendingCall {
     pub(super) runnable: RunnableCall,
+    pub(super) of: CalledOf,
+    /// The span of the name it calls.
+    pub(super) name_at: lexer::token::Span,
     /// What of its routine's changes reach past it.
     pub(super) leaves: Leaves,
     /// The name it calls, a synonym in force followed ([`ScriptCall::name`]).
@@ -564,7 +596,7 @@ pub(super) struct PendingCall {
     /// Its span ([`ir::dynamic_sql::RoutineCall::span`]).
     pub(super) span: lexer::token::Span,
     /// How many times it runs in one run of the statement.
-    pub(super) runs: driver::SiteRuns,
+    pub(super) runs: crate::statement_runs::SiteRuns,
     /// Each argument it passes, in order.
     pub(super) arguments: Vec<StepArgument>,
     /// It is a statement (`CALL`, `EXEC`), not a function call.
@@ -577,8 +609,8 @@ pub(super) struct PendingCall {
 }
 
 /// A routine SQL text the script runs defines, read into the script's keys
-/// ([`TextRoutine`]).
-pub(super) struct DefinedInText {
+/// ([`TextRoutine`](crate::context_fold::text_effects::TextRoutine)).
+pub struct DefinedInText {
     pub(super) name: TextRoutineName,
     pub(super) touches: RoutineTouches,
     /// What its run leaves its caller.
@@ -589,9 +621,9 @@ pub(super) struct DefinedInText {
 /// Where a routine SQL text defines is defined: the keys of the text's own
 /// fold, and its place among that fold's routines.
 #[derive(Debug, Clone)]
-pub(super) struct TextOrigin {
-    pub(super) keys: std::sync::Arc<StaticKeys>,
-    pub(super) place: usize,
+pub struct TextOrigin {
+    pub keys: std::sync::Arc<StaticKeys>,
+    pub place: usize,
 }
 
 /// `steps` with what each runs and does to the bodies that run with no
@@ -606,7 +638,7 @@ pub(super) struct TextOrigin {
 /// may change where it runs. A call reaches the routines its name names; a
 /// name nothing defines names none.
 #[allow(clippy::too_many_arguments)] // each input is a distinct part of the fold
-pub(super) fn resolve_steps(
+pub fn resolve_steps(
     steps: &mut [StatementStep],
     pending: Vec<PendingStep>,
     named: &std::collections::BTreeMap<IdentKey, Vec<usize>>,
@@ -644,7 +676,7 @@ pub(super) fn resolve_steps(
         }
     }
     for (at, routine) in carried.iter().enumerate() {
-        for name in &routine.names {
+        for name in routine.names.iter() {
             named
                 .entry(name.clone())
                 .or_default()
@@ -688,7 +720,7 @@ pub(super) fn resolve_steps(
                     }
                 }
                 BodyChangeRead::Define(BodyRuns::Named(..), ..)
-                | BodyChangeRead::Drop
+                | BodyChangeRead::Drop { .. }
                 | BodyChangeRead::Stop
                 | BodyChangeRead::Start
                 | BodyChangeRead::Rename(_) => {}
@@ -703,7 +735,9 @@ pub(super) fn resolve_steps(
                     replaces: *replaces,
                 },
                 BodyChangeRead::Rebody => BodyChangeKind::Rebody { runs: held },
-                BodyChangeRead::Drop => BodyChangeKind::Drop,
+                BodyChangeRead::Drop { if_exists } => BodyChangeKind::Drop {
+                    if_exists: *if_exists,
+                },
                 BodyChangeRead::Stop => BodyChangeKind::Stop,
                 BodyChangeRead::Start => BodyChangeKind::Start,
                 BodyChangeRead::Rename(to) => BodyChangeKind::Rename { to: to.clone() },
@@ -715,7 +749,7 @@ pub(super) fn resolve_steps(
                         .or_default()
                         .extend(runs.iter().copied());
                 }
-                BodyChangeKind::Drop
+                BodyChangeKind::Drop { .. }
                 | BodyChangeKind::Stop
                 | BodyChangeKind::Start
                 | BodyChangeKind::Rename { .. } => {}
@@ -756,9 +790,16 @@ pub(super) fn resolve_steps(
             step.push_body(change);
         }
     }
-    let mut own: Vec<RoutineTouches> = vec![RoutineTouches::default(); routines];
-    own.extend(text.iter().map(|routine| routine.touches.clone()));
-    own.extend(carried.iter().map(|routine| routine.touches.clone()));
+    let mut own: Vec<std::sync::Arc<RoutineTouches>> = vec![Default::default(); routines];
+    own.extend(
+        text.iter()
+            .map(|routine| std::sync::Arc::new(routine.touches.clone())),
+    );
+    own.extend(
+        carried
+            .iter()
+            .map(|routine| std::sync::Arc::clone(&routine.touches)),
+    );
     let mut edges: Vec<Vec<(usize, Leaves)>> = vec![Vec::new(); all];
     // The routines SQL text a routine's body runs calls by name, with what
     // of their changes to the session lasts past the text.
@@ -781,25 +822,6 @@ pub(super) fn resolve_steps(
             .filter_map(|call| call.routine(answered))
             .collect();
         let place = dense(RoutinePlace::Text(at));
-        if let Some(out) = place.and_then(|place| edges.get_mut(place)) {
-            out.extend(
-                reached(&names)
-                    .into_iter()
-                    .filter_map(|callee| Some((dense(callee)?, Leaves::All))),
-            );
-        }
-    }
-    // A routine carried calls, out of its script, the routines this one
-    // answers its calls with; what its own script answered is in its
-    // touches.
-    for (at, routine) in carried.iter().enumerate() {
-        let names: Vec<&IdentKey> = routine
-            .touches
-            .calls_out
-            .iter()
-            .filter_map(|call| call.routine(answered))
-            .collect();
-        let place = dense(RoutinePlace::Carried(at));
         if let Some(out) = place.and_then(|place| edges.get_mut(place)) {
             out.extend(
                 reached(&names)
@@ -839,21 +861,26 @@ pub(super) fn resolve_steps(
                         call.runnable.routine(answered)?
                     }
                 };
-                let named: Vec<RoutinePlace> = reached(&[routine])
-                    .into_iter()
-                    .filter(|place| match place {
+                let of_run = match call.of.is_run() {
+                    true => reached(&[routine]),
+                    false => Vec::new(),
+                };
+                let (named, text_named): (Vec<RoutinePlace>, Vec<RoutinePlace>) =
+                    of_run.into_iter().partition(|place| match place {
                         RoutinePlace::Script(_) | RoutinePlace::Carried(_) => true,
                         RoutinePlace::Text(_) => false,
-                    })
-                    .collect();
+                    });
                 // The nearest call before it whose span holds its own.
                 let within = routine_calls[..at].iter().rposition(|outer| {
                     outer.span.start <= call.span.start && call.span.end <= outer.span.end
                 });
                 Some(StepCall {
                     name: call.name.clone(),
+                    of: call.of.clone(),
+                    name_at: call.name_at,
                     written: call.written.clone(),
                     named,
+                    text_named,
                     leaves: call.leaves,
                     runs: call.runs,
                     within,
@@ -862,6 +889,7 @@ pub(super) fn resolve_steps(
                     span: call.span,
                     by_value: call.by_value.clone(),
                     builtin,
+                    namesake: matches!(call.runnable, RunnableCall::BuiltinName(_)),
                 })
             })
             .collect();
@@ -872,7 +900,8 @@ pub(super) fn resolve_steps(
             .calls
             .iter()
             .flat_map(|call| {
-                std::iter::once(&call.runnable)
+                (call.of.is_run().then_some(&call.runnable))
+                    .into_iter()
                     .chain(&call.value_names)
                     .filter_map(|runnable| Some((runnable.routine(answered)?, call.leaves)))
             })
@@ -936,7 +965,7 @@ pub(super) fn resolve_steps(
                     .collect(),
                 BodyChange::Named(
                     _,
-                    BodyChangeKind::Drop
+                    BodyChangeKind::Drop { .. }
                     | BodyChangeKind::Stop
                     | BodyChangeKind::Start
                     | BodyChangeKind::Rename { .. },
@@ -947,7 +976,7 @@ pub(super) fn resolve_steps(
             })
             .collect();
         if let Some(holder) = pending.holder {
-            if let Some(touches) = own.get_mut(holder) {
+            if let Some(touches) = own.get_mut(holder).map(std::sync::Arc::make_mut) {
                 touches.read(step, (index, pending.start), keys, scheduled);
                 // The calls of names nothing here defines, its own and those
                 // of SQL text it runs, which a script running this one's
@@ -956,6 +985,7 @@ pub(super) fn resolve_steps(
                     pending
                         .calls
                         .iter()
+                        .filter(|call| call.of.is_run())
                         .map(|call| &call.runnable)
                         .chain(pending.text_called.iter())
                         .filter(|call| {
@@ -1016,7 +1046,7 @@ pub(super) fn resolve_steps(
             Some(RoutineChange::Rights { from, .. }) => altered.push(&from.name),
             Some(
                 RoutineChange::Define { .. }
-                | RoutineChange::Drop(_)
+                | RoutineChange::Drop { .. }
                 | RoutineChange::Rename { .. }
                 | RoutineChange::MoveAny,
             )
@@ -1029,8 +1059,45 @@ pub(super) fn resolve_steps(
             *leaves = Leaves::All;
         }
     }
+    // A routine carried calls, out of its script, the routines this one
+    // answers its calls with. What its own script answered is in its
+    // touches, as is what another carried may change, but for one of a new
+    // name or whose rights the script changes.
+    let changed = |place: &RoutinePlace| match place {
+        RoutinePlace::Script(_) | RoutinePlace::Text(_) => true,
+        RoutinePlace::Carried(at) => {
+            carried.get(*at).is_some_and(|routine| routine.renamed)
+                || dense(*place).is_some_and(|at| weakest.get(at) != leaves.get(at))
+        }
+    };
+    let changed: Vec<(&IdentKey, Vec<usize>)> = named
+        .iter()
+        .map(|(name, places)| {
+            let changed = places.iter().copied().filter(changed);
+            (name, changed.filter_map(dense).collect::<Vec<usize>>())
+        })
+        .filter(|(_, places)| !places.is_empty())
+        .collect();
+    if !changed.is_empty() {
+        for (at, routine) in carried.iter().enumerate() {
+            let calls = &routine.touches.calls_out;
+            let place = dense(RoutinePlace::Carried(at));
+            let Some(out) = place.and_then(|place| edges.get_mut(place)) else {
+                continue;
+            };
+            for (name, places) in &changed {
+                if RunnableCall::of_name(name)
+                    .iter()
+                    .any(|call| calls.contains(call))
+                {
+                    out.extend(places.iter().map(|callee| (*callee, Leaves::All)));
+                }
+            }
+        }
+    }
     let closed = ScriptTouches::closed(layout, own, &edges, &text_edges, &weakest, leaves);
     closed
         .with_origins(text.iter().map(|routine| routine.origin.clone()).collect())
         .with_bodies_named(bodies_named)
+        .with_named(named)
 }

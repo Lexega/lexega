@@ -7,19 +7,16 @@
 
 use crate::context_fold::held_texts::whole_literal;
 use crate::context_fold::namespace::{namespace_set, NamespaceSet, Naming, StatementPlace};
-use crate::context_fold::path_state::CallerCalls;
-use crate::context_fold::read::script_context_fold_reading;
 use crate::context_fold::steps::{TextPlace, TextSteps};
 use crate::context_fold::text_effects::{text_session_kept, TextCalls};
-use crate::context_fold::ScriptContextFold;
 use crate::flatten::{flat_stmts_for_rules, flatten_stmts_for_rules};
 use crate::pipeline::analyze_with_run_bodies;
 use crate::routines::script_synonyms;
-use crate::script_state::FoldStart;
+use crate::script_reader::{FoldReader, RunsFold};
 use crate::secrets::{masked_in_literal, standalone_plan_secrets, text_secrets};
 use crate::statement_coverage::{coverage_class, unparsed_spans, CoverageClass};
 use crate::statement_runs::{is_routine_body, statements_run_in_place};
-use crate::{analyzer, ast, dialect, driver, facts, ir, lexer, parser, template, IdentKey};
+use crate::{analyzer, ast, dialect, facts, ir, lexer, parser, template, IdentKey};
 
 /// What one routine body, or the script's top-level statements, may spend
 /// reading the SQL text its statements run, the text that text runs in turn
@@ -43,7 +40,7 @@ struct BodyBudget {
 /// top-level statements', or the body of the routine of the script, by its
 /// place among the routines, that holds the statement innermost.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum BudgetScope {
+pub enum BudgetScope {
     #[default]
     Script,
     Routine(usize),
@@ -85,25 +82,25 @@ impl BodyBudget {
 /// What a reading of the SQL text a script runs keeps beyond what each text
 /// does to the session ([`DynamicBodies`]).
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Keep {
+pub struct Keep {
     /// The secrets and binds of each text, which every report masks.
-    pub(crate) masking: bool,
+    pub masking: bool,
     /// The parse of each literal read, for the relation reading to decide
-    /// what the text writes where a statement runs it, until
-    /// [`DynamicBodies::drop_held`].
-    pub(crate) held: bool,
+    /// what the text writes where a statement runs it, until that reading
+    /// drops it.
+    pub held: bool,
     /// Each literal read that holds a statement, with its fold and the
     /// text it runs in turn, for its analysis
     /// ([`DynamicBodies::analyze_literal`]).
-    pub(crate) analysis: bool,
+    pub analysis: bool,
 }
 
 /// Whether a reading keeps the statements of SQL text built of pieces, as
 /// the text's own fold reads them ([`DynamicBodies::text_steps`]): kept for
-/// the text a statement of the script runs, which the walk of its paths
+/// the text a statement of the script runs, which a reading along its paths
 /// reads, or a call binds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BuiltSteps {
+pub enum BuiltSteps {
     Kept,
     NotKept,
 }
@@ -129,11 +126,11 @@ impl Keep {
 /// shared by the readers that hold it ([`Self::built`]).
 pub struct DynamicBodies {
     /// Levels of dynamic SQL this reading is inside of.
-    depth: usize,
+    pub depth: usize,
     /// What every level of the run shares.
-    pub(crate) run: std::rc::Rc<RunReading>,
+    pub run: std::rc::Rc<RunReading>,
     /// What the reading keeps beyond what each text does to the session.
-    keep: Keep,
+    pub keep: Keep,
     pub(crate) unparsed: Vec<lexer::token::Span>,
     /// Each literal the script runs a run of which was read, by its span:
     /// the parts of it a report masks where it quotes the literal's SQL
@@ -145,48 +142,60 @@ pub struct DynamicBodies {
     pub(crate) comment_spans: Vec<lexer::token::Span>,
     /// Each literal the script runs whole whose text was parsed, by its
     /// span, where the reading keeps its parse or its text.
-    read: std::collections::BTreeMap<(u32, u32), RunBody>,
+    pub read: std::collections::BTreeMap<(u32, u32), RunBody>,
     /// The names the text of each literal a statement of the script runs
     /// whole gives, the texts it runs in turn included, as decided where a
     /// relation reading met a statement running it, by the literal's span.
-    run_names:
+    pub run_names:
         std::cell::RefCell<std::collections::BTreeMap<(u32, u32), facts::secrets::ColumnNames>>,
     /// The synonyms in force over the text this reading reads: those in
     /// force where a statement one level out runs it, then the text's own,
     /// which its fold, or the reading that makes it with no fold, adds.
     pub(crate) synonyms: ir::dynamic_sql::ScriptSynonyms,
+    /// Where the text this reading reads stands in for a value that may be
+    /// any text, which the script that builds it writes there when it runs,
+    /// with how many strings one inside the other its quotes are doubled for
+    /// ([`ir::dynamic_sql::HoleQuoting::QuotesDoubled`]). In order, none
+    /// overlapping another.
+    any_text: Vec<(lexer::token::Span, u8)>,
     /// Each literal the script runs whole, by its span, with the
     /// placeholders its text writes where a statement of it takes a
-    /// secret's value: the value bound there is a secret.
-    pub(crate) run_binds: std::collections::BTreeMap<(u32, u32), Vec<BindKey>>,
+    /// secret's value, and how what takes it is named: the value bound there
+    /// is a secret.
+    pub(crate) run_binds:
+        std::collections::BTreeMap<(u32, u32), Vec<(BindKey, lexega_syntax::secrets::Naming)>>,
     /// Each literal the script runs whole that was met, by its span, with
     /// whether its text was read for analysis: each is read once.
     met: std::collections::BTreeMap<(u32, u32), Result<(), BodyNotRead>>,
     /// What the text of each literal met does to the session, by its span.
     literal_effects: std::collections::BTreeMap<(u32, u32), NamespaceSet>,
-    /// What the text of each literal met and parsed may call
-    /// ([`TextCalls`]), by its span.
+    /// What the text of each literal met and parsed may call,
+    /// by its span.
     literal_calls: std::collections::BTreeMap<(u32, u32), TextCalls>,
     /// What the text each statement met runs does to the session, by the
     /// statement's span.
     effects: std::collections::BTreeMap<(u32, u32), NamespaceSet>,
-    /// What the text each statement met runs, read, may call
-    /// ([`TextCalls`]), by the statement's span.
+    /// What the text each statement met runs, read, may call,
+    /// by the statement's span.
     calls: std::collections::BTreeMap<(u32, u32), TextCalls>,
     /// The statements of the text of each literal met and parsed, where the
     /// walk of the script's paths reads them ([`reads_text_statements`]),
     /// by its span.
-    literal_walks: std::collections::BTreeMap<(u32, u32), std::sync::Arc<driver::OwnBody>>,
+    literal_walks:
+        std::collections::BTreeMap<(u32, u32), std::sync::Arc<crate::statement_runs::OwnBody>>,
     /// What each SQL text built from pieces that a statement runs does
     /// ([`Self::text_effect`]), by the statement's start, the text and the
     /// spans of its values not known; `None` where it is not read. Each is
     /// parsed and read once, whatever pieces write it.
     text_reads: std::collections::BTreeMap<TextKey, Option<TextRead>>,
     /// The texts each statement met runs, each one the statement may run,
-    /// with its statements where the walk of the script's paths reads them
+    /// with its statements where a reading along the script's paths reads them
     /// ([`reads_text_statements`]): none for a text not read, or whose
-    /// statements the walk does not read.
-    walks: std::collections::BTreeMap<(u32, u32), Vec<Option<std::sync::Arc<driver::OwnBody>>>>,
+    /// statements that reading does not read.
+    walks: std::collections::BTreeMap<
+        (u32, u32),
+        Vec<Option<std::sync::Arc<crate::statement_runs::OwnBody>>>,
+    >,
     /// The statements of each text built of pieces whose walk the reading
     /// keeps them for ([`BuiltSteps::Kept`]), as the text's fold reads them.
     built_steps: Vec<TextSteps>,
@@ -198,7 +207,7 @@ pub struct DynamicBodies {
 /// value to it: the `n`th `?` (from 0), `$n` or `:n` (from 1), or a name
 /// (`@p`, `:p`), its sigil left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BindKey {
+pub enum BindKey {
     Position(usize),
     Number(usize),
     Name(IdentKey),
@@ -241,38 +250,136 @@ impl BindKey {
         &self,
         values: &[(Option<IdentKey>, lexer::token::Span)],
     ) -> Option<lexer::token::Span> {
+        self.value_in(values).copied()
+    }
+
+    /// The one of `values`, those a statement binds in order with the name
+    /// each is bound under, bound to this placeholder.
+    pub fn value_in<'v, V>(&self, values: &'v [(Option<IdentKey>, V)]) -> Option<&'v V> {
         match self {
-            Self::Position(at) => values.get(*at).map(|(_, value)| *value),
-            Self::Number(number) => number
-                .checked_sub(1)
-                .and_then(|at| values.get(at))
-                .map(|(_, value)| *value),
+            Self::Position(at) => values.get(*at),
+            Self::Number(number) => number.checked_sub(1).and_then(|at| values.get(at)),
             Self::Name(name) => values
                 .iter()
-                .find(|(bound, _)| bound.as_ref() == Some(name))
-                .map(|(_, value)| *value),
+                .find(|(bound, _)| bound.as_ref() == Some(name)),
         }
+        .map(|(_, value)| value)
     }
+}
+
+/// The placeholders of the SQL text `text` written in `within`, each by the
+/// key its statements read it under among the text's variables
+/// ([`ir::variable::marker_key`], [`ir::dynamic_sql::variable_key`]).
+pub fn placeholders_in(
+    text: &str,
+    within: lexer::token::Span,
+    dialect: &dyn dialect::Dialect,
+) -> Vec<(IdentKey, BindKey)> {
+    let tokens = crate::ir::normalize::tokenize_in_force(text, dialect).tokens;
+    let mut found = Vec::new();
+    let mut unnamed = 0;
+    for (at, token) in tokens.iter().enumerate() {
+        let whole = is_at_variable(token)
+            || matches!(
+                token.kind,
+                lexer::TokenKind::Placeholder
+                    | lexer::TokenKind::Literal(lexer::LiteralKind::Parameter)
+            );
+        // `:p` and `:1`, the name or number written against the colon.
+        let after_colon = matches!(
+            token.kind,
+            lexer::TokenKind::Punctuation(lexer::Punctuation::Colon)
+        )
+        .then(|| tokens.get(at + 1))
+        .flatten()
+        .filter(|next| next.span.start == token.span.end);
+        let end = match (whole, after_colon) {
+            (true, _) => token.span.end,
+            (false, Some(next)) => next.span.end,
+            (false, None) => continue,
+        };
+        let written = lexer::token::Span {
+            start: token.span.start,
+            end,
+        };
+        if written.start < within.start || within.end < written.end {
+            continue;
+        }
+        let Some(name) = text.get(written.start as usize..written.end as usize) else {
+            continue;
+        };
+        let bind = if name == "?" {
+            unnamed += 1;
+            Some(BindKey::Position(unnamed - 1))
+        } else {
+            BindKey::at(text, &tokens, written)
+        };
+        let key = ir::variable::marker_key(name, written.start)
+            .unwrap_or_else(|| ir::dynamic_sql::variable_key(name));
+        found.extend(bind.map(|bind| (key, bind)));
+    }
+    found
+}
+
+/// The parameters the list `list` of `sp_executesql` declares (`N'@a int, @b
+/// nvarchar(50) OUTPUT'`), in order, each by its name without its sigil.
+fn listed_parameters(list: &str) -> Vec<IdentKey> {
+    let tokens =
+        crate::ir::normalize::tokenize_in_force(list, &*crate::ir::normalize::dialect_in_force())
+            .tokens;
+    // A type or a default holds no `@name`: each one written is a parameter.
+    tokens
+        .iter()
+        .filter(|token| is_at_variable(token))
+        .filter_map(|token| list.get(token.span.start as usize..token.span.end as usize))
+        .map(placeholder_name)
+        .collect()
+}
+
+/// Whether `token` is a name written `@name`.
+fn is_at_variable(token: &lexer::Token) -> bool {
+    matches!(
+        token.kind,
+        lexer::TokenKind::Identifier {
+            kind: lexer::token::IdentifierKind::AtVariable,
+            ..
+        }
+    )
+}
+
+/// The name of the placeholder or parameter written `written`, its sigil
+/// left out.
+fn placeholder_name(written: &str) -> IdentKey {
+    IdentKey::new_as(
+        written.trim_start_matches(['@', ':']),
+        crate::dialect::NameKind::Column,
+    )
 }
 
 /// The values `stmt`, a statement of `src` that runs SQL text or a
 /// statement the script prepares, binds to the text's placeholders, in
-/// order, each where it is written with the name it is bound under:
-/// `EXECUTE … USING`'s, the arguments `sp_executesql` passes by name, the
-/// values after the text of T-SQL's dynamic `EXEC (…)`, and those an
-/// `EXECUTE` of a prepared statement passes.
-pub(crate) fn bound_values(
-    stmt: &ast::AstStmt,
+/// order, each where it is written with the name it is bound under
+/// ([`bound_arguments`]).
+pub fn bound_values(stmt: &ast::AstStmt, src: &str) -> Vec<(Option<IdentKey>, lexer::token::Span)> {
+    bound_arguments(stmt, src)
+        .into_iter()
+        .map(|(name, value)| (name, value.span()))
+        .collect()
+}
+
+/// The expressions `stmt`, a statement of `src` that runs SQL text or a
+/// statement the script prepares, binds to the text's placeholders, in
+/// order, each with the name it is bound under: `EXECUTE … USING`'s, the
+/// arguments `sp_executesql` passes after its parameter list, by name or in
+/// the list's order, the values after the text of T-SQL's dynamic `EXEC (…)`,
+/// and those an `EXECUTE` of a prepared statement passes.
+pub fn bound_arguments<'a>(
+    stmt: &'a ast::AstStmt,
     src: &str,
-) -> Vec<(Option<IdentKey>, lexer::token::Span)> {
+) -> Vec<(Option<IdentKey>, &'a ast::AstExpr)> {
     let name = |span: lexer::token::Span| {
         src.get(span.start as usize..span.end as usize)
-            .map(|written| {
-                IdentKey::new_as(
-                    written.trim_start_matches(['@', ':']),
-                    crate::dialect::NameKind::Column,
-                )
-            })
+            .map(placeholder_name)
     };
     if let ast::AstStmt::ExecuteImmediate { using_args, .. } = stmt {
         using_args
@@ -280,22 +387,36 @@ pub(crate) fn bound_values(
             .map(|arg| {
                 (
                     arg.alias.as_ref().and_then(|alias| name(alias.ident.span)),
-                    arg.expr.span(),
+                    &arg.expr,
                 )
             })
             .collect()
     } else if let ast::AstStmt::MssqlExec(exec) = stmt {
-        let args = exec.args.as_deref().unwrap_or_default().iter();
+        let args = exec.args.as_deref().unwrap_or_default();
         match exec.called_name_span() {
-            Some(_) => args
-                .skip(2)
-                .filter_map(|arg| {
-                    arg.name
-                        .as_ref()
-                        .map(|bound| (name(bound.span), arg.value.span()))
-                })
-                .collect(),
-            None => args.skip(1).map(|arg| (None, arg.value.span())).collect(),
+            Some(_) => {
+                let listed = args
+                    .get(1)
+                    .and_then(|list| {
+                        let span = list.value.span();
+                        src.get(span.start as usize..span.end as usize)
+                    })
+                    .and_then(ir::span_extract::string_literal_value)
+                    .map(|list| listed_parameters(&list))
+                    .unwrap_or_default();
+                args.iter()
+                    .skip(2)
+                    .enumerate()
+                    .filter_map(|(at, arg)| {
+                        let bound = match &arg.name {
+                            Some(bound) => name(bound.span),
+                            None => listed.get(at).cloned(),
+                        };
+                        Some((Some(bound?), &arg.value))
+                    })
+                    .collect()
+            }
+            None => args.iter().skip(1).map(|arg| (None, &arg.value)).collect(),
         }
     } else if let ast::AstStmt::PgExecute(execute) = stmt {
         // Text not read binds no value it reads.
@@ -304,7 +425,7 @@ pub(crate) fn bound_values(
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .map(|arg| (None, arg.span()))
+            .map(|arg| (None, arg))
             .collect()
     } else {
         Vec::new()
@@ -314,33 +435,38 @@ pub(crate) fn bound_values(
 /// The text of a string literal a script runs, decoded once, with what the
 /// reading took of its parse, and the parse itself while the reading holds
 /// it: its analysis parses the text again.
-pub(crate) struct RunBody {
-    pub(crate) text: String,
+pub struct RunBody {
+    pub text: String,
     /// The offset in the literal of each byte of `text`, and of its end.
     map: Vec<u32>,
-    fold: ScriptContextFold,
+    fold: Box<dyn RunsFold>,
     /// The literals the text runs in turn.
-    pub(crate) bodies: DynamicBodies,
-    /// The text's parse, until [`DynamicBodies::drop_held`].
-    parse: Option<ast::AstScript>,
+    pub bodies: DynamicBodies,
+    /// The text's parse, until the relation reading drops it: its spans are
+    /// of the text as it reads ([`ast::AstScript::text`]).
+    pub parse: Option<ast::AstScript>,
     /// Whether the text holds a statement that parses, cut from the rest
     /// where the literal cuts it ([`holds_a_statement`]): only such a text
     /// is analysed.
-    analysable: bool,
+    pub analysable: bool,
 }
 
 /// What every level of one run's reading shares: the dialect it reads as,
 /// its budget, the texts it builds, parsed, and the texts every report of
 /// the run withholds.
-pub(crate) struct RunReading {
-    pub(crate) dialect: dialect::DialectRef,
+pub struct RunReading {
+    pub dialect: dialect::DialectRef,
     /// What each routine body, and the script's top-level statements, have
     /// left to spend.
     budgets: std::cell::RefCell<std::collections::BTreeMap<BudgetScope, BodyBudget>>,
     /// Whose budget the statement read now spends.
     scope: std::cell::Cell<BudgetScope>,
     built: BuiltTexts,
+    /// The bytes read of [`JUDGED_BYTES`].
+    judged: std::cell::Cell<usize>,
     withheld: template::WithheldTexts,
+    /// How the fold of each text the run reads is read.
+    pub(crate) reader: &'static dyn FoldReader,
 }
 
 impl RunReading {
@@ -362,12 +488,12 @@ impl RunReading {
 }
 
 /// What SQL text a statement runs, read, does to the session, what it may
-/// call, and its statements where the walk of the script's paths reads them
+/// call, and its statements where a reading along the script's paths reads them
 /// ([`DynamicBodies::text_effect`]).
 type TextRead = (
     NamespaceSet,
     TextCalls,
-    Option<std::sync::Arc<driver::OwnBody>>,
+    Option<std::sync::Arc<crate::statement_runs::OwnBody>>,
 );
 
 /// A statement's start, the SQL text it runs, and the spans of the text's
@@ -415,6 +541,11 @@ impl BuiltText {
 /// Bytes of built text one run holds. Past it a text is not read: a reader
 /// of it learns nothing of its statements.
 const BUILT_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bytes of the texts the texts a run runs may be, one read for each branch
+/// and choice that writes it, that are read to tell whether a value can
+/// leave its place in one. Past it none is told to hold.
+const JUDGED_BYTES: usize = 256 * 1024 * 1024;
 
 /// The texts one run builds, found by a hash of the text four bits a
 /// level, each with the parse its readers hold. Insert-only.
@@ -494,19 +625,22 @@ impl BuiltTexts {
 impl DynamicBodies {
     /// A reading of no SQL text yet, under `dialect`, with the whole
     /// budget, keeping `keep`, each report of what it reads withholding
-    /// `withheld`: the script's fold reads its text
-    /// ([`script_context_fold_reading`]).
-    pub(crate) fn reading(
+    /// `withheld`: the script's fold reads its text, and `reader` reads the
+    /// fold of each text it runs.
+    pub fn reading(
         dialect: &dialect::DialectRef,
         withheld: &template::WithheldTexts,
         keep: Keep,
+        reader: &'static dyn FoldReader,
     ) -> Self {
         let run = std::rc::Rc::new(RunReading {
             dialect: dialect.clone(),
             budgets: std::cell::RefCell::default(),
             scope: std::cell::Cell::new(BudgetScope::Script),
             built: BuiltTexts::default(),
+            judged: std::cell::Cell::new(0),
             withheld: withheld.clone(),
+            reader,
         });
         Self::at(0, run, keep)
     }
@@ -515,8 +649,12 @@ impl DynamicBodies {
     /// of each text built ([`Self::built`]), for an analysis of text no
     /// script runs (a routine another script of a run defines), each report
     /// of it withholding `withheld`.
-    pub fn lending(dialect: &dialect::DialectRef, withheld: &template::WithheldTexts) -> Self {
-        Self::reading(dialect, withheld, Keep::default())
+    pub fn lending(
+        dialect: &dialect::DialectRef,
+        withheld: &template::WithheldTexts,
+        reader: &'static dyn FoldReader,
+    ) -> Self {
+        Self::reading(dialect, withheld, Keep::default(), reader)
     }
 
     /// Whether this reading is of SQL text a script runs, not of a script.
@@ -529,21 +667,7 @@ impl DynamicBodies {
         Self::at(self.depth + 1, self.run.clone(), self.keep)
     }
 
-    /// A reading of SQL text no statement of this reading's runs, at its
-    /// level, sharing its budget, its parses held for a relation reading:
-    /// the session's or a hook's ([`read_session_sql`]).
-    pub(crate) fn holding_beside(&self) -> Self {
-        Self::at(
-            self.depth,
-            self.run.clone(),
-            Keep {
-                held: true,
-                ..Keep::default()
-            },
-        )
-    }
-
-    fn at(depth: usize, run: std::rc::Rc<RunReading>, keep: Keep) -> Self {
+    pub fn at(depth: usize, run: std::rc::Rc<RunReading>, keep: Keep) -> Self {
         Self {
             depth,
             run,
@@ -555,6 +679,7 @@ impl DynamicBodies {
             run_names: std::cell::RefCell::default(),
             run_binds: std::collections::BTreeMap::new(),
             synonyms: ir::dynamic_sql::ScriptSynonyms::default(),
+            any_text: Vec::new(),
             met: std::collections::BTreeMap::new(),
             literal_effects: std::collections::BTreeMap::new(),
             literal_calls: std::collections::BTreeMap::new(),
@@ -568,49 +693,68 @@ impl DynamicBodies {
         }
     }
 
-    /// The names the text of the literal at `literal`, which a statement of
-    /// the script runs whole, gives, as decided where a relation reading met
-    /// a statement running it; `None` where none met one.
-    pub(crate) fn run_names(
+    /// Whether the run may read `bytes` more of the texts a text it runs may
+    /// be, spending them: `false` past `JUDGED_BYTES`.
+    pub fn may_judge(&self, bytes: usize) -> bool {
+        let spent = self.run.judged.get().saturating_add(bytes);
+        if spent > JUDGED_BYTES {
+            return false;
+        }
+        self.run.judged.set(spent);
+        true
+    }
+
+    /// This reading, of a text that holds at each of `any_text` a value that may
+    /// be any text ([`Self::any_text`]).
+    pub(crate) fn around(mut self, any_text: &[(lexer::token::Span, u8)]) -> Self {
+        let mut values = any_text.to_vec();
+        values.sort_by_key(|(span, _)| (span.start, span.end));
+        for (span, strings) in values {
+            match self.any_text.last_mut() {
+                Some((last, held)) if span.start < last.end => {
+                    last.end = last.end.max(span.end);
+                    *held = strings.min(*held);
+                }
+                Some(_) | None => self.any_text.push((span, strings)),
+            }
+        }
+        self
+    }
+
+    /// The values that may be any text in what is written at `at` of the text
+    /// this reading reads, each with how many strings its quotes are doubled
+    /// for.
+    pub fn any_text_in(&self, at: lexer::token::Span) -> &[(lexer::token::Span, u8)] {
+        let first = self
+            .any_text
+            .partition_point(|(value, _)| value.end <= at.start);
+        let past = self
+            .any_text
+            .partition_point(|(value, _)| value.start < at.end);
+        self.any_text.get(first..past).unwrap_or_default()
+    }
+
+    /// [`Self::any_text_in`] the literal at `literal`, as its text, whose bytes
+    /// `map` places in it, holds them: written in one string less.
+    fn any_text_of(
         &self,
         literal: lexer::token::Span,
-    ) -> Option<facts::secrets::ColumnNames> {
-        self.run_names
-            .borrow()
-            .get(&(literal.start, literal.end))
-            .cloned()
-    }
-
-    /// Note `names` as given by the text of the literal at `literal`, run
-    /// where a relation reading met a statement running it.
-    pub(crate) fn note_run_names(
-        &self,
-        literal: lexer::token::Span,
-        names: &facts::secrets::ColumnNames,
-    ) {
-        self.run_names
-            .borrow_mut()
-            .entry((literal.start, literal.end))
-            .or_default()
-            .merge(names);
-    }
-
-    /// The literal at `literal` as read, with its parse, where the reading
-    /// holds it.
-    pub(crate) fn held(&self, literal: lexer::token::Span) -> Option<(&RunBody, &ast::AstScript)> {
-        let body = self.read.get(&(literal.start, literal.end))?;
-        Some((body, body.parse.as_ref()?))
-    }
-
-    /// Drop every parse the reading holds, at every level: once the
-    /// relation reading has met every run.
-    pub(crate) fn drop_held(&mut self) {
-        let analysis = self.keep.analysis;
-        self.read.retain(|_, body| {
-            body.parse = None;
-            body.bodies.drop_held();
-            analysis && body.analysable
-        });
+        map: &[u32],
+    ) -> Vec<(lexer::token::Span, u8)> {
+        let place = |at: u32| {
+            let within = at.saturating_sub(literal.start);
+            u32::try_from(map.partition_point(|&byte| byte < within)).unwrap_or(u32::MAX)
+        };
+        self.any_text_in(literal)
+            .iter()
+            .map(|(value, strings)| {
+                let span = lexer::token::Span {
+                    start: place(value.start),
+                    end: place(value.end),
+                };
+                (span, strings.saturating_sub(1))
+            })
+            .collect()
     }
 
     /// The synonyms in force over the text this reading reads, the text's
@@ -755,7 +899,7 @@ impl DynamicBodies {
     ) -> (
         NamespaceSet,
         Option<TextCalls>,
-        Vec<Option<std::sync::Arc<driver::OwnBody>>>,
+        Vec<Option<std::sync::Arc<crate::statement_runs::OwnBody>>>,
     ) {
         let alternatives = ir::dynamic_sql::alternatives(pieces);
         if let [one] = alternatives.as_slice() {
@@ -778,8 +922,8 @@ impl DynamicBodies {
 
     /// [`Self::read_pieces`] of one text: a literal written whole read as
     /// it is, else the text with each value not known standing where it is
-    /// written ([`Self::text_effect`]), with the statements of it the walk
-    /// of the script's paths reads. Text not read changes nothing.
+    /// written ([`Self::text_effect`]), with the statements of it a reading
+    /// along the script's paths reads. Text not read changes nothing.
     fn read_text(
         &mut self,
         at: u32,
@@ -789,7 +933,7 @@ impl DynamicBodies {
     ) -> (
         NamespaceSet,
         Option<TextCalls>,
-        Option<std::sync::Arc<driver::OwnBody>>,
+        Option<std::sync::Arc<crate::statement_runs::OwnBody>>,
     ) {
         let mut own = None;
         for executed in ir::dynamic_sql::executed_literals(pieces) {
@@ -811,17 +955,17 @@ impl DynamicBodies {
         }
     }
 
-    /// The statements of each literal whose statements the walk reads, as
+    /// The statements of each literal whose statements a reading along the paths reads, as
     /// the literal's fold reads them, then those of each text built of
     /// pieces this reading keeps them for ([`BuiltSteps::Kept`]); then those
-    /// of the SQL text each of them runs in turn, which the walk reads where
+    /// of the SQL text each of them runs in turn, which a reading along the paths reads where
     /// that text runs.
-    pub(crate) fn text_steps(&self) -> Vec<TextSteps> {
+    pub fn text_steps(&self) -> Vec<TextSteps> {
         let nested = self
             .literal_walks
             .keys()
             .filter_map(|literal| self.read.get(literal))
-            .flat_map(|read| read.fold.text_steps.iter().cloned());
+            .flat_map(|read| read.fold.prepass().text_steps.iter().cloned());
         self.literal_walks
             .iter()
             .filter_map(|(literal, body)| {
@@ -829,8 +973,9 @@ impl DynamicBodies {
                 Some(TextSteps {
                     body: std::sync::Arc::clone(body),
                     place: TextPlace::Literal(*literal),
-                    steps: std::sync::Arc::clone(&read.fold.steps),
-                    keys: std::sync::Arc::clone(&read.fold.static_keys),
+                    steps: std::sync::Arc::clone(&read.fold.prepass().steps),
+                    keys: std::sync::Arc::clone(&read.fold.prepass().static_keys),
+                    declared: std::sync::Arc::clone(&read.fold.prepass().declared),
                     holes: std::sync::Arc::from(Vec::new()),
                 })
             })
@@ -844,7 +989,7 @@ impl DynamicBodies {
     pub(crate) fn walks_of(
         &self,
         statement: lexer::token::Span,
-    ) -> Vec<Option<std::sync::Arc<driver::OwnBody>>> {
+    ) -> Vec<Option<std::sync::Arc<crate::statement_runs::OwnBody>>> {
         self.walks
             .get(&(statement.start, statement.end))
             .cloned()
@@ -852,7 +997,7 @@ impl DynamicBodies {
     }
 
     /// What the SQL text the statement at `statement` runs, read
-    /// ([`Self::read_statement`]), may call ([`TextCalls`]); `None` where it
+    /// ([`Self::read_statement`]), may call; `None` where it
     /// was not read.
     pub(crate) fn text_calls(&self, statement: lexer::token::Span) -> Option<&TextCalls> {
         self.calls.get(&(statement.start, statement.end))
@@ -889,7 +1034,9 @@ impl DynamicBodies {
                 // does not hold: no statement is there to read.
                 let read = self.keep.masking
                     && self.depth < BodyBudget::MAX_DEPTH
-                    && parts.iter().any(|part| !part.quoted)
+                    && parts
+                        .iter()
+                        .any(|part| part.quoting != ir::dynamic_sql::HoleQuoting::LitQuoter)
                     && !joined.text.trim().is_empty()
                     && (self.depth == 0 || self.charge(&joined.text));
                 if let Some(first) = parts.first().filter(|_| read) {
@@ -964,6 +1111,12 @@ impl DynamicBodies {
             }
             BodyParse::NotRead(why) => return (unread(), Err(why)),
         };
+        // The spans of the parse are of the text as it reads.
+        let read_text = script.text(&text);
+        let outer = |span: lexer::token::Span| match &script.as_read {
+            Some(read) => outer(read.written(span)),
+            None => outer(span),
+        };
         let analysable = holds_a_statement(&script, &tokens);
         // Text with no statement is data; one whose statements do not parse
         // cut from the rest is listed where its own are.
@@ -977,34 +1130,37 @@ impl DynamicBodies {
         // where more than what it does to the session is kept, or where the
         // text defines a routine, else only for that.
         // The synonyms in force where the statement running it stands.
-        let mut child = self.child();
+        let any_text = self.any_text_of(literal, &map);
+        let any_text: Vec<_> = any_text
+            .into_iter()
+            .flat_map(|(span, strings)| {
+                let read = script.read_spans(&[span]).into_owned();
+                read.into_iter().map(move |span| (span, strings))
+            })
+            .collect();
+        let mut child = self.child().around(&any_text);
         child.synonyms = self.synonyms.in_force_at(literal.start);
         let (fold, mut bodies) = if self.keep.beyond_namespace() || defines_routines(&script) {
-            // Read along its paths: its calls are resolved there.
-            let (fold, bodies) = script_context_fold_reading(
-                &script,
-                &text,
-                &facts::reasoning::RecognitionOnly,
-                child,
-                Some(FoldStart::AsWritten),
-            );
+            let (fold, bodies) = self.run.reader.text_fold(&script, read_text, child);
             (Some(fold), bodies)
         } else {
             // With no fold, the text's own synonyms are added here.
-            child.synonyms = child.synonyms.and(script_synonyms(&script.stmts, &text));
+            child.synonyms = child
+                .synonyms
+                .and(script_synonyms(&script.stmts, read_text));
             (None, child)
         };
-        let effect = bodies.namespace_effect(&script, &text, &[]);
+        let effect = bodies.namespace_effect(&script, read_text, &[]);
         // Text none of whose statements is read calls nothing.
         let holds_read = holds_read_statement(&script);
         if holds_read {
             let mut calls = TextCalls::of(
                 &script,
-                &text,
+                read_text,
                 &[],
                 bodies.synonyms(),
                 dialect,
-                fold.as_ref(),
+                fold.as_deref().map(|fold| fold.prepass()),
             );
             for nested in bodies.texts_read() {
                 calls.add(nested);
@@ -1012,15 +1168,15 @@ impl DynamicBodies {
             self.literal_calls
                 .insert((literal.start, literal.end), calls);
         }
-        // Its statements, each read by the walk of the script's paths, run
+        // Its statements, each read by a reading along the script's paths, run
         // where a statement runs the literal: their calls, the writes that
         // run triggers, what they set.
         if read.is_ok() && holds_read {
             self.literal_walks.insert(
                 (literal.start, literal.end),
-                std::sync::Arc::new(driver::OwnBody {
+                std::sync::Arc::new(crate::statement_runs::OwnBody {
                     script: script.clone(),
-                    text: text.clone(),
+                    text: read_text.to_string(),
                 }),
             );
         }
@@ -1088,7 +1244,7 @@ impl DynamicBodies {
     }
 
     /// What the SQL text `pieces`, of `src`, write does to the session, and
-    /// what it may call ([`TextCalls`]): the text read with each value whose
+    /// what it may call: the text read with each value whose
     /// text is not known standing where it is written ([`run_text`]),
     /// parsed once. `None` where it is not read: no piece of it is known, a
     /// literal does not decode, past the depth or the budget (text inside
@@ -1146,7 +1302,10 @@ impl DynamicBodies {
             Err(shared) => shared.script.clone(),
         }
         .filter(|script| script.stmts.is_empty() || holds_read_statement(script))?;
-        let text = text.to_string();
+        let written = text.to_string();
+        let text = script.text(text).to_string();
+        let unknown = script.read_spans(unknown);
+        let unknown = unknown.as_ref();
         let mut inner = Self::at(self.depth + 1, self.run.clone(), Keep::default());
         // The synonyms in force where the statement running it, at `at`,
         // stands, then the text's own.
@@ -1157,14 +1316,7 @@ impl DynamicBodies {
         };
         let fold = match folded {
             true => {
-                // Read along its paths: its calls are resolved there.
-                let (fold, read) = script_context_fold_reading(
-                    &script,
-                    &text,
-                    &facts::reasoning::RecognitionOnly,
-                    inner,
-                    Some(FoldStart::AsWritten),
-                );
+                let (fold, read) = self.run.reader.text_fold(&script, &text, inner);
                 inner = read;
                 Some(fold)
             }
@@ -1180,14 +1332,14 @@ impl DynamicBodies {
             unknown,
             &inner.synonyms,
             dialect,
-            fold.as_ref(),
+            fold.as_deref().map(|fold| fold.prepass()),
         );
         for nested in inner.texts_read() {
             calls.add(nested);
         }
-        // Its statements, each read by the walk of the script's paths.
+        // Its statements, each read by a reading along the script's paths.
         let walk = holds_read_statement(&script).then(|| {
-            std::sync::Arc::new(driver::OwnBody {
+            std::sync::Arc::new(crate::statement_runs::OwnBody {
                 script,
                 text: text.clone(),
             })
@@ -1198,17 +1350,23 @@ impl DynamicBodies {
         };
         if let Some((body, fold)) = kept {
             // Each statement naming through a value not known names it so.
-            let mut own = fold.steps.as_ref().clone();
-            for (&(start, end), &at) in &fold.statement_at {
+            let mut own = fold.prepass().steps.as_ref().clone();
+            for (&(start, end), &at) in &fold.prepass().statement_at {
                 if let Some(step) = own.get_mut(at) {
                     step.named = Naming::of(unknown, lexer::token::Span { start, end });
+                    let calls = std::mem::take(&mut step.routine_calls);
+                    step.routine_calls = calls
+                        .into_iter()
+                        .map(|call| call.in_text(unknown))
+                        .collect();
                 }
             }
             self.built_steps.push(TextSteps {
                 body: std::sync::Arc::clone(body),
-                place: TextPlace::Built { at, text },
+                place: TextPlace::Built { at, text: written },
                 steps: std::sync::Arc::new(own),
-                keys: std::sync::Arc::clone(&fold.static_keys),
+                keys: std::sync::Arc::clone(&fold.prepass().static_keys),
+                declared: std::sync::Arc::clone(&fold.prepass().declared),
                 holes: std::sync::Arc::from(unknown),
             });
         }
@@ -1342,15 +1500,17 @@ impl DynamicBodies {
     /// it, the SQL text it runs in turn read with it; with the text, the
     /// offset in the literal of each of its bytes and of its end, and the
     /// span in the text of each secret the analysis found; its calls answer
-    /// as `caller` says where it says (`ScriptContextFold::text_calls_at`).
+    /// as `caller` says where it says.
     /// Not read where the reading did not read the text for analysis (as it
-    /// says), or the analysis failed.
+    /// says), or the analysis failed. `beside` is what the script holds where
+    /// it runs the text.
     pub fn analyze_literal(
         &self,
         literal: lexer::token::Span,
-        caller: Option<std::sync::Arc<CallerCalls>>,
+        caller: Option<crate::script_reader::ReadingState>,
         reasoning: &dyn facts::reasoning::Reasoning,
         config: &analyzer::AnalysisConfig,
+        mut beside: crate::run_bodies::Beside<'_>,
     ) -> Result<LiteralAnalysis<'_>, BodyNotRead> {
         let key = (literal.start, literal.end);
         self.met
@@ -1369,26 +1529,25 @@ impl DynamicBodies {
         drop(tokens);
         // Its calls answer as the paths of the script running it find them.
         let called;
-        let fold = match caller {
-            Some(calls) => {
-                called = ScriptContextFold {
-                    caller_calls: Some(calls),
-                    ..body.fold.clone()
-                };
-                &called
+        let fold: &dyn RunsFold = match caller.is_some() || !beside.within.is_empty() {
+            true => {
+                called = body
+                    .fold
+                    .under_caller(caller, std::mem::take(&mut beside.within));
+                called.as_ref()
             }
-            None => &body.fold,
+            false => body.fold.as_ref(),
         };
         let report = analyze_with_run_bodies(
             &self.body_render(body.text.clone()),
             &script,
             Some((fold, &body.bodies)),
             config,
+            beside.catalog,
             None,
             None,
-            None,
-            None,
-            None,
+            beside.models,
+            beside.left.as_mut(),
             reasoning,
             false,
             None,
@@ -1409,12 +1568,16 @@ impl DynamicBodies {
     /// turn read with it; with the span in `built`'s text of each secret the
     /// analysis found. Not read past the depth or the budget, where it holds
     /// no statement, where a statement does not parse, or where the analysis
-    /// failed.
+    /// failed. `any_text` is where a value of it may be any text, with how many
+    /// strings its quotes are doubled for, `beside`
+    /// what the script holds where it runs the text.
     pub fn analyze_built(
         &self,
         built: &BuiltText,
+        any_text: &[(lexer::token::Span, u8)],
         reasoning: &dyn facts::reasoning::Reasoning,
         config: &analyzer::AnalysisConfig,
+        mut beside: crate::run_bodies::Beside<'_>,
     ) -> Result<(analyzer::AnalysisReport, Vec<lexer::token::Span>), BodyNotRead> {
         if self.depth >= BodyBudget::MAX_DEPTH {
             return Err(BodyNotRead::PastDepth);
@@ -1442,14 +1605,16 @@ impl DynamicBodies {
                 held: false,
                 ..self.keep
             },
-        );
-        let (fold, bodies) = script_context_fold_reading(
-            script,
-            text,
-            &facts::reasoning::RecognitionOnly,
-            reading,
-            Some(FoldStart::AsWritten),
-        );
+        )
+        .around(any_text);
+        let (fold, bodies) = self
+            .run
+            .reader
+            .text_fold(script, script.text(text), reading);
+        let fold = match beside.within.is_empty() {
+            true => fold,
+            false => fold.under_caller(None, std::mem::take(&mut beside.within)),
+        };
         // A value the run does not know stands where its marker is: no
         // literal is read there.
         let render = template::RenderArtifacts {
@@ -1459,13 +1624,13 @@ impl DynamicBodies {
         analyze_with_run_bodies(
             &render,
             script,
-            Some((&fold, &bodies)),
+            Some((fold.as_ref(), &bodies)),
             config,
+            beside.catalog,
             None,
             None,
-            None,
-            None,
-            None,
+            beside.models,
+            beside.left.as_mut(),
             reasoning,
             false,
             None,
@@ -1485,8 +1650,8 @@ impl DynamicBodies {
     /// script's top-level statements' (`BudgetScope`). The text a script
     /// runs spends the budget of the statement of the script that runs it:
     /// a reading of that text leaves the scope as it is.
-    pub fn spend_for(&self, fold: &ScriptContextFold, statement: lexer::token::Span) {
-        self.spend_as(fold.budget_scope(statement));
+    pub(crate) fn spend_for(&self, fold: &dyn RunsFold, statement: lexer::token::Span) {
+        self.spend_as(fold.prepass().budget_scope(statement));
     }
 
     /// Spend, from here on, the budget of `scope`, where this reading is of
@@ -1527,7 +1692,7 @@ fn body_lexings() -> usize {
 
 /// The tokens `dialect`'s lexer reads the text of a string literal a script
 /// runs as, for the run's reading of it.
-pub(crate) fn lex_body(text: &str, dialect: &dyn dialect::Dialect) -> Vec<lexer::Token> {
+pub fn lex_body(text: &str, dialect: &dyn dialect::Dialect) -> Vec<lexer::Token> {
     #[cfg(test)]
     BODY_LEXINGS.with(|lexings| lexings.set(lexings.get() + 1));
     crate::ir::normalize::tokenize_in_force(text, dialect).tokens
@@ -1536,7 +1701,7 @@ pub(crate) fn lex_body(text: &str, dialect: &dyn dialect::Dialect) -> Vec<lexer:
 /// SQL text a script runs, parsed under `dialect` from `tokens`, the tokens
 /// it lexes to, each of `unknown` standing for text the run does not know;
 /// `None` where it does not parse. Every parse of such text is this one.
-pub(crate) fn parse_body(
+pub fn parse_body(
     text: &str,
     tokens: &[lexer::Token],
     dialect: &dyn dialect::Dialect,
@@ -1691,21 +1856,20 @@ fn holds_a_statement(script: &ast::AstScript, tokens: &[lexer::Token]) -> bool {
 }
 /// Each string literal decoded, with the source offset of each decoded
 /// byte, by its span; `None` for one that does not decode.
-pub(crate) type DecodedLiterals =
-    std::collections::BTreeMap<(u32, u32), Option<(String, Vec<u32>)>>;
+pub type DecodedLiterals = std::collections::BTreeMap<(u32, u32), Option<(String, Vec<u32>)>>;
 
 /// The SQL text a run of literal operands makes ([`ir::dynamic_sql::RunPart`]):
 /// the text of each part, decoded (once per literal, in a
 /// [`DecodedLiterals`]), joined in order.
-pub(crate) struct JoinedRun {
-    pub(crate) text: String,
+pub struct JoinedRun {
+    pub text: String,
     /// Each part's text, placed in `text` as one of its own.
-    pub(crate) places: ir::dynamic_sql::LiteralPlaces,
+    pub places: ir::dynamic_sql::LiteralPlaces,
 }
 
 impl JoinedRun {
     /// The text `parts`, of `src` read under `dialect`, join into.
-    pub(crate) fn of(
+    pub fn of(
         src: &str,
         parts: &[ir::dynamic_sql::RunPart],
         dialect: &dyn dialect::Dialect,
@@ -1713,12 +1877,13 @@ impl JoinedRun {
     ) -> Self {
         let mut text = String::new();
         let mut places = ir::dynamic_sql::LiteralPlaces::default();
+        let folding = dialect::NormalizationConfig::from_dialect(dialect.name());
         for part in parts {
             let literal = part.literal;
             let Some(raw) = src.get(literal.start as usize..literal.end as usize) else {
                 continue;
             };
-            if part.quoted {
+            if part.quoting == ir::dynamic_sql::HoleQuoting::LitQuoter {
                 // The literal as written, quotes and all.
                 places.own.push(ir::dynamic_sql::LiteralPlace {
                     at: text.len(),
@@ -1740,7 +1905,20 @@ impl JoinedRun {
                 None => (0, decoded.len()),
                 Some(within) => ir::dynamic_sql::decoded_range(decoded, map, literal.start, within),
             };
-            places.push_literal(&mut text, literal, decoded, map, from..to);
+            if part.quoting != ir::dynamic_sql::HoleQuoting::IdentQuoter {
+                places.push_literal(&mut text, literal, decoded, map, from..to);
+                continue;
+            }
+            // A name written with a mark doubled is no text of the literal's.
+            let (open, close) = folding.identifier_marks();
+            match decoded.contains(close) {
+                true => text.push_str(&folding.quoted(decoded)),
+                false => {
+                    text.push(open);
+                    places.push_literal(&mut text, literal, decoded, map, from..to);
+                    text.push(close);
+                }
+            }
         }
         Self { text, places }
     }
@@ -1778,28 +1956,11 @@ impl JoinedRun {
     }
 }
 
-/// What the SQL text `pieces`, of `sql`, run by the statement starting at
-/// `at`, is, as a reading keeps its statements ([`TextSteps::place`]): a
-/// literal written whole, else the text they write ([`run_text`]); `None`
-/// where a literal does not decode.
-pub(crate) fn run_text_place(
-    at: u32,
-    pieces: &[ir::dynamic_sql::TextPiece],
-    sql: &str,
-    dialect: &dyn dialect::Dialect,
-) -> Option<TextPlace> {
-    if let Some(literal) = whole_literal(pieces) {
-        return Some(TextPlace::Literal((literal.start, literal.end)));
-    }
-    let (text, _) = run_text(pieces, sql, dialect)?;
-    Some(TextPlace::Built { at, text })
-}
-
 /// The SQL text `pieces`, of `sql`, write, for reading what it does: each
 /// literal's text, and a hole marker for each value whose text is not known
 /// ([`ir::dynamic_sql::hole_marker`]), with the span of each marker; `None`
 /// where a literal does not decode.
-fn run_text(
+pub fn run_text(
     pieces: &[ir::dynamic_sql::TextPiece],
     sql: &str,
     dialect: &dyn dialect::Dialect,
@@ -1819,7 +1980,9 @@ fn run_text(
             TextPiece::QuotedLiteral(at) | TextPiece::Verbatim(at) => {
                 Some(ir::utils::slice_span(sql, *at)?.to_string())
             }
+            TextPiece::QuotedName(at) => Some(ir::dynamic_sql::quoted_name(*at, sql, dialect)?),
             TextPiece::TemplateText { text, .. } => text.clone(),
+            TextPiece::Character { character, .. } => Some(character.to_string()),
             TextPiece::Variable { .. }
             | TextPiece::Value { .. }
             | TextPiece::Rewritten { .. }
@@ -1845,6 +2008,7 @@ fn run_text(
 #[cfg(test)]
 mod built_text_tests {
     use super::*;
+    use crate::context_fold::straight_line::StraightLineReader;
 
     /// A reading of a script that runs nothing, as T-SQL.
     fn reading() -> DynamicBodies {
@@ -1856,6 +2020,7 @@ mod built_text_tests {
                 held: false,
                 analysis: true,
             },
+            &StraightLineReader,
         )
     }
 
@@ -1946,7 +2111,13 @@ mod built_text_tests {
         let built = top.built("DELETE FROM dbo.t").expect("parsed");
         let before = top.run.left().bodies;
         assert!(top
-            .analyze_built(&built, &facts::reasoning::RecognitionOnly, &config)
+            .analyze_built(
+                &built,
+                &[],
+                &facts::reasoning::RecognitionOnly,
+                &config,
+                Default::default(),
+            )
             .is_ok());
         assert_eq!(top.run.left().bodies, before - 1, "one body charged");
         let deepest = DynamicBodies::at(BodyBudget::MAX_DEPTH, top.run.clone(), top.keep);
@@ -1956,7 +2127,13 @@ mod built_text_tests {
         assert!(deep.single_statement().is_some());
         assert_eq!(
             deepest
-                .analyze_built(&deep, &facts::reasoning::RecognitionOnly, &config)
+                .analyze_built(
+                    &deep,
+                    &[],
+                    &facts::reasoning::RecognitionOnly,
+                    &config,
+                    Default::default(),
+                )
                 .err(),
             Some(BodyNotRead::PastDepth)
         );
@@ -1971,6 +2148,9 @@ mod built_text_tests {
 #[cfg(test)]
 mod run_body_tests {
     use super::*;
+    use crate::context_fold::read::read_prepass;
+    use crate::context_fold::straight_line::StraightLineReader;
+    use crate::context_fold::touches::NothingCarried;
 
     /// The reading of the Snowflake script `src`, kept for analysis.
     fn reading_of(src: &str) -> DynamicBodies {
@@ -1979,7 +2159,7 @@ mod run_body_tests {
         let tokens = lexer::tokenize_with_dialect(src, dialect.as_ref()).tokens;
         let script = parser::try_parse_script_with_dialect(src, &tokens, dialect.as_ref())
             .expect("the script parses");
-        script_context_fold_reading(
+        read_prepass(
             &script,
             src,
             &facts::reasoning::RecognitionOnly,
@@ -1991,10 +2171,12 @@ mod run_body_tests {
                     held: false,
                     analysis: true,
                 },
+                &StraightLineReader,
             ),
-            None,
+            &NothingCarried,
+            crate::context_fold::settle::TextsOf::Assignments,
         )
-        .1
+        .reading
     }
 
     #[test]
@@ -2021,6 +2203,7 @@ mod run_body_tests {
                         None,
                         &facts::reasoning::RecognitionOnly,
                         &config,
+                        Default::default(),
                     )
                     .expect("analysed");
                 text.to_string()

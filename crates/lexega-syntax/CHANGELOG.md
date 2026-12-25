@@ -4,6 +4,94 @@
 describe behaviour visible to users of the crate: what parses, what the AST
 carries, and how formatting changes.
 
+## 3.5.0
+
+### Breaking
+
+Code that builds one of these structs as a literal sets its new fields.
+
+- `SyntaxMeaning` has `bare_variable` (`BareVariable`): what a bare name in a SQL statement reads where a variable or parameter of the name is declared around it.
+- `AstStmt::DeclareTable` has `columns`, each an `AstCreateTableColumn`, in place of `column_names`. It also has `constraints`, and `unread` for items a table variable can't have. `AstStmt::unread` lists any text in them that the parser didn't read, so a table variable with a clause the parser doesn't know is now read in part, as a table is.
+- A `DECLARE` in the body of a Snowflake, PostgreSQL or Redshift block opens a nested block when a `BEGIN` follows its declarations (`Dialect::declare_in_body_starts_block`). It was a statement of its own, and still is when no `BEGIN` follows. A section that declares nothing (`DECLARE BEGIN … END`) is the block's `declare_span`, with no `decls`.
+- `AstCallArg::is_passed_back` says whether an argument is written with `OUTPUT` or `OUT`.
+- `Dialect::status_variables` names the variables a dialect's scripting language sets itself (Snowflake's `SQLROWCOUNT`, PL/pgSQL's `FOUND`), and `Dialect::engine_sets_variable` says whether a name is one, or a system variable (`@@name`).
+- `AstAlterTableActionKind::DropColumn` has `if_exists`: whether `DROP COLUMN IF EXISTS` is written. The words were read and not kept.
+- `AstCreateTableColumn` has `collation`, `identity_generation` (`AstIdentityGeneration`) and `identity_not_for_replication`. Its `options` holds the column's `OPTIONS (…)` wherever the column writes them, after a generated expression too.
+- `AstDataType::Compound` has `collation`, and `AstDataType::collation()` gives it: Databricks' `STRING COLLATE UTF8_LCASE` keeps its collation in the type.
+- `AstCreateTable` and `AstCreateView` have `default_collation`: Databricks' `DEFAULT COLLATION <collation>`.
+- An `AstCreateViewColumn`'s BigQuery `OPTIONS (description = '…')` is its `comment`.
+- `AstCreateView` has `comment` (the string of `COMMENT [=] '…'`), `partition_keys`, `cluster_keys`, and Redshift's `dist_style`, `dist_key_present`, `sort_key` and `backup`.
+- `AstCreateTable` has `partition_bound` (`AstPartitionBound`): the bound of `PARTITION OF`. `AstTableLikeItem` has `options` (`AstLikeOption`): its `INCLUDING` and `EXCLUDING` options.
+- `AstCreateTable` has `union_of` (MySQL's `UNION = (…)`), `partition_layout` (`AstPartitionLayout`, with each `AstPartitionDefinition`) and `start_transaction_span`. `AstPartitionBound` has `LessThan`.
+- `AstTableKind` has `FileTable`, `Node` and `Edge`, for T-SQL's `AS FILETABLE`, `AS NODE` and `AS EDGE`; `table_kind_span` is `None` for them. `AstCreateTableColumn` has `generated_period` (`AstGeneratedPeriod`). `AstCreateView` has `global_temporary_span`, set where `Dialect::global_temporary_is_shared` (Databricks).
+- `AstCreateTable` has `bucketing` (`AstBucketing`, `AstBucketSort`), `row_format` (`AstRowFormat`, `AstRowDelimiter`, `AstDelimiterKind`), `stored_as` (`AstStoredAs`) and `external_span`. `AstCreateView` has `schema_mode` (`AstViewSchemaMode`) and `nocopy_span`; Databricks' `COPY *` is read as copies of grants, comments and tags.
+- `AstCreateTable` has `template_query`: the query of Snowflake's `USING TEMPLATE (query)`, or its text where it does not parse.
+- `AstStmt::DropTrigger` (`AstDropTrigger`, `AstTriggerOn`) is every dialect's `DROP TRIGGER`, read by one reader: it replaces `DropMssqlTrigger` and `DropPgTrigger`. `SyntaxDropTriggerStmt` replaces `SyntaxDropPgTriggerStmt`. MySQL's `DROP TRIGGER` was `DropMssqlTrigger`.
+- `AstGrantObject` has `DatabaseLevel`: MySQL's `ON [<object_type>] db.*` and `ON *`, with the database's name (`None` for `*`). MySQL's `db.*` was `AllInScope`, and `ON *` was `Account`. `AllInScope::kind_span` is a `Span`, and `AstObjectScope::Database::keyword_span` is a `Span`.
+- `NormalizationConfig` has `quoted_principals`: whether a quoted user, role or group name keeps its case. `quoted` said so before.
+- `AstAlteredNullability::Redefined` has `null_written: Option<bool>`, what the definition writes of NULL, where it had `not_null: bool`: T-SQL's `ALTER COLUMN v int NULL` is told from `ALTER COLUMN v int`.
+- `AstTypeParams` has `SchemaCollection`: a typed `xml (DOCUMENT sales.OrderSchema)` is read as its collection's name and `document`, where it was `Written`.
+- `AstSetSelect` holds a chain of set operators as a list: `first`, then `rest`, an `AstSetBranch` for each operator with the query after it. It had `left` and `right`. `op`, `modifier`, `pairing` and `set_op_syntax_id` are now on each `AstSetBranch`. `AstSetSelect::new` builds one, `queries` iterates over its queries, `last` gives the last query, and `has_tail` says whether an `ORDER BY`, `LIMIT` or `OFFSET` applies to the whole. `parser::sql_stmt::build_set_select` and `finalize_set_or_select` are gone.
+- `AstScript` has `as_read` (`AsRead`): the source with the escapes undone in each routine body that is written as a quoted string. The spans inside such a body are places in that text. `AstScript::text` gives the text the spans belong to, and `read_spans` converts spans of the source.
+- `AstScript::secret_places` is a list of `secrets::SecretPlace`. Each has its span (`at`) and `naming`, a `secrets::Naming`: how surely the name beside the value is the name of a secret. It was a list of spans. `secrets::is_secret_only_as_key` is gone; `Naming::Key` replaces it.
+- `AstStmt` has `CreateClassInstance` (`AstCreateClassInstance`), Snowflake's `CREATE SNOWFLAKE.ML.FORECAST m (…)`, and `PgAlterEventTrigger` (`AstPgAlterEventTrigger`, `AstPgEventTriggerAction`), PostgreSQL's `ALTER EVENT TRIGGER`. `AstObjectKind` has `ClassInstance`.
+- `AstAlterTableActionKind` has `TriggerState`: an `ENABLE TRIGGER` or `DISABLE TRIGGER` beside other actions. `AstAlterTable::trigger_states` iterates over them. `PgAlterTableTriggerStateTarget::Named` holds a span for each trigger in the list, where it held one span.
+- `AstAlterTableActionKind::SetColumnTag` has `added`, true for Snowflake's `ADD TAG … ON COLUMN …`. `AstAlteredTable` has `Iceberg`, for `ALTER ICEBERG TABLE`.
+- `AstFunctionArg` has `Stage`, a stage passed to a function: `get_presigned_url(@s/a, path)`. `AstFunctionArg::DataType` has `named` (`AstNamedType`), for `response_format => TYPE OBJECT(a STRING)`.
+- `AstGrantee::Share` has `application_package`, true for `TO SHARE IN APPLICATION PACKAGE p`.
+- `AstCreateDataMetricFunction` has `params` and `body`, the function's parsed body. They replace `body_span`.
+- `AstCreateMssqlTrigger` has `timing` (`MssqlTriggerTiming`: `After` or `InsteadOf`). `AstCreateStream` has `clone_source_span`, the name of the cloned stream.
+- `SyntaxMeaning` has `values_column_names` (`ValuesColumnNames`): the names of the columns of a `VALUES` list that no alias names.
+- `SyntaxMeaning` has `view_query_namespace` (`ViewQueryNamespace`): the schema a view's query looks in for a table written without one. `ScriptFlow` has `unstated_rights` (`UnstatedRights`): whose rights a procedure runs with when its `CREATE` doesn't say.
+- `RoutineBodyNamespace::RoutineSchemaThen` replaces `RoutineDatabaseOnly`: SQL Server looks in the routine's own schema, then in `dbo`. `RoutineBodyNamespace` also has `CreationSession`, for Databricks: the routine looks in the session that created it.
+- `dialect::identifier_quoted_inner` returns an `Option<Cow<str>>`, where it returned an `Option<&str>`. A quote written twice in the name counts once: `"a""b"` gives `a"b`.
+
+### Added
+
+- T-SQL's `RESTORE HEADERONLY`, `FILELISTONLY`, `LABELONLY`, `VERIFYONLY` and `REWINDONLY` parse, as `AstStmt::MssqlServerCommand`.
+- `Dialect::plain_value_functions` and `Dialect::plain_system_variables` name the functions and system variables whose values hold no quote: numbers, dates and ids. `Dialect::len_leaves_out_end_blanks`, `Dialect::substring_counts_before_the_first` and `Dialect::minus_gives_a_plain_value` say how `LEN`, `SUBSTRING` and `-` read. `Dialect::assignment_cuts_text` says whether a variable too short for a text takes its start.
+- `AstStmt::cursor_result_set` gives the name of the `RESULTSET` a cursor is declared over, for `c CURSOR FOR rs` and `LET c CURSOR FOR rs`. `Dialect::variable_holds_rows` says whether a variable can hold a query's rows.
+- A call's `*` takes its modifiers and stands beside other arguments: `OBJECT_CONSTRUCT(* EXCLUDE (a))`, `struct(*, 1 AS n)`. `DEFAULT` as a call's argument is an identifier of kind `AstIdentifierKind::Default`.
+- `AstStmt::into_new_table`: the table a `SELECT … INTO` makes, of a set operation too.
+- `Dialect::relation_name_is_its_row`: whether a FROM item's name is a value of its row where no column has the name (PostgreSQL, BigQuery).
+- `Dialect::temporary_tables_namespace`: the database and schema a dialect keeps its temporary tables in, SQL Server's `tempdb.dbo` for `#t` and `##t`.
+- `Dialect::builtin_namesake` (`BuiltinNamesake`): the function a call naming no schema runs where a script routine has a built-in function's name. PostgreSQL's is `ByArgumentTypes`: either, by the arguments' types.
+- `Dialect::call_prefix`: a word that a call can write before a function's name without giving a schema, such as BigQuery's `SAFE.SUBSTR(…)`.
+- `Dialect::builtin_type_schema`, `Dialect::quoted_type_reads_bare` and `Dialect::row_version_types`: the schema of the dialect's own types (`sys`, `pg_catalog`), whether a quoted type name is the bare one (T-SQL `[int]`), and the types that hold a row version (T-SQL `timestamp`).
+- `Dialect::has_class_instances`: whether `CREATE <class> <name> (…)` makes an instance of a class (Snowflake).
+- `Dialect::is_system_relation`: whether a table or view is the database's own, such as `sys.objects`, `INFORMATION_SCHEMA.TABLES` or `pg_class`.
+- `Dialect::adds_one_column`: whether a comma after `ADD COLUMN c INT` starts the table's next action, never another column.
+- `Dialect::numeric_types`: the types whose every value is a number, by each name the dialect gives them.
+- `Dialect::quote_doubling_escapes_strings`: whether doubling each `'` in a text is all it takes to write it inside a quoted string.
+- `Dialect::conversion_cuts_text_of_no_length`: whether a conversion to a character type written without a length can cut the text.
+- `Dialect::no_row_keeps_variable`: whether a variable keeps its value when the query that sets it returns no row. `Dialect::variables_end_with_their_block`: whether a variable ends with the block that declares it.
+- `Dialect::trigger_runs_at_its_own_writes`: whether a trigger runs again when its own body writes to its table.
+- `NormalizationConfig::quoted` writes a name in the dialect's quotes, and `identifier_marks` gives those quotes. `reads_bare_as_quoted` says whether a name means the same with and without quotes. `dialect::quoted_name_text` gives the text of a quoted name.
+- `AstStageRef::owner` (`StageOwner`): whether a stage is a stage of its own (`@s`), a table's (`@%t`) or the user's (`@~`).
+- `AstDataType::span`. `TemporaryTables::session_schema`: the schema name a statement can write for the session's temporary tables, such as `pg_temp`.
+- `secrets::command_passwords` finds each password after the `-P` of `sqlcmd`, `bcp`, `osql` or `isql` in an operating-system command. `secrets::UNKNOWN_TEXT` is the character that stands in the command for a value that isn't known.
+
+### Changed
+
+- `AstStmt::LetCursor` over a `RESULTSET` has the name as its `query_span`. `LET a VARCHAR;` formats as written; it failed.
+- An `IF` statement, `FOR`, `FOREACH`, `WHILE`, `REPEAT` or `LOOP` in a body starts at its own first word, or at its label. Its span started where the block around it does, so `COMMIT; IF …` in a procedure failed to format.
+- `PostgresDialect`'s `ScriptFlow::loop_query` is `LoopQueryRuns::OnceAtStart`: PostgreSQL runs a `FOR … IN query LOOP`'s query once, before the first pass.
+- `AstCreateTable::partition_keys` holds a partition transform whole: `days(placed_at)` in `PARTITIONED BY (days(placed_at))`, where it held `days`.
+- A partition clause is read whole: `ALGORITHM = 2` in MySQL's `PARTITION BY KEY ALGORITHM = 2 (id)` is no longer an `AstCreateTable::properties` entry. `UNION [=] (…)` is a MySQL table option of `CREATE TABLE` and `ALTER TABLE`.
+- BigQuery's `REVOKE` is read as its `GRANT` is: a grantee's `name_span` covers the principal inside the quotes.
+- PostgreSQL's pre-9.0 `COPY` options are read without `WITH` too (`TO 'f' CSV HEADER`, `FROM STDIN DELIMITER ','`): `AstPgCopy::options_span` covers them.
+- Redshift's `NormalizationConfig` compares a quoted relation, column or alias name without its case, as a bare one: `quoted`, `quoted_columns` and `quoted_aliases` are `CaseInsensitive`. A quoted principal keeps its case (`quoted_principals`).
+- `ALTER COLUMN c SET NOT NULL` in PostgreSQL, Snowflake and BigQuery is `AstAlterTableActionKind::AlterColumn` with `nullability` `NotNullSet`, where it was `Kept`.
+- The parameters of `CREATE MASKING POLICY` and `CREATE ROW ACCESS POLICY` can have a keyword as their name, such as `id` or `type`, and any type the parser reads, such as `NUMBER(38,0)`. The type that a masking policy returns can have a length too. These statements failed to parse.
+- A Snowflake property list reads a property written in lowercase as its own `AstObjectProperty`, as it reads one in uppercase. In `alter account set min_data_retention_time_in_days = 1, data_retention_time_in_days = 0`, `AstAlterAccountActionKind::Set` has two properties, where the second was part of the first one's value.
+- A statement inside a routine body written as a quoted string is parsed when it holds an escaped quote or backslash: `AS '… note = \'x\' …'`. It was left unparsed.
+- The body of a T-SQL trigger without `BEGIN … END` holds every statement up to `GO`, as a procedure's body does. It held the first statement only.
+- In PostgreSQL, Redshift, MySQL and BigQuery, the text after the comma in `ALTER TABLE t ADD COLUMN c text, DISABLE ROW LEVEL SECURITY` is the table's next action. It was read as a statement of its own.
+- A SQL function's body that is one expression is parsed as an expression, also when it starts with `CASE` or calls `GET`, `TRUNCATE` or `LEFT`.
+- Snowflake: `TABLE(f(t.a) OVER (PARTITION BY t.k))` is a table function in `FROM`. Queries and loads can read `@~/x` and `@%t/2024/b.csv`. `CREATE TAG` and `ALTER TAG` take `ALLOWED_VALUES ('a', 'b')` in parentheses.
+- A dollar-quoted body ends at its closing delimiter when its last word is a name: `$$ SELECT a FROM s.t$$` reads the table `s.t`.
+- The parser reads a set operation of thousands of queries without running out of stack.
+
 ## 3.4.0
 
 ### Breaking

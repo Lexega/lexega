@@ -63,8 +63,8 @@ impl TableColumns {
     }
 
     /// The columns a scan lists, in order, each under its key: a named
-    /// one in `by_name` too, a position in `by_position` alone, as no
-    /// name reaches it.
+    /// one in `by_name` too, any other in `by_position` alone, as no name
+    /// reaches it.
     pub fn of_keys(columns: Vec<(ColumnKey, ColumnId)>) -> Self {
         let mut by_position = Vec::with_capacity(columns.len());
         let mut by_name = HashMap::new();
@@ -74,7 +74,7 @@ impl TableColumns {
                 ColumnKey::Name(name) => {
                     by_name.insert(name, id);
                 }
-                ColumnKey::Position(_) => {}
+                ColumnKey::Position(_) | ColumnKey::Others => {}
             }
         }
         Self {
@@ -113,6 +113,10 @@ pub struct ColumnMetadata {
     /// cannot vouch.
     pub nullable: Option<bool>,
 
+    /// What declares `nullable`; `None` where nothing declares it, such as
+    /// where the rows a script wrote show it.
+    pub nullable_from: Option<crate::facts::catalog::DeclaredFrom>,
+
     /// Optional default-value expression (scaffold for nullability /
     /// constraints). Present but un-populated; consumers
     /// treat `None` as "no default".
@@ -136,6 +140,9 @@ pub struct ColumnMetadata {
     /// string instead of consulting the upstream `CatalogIndex` at
     /// finding-emit time.
     pub data_type: Option<String>,
+
+    /// What declares `data_type`.
+    pub data_type_from: Option<crate::facts::catalog::DeclaredFrom>,
 
     /// Foreign-key target this column declares. `None` when the
     /// catalog has no declared FK from this column. Drives
@@ -347,7 +354,8 @@ impl CatalogContext for EmptyCatalogContext {
 /// each key exactly once.
 #[derive(Debug, Clone, Default)]
 pub struct IndexedCatalogContext {
-    tables: HashMap<TableRef, TableColumns>,
+    #[doc(hidden)]
+    pub tables: HashMap<TableRef, TableColumns>,
     column_metadata: HashMap<ColumnId, ColumnMetadata>,
     table_tags: HashMap<TableRef, Vec<TagRef>>,
     /// Per-table catalog-presence outcome recorded at scan-resolution
@@ -448,6 +456,12 @@ pub struct IndexedCatalogContext {
     /// found constraining its value
     /// ([`CatalogContext::column_value_constraints`]).
     column_value_constraints: HashMap<ColumnId, crate::ir::constraint_types::IrColumnConstraints>,
+    /// Per scan-bound column a script made, where its values come from and
+    /// how its relation holds them.
+    column_made_from: HashMap<ColumnId, (super::made_from::MadeFrom, super::made_from::MadeAs)>,
+    /// Per column read of the rows a trigger's body names (`NEW.email`,
+    /// `inserted.email`), the columns of the trigger's table it is.
+    column_of_rows: HashMap<ColumnId, super::made_from::ColumnOfRows>,
     /// Per-table flag: does the upstream catalog table declare at
     /// least one temporal-typed (DATE / TIME / TIMESTAMP) column?
     /// Populated by `seed_catalog_ctx_from_scan` from the upstream
@@ -461,8 +475,7 @@ pub struct IndexedCatalogContext {
     /// column names declared by the upstream catalog table. Seeded
     /// from the full `CatalogTable.columns` list at scan-resolution
     /// time alongside `table_has_temporal_column`. Empty when the
-    /// upstream table has no temporal columns or no catalog is
-    /// attached. Surfaced onto the public
+    /// upstream table has no temporal columns. Surfaced onto the public
     /// `TemporalJoinTable.temporal_column_names`
     /// so per-column sibling rules can compose against it.
     table_temporal_column_names: HashMap<TableRef, Vec<IdentKey>>,
@@ -523,11 +536,6 @@ pub enum IrTableKind {
 impl IndexedCatalogContext {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// The tables a scan reads whose columns lowering resolved.
-    pub(crate) fn tables_read(&self) -> impl Iterator<Item = &TableRef> {
-        self.tables.keys()
     }
 
     /// Record the catalog-resolved columns for a base table.
@@ -751,6 +759,43 @@ impl IndexedCatalogContext {
         self.column_exposure.insert(id, exposure);
     }
 
+    /// Record where the values of the scan-bound column `id`, a column of a
+    /// relation made `held`, come from.
+    pub(crate) fn insert_column_made_from(
+        &mut self,
+        id: ColumnId,
+        from: super::made_from::MadeFrom,
+        held: super::made_from::MadeAs,
+    ) {
+        self.column_made_from.insert(id, (from, held));
+    }
+
+    /// Record that the column `id` is `columns` of a trigger's table.
+    pub(crate) fn insert_column_of_rows(
+        &mut self,
+        id: ColumnId,
+        columns: super::made_from::ColumnOfRows,
+    ) {
+        self.column_of_rows.insert(id, columns);
+    }
+
+    /// The columns of a trigger's table the column `id` is, where it is read
+    /// of the rows the trigger's body names.
+    pub fn column_of_rows(&self, id: ColumnId) -> Option<&super::made_from::ColumnOfRows> {
+        self.column_of_rows.get(&id)
+    }
+
+    /// Where the values of the column `id` come from, where a statement
+    /// before made it, and how its relation holds them.
+    pub fn column_made_from(
+        &self,
+        id: ColumnId,
+    ) -> Option<(&super::made_from::MadeFrom, super::made_from::MadeAs)> {
+        self.column_made_from
+            .get(&id)
+            .map(|(from, held)| (from, *held))
+    }
+
     /// Record the tags reasoning found reaching the value of the
     /// scan-bound column `id` ([`CatalogContext::column_value_tags`]).
     pub(crate) fn insert_column_value_tags(&mut self, id: ColumnId, tags: Vec<TagRef>) {
@@ -939,6 +984,7 @@ mod tests {
 
         let meta = ColumnMetadata {
             nullable: Some(false),
+            nullable_from: None,
             default: Some(DefaultExpr {
                 display: "0".to_string(),
             }),
@@ -957,6 +1003,7 @@ mod tests {
                 kind: PolicyKind::Masking,
             }),
             data_type: None,
+            data_type_from: None,
             fk_target: None,
         };
 

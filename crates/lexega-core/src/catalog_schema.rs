@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::CATALOG_SCHEMA_VERSION;
+use crate::catalog::{CATALOG_SCHEMA_VERSION, CATALOG_SCHEMA_VERSION_WITH_DEFINITIONS};
 
 /// Schema-facing representation of a catalog snapshot.
 ///
@@ -50,11 +50,30 @@ pub struct CatalogSnapshotSchema {
     /// Enables pre-execution analysis of GRANT/REVOKE statements.
     #[serde(default)]
     pub grants: Option<CatalogGrantsSchema>,
+
+    /// The definitions of the objects that carry SQL: views, routines,
+    /// triggers, tasks, jobs and the rest. Only in a snapshot of version 3.
+    #[serde(default)]
+    pub definitions: Vec<crate::catalog::CatalogDefinition>,
+
+    /// The kinds of object that could not be listed, such as the jobs of a
+    /// server whose login may not see them.
+    #[serde(default)]
+    pub definitions_unread: Vec<crate::catalog::UnreadDefinitions>,
+
+    /// When the listing of the definitions started, by the database's own
+    /// clock (RFC3339).
+    #[serde(default)]
+    pub listed_at: Option<String>,
 }
 
 impl CatalogSnapshotSchema {
-    pub fn schema_version_value() -> u32 {
-        CATALOG_SCHEMA_VERSION
+    /// The versions a snapshot may have: without definitions, and with.
+    pub fn schema_versions() -> [u32; 2] {
+        [
+            CATALOG_SCHEMA_VERSION,
+            CATALOG_SCHEMA_VERSION_WITH_DEFINITIONS,
+        ]
     }
 
     #[cfg(feature = "schema")]

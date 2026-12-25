@@ -29,13 +29,14 @@ use super::color::COLORS;
 use super::extension::{
     governance_capabilities, BaseAnalysis, BasePairs, BaseVersion, BatchCase, BatchFile, BatchPlan,
     BlockedBy, Capability, ChangeRange, Extension, FileFailure, OrderingHazard, PlannedAnalysis,
-    PolicyGate, PolicyOutcome, PolicySetup, PolicyVerdict, Session, SessionOptions, SourceCase,
+    PolicyGate, PolicyOutcome, PolicySetup, PolicyVerdict, ReadAfter, Session, SessionOptions,
+    SourceCase,
 };
 use super::git::FileAtCommitError;
 use super::io::parse_custom_rules;
 use super::io::{
     collect_embedded_files, collect_sql_files_named, resolve_dialect, strip_bom, FoundFiles,
-    SkipReason, SkippedFile,
+    LeftOut, SkipReason, SkippedFile,
 };
 use super::options::{
     fail, refuse, Arg, Choice, Declaration, Fold, Grammar, Missing, ParseError, Parser, ValueSet,
@@ -84,12 +85,14 @@ fn places_listed(detail: bool) -> PlacesListed {
 }
 
 /// A Markdown table of entries: level, message and the evidence summaries
-/// `places` lists. `column` names the entries' kind.
+/// `places` lists, each with what `note` says of it. `column` names the
+/// entries' kind.
 fn write_markdown_entries(
     md: &mut String,
     column: &str,
     entries: &[analyzer::RuleMatch],
     places: PlacesListed,
+    note: &dyn Fn(&analyzer::RiskEvidence) -> Option<String>,
 ) {
     if entries.is_empty() {
         return;
@@ -114,7 +117,11 @@ fn write_markdown_entries(
                 if !rule_id.is_empty() {
                     p.push(format!("`{}`", rule_id));
                 }
-                (!p.is_empty()).then(|| p.join(": "))
+                let place = (!p.is_empty()).then(|| p.join(": "))?;
+                Some(match note(ev) {
+                    Some(note) => format!("{place}, {note}"),
+                    None => place,
+                })
             })
             .collect();
         if evidence.len() > listed {
@@ -493,6 +500,9 @@ pub const OUTPUT_FORMATS: ValueSet<&str> = ValueSet::new(
     ],
 );
 
+/// How many of the files read after a later one the text report lists.
+const READ_AFTER_LISTED: usize = 5;
+
 /// The modes `--mode` takes, by whether each is the runtime mode.
 const MODES: ValueSet<bool> = ValueSet::new(
     Fold::Exact,
@@ -580,6 +590,7 @@ pub enum AnalyzeArg {
     Detail,
     CrossScript,
     ScanEmbedded,
+    Exclude(String),
     Dialect(String),
     Strict(Option<StrictMode>),
     Format(String),
@@ -646,6 +657,15 @@ option_table! {
             .offered(Capability::CrossScript),
         ScanEmbedded = Declaration::flag("--scan-embedded")
             .help(&["Also extract SQL from .py and .ipynb files (Spark/Databricks)"]),
+        Exclude(text) = Declaration::text(
+            "--exclude",
+            "<PATH>",
+            Missing::Says("--exclude requires a folder or a file"),
+        )
+        .help(&[
+            "Don't check the SQL in this folder or file (repeatable).",
+            "Lexega still reads it, so your other files can use what it defines",
+        ]),
         Dialect(text) = DIALECT.once(),
         Strict(read STRICT_MODES) = STRICT.help(&[
             "Fail on unparsed/unsupported statements, on a file",
@@ -783,7 +803,7 @@ option_table! {
             .former(&["--explain-signals"])
             .help(&["Show findings by statement (one file; text, json or yaml)"]),
         ExplainFacts = Declaration::flag("--explain-facts")
-            .help(&["Show the facts rules read, by statement (one file; text or json)"]),
+            .help(&["Show the facts rules read, by statement (one file; text, json or yaml)"]),
         Verbose = Declaration::flag("--verbose")
             .help(&["Show per-statement rule-evaluation trace (matched + rejection reasons; one file)"]),
         DbtProject(text) = Declaration::text(
@@ -935,6 +955,7 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
     // sets their own level.
     let mut min_change_severity: Option<lexega_core::analyzer::RiskLevel> = None;
     let mut recursive = false;
+    let mut exclude: Vec<String> = Vec::new();
     let mut cross_script = false;
     // A review's comparison reports the columns downstream of a removed one.
     let mut impact = false;
@@ -1012,6 +1033,7 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
         match arg {
             AnalyzeArg::Stdin => use_stdin = true,
             AnalyzeArg::Recursive => recursive = true,
+            AnalyzeArg::Exclude(path) => exclude.push(path),
             AnalyzeArg::CrossScript => cross_script = true,
             AnalyzeArg::Impact => impact = true,
             AnalyzeArg::PrComment => pr_comment = true,
@@ -1156,6 +1178,16 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
         );
         process::exit(1);
     }
+
+    // An explanation prints one part of the trace; a report written to a file
+    // beside it holds the whole.
+    let trace_keeps = match (report_out.is_some(), explain_facts, explain_findings) {
+        (true, true | false, true | false) | (false, false, false) => {
+            analyzer::TraceKeeps::Everything
+        }
+        (false, true, true | false) => analyzer::TraceKeeps::Facts,
+        (false, false, true) => analyzer::TraceKeeps::MatchedRules,
+    };
 
     let one_file_flags = [
         ("--explain-findings", explain_findings),
@@ -1324,6 +1356,7 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
 
     // Names each file of the run by the path it is reported by.
     let names = super::io::ReportedPaths::new();
+    let left_out = super::io::LeftOut::of(&exclude, &names).unwrap_or_else(|e| fail(&e));
     // The files named outright, which a batch must read, by the path the
     // batch reports each file under.
     let named_files: Vec<String> = if change {
@@ -1376,12 +1409,14 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
         detail_mode,
         dialect: dialect_name.as_deref(),
         trace_mode,
+        trace_keeps,
         verbose_mode,
         render_diagnostics,
         strict: strict_mode,
         cross_script,
         capture_markdown: false,
         named_files: &named_files,
+        left_out: &left_out,
         projects: &projects,
     };
 
@@ -1501,8 +1536,10 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
     }
 
     // Batch mode: several paths, or a directory or glob. Every path named is
-    // read, and the run is one batch over all of them.
-    if paths.len() > 1 || paths.first().is_some_and(|path| scans(path)) {
+    // read, and the run is one batch over all of them. So is a file named
+    // that is left out, a batch of none.
+    let in_batch = |path: &String| scans(path) || left_out.holds(&names.name(Path::new(path)));
+    if paths.len() > 1 || paths.first().is_some_and(in_batch) {
         if runtime_mode {
             refuse_runtime_batch();
         }
@@ -1721,7 +1758,11 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
             explain_findings,
             &["text", "json", "yaml"][..],
         ),
-        ("--explain-facts", explain_facts, &["text", "json"][..]),
+        (
+            "--explain-facts",
+            explain_facts,
+            &["text", "json", "yaml"][..],
+        ),
     ] {
         if given && !formats.contains(&output_format) {
             eprintln!(
@@ -1793,6 +1834,7 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
             fail_on_missing_packages,
             custom_rules: config.custom_rules.clone(),
             trace_mode,
+            trace_keeps,
             verbose_mode,
             catalog_path: catalog_path.as_deref(),
             catalog_provider: catalog_provider.as_deref(),
@@ -3076,10 +3118,10 @@ fn rule_lines(finding: &analyzer::RuleMatch) -> Vec<(String, usize)> {
         .collect()
 }
 
-/// Which files of the planned batch `planned` are analyzed, by planned
-/// index: each of `files`, and, in a review, a file the session added
-/// where the review's head holds it under its paths. Outside a review,
-/// every planned file.
+/// Which files of the planned batch `planned` are under the run's paths, by
+/// planned index: each of `files`, and, in a review, a file the session
+/// added where the review's head holds it under its paths. Outside a
+/// review, every planned file.
 fn planned_under_paths(
     planned: &[BatchFile],
     files: &[BatchFile],
@@ -3116,6 +3158,38 @@ fn planned_under_paths(
         .collect()
 }
 
+/// What a report says of the files `left_out`, which `given` holds: how
+/// many, and by which of the paths given. Of a run over files it found, a
+/// path given that holds none of them is said to be one.
+fn left_out_note(
+    left_out: &std::collections::BTreeSet<String>,
+    given: &LeftOut,
+    paths: super::coverage::RunPaths,
+    quiet: bool,
+) -> Option<String> {
+    let (holding, idle) = given.split(left_out);
+    if paths == super::coverage::RunPaths::Found && !quiet {
+        for path in idle {
+            eprintln!(
+                "Warning: this run reads no SQL files in {path}, so --exclude {path} has no effect."
+            );
+        }
+    }
+    let changed = match paths {
+        super::coverage::RunPaths::Changed => "changed ",
+        super::coverage::RunPaths::Found => "",
+    };
+    let files = match left_out.len() {
+        0 => return None,
+        1 => format!("1 {changed}file"),
+        many => format!("{many} {changed}files"),
+    };
+    Some(format!(
+        "Not checked: {files} that --exclude leaves out ({}).",
+        holding.join(", ")
+    ))
+}
+
 /// The range a `review` batch covers, and the path arguments it reviews.
 #[derive(Clone, Copy)]
 pub(crate) struct ReviewScope<'a> {
@@ -3136,7 +3210,9 @@ pub(crate) struct ReviewScope<'a> {
 /// head, and a file the session adds is analyzed where the head holds it
 /// under the review's paths. A review left with nothing to analyze says so
 /// and reports nothing. Every path is recorded in the run's coverage
-/// ledger, which the reports show and the strict mode decides on.
+/// ledger, which the reports show and the strict mode decides on, but for
+/// the files the run leaves out: those are read, never checked, and counted
+/// in its notes.
 pub(crate) fn handle_risk_batch(
     files: Vec<BatchFile>,
     embedded_fragments: Vec<lexega_core::extract::ExtractedSql>,
@@ -3151,6 +3227,23 @@ pub(crate) fn handle_risk_batch(
         Some(_) => super::coverage::RunPaths::Changed,
         None => super::coverage::RunPaths::Found,
     };
+    // What is left out is neither checked nor a gap: only the planned files
+    // of it stay, for the others to be read with.
+    let mut left_out = std::collections::BTreeSet::new();
+    let mut leaves = |name: String| {
+        let leaves = config.left_out.holds(&name);
+        if leaves {
+            left_out.insert(name);
+        }
+        leaves
+    };
+    let mut embedded_fragments = embedded_fragments;
+    embedded_fragments.retain(|fragment| !leaves(fragment.origin_file.display().to_string()));
+    let mut found_unread = found_unread;
+    found_unread.retain(|found| !leaves(found.path.display().to_string()));
+    let mut scope = scope;
+    scope.retain(|entry| entry.coverage == Coverage::NotSql || !leaves(entry.path.clone()));
+
     // The run's coverage: every path in scope, analyzed or listed with why.
     let mut ledger = CoverageLedger::default();
     // What the run knows unchecked of a path before analyzing it: a place
@@ -3179,6 +3272,7 @@ pub(crate) fn handle_risk_batch(
             fail_on_missing_packages: config.fail_on_missing_packages,
             custom_rules: config.custom_rules.clone(),
             trace_mode: config.trace_mode,
+            trace_keeps: config.trace_keeps,
             verbose_mode: config.verbose_mode,
             catalog_path: config.catalog_path,
             catalog_provider: config.catalog_provider,
@@ -3252,10 +3346,14 @@ pub(crate) fn handle_risk_batch(
             })
     };
     // Which planned files to analyze: each of `files`, and a file the
-    // session adds where the review's head holds it under its paths. A
-    // file left out keeps its index in the planned batch, and the session
-    // is told it is not analyzed.
-    let analyzed_files = planned_under_paths(&ordered_files, &files, review);
+    // session adds where the review's head holds it under its paths, but
+    // for those left out. A file not analyzed keeps its index in the
+    // planned batch, and the session is told so.
+    let mut analyzed_files = planned_under_paths(&ordered_files, &files, review);
+    for (file, analyzed) in ordered_files.iter().zip(&mut analyzed_files) {
+        *analyzed = *analyzed && !leaves(file.name.clone());
+    }
+    let left_out_note = left_out_note(&left_out, config.left_out, run_paths, config.quiet_mode);
     if analyzed_files.iter().any(|kept| !*kept) {
         session.plan_analyzed(&analyzed_files);
     }
@@ -3316,7 +3414,11 @@ pub(crate) fn handle_risk_batch(
     if nothing_changed {
         if let Some(range) = change {
             if !config.quiet_mode {
-                eprintln!("No SQL files changed in {}..{}", range.base, range.head);
+                let (base, head) = (range.base, range.head);
+                match &left_out_note {
+                    None => eprintln!("No SQL files changed in {base}..{head}"),
+                    Some(note) => eprintln!("No other SQL files changed in {base}..{head}. {note}"),
+                }
             }
         }
         if !config.writes_records() {
@@ -4174,6 +4276,7 @@ pub(crate) fn handle_risk_batch(
     // First, what the range changes of the files that govern the run, then
     // what comparing it found beside its findings.
     let mut run_notes = config.run_identity.scope.governing_notes();
+    run_notes.extend(left_out_note);
     run_notes.extend(session.change_notes());
     run_notes.extend(left_undone);
     run_notes.extend(unread_sqlcmd_note(&unread_sqlcmd));
@@ -4349,11 +4452,9 @@ pub(crate) fn handle_risk_batch(
     // shared JSON view once — reused by every structured output and the text
     // summary. Null when the batch was not analyzed as a connected set.
     let connected = session.connected_set();
-    let cs_paths = |idxs: &[usize]| -> Vec<String> {
-        idxs.iter()
-            .filter_map(|&i| ordered_files.get(i).map(|file| file.name.clone()))
-            .collect()
-    };
+    let cs_path = |i: usize| ordered_files.get(i).map(|file| file.name.as_str());
+    let cs_paths =
+        |idxs: &[usize]| -> Vec<&str> { idxs.iter().filter_map(|&i| cs_path(i)).collect() };
     let cross_script_json: serde_json::Value = match connected {
         Some(set) => {
             let hazards: Vec<serde_json::Value> = set
@@ -4371,8 +4472,20 @@ pub(crate) fn handle_risk_batch(
                     }),
                 })
                 .collect();
+            let read_after: Vec<serde_json::Value> = set
+                .read_after
+                .iter()
+                .map(|moved| {
+                    serde_json::json!({
+                        "file": cs_path(moved.file),
+                        "after": cs_path(moved.after),
+                        "object": moved.object,
+                    })
+                })
+                .collect();
             serde_json::json!({
                 "dependency_order": cs_paths(&set.order),
+                "read_after": read_after,
                 "hazards": hazards,
             })
         }
@@ -4447,9 +4560,28 @@ pub(crate) fn handle_risk_batch(
         if let Some(set) = connected {
             outln!(
                 text,
-                "Cross-script: {} scripts analyzed as a connected set (producer-first)",
+                "Cross-script: {} scripts analyzed as a connected set, in the order of their paths",
                 set.order.len()
             );
+            // One file may wait for several; each is listed once.
+            let mut moved: Vec<&ReadAfter> = set.read_after.iter().collect();
+            moved.dedup_by_key(|moved| moved.file);
+            if !moved.is_empty() {
+                outln!(
+                    text,
+                    "  {} file{} read after a later file that creates a table or view it uses:",
+                    moved.len(),
+                    if moved.len() == 1 { "" } else { "s" }
+                );
+                for moved in moved.iter().take(READ_AFTER_LISTED) {
+                    if let (Some(file), Some(after)) = (cs_path(moved.file), cs_path(moved.after)) {
+                        outln!(text, "    {file} after {after} ('{}')", moved.object);
+                    }
+                }
+                if let Some(more @ 1..) = moved.len().checked_sub(READ_AFTER_LISTED) {
+                    outln!(text, "    … and {more} more, listed in the JSON report");
+                }
+            }
             if set.hazards.is_empty() {
                 outln!(text, "  no ordering hazards");
             } else {
@@ -4458,7 +4590,7 @@ pub(crate) fn handle_risk_batch(
                         OrderingHazard::CircularDependency { files } => {
                             outln!(
                                 text,
-                                "  ⚠ circular dependency: {}",
+                                "  ⚠ circular dependency, read in the order of their paths: {}",
                                 cs_paths(files).join(", ")
                             )
                         }
@@ -5246,11 +5378,13 @@ pub(crate) fn handle_risk_batch(
             for section in &file_sections {
                 outln!(md, "#### `{}`", section.path);
                 outln!(md);
-                write_markdown_entries(&mut md, "Finding", &section.findings, places);
+                let note =
+                    |place: &analyzer::RiskEvidence| session.place_note(&section.path, place);
+                write_markdown_entries(&mut md, "Finding", &section.findings, places, &note);
                 if !section.context.is_empty() {
                     outln!(md, "**ℹ️ Context ({})**", section.context.len());
                     outln!(md);
-                    write_markdown_entries(&mut md, "Context", &section.context, places);
+                    write_markdown_entries(&mut md, "Context", &section.context, places, &note);
                 }
             }
         }

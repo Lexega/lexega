@@ -11,12 +11,14 @@ use std::collections::BTreeMap;
 
 /// A variable as a statement reads it: whether it is a session variable
 /// (`$v`) or one of the statement's own scope (`:v`), and its key.
-pub(crate) type ReadVariable = (bool, IdentKey);
+#[doc(hidden)]
+pub type ReadVariable = (bool, IdentKey);
 
 /// A value the caller binds to a parameter marker (`:p`) of the text, read
 /// as the type it is bound as.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BoundValue {
+#[doc(hidden)]
+pub enum BoundValue {
     Null,
     /// A string.
     Text(String),
@@ -46,8 +48,8 @@ thread_local! {
     static IN_FORCE: RefCell<Vec<InForce>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The values known at one statement, in force while it lives
-/// ([`crate::context_fold::ScriptContextFold::enter_statement`]). A statement lowered
+/// The values known at one statement, in force while it lives.
+/// A statement lowered
 /// inside another reads its own.
 #[must_use = "the values are in force only while the guard lives"]
 #[derive(Debug)]
@@ -57,7 +59,8 @@ pub struct StatementValues {
 }
 
 impl StatementValues {
-    pub(crate) fn enter(
+    #[doc(hidden)]
+    pub fn enter(
         texts: BTreeMap<ReadVariable, String>,
         bound: BTreeMap<IdentKey, BoundValue>,
     ) -> Self {

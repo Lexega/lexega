@@ -346,23 +346,13 @@ pub fn builtin_provider_names() -> &'static [&'static str] {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Strip one layer of SQL quoting (double-quotes or backticks).
-///
-/// Returns `(inner_text, was_quoted)`.
-pub(crate) fn strip_quoting(s: &str) -> (&str, bool) {
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2 {
-        let first = bytes[0];
-        let last = bytes[bytes.len() - 1];
-        if (first == b'"' && last == b'"') || (first == b'`' && last == b'`') {
-            return (&s[1..bytes.len() - 1], true);
-        }
-        // MSSQL bracket identifiers
-        if first == b'[' && last == b']' {
-            return (&s[1..bytes.len() - 1], true);
-        }
+/// `s` without its quotes ([`crate::dialect::quoted_name_text`]), and whether
+/// it had any.
+pub(crate) fn strip_quoting(s: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    match crate::dialect::quoted_name_text(s) {
+        Some(text) => (text, true),
+        None => (std::borrow::Cow::Borrowed(s), false),
     }
-    (s, false)
 }
 
 /// Check whether quoted identifiers are case-folded the same as unquoted

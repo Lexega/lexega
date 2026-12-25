@@ -36,9 +36,9 @@ use super::column::ColumnId;
 #[cfg_attr(not(test), allow(unused_imports))]
 use super::plan::{
     AggregateCall, AssignedValue, Assignment, ChangesClause, CteBinding, CteBody, FilterKind,
-    FrameBound, GroupKey, GroupingSpec, Hint, MergeAction, MergeBranch, ProjectItem, ProjectStar,
-    RelPlan, SampleSize, ScanModifier, SortKey, StarQualifier, StarReplace, TableSample,
-    TimeTravel, WindowCall, WindowFrame,
+    FrameBound, GroupKey, GroupingSpec, Hint, MergeAction, MergeBranch, PartitionedInput,
+    ProjectItem, ProjectStar, RelPlan, SampleSize, ScanModifier, SortKey, StarQualifier,
+    StarReplace, TableSample, TimeTravel, WindowCall, WindowFrame,
 };
 use super::scalar::{FieldStep, QuantifiedRhs, ScalarExpr};
 
@@ -460,8 +460,12 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
             }
         }
 
-        // ── Non-query-bearing DDL ───────────────────────────────────────
-        RelPlan::CreateTableForm { .. } => {}
+        // ── Non-query-bearing DDL: a template query is its one input ───
+        RelPlan::CreateTableForm { template, .. } => {
+            if let Some(template) = template.as_deref() {
+                v.visit_rel_plan(template);
+            }
+        }
 
         // ── CTE scoping ─────────────────────────────────────────────────
         RelPlan::WithScope { ctes, body, .. } => {
@@ -480,7 +484,12 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
         // whose arguments may contain subqueries / correlated refs.
         // Walking the scalar is how argument subqueries propagate
         // into derived facts.
-        RelPlan::TableFunction { call, .. } => v.visit_scalar_expr(call),
+        RelPlan::TableFunction { call, modifier, .. } => {
+            v.visit_scalar_expr(call);
+            if let Some(partitioned) = &modifier.partitioned {
+                walk_partitioned_input(v, partitioned);
+            }
+        }
 
         RelPlan::Lockstep { functions, .. } => {
             for function in functions {
@@ -866,6 +875,7 @@ fn walk_project_star<'a, V: RelPlanVisitor<'a>>(v: &mut V, s: &'a ProjectStar) {
         unordered: _,
         unplaced: _,
         produced: _,
+        listed: _,
         span: _,
     } = s;
     match qualifier {
@@ -896,10 +906,12 @@ fn walk_scan_modifier<'a, V: RelPlanVisitor<'a>>(v: &mut V, modifier: &'a ScanMo
         with_ordinality: _,
         options: _,
         partitions: _,
+        given_rows: _,
         streaming: _,
         index_hints: _,
         stage_read: _,
         resample,
+        partitioned,
     } = modifier;
     if let Some(c) = changes {
         walk_changes_clause(v, c);
@@ -907,12 +919,21 @@ fn walk_scan_modifier<'a, V: RelPlanVisitor<'a>>(v: &mut V, modifier: &'a ScanMo
     if let Some(resample) = resample {
         v.visit_scalar_expr(&resample.increment);
     }
+    if let Some(partitioned) = partitioned {
+        walk_partitioned_input(v, partitioned);
+    }
     if let Some(tt) = time_travel {
         walk_time_travel(v, tt);
     }
     for Hint { .. } in hints {}
     if let Some(ts) = sample {
         walk_table_sample(v, ts);
+    }
+}
+
+fn walk_partitioned_input<'a, V: RelPlanVisitor<'a>>(v: &mut V, partitioned: &'a PartitionedInput) {
+    for key in partitioned.keys() {
+        v.visit_scalar_expr(key);
     }
 }
 
@@ -1512,7 +1533,11 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
             }
         }
 
-        RelPlan::CreateTableForm { .. } => {}
+        RelPlan::CreateTableForm { template, .. } => {
+            if let Some(template) = template.as_deref_mut() {
+                m.visit_rel_plan_mut(template);
+            }
+        }
 
         RelPlan::WithScope { ctes, body, .. } => {
             for c in ctes {
@@ -1523,7 +1548,12 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
 
         RelPlan::DerivedTable { input, .. } => m.visit_rel_plan_mut(input),
 
-        RelPlan::TableFunction { call, .. } => m.visit_scalar_expr_mut(call),
+        RelPlan::TableFunction { call, modifier, .. } => {
+            m.visit_scalar_expr_mut(call);
+            if let Some(partitioned) = &mut modifier.partitioned {
+                walk_partitioned_input_mut(m, partitioned);
+            }
+        }
 
         RelPlan::Lockstep { functions, .. } => {
             for function in functions {
@@ -1903,6 +1933,7 @@ fn walk_project_star_mut<M: RelPlanMutator>(m: &mut M, s: &mut ProjectStar) {
         unordered: _,
         unplaced: _,
         produced: _,
+        listed: _,
         span: _,
     } = s;
     match qualifier {
@@ -1933,10 +1964,12 @@ fn walk_scan_modifier_mut<M: RelPlanMutator>(m: &mut M, modifier: &mut ScanModif
         with_ordinality: _,
         options: _,
         partitions: _,
+        given_rows: _,
         streaming: _,
         index_hints: _,
         stage_read: _,
         resample,
+        partitioned,
     } = modifier;
     if let Some(c) = changes {
         walk_changes_clause_mut(m, c);
@@ -1944,12 +1977,24 @@ fn walk_scan_modifier_mut<M: RelPlanMutator>(m: &mut M, modifier: &mut ScanModif
     if let Some(resample) = resample {
         m.visit_scalar_expr_mut(&mut resample.increment);
     }
+    if let Some(partitioned) = partitioned {
+        walk_partitioned_input_mut(m, partitioned);
+    }
     if let Some(tt) = time_travel {
         walk_time_travel_mut(m, tt);
     }
     for Hint { .. } in hints {}
     if let Some(ts) = sample {
         walk_table_sample_mut(m, ts);
+    }
+}
+
+fn walk_partitioned_input_mut<M: RelPlanMutator>(m: &mut M, partitioned: &mut PartitionedInput) {
+    for key in &mut partitioned.partition_by {
+        m.visit_scalar_expr_mut(key);
+    }
+    for key in &mut partitioned.order_by {
+        walk_sort_key_mut(m, key);
     }
 }
 

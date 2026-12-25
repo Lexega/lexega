@@ -1336,6 +1336,7 @@ impl<'a> Parser<'a> {
             | crate::ast::AstFunctionArg::Table { .. }
             | crate::ast::AstFunctionArg::DataType { .. }
             | crate::ast::AstFunctionArg::NonValue { .. }
+            | crate::ast::AstFunctionArg::Stage { .. }
             | crate::ast::AstFunctionArg::Introduced { .. } => None,
         })
     }
@@ -2226,7 +2227,8 @@ impl<'a> Parser<'a> {
             _ if self.can_be_identifier_token(tok) => {
                 self.parse_table_factor_identifier(lateral_keyword_span)
             }
-            // Snowflake stage references: @[namespace.]stage_name[/path]
+            // Snowflake stage references: @[namespace.]stage_name[/path],
+            // @%table[/path] and @~[/path].
             // Followed by optional ( FILE_FORMAT => ..., PATTERN => ... )
             TokenKind::Unknown => {
                 let tok = self
@@ -2236,95 +2238,21 @@ impl<'a> Parser<'a> {
                     return Ok(None);
                 }
 
-                let at_idx = self.idx;
-                let at_tok = self.advance().expect_invariant("just peeked @"); // consume '@'
-                let start_span = at_tok.span.start;
-
-                // The stage's name, before its path.
-                let stage_name = self.stage_name_at(at_idx).map(|(next, name)| {
-                    self.idx = next;
-                    name
-                });
-                let (stage_name, name_end) = match stage_name {
-                    Some(name) => {
-                        let end = name.span.end;
-                        (name, end)
-                    }
-                    None => {
-                        let first_part = self
-                            .peek()
-                            .ok_or_eof(self.current_span(), vec!["identifier".to_string()])?;
-                        return Err(ParseError::unexpected_token(
-                            first_part.span,
-                            vec!["identifier".to_string()],
-                            Parser::token_description(first_part, self.source),
-                        ));
-                    }
+                let Some((past, mut source)) = self.stage_source_at(self.idx) else {
+                    self.advance().expect_invariant("just peeked @");
+                    let after = self
+                        .peek()
+                        .ok_or_eof(self.current_span(), vec!["identifier".to_string()])?;
+                    return Err(ParseError::unexpected_token(
+                        after.span,
+                        vec!["identifier".to_string()],
+                        Parser::token_description(after, self.source),
+                    ));
                 };
-                let mut end_span = name_end;
-
-                // Parse optional path segments: /path/to/files/
-                // Note: In Snowflake, slashes can appear after stage name
-                // We'll just consume tokens until we hit something that's not a valid path character.
-                // A path is written without a gap: the first token set apart
-                // from it ends it, so an alias after the path is not part of it.
-                while let Some(next_tok) = self.peek() {
-                    if next_tok.span.start != end_span {
-                        break;
-                    }
-                    match &next_tok.kind {
-                        TokenKind::Operator(crate::lexer::Operator::Slash) => {
-                            let slash = self.advance().expect_invariant("just peeked slash");
-                            end_span = slash.span.end;
-                        }
-                        TokenKind::Punctuation(crate::lexer::Punctuation::Dot) => {
-                            // Allow dots inside stage paths (e.g. file.csv)
-                            let dot = self.advance().expect_invariant("just peeked dot");
-                            end_span = dot.span.end;
-
-                            // Common case: extension token after dot
-                            if let Some(after_dot) = self.peek() {
-                                if after_dot.span.start == end_span
-                                    && self.can_be_identifier_after_dot_token(after_dot)
-                                {
-                                    let part =
-                                        self.advance().expect_invariant("just peeked extension");
-                                    end_span = part.span.end;
-                                }
-                            }
-                        }
-                        _ if self.can_be_identifier_token(next_tok) => {
-                            let path_part =
-                                self.advance().expect_invariant("just peeked path part");
-                            end_span = path_part.span.end;
-                        }
-                        _ => break,
-                    }
-                }
-
-                let name = AstObjectRef {
-                    name_kind: crate::ast::AstTableNameKind::Stage,
-                    node_id: self.id_gen.next(),
-                    span: Span {
-                        start: start_span,
-                        end: end_span,
-                    },
-                    // Stage path (e.g. `@my_stage/path/file.csv`): not a
-                    // dotted identifier, so no parts; consumers read the
-                    // stage reference from the span.
-                    parts: None,
-                    identifier: None,
-                };
-                let stage = crate::ast::AstStageRef {
-                    path: (end_span > name_end).then_some(Span {
-                        start: name_end,
-                        end: end_span,
-                    }),
-                    name: stage_name,
-                };
+                self.idx = past;
 
                 // Parse optional stage options: ( FILE_FORMAT => 'format', PATTERN => 'regex' )
-                let stage_options = if let Some(lparen) = self.peek() {
+                source.options = if let Some(lparen) = self.peek() {
                     if matches!(
                         lparen.kind,
                         TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
@@ -2392,12 +2320,10 @@ impl<'a> Parser<'a> {
 
                 // The alias and the clauses a table reference may carry
                 // follow a stage as they follow a table.
-                let source = AstTableSource::Stage(Box::new(AstStageSource {
-                    name,
-                    stage,
-                    options: stage_options,
-                }));
-                self.finish_table_ref(source, lateral_keyword_span)
+                self.finish_table_ref(
+                    AstTableSource::Stage(Box::new(source)),
+                    lateral_keyword_span,
+                )
             }
             // Allow positional pipe input references like FROM $1 to be
             // modeled as a regular table reference whose object name span

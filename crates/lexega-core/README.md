@@ -36,13 +36,24 @@ of `Engine` run on `Engine::recognition()`.
 ## Depth
 
 `Engine::recognition()` produces every fact a statement's own structure
-determines. Facts that need semantic analysis across scopes, statements or
-scripts — nullability, lineage, taint, constraint propagation, dynamic-SQL
-argument resolution, cross-statement schema state — are supplied by a
-`Reasoning` provider; without one they stay at their defaults, and a rule
-that reads one stays silent or reports more coarsely.
-`facts::reasoning::REASONING_FIELDS` lists those facts, and every compiled
-rule says whether it reads one (`rule.triggers.reads_reasoning()`).
+determines. It reads a script's statements in order: a `USE` or `SET`
+carries to the statements after it. It reads each body where the script
+writes it, and runs no routine where it is called. A statement holding a
+body that may change the session, a call of a routine the script defines,
+or SQL text whose effect it does not read leaves what it may change not
+known after it. It reads no table, routine or object an earlier statement
+makes.
+
+Facts that need semantic analysis across scopes, statements or scripts —
+nullability, lineage, taint, constraint propagation, dynamic-SQL argument
+resolution — are supplied by a `Reasoning` provider, and so are the facts
+that need a script read along its paths: the tables and objects earlier
+statements make, and what a call runs. Without one they hold only what the
+statement and the catalog say, and a rule that reads one stays silent or
+reports more coarsely.
+`facts::reasoning::REASONING_FIELDS` and `facts::reasoning::PATH_FIELDS` list
+those facts, and every compiled rule says whether it reads one
+(`rule.triggers.reads_reasoning()`).
 A report produced without a provider says how many of the rules it evaluated
 read one, in `summary.analysis_depth`.
 

@@ -10,7 +10,7 @@
 use sha2::{Digest, Sha256};
 
 use crate::facts::secrets::{PrintedAt, QuotingStrings};
-use crate::facts::{RiskLevel, StatementFacts};
+use crate::facts::{FactValue, RiskLevel, StatementFacts};
 use crate::lexer::token::Span;
 
 use super::compile::{CompiledPredicate, EvalResult, WitnessCandidate};
@@ -123,14 +123,10 @@ impl MessageTemplate {
     /// Render the template against `StatementFacts` + an optional
     /// per-witness sub-fact (`witness.<sub-path>` interpolation source
     /// when in `per_witness` emission mode).
-    pub fn render(
-        &self,
-        facts_value: &serde_json::Value,
-        witness: Option<&serde_json::Value>,
-    ) -> String {
+    pub fn render(&self, facts: FactValue<'_>, witness: Option<FactValue<'_>>) -> String {
         render_template(
             &self.raw,
-            facts_value,
+            facts,
             witness,
             &Quoted::none(),
             NameForm::Written,
@@ -328,10 +324,11 @@ fn emit_for_match(
     quoted: &Quoted<'_>,
     out: &mut Vec<Finding>,
 ) {
+    let facts = FactValue::of(facts_value);
     match rule.emission {
         EmissionMode::Once => {
             let first_value = candidates.first().map(|c| c.value);
-            let (message, folded_message) = render_message(rule, facts_value, first_value, quoted);
+            let (message, folded_message) = render_message(rule, facts, first_value, quoted);
             out.push(Finding {
                 rule_id: rule.id.clone(),
                 rule_origin: rule.origin,
@@ -380,14 +377,14 @@ fn emit_for_match(
             if each_candidates.is_empty() {
                 let anchor = candidates.first();
                 let (message, folded_message) =
-                    render_message(rule, facts_value, anchor.map(|c| c.value), quoted);
+                    render_message(rule, facts, anchor.map(|c| c.value), quoted);
                 out.push(Finding {
                     rule_id: rule.id.clone(),
                     rule_origin: rule.origin,
                     evidence: FindingEvidence {
                         witnesses: candidates.iter().map(project_witness).collect(),
                     },
-                    source_span: anchor.and_then(|c| extract_span(c.value)),
+                    source_span: finding_span(facts_value, anchor),
                     risk_level: rule.risk_level,
                     message,
                     explanation: explanation.cloned(),
@@ -397,14 +394,14 @@ fn emit_for_match(
             }
             for candidate in each_candidates {
                 let (message, folded_message) =
-                    render_message(rule, facts_value, Some(candidate.value), quoted);
+                    render_message(rule, facts, Some(candidate.value), quoted);
                 out.push(Finding {
                     rule_id: rule.id.clone(),
                     rule_origin: rule.origin,
                     evidence: FindingEvidence {
                         witnesses: vec![project_witness(candidate)],
                     },
-                    source_span: extract_span(candidate.value),
+                    source_span: finding_span(facts_value, Some(candidate)),
                     risk_level: rule.risk_level,
                     message,
                     explanation: explanation.cloned(),
@@ -448,7 +445,7 @@ fn is_leaf_each_path(path: &str, all_each_paths: &[&str]) -> bool {
 fn project_witness(candidate: &WitnessCandidate<'_>) -> FactWitness {
     FactWitness {
         path: candidate.path.clone(),
-        value: candidate.value.clone(),
+        value: candidate.value.value().clone(),
     }
 }
 
@@ -457,12 +454,12 @@ fn project_witness(candidate: &WitnessCandidate<'_>) -> FactWitness {
 /// its description.
 fn render_message(
     rule: &Rule,
-    facts_value: &serde_json::Value,
-    witness: Option<&serde_json::Value>,
+    facts: FactValue<'_>,
+    witness: Option<FactValue<'_>>,
     quoted: &Quoted<'_>,
 ) -> (String, FoldedMessage) {
     let render = |form| match &rule.message_template {
-        Some(tmpl) => render_template(&tmpl.raw, facts_value, witness, quoted, form),
+        Some(tmpl) => render_template(&tmpl.raw, facts, witness, quoted, form),
         None => rule.description.clone(),
     };
     (
@@ -503,7 +500,7 @@ fn finding_span(
     first_candidate: Option<&WitnessCandidate<'_>>,
 ) -> Option<Span> {
     if let Some(c) = first_candidate {
-        if let Some(sp) = extract_span(c.value) {
+        if let Some(sp) = extract_span(c.value.value()) {
             return Some(sp);
         }
     }
@@ -532,8 +529,8 @@ fn extract_span(v: &serde_json::Value) -> Option<Span> {
 /// as written.
 fn render_template(
     raw: &str,
-    facts_value: &serde_json::Value,
-    witness: Option<&serde_json::Value>,
+    facts: FactValue<'_>,
+    witness: Option<FactValue<'_>>,
     quoted: &Quoted<'_>,
     form: NameForm,
 ) -> String {
@@ -549,7 +546,7 @@ fn render_template(
         match slot {
             Some((text, (path, fallback))) => {
                 out.push_str(&rest[..open]);
-                let value = render_value(resolve(facts_value, witness, path, form), quoted, form);
+                let value = render_value(resolve(facts, witness, path, form), quoted, form);
                 match fallback.filter(|_| value.is_empty()) {
                     Some(fallback) => out.push_str(fallback),
                     None => out.push_str(&value),
@@ -604,30 +601,31 @@ fn is_slot_path(text: &str) -> bool {
 /// The value at `path`; a name's field spelled as written is read in the
 /// form `form` says ([`folded_field`]).
 fn resolve<'a>(
-    facts: &'a serde_json::Value,
-    witness: Option<&'a serde_json::Value>,
+    facts: FactValue<'a>,
+    witness: Option<FactValue<'a>>,
     path: &str,
     form: NameForm,
 ) -> Option<&'a serde_json::Value> {
     let mut segments = path.split('.');
     let head = segments.next()?;
-    let mut current: &serde_json::Value = if head == "witness" {
+    let mut current = if head == "witness" {
         witness?
     } else {
-        facts.get(head)?
+        facts.field(head)?
     };
     // The object holding `current`, with the field it is held under.
     let mut held: Option<(&serde_json::Map<String, serde_json::Value>, &str)> = None;
     for seg in segments {
         if let Ok(idx) = seg.parse::<usize>() {
-            current = current.as_array().and_then(|a| a.get(idx))?;
+            current = current.item(idx)?;
             held = None;
         } else {
-            let fields = current.as_object()?;
-            current = fields.get(seg)?;
+            let fields = current.value().as_object()?;
+            current = current.field(seg)?;
             held = Some((fields, seg));
         }
     }
+    let current = current.value();
     Some(match (form, held) {
         (NameForm::Folded, Some((fields, key))) => folded_field(fields, key).unwrap_or(current),
         (NameForm::Written, _) | (NameForm::Folded, None) => current,
@@ -769,6 +767,7 @@ mod tests {
             script_context: ScriptContext::default(),
             diff: None,
             locations: Vec::new(),
+            nested_queries: Vec::new(),
         }
     }
 
@@ -1128,26 +1127,38 @@ mod tests {
             // statement any family reads.
             let reasoning = crate::facts::reasoning::RecognitionOnly;
             let read_dialect = dialect.unwrap_or_else(crate::dialect::snowflake);
-            let state = crate::script_state::ScriptState::read(
-                &script,
-                sql,
-                crate::script_state::RunsReading::Here {
+            let reader = crate::script_reader::reader_for(&reasoning);
+            let state = reader.script_state(
+                crate::dynamic_bodies::DynamicBodies::reading(
+                    &read_dialect,
+                    &crate::template::WithheldTexts::default(),
+                    crate::dynamic_bodies::Keep {
+                        masking: true,
+                        ..crate::dynamic_bodies::Keep::default()
+                    },
+                    reader,
+                ),
+                crate::script_reader::ScriptRequest {
+                    script: &script,
+                    src: sql,
                     elsewhere: &reasoning,
-                    reading: crate::dynamic_bodies::DynamicBodies::reading(
-                        &read_dialect,
-                        &crate::template::WithheldTexts::default(),
-                        crate::dynamic_bodies::Keep {
-                            masking: true,
-                            ..crate::dynamic_bodies::Keep::default()
-                        },
+                    start: crate::script_state::FoldStart::AsWritten,
+                    functions: crate::script_state::FunctionCatalogs::Built(
+                        crate::ir::CatalogDialect::from_dialect_name(dname),
                     ),
+                    relations: crate::script_state::RelationInputs {
+                        placeholders: &[],
+                        holes: crate::template::TemplateHoles::default(),
+                        dialect: read_dialect.as_ref(),
+                        catalog: None,
+                        models: None,
+                        reasoning: &reasoning,
+                        session_sql: &[],
+                        run_columns: crate::script_state::RunColumns::NotWritten,
+                    },
+                    carried: None,
                 },
-                crate::script_state::FoldStart::AsWritten,
-            )
-            .with_functions(crate::script_state::FunctionCatalogs::Built(
-                crate::ir::CatalogDialect::from_dialect_name(dname),
-            ))
-            .without_relations(&reasoning);
+            );
             let render = crate::template::RenderArtifacts::raw(sql.to_string());
             let mut metrics = crate::analyzer::MetricsCollector::new();
             let mut sink =
@@ -1178,7 +1189,8 @@ mod tests {
                 &crate::secrets::parsed_secrets(&script, sql, Some(read_dialect.as_ref())),
                 &mut Vec::new(),
             );
-            all_facts.extend(sink.finish().retained.unwrap_or_default());
+            let retained = sink.finish().retained.unwrap_or_default();
+            all_facts.extend(retained.into_iter().map(|facts| *facts));
         }
         all_facts
     }

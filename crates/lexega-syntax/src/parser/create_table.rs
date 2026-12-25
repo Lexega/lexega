@@ -99,6 +99,14 @@ enum ColumnOption {
     Hidden(Span),
     /// The entries of T-SQL's `ENCRYPTED WITH (…)`.
     Encrypted(Vec<crate::ast::AstTableProperty>),
+    /// The collation of `COLLATE <collation>`.
+    Collation(Span),
+    /// The entries of BigQuery's `OPTIONS (…)`.
+    Options(Vec<crate::ast::AstTableProperty>),
+    /// `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(…)]`.
+    Identity(crate::ast::AstIdentityGeneration),
+    /// T-SQL `GENERATED ALWAYS AS ROW START` and the like.
+    Period(crate::ast::AstGeneratedPeriod),
 }
 
 /// What a column's options say, as the walk over them reads it
@@ -108,6 +116,13 @@ pub(crate) struct ColumnRead {
     pub(crate) constraints: Vec<crate::ast::AstConstraintDetails>,
     pub(crate) hidden: Option<Span>,
     pub(crate) encryption: Vec<crate::ast::AstTableProperty>,
+    pub(crate) collation: Option<Span>,
+    pub(crate) options: Vec<crate::ast::AstTableProperty>,
+    pub(crate) identity_generation: Option<crate::ast::AstIdentityGeneration>,
+    pub(crate) generated_period: Option<crate::ast::AstGeneratedPeriod>,
+    /// `NOT FOR REPLICATION` read where no constraint precedes it: the
+    /// identity's.
+    pub(crate) not_for_replication: bool,
 }
 
 /// Adds to `state` what `later`, read after it, writes.
@@ -242,6 +257,7 @@ struct PartitionOfClause {
     parent: AstObjectRef,
     /// The `(` of its column list, where one is written.
     columns_open: Option<usize>,
+    bound: Option<crate::ast::AstPartitionBound>,
 }
 
 /// The tables the options of a table name as its sources.
@@ -249,7 +265,9 @@ struct PartitionOfClause {
 struct TableSources {
     copy: Option<AstObjectRef>,
     partition_of: Option<AstObjectRef>,
+    partition_bound: Option<crate::ast::AstPartitionBound>,
     inherits: Vec<AstObjectRef>,
+    union_of: Vec<AstObjectRef>,
 }
 
 impl TableSources {
@@ -258,9 +276,43 @@ impl TableSources {
         Self {
             copy: self.copy.or(other.copy),
             partition_of: self.partition_of.or(other.partition_of),
+            partition_bound: self.partition_bound.or(other.partition_bound),
             inherits: first_listed(self.inherits, other.inherits),
+            union_of: first_listed(self.union_of, other.union_of),
         }
     }
+}
+
+/// What a Hive storage clause sets; `properties` is the `(` of its `WITH
+/// SERDEPROPERTIES`, where written.
+pub(crate) enum HiveFormat {
+    Delimited(Vec<crate::ast::AstRowDelimiter>),
+    Serde {
+        class: Span,
+        properties: Option<usize>,
+    },
+    StoredAs(Span),
+    InputOutput {
+        input: Span,
+        output: Span,
+    },
+    Handler {
+        class: Span,
+        properties: Option<usize>,
+    },
+}
+
+/// A Redshift storage option of a table or a materialized view.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StorageKey {
+    /// `DISTSTYLE { EVEN | KEY | ALL | AUTO }`
+    DistStyle(crate::ast::AstDistStyle),
+    /// `DISTKEY (column)`
+    DistKey,
+    /// `[COMPOUND | INTERLEAVED] SORTKEY (…)`, `SORTKEY AUTO`
+    SortKey(crate::ast::AstSortKeySpec),
+    /// `BACKUP { YES | NO }`
+    Backup(crate::ast::AstBackupMode),
 }
 
 /// The clauses of a `CREATE TABLE`'s options, each read once.
@@ -292,6 +344,14 @@ struct TableOptionClauses {
     with_contact_span: Option<Span>,
     contacts: Vec<crate::ast::AstContact>,
     copies: Vec<crate::ast::AstCopiedMetadata>,
+    default_collation: Option<Span>,
+    partition_layout: Option<crate::ast::AstPartitionLayout>,
+    start_transaction_span: Option<Span>,
+    /// T-SQL's `AS FILETABLE`, `AS NODE`, `AS EDGE`.
+    written_kind: Option<crate::ast::AstTableKind>,
+    bucketing: Option<crate::ast::AstBucketing>,
+    row_format: Option<crate::ast::AstRowFormat>,
+    stored_as: Option<crate::ast::AstStoredAs>,
     change_tracking_span: Option<Span>,
     /// `PARTITION BY …` and `PARTITION OF …`, joined where both are written.
     partition_by_span: Option<Span>,
@@ -370,6 +430,13 @@ impl TableOptionClauses {
             with_contact_span: self.with_contact_span.or(other.with_contact_span),
             contacts: first_listed(self.contacts, other.contacts),
             copies: first_listed(self.copies, other.copies),
+            default_collation: self.default_collation.or(other.default_collation),
+            partition_layout: self.partition_layout.or(other.partition_layout),
+            start_transaction_span: self.start_transaction_span.or(other.start_transaction_span),
+            written_kind: self.written_kind.or(other.written_kind),
+            bucketing: self.bucketing.or(other.bucketing),
+            row_format: self.row_format.or(other.row_format),
+            stored_as: self.stored_as.or(other.stored_as),
             change_tracking_span: self.change_tracking_span.or(other.change_tracking_span),
             partition_by_span: self.partition_by_span.or(other.partition_by_span),
             partition_keys: first_listed(self.partition_keys, other.partition_keys),
@@ -434,14 +501,28 @@ impl Parser<'_> {
         }
     }
 
-    fn partition_keys_at(&self, i: usize, to: usize) -> Vec<Span> {
+    pub(crate) fn partition_keys_at(&self, i: usize, to: usize) -> Vec<Span> {
+        if self
+            .any_words_end(i, &[&["PARTITIONED", "BY"], &["PARTITION", "BY"]])
+            .is_none()
+        {
+            return self.partition_scheme_column_at(i, to);
+        }
+        self.partition_key_list_at(i, to)
+            .map(|(_, keys)| keys)
+            .unwrap_or_default()
+    }
+
+    /// The keys of `PARTITION BY …`, `PARTITIONED BY (…)` or MySQL's
+    /// `SUBPARTITION BY …` at `i`, each as written, and the index past them.
+    fn partition_key_list_at(&self, i: usize, to: usize) -> Option<(usize, Vec<Span>)> {
         let (columns_only, mut at) = match (
             self.words_end(i, &["PARTITIONED", "BY"]),
-            self.words_end(i, &["PARTITION", "BY"]),
+            self.any_words_end(i, &[&["PARTITION", "BY"], &["SUBPARTITION", "BY"]]),
         ) {
             (Some(past), _) => (true, past),
             (None, Some(past)) => (false, past),
-            (None, None) => return self.partition_scheme_column_at(i, to),
+            (None, None) => return None,
         };
         while ["RANGE", "LIST", "HASH", "KEY", "LINEAR", "COLUMNS"]
             .iter()
@@ -457,53 +538,108 @@ impl Parser<'_> {
             start: self.tokens[from].span.start,
             end: self.tokens[last].span.end,
         };
-        let Some(close_past) = self.parens_end(at).filter(|&past| past <= to) else {
+        let Some(past) = self.parens_end(at).filter(|&past| past <= to) else {
             // One expression: a word, with the parentheses of a call after it.
             if at >= to || !self.is_word_at(at) {
-                return Vec::new();
+                return None;
             }
             let last = self
                 .parens_end(at + 1)
                 .filter(|&past| past <= to)
                 .map_or(at, |past| past - 1);
-            return vec![span_of(at, last)];
+            return Some((last + 1, vec![span_of(at, last)]));
         };
-        let mut keys = Vec::new();
-        let mut item_start = at + 1;
-        let mut depth = 0usize;
-        for (k, token) in self.tokens.iter().enumerate().take(close_past).skip(at + 1) {
-            let kind = &token.kind;
-            let ends_item = if matches!(
-                kind,
-                TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-            ) {
-                depth += 1;
-                false
-            } else if matches!(
-                kind,
-                TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-            ) {
-                if depth > 0 {
-                    depth -= 1;
-                    false
+        // A column of `PARTITIONED BY`, without its type; a transform
+        // (`DAY(placed_at)`) whole.
+        let keys = self
+            .element_ranges_in_parens(at)
+            .into_iter()
+            .map(|(first, last)| {
+                let transform = self.tokens.get(first + 1).is_some_and(|t| {
+                    t.kind == TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+                });
+                if columns_only && !transform {
+                    span_of(first, first)
                 } else {
-                    true
+                    span_of(first, last)
                 }
-            } else {
-                matches!(
-                    kind,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                ) && depth == 0
-            };
-            if ends_item {
-                if k > item_start {
-                    let last = if columns_only { item_start } else { k - 1 };
-                    keys.push(span_of(item_start, last));
-                }
-                item_start = k + 1;
+            })
+            .collect();
+        Some((past, keys))
+    }
+
+    /// The partition clause at `i`, read up to `to`: the index past it, and
+    /// what MySQL's writes after its keys: `PARTITIONS n`, `SUBPARTITION BY
+    /// … [SUBPARTITIONS n]` and the `(PARTITION name VALUES …, …)` it
+    /// defines, `None` where it writes none of them.
+    fn partition_clause_at(
+        &self,
+        i: usize,
+        to: usize,
+    ) -> Option<(usize, Option<crate::ast::AstPartitionLayout>)> {
+        let (mut at, _) = self.partition_key_list_at(i, to)?;
+        let mut layout = crate::ast::AstPartitionLayout::default();
+        let number_after = |word: &str, at: usize| {
+            self.words_end(at, &[word])
+                .filter(|&n| n < to)
+                .filter(|&n| {
+                    matches!(
+                        self.tokens[n].kind,
+                        TokenKind::Literal(crate::lexer::LiteralKind::Number)
+                    )
+                })
+        };
+        if let Some(n) = number_after("PARTITIONS", at) {
+            layout.count = Some(self.tokens[n].span);
+            at = n + 1;
+        }
+        if self.words_end(at, &["SUBPARTITION", "BY"]).is_some() {
+            if let Some((past, keys)) = self.partition_key_list_at(at, to) {
+                layout.subpartition_keys = keys;
+                at = past;
             }
         }
-        keys
+        if let Some(n) = number_after("SUBPARTITIONS", at) {
+            layout.subpartition_count = Some(self.tokens[n].span);
+            at = n + 1;
+        }
+        if let Some(past) = self.parens_end(at).filter(|&past| past <= to) {
+            layout.partitions = self
+                .element_ranges_in_parens(at)
+                .into_iter()
+                .filter_map(|(first, _)| self.partition_definition_at(first))
+                .collect();
+            at = past;
+        }
+        let written = layout.count.is_some()
+            || !layout.subpartition_keys.is_empty()
+            || layout.subpartition_count.is_some()
+            || !layout.partitions.is_empty();
+        Some((at, written.then_some(layout)))
+    }
+
+    /// The partition `PARTITION name [VALUES …]` at `i`.
+    fn partition_definition_at(&self, i: usize) -> Option<crate::ast::AstPartitionDefinition> {
+        use crate::ast::AstPartitionBound as B;
+        let name_at = self.words_end(i, &["PARTITION"])?;
+        let (values, name) =
+            self.name_span_at(name_at, crate::parser::core::NamePosition::Object)?;
+        let elements = |open: usize| -> Vec<Span> {
+            self.element_ranges_in_parens(open)
+                .into_iter()
+                .filter_map(|(first, last)| self.tokens_span(first, last + 1))
+                .collect()
+        };
+        let bound = if let Some(open) = self.words_end(values, &["VALUES", "LESS", "THAN"]) {
+            Some(match self.word_at(open, "MAXVALUE") {
+                true => B::LessThan(vec![self.tokens[open].span]),
+                false => B::LessThan(elements(open)),
+            })
+        } else {
+            self.words_end(values, &["VALUES", "IN"])
+                .map(|open| B::In(elements(open)))
+        };
+        Some(crate::ast::AstPartitionDefinition { name, bound })
     }
 
     /// How deep inside a type's angle brackets (`STRUCT<…>`, `ARRAY<…>`,
@@ -708,14 +844,20 @@ impl Parser<'_> {
         let (mut read, table) = self
             .object_ref_at(start + 1, self.id_gen.next())
             .filter(|(next, _)| *next <= end)?;
+        let mut options = Vec::new();
         while let Some(option) = self
             .any_words_end(read, &[&["INCLUDING"], &["EXCLUDING"]])
             .filter(|&option| self.is_word_at(option))
         {
+            options.push(crate::ast::AstLikeOption {
+                including: self.word_at(read, "INCLUDING"),
+                property: self.tokens[option].span,
+            });
             read = option + 1;
         }
         Some(crate::ast::AstTableLikeItem {
             table,
+            options,
             span: Span {
                 start: like.span.start,
                 end: last.span.end,
@@ -747,6 +889,7 @@ impl Parser<'_> {
         Option<AstObjectRef>,          // clone_source
         Vec<crate::ast::AstTableProperty>, // the entries of a clone's TBLPROPERTIES (…)
         Option<crate::ast::AstArchiveSource>, // FROM ARCHIVE OF's source and condition
+        Option<Result<Box<AstStmt>, crate::ast::UnreadText>>, // USING TEMPLATE's query
     ) {
         let mut variant = AstCreateTableVariant::Plain;
         let mut like_source_span = None;
@@ -756,6 +899,7 @@ impl Parser<'_> {
         let mut ctas_query_span = None;
         let mut time_travel_obj = None;
         let mut using_template_span = None;
+        let mut template_query = None;
         let mut from_archive = None;
         let mut from_archive_span = None;
         let mut from_snapshot_set_span = None;
@@ -938,6 +1082,7 @@ impl Parser<'_> {
                 ctas_query_span = self.created_query(span);
             } else if let Some(end) = self.using_template_end(self.idx) {
                 using_template_span = self.tokens_span(self.idx, end);
+                template_query = self.template_query_at(self.idx);
                 variant = AstCreateTableVariant::UsingTemplate;
             } else if let Some(end) = self.archive_clause_end(self.idx) {
                 from_archive_span = self.tokens_span(self.idx, end);
@@ -977,7 +1122,29 @@ impl Parser<'_> {
             clone_source,
             clone_tblproperties,
             from_archive,
+            template_query,
         )
+    }
+
+    /// The query of `USING TEMPLATE (query)` at `i`, or the text inside its
+    /// parentheses where it is no query. The parser is left where it was.
+    fn template_query_at(
+        &mut self,
+        i: usize,
+    ) -> Option<Result<Box<AstStmt>, crate::ast::UnreadText>> {
+        let open = self.words_end(i, &["USING", "TEMPLATE"])?;
+        let close = self.parens_end(open)? - 1;
+        let resume = self.idx;
+        self.idx = open + 1;
+        let query = crate::parser::set_operations::parenthesised_query(self)
+            .ok()
+            .flatten()
+            .filter(|_| self.idx == close);
+        self.idx = resume;
+        match query {
+            Some(query) => Some(Ok(Box::new(query))),
+            None => self.unread_between(open + 1, close).map(Err),
+        }
     }
 
     /// The source and condition of Snowflake's `FROM ARCHIVE OF name [[AS]
@@ -1274,11 +1441,8 @@ impl Parser<'_> {
                 .partition_by_end(keys)
                 .or_else(|| self.layout_key_end(keys));
         }
-        if let Some(keys) = self.words_end(i, &["CLUSTERED", "BY"]) {
-            let past = self.parens_end(keys)?;
-            let past = self.clause_list_end(past, &["SORTED", "BY"])?;
-            let buckets = self.number_end(self.words_end(past, &["INTO"])?)?;
-            return self.words_end(buckets, &["BUCKETS"]);
+        if let Some((past, _)) = self.bucketing_at(i) {
+            return Some(past);
         }
         // `ON COMMIT` names no filegroup: `COMMIT` is reserved where one is.
         let on_commit = self.words_end(i, &["ON", "COMMIT"]).is_some();
@@ -1290,6 +1454,38 @@ impl Parser<'_> {
             .or_else(|| self.query_conflict_end(i))
             .or_else(|| self.assigned_option_end(i))
             .or_else(|| self.templated_option_end(i))
+    }
+
+    /// `CLUSTERED BY (…) [SORTED BY (…)] INTO n BUCKETS` at `i`, and the
+    /// index past it.
+    pub(crate) fn bucketing_at(&self, i: usize) -> Option<(usize, crate::ast::AstBucketing)> {
+        let keys = self.words_end(i, &["CLUSTERED", "BY"])?;
+        let past = self.parens_end(keys)?;
+        let columns = self.column_spans_in_parens(keys);
+        let (past, sorted_by) = match self.words_end(past, &["SORTED", "BY"]) {
+            Some(open) => (
+                self.parens_end(open)?,
+                self.element_ranges_in_parens(open)
+                    .into_iter()
+                    .map(|(first, last)| crate::ast::AstBucketSort {
+                        column: self.tokens[first].span,
+                        descending: last > first && self.word_at(last, "DESC"),
+                    })
+                    .collect(),
+            ),
+            None => (past, Vec::new()),
+        };
+        let count = self.words_end(past, &["INTO"])?;
+        let buckets = self.number_end(count)?;
+        let past = self.words_end(buckets, &["BUCKETS"])?;
+        Some((
+            past,
+            crate::ast::AstBucketing {
+                columns,
+                sorted_by,
+                buckets: self.tokens_span(count, buckets)?,
+            },
+        ))
     }
 
     /// The index past a key of `CLUSTER BY` or `PARTITION BY` at `i`: a
@@ -1330,32 +1526,61 @@ impl Parser<'_> {
     /// The index past Hive's `ROW FORMAT …`, `STORED AS …` or `STORED BY …`
     /// at `i`.
     fn hive_format_end(&self, i: usize) -> Option<usize> {
-        const DELIMITED: &[&[&str]] = &[
-            &["FIELDS", "TERMINATED", "BY"],
-            &["ESCAPED", "BY"],
-            &["COLLECTION", "ITEMS", "TERMINATED", "BY"],
-            &["MAP", "KEYS", "TERMINATED", "BY"],
-            &["LINES", "TERMINATED", "BY"],
-            &["NULL", "DEFINED", "AS"],
+        self.hive_format_at(i).map(|(past, _)| past)
+    }
+
+    /// Hive's `ROW FORMAT …`, `STORED AS …` or `STORED BY …` at `i`, and the
+    /// index past it.
+    pub(crate) fn hive_format_at(&self, i: usize) -> Option<(usize, HiveFormat)> {
+        use crate::ast::AstDelimiterKind as D;
+        const DELIMITED: &[(&[&str], D)] = &[
+            (&["FIELDS", "TERMINATED", "BY"], D::Fields),
+            (&["ESCAPED", "BY"], D::Escape),
+            (
+                &["COLLECTION", "ITEMS", "TERMINATED", "BY"],
+                D::CollectionItems,
+            ),
+            (&["MAP", "KEYS", "TERMINATED", "BY"], D::MapKeys),
+            (&["LINES", "TERMINATED", "BY"], D::Lines),
+            (&["NULL", "DEFINED", "AS"], D::Null),
         ];
+        let string = |at: usize| Some((self.written_string_end(at)?, self.tokens.get(at)?.span));
+        // The class, and the `(` of `WITH SERDEPROPERTIES (…)` after it.
+        let with_class = |at: usize| {
+            let (past, class) = string(at)?;
+            match self.words_end(past, &["WITH", "SERDEPROPERTIES"]) {
+                Some(open) => Some((self.parens_end(open)?, class, Some(open))),
+                None => Some((past, class, None)),
+            }
+        };
         if let Some(input) = self.words_end(i, &["STORED", "AS", "INPUTFORMAT"]) {
-            let output = self.words_end(self.written_string_end(input)?, &["OUTPUTFORMAT"])?;
-            return self.written_string_end(output);
+            let (past, input) = string(input)?;
+            let (past, output) = string(self.words_end(past, &["OUTPUTFORMAT"])?)?;
+            return Some((past, HiveFormat::InputOutput { input, output }));
         }
         if let Some(format) = self.words_end(i, &["STORED", "AS"]) {
-            return self.object_name_end(format);
+            let past = self.object_name_end(format)?;
+            return Some((past, HiveFormat::StoredAs(self.tokens_span(format, past)?)));
         }
-        if let Some(class) =
-            self.any_words_end(i, &[&["ROW", "FORMAT", "SERDE"], &["STORED", "BY"]])
-        {
-            let past = self.written_string_end(class)?;
-            return self.clause_list_end(past, &["WITH", "SERDEPROPERTIES"]);
+        if let Some(class) = self.words_end(i, &["STORED", "BY"]) {
+            let (past, class, properties) = with_class(class)?;
+            return Some((past, HiveFormat::Handler { class, properties }));
+        }
+        if let Some(class) = self.words_end(i, &["ROW", "FORMAT", "SERDE"]) {
+            let (past, class, properties) = with_class(class)?;
+            return Some((past, HiveFormat::Serde { class, properties }));
         }
         let mut past = self.words_end(i, &["ROW", "FORMAT", "DELIMITED"])?;
-        while let Some(value) = self.any_words_end(past, DELIMITED) {
-            past = self.written_string_end(value)?;
+        let mut delimiters = Vec::new();
+        while let Some((value, kind)) = DELIMITED
+            .iter()
+            .find_map(|&(words, kind)| Some((self.words_end(past, words)?, kind)))
+        {
+            let (next, value) = string(value)?;
+            delimiters.push(crate::ast::AstRowDelimiter { kind, value });
+            past = next;
         }
-        Some(past)
+        Some((past, HiveFormat::Delimited(delimiters)))
     }
 
     /// The index past MySQL's `IGNORE` or `REPLACE` at `i`, before the
@@ -1555,6 +1780,32 @@ impl Parser<'_> {
         )
     }
 
+    /// The string of a column's BigQuery `OPTIONS (description = '…')`: its
+    /// comment.
+    pub(crate) fn options_description(
+        &self,
+        options: &[crate::ast::AstTableProperty],
+    ) -> Option<Span> {
+        options.iter().find_map(|entry| {
+            let named = self
+                .source
+                .get(entry.key_span.start as usize..entry.key_span.end as usize)
+                .is_some_and(|key| key.eq_ignore_ascii_case("description"));
+            if let (
+                true,
+                Some(AstExpr::Literal {
+                    literal: crate::ast::AstLiteral::String { span },
+                    ..
+                }),
+            ) = (named, &entry.value)
+            {
+                Some(*span)
+            } else {
+                None
+            }
+        })
+    }
+
     /// Snowflake's contacts in the `(purpose = contact, …)` that opens at
     /// `open`; `None` where the list is not written so.
     pub(crate) fn contacts_in_parens(&self, open: usize) -> Option<Vec<crate::ast::AstContact>> {
@@ -1611,8 +1862,9 @@ impl Parser<'_> {
         })
     }
 
-    /// Snowflake's `COPY TAGS` or `COPY = (GRANTS | TAGS | COMMENTS, …)` at
-    /// `i`: what it passes on, and the index past it.
+    /// Snowflake's `COPY TAGS` or `COPY = (GRANTS | TAGS | COMMENTS, …)`, or
+    /// Databricks' `COPY *`, at `i`: what it passes on, and the index past
+    /// it.
     pub(crate) fn copied_metadata_at(
         &self,
         i: usize,
@@ -1620,6 +1872,9 @@ impl Parser<'_> {
         use crate::ast::AstCopiedMetadata as C;
         if let Some(past) = self.words_end(i, &["COPY", "TAGS"]) {
             return Some((past, vec![C::Tags]));
+        }
+        if let Some(past) = self.words_end(i, &["COPY", "*"]) {
+            return Some((past, vec![C::Grants, C::Comments, C::Tags]));
         }
         let at = self.words_end(i, &["COPY"]).filter(|&at| self.eq_at(at))?;
         let past = self.parens_end(at + 1)?;
@@ -1638,30 +1893,47 @@ impl Parser<'_> {
     /// The first token of each element of the `(…)` that opens at `open`: a
     /// column's name or a constant a policy is given.
     pub(crate) fn argument_spans_in_parens(&self, open: usize) -> Vec<Span> {
+        self.element_ranges_in_parens(open)
+            .into_iter()
+            .map(|(first, _)| self.tokens[first].span)
+            .collect()
+    }
+
+    /// The first and last token of each element of the `(…)` that opens at
+    /// `open`, split at its commas outside inner parentheses.
+    pub(crate) fn element_ranges_in_parens(&self, open: usize) -> Vec<(usize, usize)> {
+        use crate::lexer::Punctuation;
         let Some(past) = self.parens_end(open) else {
             return Vec::new();
         };
-        let mut spans = Vec::new();
+        let mut ranges = Vec::new();
+        let mut first = open + 1;
         let mut depth = 0usize;
-        let mut first = true;
-        for token in &self.tokens[open + 1..past - 1] {
-            match token.kind {
-                TokenKind::Punctuation(crate::lexer::Punctuation::Comma) if depth == 0 => {
-                    first = true;
-                    continue;
+        for (k, token) in self.tokens.iter().enumerate().take(past).skip(open + 1) {
+            let kind = &token.kind;
+            let ends = if matches!(kind, TokenKind::Punctuation(Punctuation::LParen)) {
+                depth += 1;
+                false
+            } else if matches!(kind, TokenKind::Punctuation(Punctuation::RParen)) {
+                // The list's own `)` ends its last element.
+                match depth.checked_sub(1) {
+                    Some(inner) => {
+                        depth = inner;
+                        false
+                    }
+                    None => true,
                 }
-                TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => depth += 1,
-                TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => {
-                    depth = depth.saturating_sub(1)
+            } else {
+                depth == 0 && matches!(kind, TokenKind::Punctuation(Punctuation::Comma))
+            };
+            if ends {
+                if k > first {
+                    ranges.push((first, k - 1));
                 }
-                _ => {}
-            }
-            if first {
-                spans.push(token.span);
-                first = false;
+                first = k + 1;
             }
         }
-        spans
+        ranges
     }
 
     /// Snowflake `[WITH] STORAGE LIFECYCLE POLICY name ON (col, …)` at `i`.
@@ -1719,30 +1991,72 @@ impl Parser<'_> {
         if let Some(end) = self.parens_end(next) {
             next = end;
         }
-        if let Some(end) = self.words_end(next, &["DEFAULT"]) {
-            next = end;
-        } else if let Some(values) = self.words_end(next, &["FOR", "VALUES"]) {
-            next = values;
-            let listed = |at: usize| self.parens_end(at);
-            if let Some(end) = self
-                .any_words_end(next, &[&["IN"], &["WITH"]])
-                .and_then(listed)
-            {
-                next = end;
-            } else if let Some(end) = self
-                .words_end(next, &["FROM"])
-                .and_then(listed)
-                .and_then(|to| self.words_end(to, &["TO"]))
-                .and_then(listed)
-            {
-                next = end;
+        let bound = match self.partition_bound_at(next) {
+            Some((past, bound)) => {
+                next = past;
+                Some(bound)
             }
-        }
+            None => {
+                if let Some(values) = self.words_end(next, &["FOR", "VALUES"]) {
+                    next = values;
+                }
+                None
+            }
+        };
         Some(PartitionOfClause {
             next,
             parent,
             columns_open,
+            bound,
         })
+    }
+
+    /// A partition's bound at `i`: `DEFAULT`, or `FOR VALUES` with `IN (…)`,
+    /// `FROM (…) TO (…)` or `WITH (MODULUS m, REMAINDER r)`; and the index
+    /// past it.
+    fn partition_bound_at(&self, i: usize) -> Option<(usize, crate::ast::AstPartitionBound)> {
+        use crate::ast::AstPartitionBound as B;
+        if let Some(past) = self.words_end(i, &["DEFAULT"]) {
+            return Some((past, B::Default));
+        }
+        let values = self.words_end(i, &["FOR", "VALUES"])?;
+        let elements = |open: usize| -> Vec<Span> {
+            self.element_ranges_in_parens(open)
+                .into_iter()
+                .filter_map(|(first, last)| self.tokens_span(first, last + 1))
+                .collect()
+        };
+        if let Some(open) = self.words_end(values, &["IN"]) {
+            return Some((self.parens_end(open)?, B::In(elements(open))));
+        }
+        if let Some(open) = self.words_end(values, &["WITH"]) {
+            let past = self.parens_end(open)?;
+            let ranges = self.element_ranges_in_parens(open);
+            let number = |word: &str| {
+                ranges
+                    .iter()
+                    .find(|&&(first, last)| last == first + 1 && self.word_at(first, word))
+                    .map(|&(_, last)| self.tokens[last].span)
+            };
+            return Some((
+                past,
+                B::Hash {
+                    modulus: number("MODULUS"),
+                    remainder: number("REMAINDER"),
+                },
+            ));
+        }
+        let from = self.words_end(values, &["FROM"])?;
+        let to = self
+            .parens_end(from)
+            .and_then(|past| self.words_end(past, &["TO"]))?;
+        Some((
+            self.parens_end(to)?,
+            B::Range {
+                from: elements(from),
+                to: elements(to),
+            },
+        ))
     }
 
     /// The query a table is made from, at the current token, which starts
@@ -1831,6 +2145,54 @@ impl Parser<'_> {
     }
 
     /// The string literal at `i`.
+    /// The Redshift storage option at `i` of a table or a materialized
+    /// view, and the index past it.
+    pub(crate) fn storage_key_at(&self, i: usize) -> Option<(usize, StorageKey)> {
+        use crate::ast::{AstBackupMode as B, AstDistStyle as D, AstSortKeySpec as S};
+        let value_of = |at: usize, values: &[(&str, StorageKey)]| {
+            values
+                .iter()
+                .find(|(word, _)| self.word_at(at, word))
+                .map(|&(_, key)| (at + 1, key))
+        };
+        if let Some(value) = self.words_end(i, &["DISTSTYLE"]) {
+            return value_of(
+                value,
+                &[
+                    ("EVEN", StorageKey::DistStyle(D::Even)),
+                    ("KEY", StorageKey::DistStyle(D::Key)),
+                    ("ALL", StorageKey::DistStyle(D::All)),
+                    ("AUTO", StorageKey::DistStyle(D::Auto)),
+                ],
+            );
+        }
+        if let Some(value) = self.words_end(i, &["BACKUP"]) {
+            return value_of(
+                value,
+                &[
+                    ("YES", StorageKey::Backup(B::Yes)),
+                    ("NO", StorageKey::Backup(B::No)),
+                ],
+            );
+        }
+        if let Some(open) = self.words_end(i, &["DISTKEY"]) {
+            return Some((self.parens_end(open).unwrap_or(open), StorageKey::DistKey));
+        }
+        let (open, spec) = if let Some(open) = self.words_end(i, &["COMPOUND", "SORTKEY"]) {
+            (open, S::Compound)
+        } else if let Some(open) = self.words_end(i, &["INTERLEAVED", "SORTKEY"]) {
+            (open, S::Interleaved)
+        } else if let Some(auto) = self.words_end(i, &["SORTKEY", "AUTO"]) {
+            return Some((auto, StorageKey::SortKey(S::Auto)));
+        } else {
+            (self.words_end(i, &["SORTKEY"])?, S::Compound)
+        };
+        Some((
+            self.parens_end(open).unwrap_or(open),
+            StorageKey::SortKey(spec),
+        ))
+    }
+
     pub(crate) fn string_literal_at(&self, i: usize) -> Option<Span> {
         self.tokens
             .get(i)
@@ -1890,7 +2252,8 @@ impl Parser<'_> {
     /// opens are read where they start ([`Self::read_unopened_table_option`]).
     /// The names a policy or tag option holds are read whole, so no part of
     /// them starts an option (`TAG (gov.comment.t = 'x')`); nor does the
-    /// bound of a partition.
+    /// bound of a partition, or a partition clause (`PARTITION BY KEY
+    /// ALGORITHM = 2 (id)`).
     fn parse_create_table_options(&mut self, from: usize, to: usize) -> TableOptionClauses {
         use crate::lexer::Punctuation;
         let mut clauses = TableOptionClauses::default();
@@ -1922,6 +2285,7 @@ impl Parser<'_> {
                         .partition_of_at(i)
                         .map(|clause| clause.next)
                         .or_else(|| self.option_names_end(i))
+                        .or_else(|| self.partition_clause_at(i, to).map(|(past, _)| past))
                         .filter(|&next| next <= to)
                     {
                         i = next;
@@ -1945,7 +2309,8 @@ impl Parser<'_> {
     }
 
     /// Reads into `clauses` the table option at `i` that no option word
-    /// opens: `INHERITS (…)`, `LOCATION '…'`, the name `USING` gives
+    /// opens: `INHERITS (…)`, `LOCATION '…'`, `DEFAULT COLLATION name`, the
+    /// name `USING` gives
     /// (`USING DELTA`, PostgreSQL's `USING heap`), `OPTIONS (…)`,
     /// `TBLPROPERTIES (…)`, or the keys of a partition clause. The options
     /// end at `to`.
@@ -1955,6 +2320,38 @@ impl Parser<'_> {
         to: usize,
         clauses: &mut TableOptionClauses,
     ) {
+        if clauses.bucketing.is_none() {
+            clauses.bucketing = self
+                .bucketing_at(i)
+                .filter(|(past, _)| *past <= to)
+                .map(|(_, bucketing)| bucketing);
+        }
+        if let Some((_, format)) = self.hive_format_at(i).filter(|(past, _)| *past <= to) {
+            use crate::ast::{AstRowFormat, AstStoredAs};
+            let entries = |p: &mut Self, open: Option<usize>| {
+                open.map(|open| p.property_list_entries(open))
+                    .unwrap_or_default()
+            };
+            match format {
+                HiveFormat::Delimited(delimiters) => {
+                    clauses.row_format = Some(AstRowFormat::Delimited(delimiters));
+                }
+                HiveFormat::Serde { class, properties } => {
+                    let properties = entries(self, properties);
+                    clauses.row_format = Some(AstRowFormat::Serde { class, properties });
+                }
+                HiveFormat::StoredAs(format) => {
+                    clauses.stored_as = Some(AstStoredAs::Format(format));
+                }
+                HiveFormat::InputOutput { input, output } => {
+                    clauses.stored_as = Some(AstStoredAs::InputOutput { input, output });
+                }
+                HiveFormat::Handler { class, properties } => {
+                    let properties = entries(self, properties);
+                    clauses.stored_as = Some(AstStoredAs::Handler { class, properties });
+                }
+            }
+        }
         // MySQL's `IGNORE` / `REPLACE` right before the query.
         let before_query = |k: usize| {
             self.word_at(k, "AS")
@@ -1968,6 +2365,28 @@ impl Parser<'_> {
                     )
                 })
         };
+        if clauses.written_kind.is_none() {
+            use crate::ast::AstTableKind as K;
+            clauses.written_kind = [
+                ("FILETABLE", K::FileTable),
+                ("NODE", K::Node),
+                ("EDGE", K::Edge),
+            ]
+            .into_iter()
+            .find_map(|(word, kind)| {
+                self.words_end(i, &["AS", word])
+                    .filter(|&past| past <= to)
+                    .map(|_| kind)
+            });
+        }
+        if clauses.start_transaction_span.is_none() {
+            if let Some(past) = self
+                .words_end(i, &["START", "TRANSACTION"])
+                .filter(|&past| past <= to)
+            {
+                clauses.start_transaction_span = self.tokens_span(i, past);
+            }
+        }
         if clauses.duplicates.is_none() && (i + 1 >= to || before_query(i + 1)) {
             if self.word_at(i, "IGNORE") {
                 clauses.duplicates =
@@ -2029,6 +2448,15 @@ impl Parser<'_> {
                     .filter(|(past, _)| *past <= to)
                     .map(|(_, span)| span);
             }
+        } else if let Some(at) = self
+            .words_end(i, &["DEFAULT", "COLLATION"])
+            .filter(|&at| at < to)
+        {
+            // Databricks' `DEFAULT COLLATION <collation>`.
+            clauses.default_collation = self
+                .name_span_at(at, crate::parser::core::NamePosition::Object)
+                .filter(|(past, _)| *past <= to)
+                .map(|(_, span)| span);
         } else if self.word_at(i, "TBLPROPERTIES") {
             clauses.tblproperties = self.property_list_entries(i + 1);
         } else if self.word_at(i, "OPTIONS") {
@@ -2093,6 +2521,9 @@ impl Parser<'_> {
                     options: self.switched_options(value_at, past),
                     switch: self.option_switch(value_at, past),
                 });
+            }
+            if self.word_at(start_idx, "UNION") && clauses.sources.union_of.is_empty() {
+                clauses.sources.union_of = self.object_ref_list_at(value_at);
             }
             if self.word_at(start_idx, "ENGINE") && clauses.data_source.is_none() {
                 clauses.data_source = self
@@ -2163,6 +2594,7 @@ impl Parser<'_> {
         {
             clauses.partition_by_span = Some(joined(clauses.partition_by_span, opt_span));
             clauses.sources.partition_of = Some(clause.parent);
+            clauses.sources.partition_bound = clause.bound;
             if let Some(open) = clause.columns_open {
                 if let Some(close) = self.parens_end(open) {
                     clauses.typed_elements =
@@ -2172,6 +2604,11 @@ impl Parser<'_> {
         } else if lexeme.eq_ignore_ascii_case("PARTITION") {
             // A partition that is itself partitioned: both clauses.
             clauses.partition_by_span = Some(joined(clauses.partition_by_span, opt_span));
+            if clauses.partition_layout.is_none() {
+                clauses.partition_layout = self
+                    .partition_clause_at(start_idx, end_idx)
+                    .and_then(|(_, layout)| layout);
+            }
         } else if lexeme.eq_ignore_ascii_case("COPY") {
             // COPY TAGS, COPY GRANTS, or BigQuery's COPY table
             if let Some((_, copies)) = self.copied_metadata_at(start_idx) {
@@ -2264,45 +2701,15 @@ impl Parser<'_> {
             }
         } else if lexeme.eq_ignore_ascii_case("CHANGE_TRACKING") {
             clauses.change_tracking_span = Some(opt_span);
-        } else if lexeme.eq_ignore_ascii_case("DISTSTYLE") {
-            // DISTSTYLE { EVEN | KEY | ALL | AUTO } — value token follows.
-            clauses.dist_style = if next_word("EVEN") {
-                Some(crate::ast::AstDistStyle::Even)
-            } else if next_word("KEY") {
-                Some(crate::ast::AstDistStyle::Key)
-            } else if next_word("ALL") {
-                Some(crate::ast::AstDistStyle::All)
-            } else if next_word("AUTO") {
-                Some(crate::ast::AstDistStyle::Auto)
-            } else {
-                clauses.dist_style
-            };
-        } else if lexeme.eq_ignore_ascii_case("DISTKEY") {
-            clauses.dist_key_present = true;
-        } else if lexeme.eq_ignore_ascii_case("COMPOUND") {
-            if next_word("SORTKEY") {
-                clauses.sort_key = Some(crate::ast::AstSortKeySpec::Compound);
-            }
-        } else if lexeme.eq_ignore_ascii_case("INTERLEAVED") {
-            if next_word("SORTKEY") {
-                clauses.sort_key = Some(crate::ast::AstSortKeySpec::Interleaved);
-            }
-        } else if lexeme.eq_ignore_ascii_case("SORTKEY") {
-            // Bare SORTKEY (...) is compound, `SORTKEY AUTO` Redshift's
-            // choice; do not overwrite an explicit COMPOUND/INTERLEAVED
-            // prefix already recorded.
-            if clauses.sort_key.is_none() {
-                clauses.sort_key = Some(match next_word("AUTO") {
-                    true => crate::ast::AstSortKeySpec::Auto,
-                    false => crate::ast::AstSortKeySpec::Compound,
-                });
-            }
-        } else if lexeme.eq_ignore_ascii_case("BACKUP") {
-            // BACKUP { YES | NO } — value token follows.
-            if next_word("NO") {
-                clauses.backup = Some(crate::ast::AstBackupMode::No);
-            } else if next_word("YES") {
-                clauses.backup = Some(crate::ast::AstBackupMode::Yes);
+        } else if let Some((_, key)) = self.storage_key_at(start_idx) {
+            match key {
+                StorageKey::DistStyle(style) => clauses.dist_style = Some(style),
+                StorageKey::DistKey => clauses.dist_key_present = true,
+                // The `SORTKEY` after `COMPOUND` / `INTERLEAVED` keeps it.
+                StorageKey::SortKey(spec) => {
+                    clauses.sort_key.get_or_insert(spec);
+                }
+                StorageKey::Backup(mode) => clauses.backup = Some(mode),
             }
         }
     }
@@ -2465,14 +2872,14 @@ impl Parser<'_> {
             span.end = read_only.end;
         }
 
-        // Databricks `EXTERNAL` before `TABLE`: an external table must name
-        // its `LOCATION`, which makes the table external, so the word marks
-        // nothing.
+        // Databricks / Hive `EXTERNAL` before `TABLE`.
+        let mut external_span: Option<Span> = None;
         if self.word_at(self.idx, "EXTERNAL") && self.word_at(self.idx + 1, "TABLE") {
             let external = self
                 .advance()
                 .expect_invariant("EXTERNAL keyword should be available after peek");
             span.end = external.span.end;
+            external_span = Some(external.span);
         }
 
         // Databricks `PRIVATE` before `STREAMING TABLE`: a pipeline's private
@@ -2878,6 +3285,7 @@ impl Parser<'_> {
         let clone_source: Option<AstObjectRef> = variant_result.14;
         let clone_tblproperties: Vec<crate::ast::AstTableProperty> = variant_result.15;
         let from_archive = variant_result.16;
+        let template_query = variant_result.17;
         if variant == AstCreateTableVariant::Plain && options.sources.copy.is_some() {
             variant = AstCreateTableVariant::Copy;
         }
@@ -2952,7 +3360,10 @@ impl Parser<'_> {
             // Find token indices corresponding to the interior of the outer ( ... ).
             let mut start_idx_opt: Option<usize> = None;
             let mut end_idx_opt: Option<usize> = None;
-            for (i, tok) in self.tokens.iter().enumerate() {
+            let from = self
+                .tokens
+                .partition_point(|t| t.span.start < cols_span.start);
+            for (i, tok) in self.tokens.iter().enumerate().skip(from) {
                 if tok.span.start == cols_span.start {
                     start_idx_opt = Some(i + 1); // token after '('
                 }
@@ -3013,6 +3424,13 @@ impl Parser<'_> {
             with_contact_span,
             contacts,
             copies,
+            default_collation,
+            partition_layout,
+            start_transaction_span,
+            written_kind,
+            bucketing,
+            row_format,
+            stored_as,
             change_tracking_span,
             partition_by_span,
             partition_keys,
@@ -3104,7 +3522,7 @@ impl Parser<'_> {
             persistence,
             private_span,
             flow,
-            table_kind,
+            table_kind: table_kind.or(written_kind),
             table_kind_span,
             table_keyword_span,
             if_not_exists_span,
@@ -3121,7 +3539,15 @@ impl Parser<'_> {
             copy_source: sources.copy,
             of_type,
             partition_of: sources.partition_of,
+            partition_bound: sources.partition_bound,
             inherits: sources.inherits,
+            union_of: sources.union_of,
+            partition_layout,
+            start_transaction_span,
+            bucketing,
+            row_format,
+            stored_as,
+            external_span,
             like_elements,
             periods,
             read_only_span,
@@ -3133,6 +3559,7 @@ impl Parser<'_> {
             clone_temporal_span,
             as_span,
             ctas_query,
+            template_query,
             with_data_clause_span,
             // A clone's properties are read with its source; the table's
             // own options after it.
@@ -3189,6 +3616,7 @@ impl Parser<'_> {
             join_allowed_keys,
             contacts,
             copies,
+            default_collation,
             using_template_span,
             from_archive_span,
             from_snapshot_set_span,
@@ -3298,11 +3726,30 @@ impl Parser<'_> {
                         read_options.encryption = entries;
                         after_constraint = false;
                     }
+                    ColumnOption::Collation(span) => {
+                        read_options.collation = Some(span);
+                        after_constraint = false;
+                    }
+                    ColumnOption::Options(entries) => {
+                        read_options.options.extend(entries);
+                        after_constraint = false;
+                    }
+                    ColumnOption::Identity(kind) => {
+                        read_options.identity_generation = Some(kind);
+                        after_constraint = false;
+                    }
+                    ColumnOption::Period(period) => {
+                        read_options.generated_period = Some(period);
+                        after_constraint = false;
+                    }
                     ColumnOption::Constraint(constraint) => {
                         read_options.constraints.push(constraint);
                         after_constraint = true;
                     }
                     ColumnOption::State(state) => {
+                        if !after_constraint {
+                            read_options.not_for_replication |= state.not_for_replication;
+                        }
                         if let Some(last) = read_options
                             .constraints
                             .last_mut()
@@ -3506,6 +3953,47 @@ impl Parser<'_> {
                 ColumnOption::Encrypted(self.property_list_entries(open)),
             ));
         }
+        if let Some(k) = self.words_end(i, &["COLLATE"]) {
+            let end = self.literal_end(k).or_else(|| self.object_name_end(k))?;
+            return Some((end, ColumnOption::Collation(self.tokens_span(k, end)?)));
+        }
+        if let Some(open) = self.words_end(i, &["OPTIONS"]) {
+            let end = self.parens_end(open)?;
+            return Some((end, ColumnOption::Options(self.property_list_entries(open))));
+        }
+        if let Some(k) = self.words_end(i, &["GENERATED", "ALWAYS", "AS"]) {
+            use crate::ast::AstGeneratedPeriod as G;
+            const PERIODS: [(&str, &str, G); 6] = [
+                ("ROW", "START", G::RowStart),
+                ("ROW", "END", G::RowEnd),
+                ("TRANSACTION_ID", "START", G::TransactionIdStart),
+                ("TRANSACTION_ID", "END", G::TransactionIdEnd),
+                ("SEQUENCE_NUMBER", "START", G::SequenceNumberStart),
+                ("SEQUENCE_NUMBER", "END", G::SequenceNumberEnd),
+            ];
+            if let Some((end, period)) = PERIODS
+                .iter()
+                .find_map(|&(what, edge, period)| Some((self.words_end(k, &[what, edge])?, period)))
+            {
+                return Some((end, ColumnOption::Period(period)));
+            }
+        }
+        let generation = [
+            (
+                &["GENERATED", "ALWAYS", "AS", "IDENTITY"][..],
+                crate::ast::AstIdentityGeneration::Always,
+            ),
+            (
+                &["GENERATED", "BY", "DEFAULT", "AS", "IDENTITY"][..],
+                crate::ast::AstIdentityGeneration::ByDefault,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(words, kind)| Some((self.words_end(i, words)?, kind)));
+        if let Some((identity, kind)) = generation {
+            let end = self.parens_end(identity).unwrap_or(identity);
+            return Some((end, ColumnOption::Identity(kind)));
+        }
         if let Some(end) = self.any_words_end(i, PLAIN_COLUMN_WORDS) {
             return Some((end, ColumnOption::Plain));
         }
@@ -3545,7 +4033,11 @@ impl Parser<'_> {
                 ColumnOption::Plain
                 | ColumnOption::State(_)
                 | ColumnOption::Hidden(_)
-                | ColumnOption::Encrypted(_) => (end, read),
+                | ColumnOption::Encrypted(_)
+                | ColumnOption::Collation(_)
+                | ColumnOption::Options(_)
+                | ColumnOption::Identity(_)
+                | ColumnOption::Period(_) => (end, read),
             });
         }
         if let Some(k) = self.words_end(i, &["PRIMARY", "KEY"]) {
@@ -3604,7 +4096,6 @@ impl Parser<'_> {
     /// The index past the column option at `i` that is no constraint and
     /// no constraint's state ([`Self::column_option_at`]).
     fn plain_column_option_end(&mut self, i: usize, value: ColumnValue) -> Option<usize> {
-        const PERIODS: &[&str] = &["ROW", "TRANSACTION_ID", "SEQUENCE_NUMBER"];
         // MySQL's `ON UPDATE CURRENT_TIMESTAMP [(n)]`.
         if let Some(k) = self.words_end(i, &["ON", "UPDATE"]) {
             let k = self.any_words_end(
@@ -3626,13 +4117,6 @@ impl Parser<'_> {
             &[&["GENERATED", "ALWAYS"], &["GENERATED", "BY", "DEFAULT"]],
         );
         if let Some(k) = self.words_end(generated.unwrap_or(i), &["AS"]) {
-            let period = PERIODS
-                .iter()
-                .find_map(|word| self.words_end(k, &[word]))
-                .and_then(|at| self.any_words_end(at, &[&["START"], &["END"]]));
-            if period.is_some() {
-                return period;
-            }
             return match self.words_end(k, &["IDENTITY"]) {
                 Some(identity) => Some(self.parens_end(identity).unwrap_or(identity)),
                 None => self.column_value_end(k, value),
@@ -3670,12 +4154,7 @@ impl Parser<'_> {
                     .unwrap_or(on),
             );
         }
-        // `COMMENT` and a string a comment option of a constraint does not
-        // read, then options that take one value.
-        let text = |at: usize| self.literal_end(at);
-        if let Some(k) = self.words_end(i, &["COLLATE"]) {
-            return text(k).or_else(|| self.object_name_end(k));
-        }
+        // Options that take one value.
         if let Some(k) = self.any_words_end(
             i,
             &[
@@ -3692,15 +4171,8 @@ impl Parser<'_> {
         ) {
             return self.eq_value_end(k).or_else(|| self.option_value_end(k));
         }
-        if let Some(k) = self.any_words_end(
-            i,
-            &[
-                &["OPTIONS"],
-                &["WITH", "CONTACT"],
-                &["WITH", "TAG"],
-                &["TAG"],
-            ],
-        ) {
+        if let Some(k) = self.any_words_end(i, &[&["WITH", "CONTACT"], &["WITH", "TAG"], &["TAG"]])
+        {
             return self.parens_end(k);
         }
         self.masking_policy_at(i)
@@ -3899,7 +4371,11 @@ impl Parser<'_> {
                     let t = &self.tokens[i];
                     let in_angles = angle_depth > 0;
                     angle_depth = self.type_angle_depth_after(i, angle_depth);
+                    // A type the dialect collates keeps its `COLLATE name`.
+                    let type_collation = self.collated_type_at(after_name, false)
+                        && self.collation_suffix_end(i).is_some();
                     if !in_angles
+                        && !type_collation
                         && (is_column_tail_clause_lexeme(t.lexeme(self.source))
                             || self.words_end(i, &["WITH", "OPTIONS"]).is_some())
                     {
@@ -3952,7 +4428,6 @@ impl Parser<'_> {
                 // whose `description` is the column's comment.
                 let mut dist_key_span: Option<Span> = None;
                 let mut sort_key_span: Option<Span> = None;
-                let mut column_options: Vec<crate::ast::AstTableProperty> = Vec::new();
                 if let Some((_, type_end)) = &read_type {
                     let mut at = *type_end;
                     while at < i {
@@ -3960,12 +4435,6 @@ impl Parser<'_> {
                             dist_key_span = Some(self.tokens[at].span);
                         } else if self.word_at(at, "SORTKEY") {
                             sort_key_span = Some(self.tokens[at].span);
-                        } else if self.word_at(at, "OPTIONS") {
-                            if let Some(past) = self.parens_end(at + 1).filter(|&past| past <= i) {
-                                column_options.extend(self.property_list_entries(at + 1));
-                                at = past;
-                                continue;
-                            }
                         }
                         at += 1;
                     }
@@ -4650,27 +5119,14 @@ impl Parser<'_> {
                 }
                 let (read, item) = self.table_item_at(after_name.saturating_sub(1), end_idx);
                 let unread = self.unread_item_rest(start_idx, read, end_idx);
-                // BigQuery's column `OPTIONS (description = '…')` is its comment.
-                let comment = comment.or_else(|| {
-                    column_options.iter().find_map(|entry| {
-                        let named = self
-                            .source
-                            .get(entry.key_span.start as usize..entry.key_span.end as usize)
-                            .is_some_and(|key| key.eq_ignore_ascii_case("description"));
-                        if let (
-                            true,
-                            Some(AstExpr::Literal {
-                                literal: crate::ast::AstLiteral::String { span },
-                                ..
-                            }),
-                        ) = (named, &entry.value)
-                        {
-                            Some(*span)
-                        } else {
-                            None
-                        }
-                    })
+                let column_options = item.options;
+                // The column's own `COLLATE`, else its type's.
+                let collation = item.collation.or_else(|| {
+                    data_type
+                        .as_ref()
+                        .and_then(crate::ast::AstDataType::collation)
                 });
+                let comment = comment.or_else(|| self.options_description(&column_options));
                 columns.push(AstCreateTableColumn {
                     node_id: self.id_gen.next(),
                     unread,
@@ -4694,6 +5150,10 @@ impl Parser<'_> {
                     key_options,
                     hidden: item.hidden,
                     encryption: item.encryption,
+                    collation,
+                    identity_generation: item.identity_generation,
+                    identity_not_for_replication: item.not_for_replication,
+                    generated_period: item.generated_period,
                     not_null: not_null_span.is_some() || not_null_after_constraint,
                     masking_policy_span,
                     masking_policy,
@@ -4995,7 +5455,7 @@ impl Parser<'_> {
     ///
     /// This allows the formatter to work with structured expression data when parsing
     /// succeeds, while preserving backward compatibility via cluster_by_span.
-    fn parse_cluster_by_expressions(
+    pub(crate) fn parse_cluster_by_expressions(
         &mut self,
         start_idx: usize,
         end_idx: usize,

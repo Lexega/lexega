@@ -34,7 +34,7 @@ pub enum CoverageClass {
 /// of it that did not parse (an `IF` / `ELSEIF`, `WHILE`, `WHEN` or
 /// `UNTIL` condition, a simple `CASE`'s operand, a FOR loop's range, cursor
 /// or query), whose body is read.
-pub(crate) fn unparsed_spans(stmt: &ast::AstStmt) -> Vec<lexer::token::Span> {
+pub fn unparsed_spans(stmt: &ast::AstStmt) -> Vec<lexer::token::Span> {
     if coverage_class(stmt) == CoverageClass::Skipped {
         return vec![stmt.span()];
     }
@@ -280,6 +280,7 @@ pub fn coverage_class(stmt: &ast::AstStmt) -> CoverageClass {
         | S::AlterService(_)
         | S::CreateNotebook(_)
         | S::CreateSnapshot(_)
+        | S::CreateClassInstance(_)
         | S::AlterSnapshot(_)
         | S::CreateContact(_)
         | S::AlterContact(_)
@@ -322,8 +323,8 @@ pub fn coverage_class(stmt: &ast::AstStmt) -> CoverageClass {
         | S::CreateTableFunction(_)
         | S::CreatePgTrigger(_)
         | S::PgCreateEventTrigger(_)
+        | S::PgAlterEventTrigger(_)
         | S::AlterPgTrigger(_)
-        | S::DropPgTrigger(_)
         | S::CreateDomain(_)
         | S::AlterDomain(_)
         | S::DropDomain(_)
@@ -442,7 +443,7 @@ pub fn coverage_class(stmt: &ast::AstStmt) -> CoverageClass {
         | S::MssqlGoto(_)
         | S::MssqlLabel(_)
         | S::CreateMssqlTrigger(_)
-        | S::DropMssqlTrigger(_)
+        | S::DropTrigger(_)
         | S::MssqlTriggerState(_)
         | S::MssqlBulkInsert(_)
         | S::MssqlCreateExternalModel(_)

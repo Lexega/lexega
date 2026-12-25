@@ -29,7 +29,6 @@ pub mod api;
 pub mod catalog;
 pub mod catalog_schema;
 pub mod context;
-pub mod driver;
 pub mod engine;
 pub mod extract;
 pub mod facts;
@@ -38,18 +37,40 @@ pub mod rules;
 pub mod run_bodies;
 pub mod template;
 
-mod context_fold;
-mod dynamic_bodies;
-mod families;
-mod flatten;
-mod pipeline;
-mod relations;
-mod routines;
-mod run_scripts;
-mod script_state;
-mod secrets;
-mod statement_coverage;
-mod statement_runs;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // hidden: its docs link the private items beside them
+pub mod context_fold;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // hidden: its docs link the private items beside them
+pub mod dynamic_bodies;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // hidden: its docs link the private items beside them
+pub mod families;
+#[doc(hidden)]
+pub mod flatten;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // hidden: its docs link the private items beside them
+pub mod pipeline;
+mod read_relations;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // hidden: its docs link the private items beside them
+pub mod relations;
+#[doc(hidden)]
+pub mod routines;
+#[doc(hidden)]
+pub mod run_scripts;
+#[doc(hidden)]
+pub mod script_reader;
+#[doc(hidden)]
+pub mod script_state;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // hidden: its docs link the private items beside them
+pub mod secrets;
+#[doc(hidden)]
+pub mod statement_coverage;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // hidden: its docs link the private items beside them
+pub mod statement_runs;
 mod strict;
 
 // Lexing, parsing, AST/CST and formatting live in `lexega-syntax`;
@@ -142,28 +163,33 @@ pub use span_utils::{offset_to_line_col, span_to_line_col, LineCol};
 pub use engine::Engine;
 pub use ir::{AnalysisOptions, OpaqueReason, StrictMode};
 
-pub use context_fold::read::build_script_context_fold;
-pub use context_fold::{CalledBack, ScriptContextFold};
+pub use context_fold::text_flows::ScriptRun;
+pub use context_fold::ScriptPrepass;
 pub use dynamic_bodies::{definition_unread, BodyNotRead, BuiltText, DynamicBodies};
+pub use facts::secrets::Secrets;
 pub use families::query::{LastStatement, ScriptReading};
 pub use flatten::{flat_stmts_for_rules, flatten_stmts_for_rules};
 pub use pipeline::comparison::{RaisedOn, ScriptAnalysis, StatementFactsAt};
 pub use pipeline::hooks::placed_at_hook;
 pub use pipeline::prepare::PreparedScript;
 pub use pipeline::{builtin_load_failure_to_parse_error, SecretParameter};
+pub use read_relations::{ReadRelations, RelationsRead, KEPT_LOWERINGS};
 pub use relations::effects::{change_beside_plan, ChangeBesidePlan, ProcedureRename};
 pub use routines::{bound_argument, script_synonyms, type_key, BoundArgument, ParameterPlace};
 pub use run_scripts::{
-    calls_routine_defined_elsewhere, columns_run, defining_reading, script_routine_names,
-    CarriedRelations, DefiningReading, RunPrincipals, ScriptRoutineNames,
+    calls_routine_defined_elsewhere, script_routine_names, CarriedRelations, RunPrincipals,
+    ScriptRoutineNames,
 };
+pub use script_reader::{FoldReader, ReadingState, RunsFold, ScriptRequest};
 pub use script_state::{
-    FoldStart, FunctionCatalogs, RelationInputs, RunColumns, RunsReading, ScriptState,
-    ScriptWithFunctions,
+    FoldStart, FunctionCatalogs, RelationInputs, RunColumns, ScriptReasoningInputs, ScriptWalk,
 };
 pub use secrets::redact_secrets_for_display;
 pub use statement_coverage::{coverage_class, CoverageClass};
-pub use statement_runs::{absence_guard, for_each_statement_run, StatementRun, UnsettledRange};
+pub use statement_runs::{
+    absence_guard, existence_test, for_each_statement_run, table_guards, Catalogued, ExistenceTest,
+    Presence, StatementRun, TableGuard, UnsettledRange,
+};
 pub use strict::{enforce_strict_mode, parse_strict_mode, strict_mode_from_env, StrictViolation};
 
 /// Parse SQL source with optional dialect override.
@@ -175,19 +201,22 @@ pub fn parse_with_optional_dialect(
     dialect: &Option<dialect::DialectRef>,
     placeholder_spans: &[lexer::token::Span],
 ) -> ParseResult<AstScript> {
-    if let Some(ref d) = dialect {
-        let tokens = crate::ir::normalize::tokenize_in_force(src, d.as_ref()).tokens;
-        parser::try_parse_script_with_placeholders(
-            src,
-            &tokens,
-            Some(d.as_ref()),
-            placeholder_spans,
-        )
-    } else {
-        let tokens =
-            crate::ir::normalize::tokenize_in_force(src, &crate::dialect::SnowflakeDialect).tokens;
-        parser::try_parse_script_with_placeholders(src, &tokens, None, placeholder_spans)
-    }
+    let dialect = dialect
+        .as_deref()
+        .unwrap_or(&crate::dialect::SnowflakeDialect);
+    parse_to_read(src, dialect, placeholder_spans)
+}
+
+/// `src` parsed in `dialect` to be analysed: the script's spans are of its
+/// text ([`AstScript::text`]), which is `src` but where a routine's body is
+/// written as a string.
+pub(crate) fn parse_to_read(
+    src: &str,
+    dialect: &dyn dialect::Dialect,
+    placeholder_spans: &[lexer::token::Span],
+) -> ParseResult<AstScript> {
+    let tokens = crate::ir::normalize::tokenize_in_force(src, dialect).tokens;
+    parser::try_parse_script_with_placeholders(src, &tokens, Some(dialect), placeholder_spans)
 }
 
 /// The dialect the current thread analyses under, for as long as this value

@@ -580,9 +580,8 @@ impl ColumnPositions {
 /// does not know the order of its last ones, those and every later item
 /// are listed, not placed. The first star that is not complete ends the
 /// count, and the items it says it did not place are dropped from it.
-pub(crate) fn positioned_items(
-    items: &[super::plan::ProjectItem],
-) -> (Vec<usize>, Unplaced<usize>) {
+#[doc(hidden)]
+pub fn positioned_items(items: &[super::plan::ProjectItem]) -> (Vec<usize>, Unplaced<usize>) {
     positioned(items.iter().map(|item| match item {
         super::plan::ProjectItem::Expr(_) => Listed::Item,
         super::plan::ProjectItem::Star(star) => Listed::Star {
@@ -938,6 +937,13 @@ impl super::plan::Returning {
     /// items: a complete star's columns are the items before it, and the
     /// first star that is not complete ends the count.
     fn positional_columns(&self) -> ColumnPositions {
+        returned_positions(&self.items)
+    }
+}
+
+impl super::plan::DmlOutput {
+    /// The columns of the list by position, as a `RETURNING` list's are.
+    pub fn positional_columns(&self) -> ColumnPositions {
         returned_positions(&self.items)
     }
 }
@@ -1725,6 +1731,7 @@ mod tests {
                 unordered: 0,
                 unplaced: 0,
                 produced: 0,
+                listed: Vec::new(),
                 span: sp(),
             })],
             distinct: false,
@@ -1762,6 +1769,7 @@ mod tests {
                 unordered: 0,
                 unplaced: 0,
                 produced: 0,
+                listed: Vec::new(),
                 span: sp(),
             })],
             distinct: false,
@@ -1799,7 +1807,7 @@ mod tests {
             on_conflict: None,
             overwrite: None,
             replace_into: false,
-            by_name: false,
+            placement: crate::ir::plan::InsertPlacement::Listed,
             overriding: None,
             with_schema_evolution: false,
             top: None,

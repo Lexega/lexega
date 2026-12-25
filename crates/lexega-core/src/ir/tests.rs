@@ -23,7 +23,9 @@
 
 use crate::ast::NodeId;
 use crate::context::node_metadata::{IdentKey, TableRef};
-use crate::ir::column::{ColumnBinding, ColumnId, ColumnIdAllocator, ColumnOrigin, WrittenColumn};
+use crate::ir::column::{
+    ColumnBinding, ColumnId, ColumnIdAllocator, ColumnName, ColumnOrigin, WrittenColumn,
+};
 use crate::ir::plan::{
     AfterMatchSkip, AggregateCall, AssignedValue, Assignment, CteBinding, CteBody, FilterKind,
     FrameBound, FrameExclusion, FrameMode, GroupingSpec, JoinKind, MatchRecognizeBody,
@@ -385,7 +387,7 @@ fn relplan_insert_span() {
         on_conflict: None,
         overwrite: None,
         replace_into: false,
-        by_name: false,
+        placement: crate::ir::plan::InsertPlacement::Listed,
         overriding: None,
         with_schema_evolution: false,
         top: None,
@@ -1029,11 +1031,8 @@ fn scalar_cast_span() {
     let s = span(15, 16);
     let e = ScalarExpr::Cast {
         expr: Box::new(lit_int(1)),
-        target_type: SqlType {
-            repr: "INT".into(),
-            params: String::new(),
-        },
-        try_cast: false,
+        target_type: SqlType::named("INT"),
+        kind: crate::facts::expr::CastKind::Strict,
         span: s,
     };
     assert_eq!(e.span(), s);
@@ -1144,10 +1143,7 @@ fn scalar_field_access_span() {
             FieldStep::Index(2),
             FieldStep::IndexExpr(Box::new(lit_int(1))),
         ],
-        cast: Some(SqlType {
-            repr: "INT".into(),
-            params: String::new(),
-        }),
+        cast: Some(SqlType::named("INT")),
         span: s,
     };
     assert_eq!(e.span(), s);
@@ -1183,7 +1179,7 @@ fn column_id_allocator_is_monotonic_and_distinct() {
 fn column_origin_table_binding() {
     let b = ColumnBinding {
         id: ColumnId::new(0),
-        display_name: "name".into(),
+        display_name: ColumnName::Written("name".to_string()),
         origin: ColumnOrigin::Table {
             table_node: nid(),
             column: WrittenColumn::Name("name".into()),
@@ -1206,7 +1202,7 @@ fn column_origin_table_binding() {
 fn column_origin_computed_binding() {
     let b = ColumnBinding {
         id: ColumnId::new(1),
-        display_name: "expr".into(),
+        display_name: ColumnName::Written("expr".to_string()),
         origin: ColumnOrigin::Computed {
             producing_node: nid(),
             expr_span: span(10, 20),
@@ -1223,7 +1219,7 @@ fn column_origin_computed_binding() {
 fn column_origin_setop_binding() {
     let b = ColumnBinding {
         id: ColumnId::new(2),
-        display_name: "u".into(),
+        display_name: ColumnName::Written("u".to_string()),
         origin: ColumnOrigin::SetOp {
             inputs: vec![ColumnId::new(0), ColumnId::new(1)],
         },
@@ -1242,7 +1238,7 @@ fn column_origin_setop_binding() {
 fn column_origin_outer_ref_binding() {
     let b = ColumnBinding {
         id: ColumnId::new(3),
-        display_name: "outer".into(),
+        display_name: ColumnName::Written("outer".to_string()),
         origin: ColumnOrigin::OuterRef {
             scope: ScopeId(7),
             outer_column: ColumnId::new(0),
@@ -1262,7 +1258,7 @@ fn column_origin_outer_ref_binding() {
 fn column_origin_recursive_ref_binding() {
     let b = ColumnBinding {
         id: ColumnId::new(4),
-        display_name: "rec".into(),
+        display_name: ColumnName::Written("rec".to_string()),
         origin: ColumnOrigin::RecursiveRef { binding_index: 2 },
         ty: None,
         explicit_alias: None,
@@ -1429,10 +1425,7 @@ fn roundtrip_field_access_preserves_path_shape() {
             FieldStep::Index(2),
             FieldStep::IndexExpr(Box::new(lit_int(42))),
         ],
-        cast: Some(SqlType {
-            repr: "INT".into(),
-            params: String::new(),
-        }),
+        cast: Some(SqlType::named("INT")),
         span: span(3, 4),
     };
     assert_roundtrip(&e);

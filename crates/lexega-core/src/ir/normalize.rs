@@ -117,7 +117,8 @@ impl Drop for Ending {
 
 /// The dialect of the innermost dialect scope the thread is inside;
 /// Snowflake outside every scope, as names are folded there.
-pub(crate) fn dialect_in_force() -> DialectRef {
+#[doc(hidden)]
+pub fn dialect_in_force() -> DialectRef {
     OPEN_SCOPES
         .try_with(|open| {
             open.try_borrow()
@@ -223,7 +224,8 @@ pub(crate) fn default_folding() -> crate::DialectScope {
 /// The folding in force inside the innermost open dialect scope; `None`
 /// outside every scope. What a name-keyed store records as the folding it
 /// was keyed under.
-pub(crate) fn scoped_folding() -> Option<NormalizationConfig> {
+#[doc(hidden)]
+pub fn scoped_folding() -> Option<NormalizationConfig> {
     let scoped = OPEN_SCOPES
         .try_with(|open| open.try_borrow().is_ok_and(|open| !open.is_empty()))
         .unwrap_or(false);
@@ -237,10 +239,8 @@ pub(crate) fn scoped_folding() -> Option<NormalizationConfig> {
 /// Whether a store whose keys were made from `keyed`, the part `of` the
 /// folding its keys depend on, may be read or written now: always outside a
 /// scope or where it recorded none, else only where that part is the same.
-pub(crate) fn keys_read_alike<T: PartialEq>(
-    keyed: &Option<T>,
-    of: fn(&NormalizationConfig) -> T,
-) -> bool {
+#[doc(hidden)]
+pub fn keys_read_alike<T: PartialEq>(keyed: &Option<T>, of: fn(&NormalizationConfig) -> T) -> bool {
     match (keyed, scoped_folding()) {
         (Some(keyed), Some(now)) => *keyed == of(&now),
         (Some(_), None) | (None, Some(_)) | (None, None) => true,

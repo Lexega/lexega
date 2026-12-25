@@ -23,6 +23,13 @@ use crate::parser::core::{ends_statement, NamePosition, Parser};
 use crate::parser::create_table::{is_column_tail_clause_lexeme, is_generated_storage_lexeme};
 use crate::parser::tag::TagListShape;
 
+/// A column's default as an alteration names it: `WRITE DEFAULT` is
+/// Snowflake's for an Iceberg table's column.
+const DEFAULT_WORDS: &[&[&str]] = &[&["DEFAULT"], &["WRITE", "DEFAULT"]];
+
+/// The words that give a column a default, before its value.
+const SET_DEFAULT: &[&[&str]] = &[&["SET", "DEFAULT"], &["SET", "WRITE", "DEFAULT"]];
+
 /// Text [`Parser::consume_until_comma_or_end`] went over. From any of its
 /// tokens outside parentheses, the text ends where it did.
 #[derive(Debug, Default)]
@@ -141,11 +148,12 @@ impl<'a> Parser<'a> {
         let alter_span = alter_tok.span;
         let alter_keyword = self.last_token_id();
 
-        // TABLE, with Databricks' STREAMING or Snowflake's EXTERNAL before
-        // it: either is a table.
+        // TABLE, with Databricks' STREAMING or Snowflake's EXTERNAL or
+        // ICEBERG before it: each is a table.
         let qualified = [
             ("STREAMING", crate::ast::AstAlteredTable::Streaming),
             ("EXTERNAL", crate::ast::AstAlteredTable::External),
+            ("ICEBERG", crate::ast::AstAlteredTable::Iceberg),
         ]
         .into_iter()
         .find(|(word, _)| self.words_end(self.idx, &[word, "TABLE"]).is_some())
@@ -646,8 +654,23 @@ impl<'a> Parser<'a> {
                 }
                 None => (span, Some(crate::ast::UnreadText { span })),
             };
-            match lead {
-                Some((named, _)) => AstAlterTableActionKind::NamedAction {
+            let trigger_state = lead
+                .filter(|(named, _)| {
+                    matches!(
+                        named,
+                        crate::ast::AstNamedTableAction::EnableTrigger
+                            | crate::ast::AstNamedTableAction::DisableTrigger
+                    )
+                })
+                .and(read_to)
+                .and_then(|end| self.trigger_state_in(first_idx, end));
+            match (trigger_state, lead) {
+                (Some((action, target)), _) => AstAlterTableActionKind::TriggerState {
+                    action,
+                    target,
+                    span,
+                },
+                (None, Some((named, _))) => AstAlterTableActionKind::NamedAction {
                     kind: named,
                     span,
                     location_spans: match named {
@@ -758,7 +781,7 @@ impl<'a> Parser<'a> {
                         }
                     },
                 },
-                None => kind,
+                (None, None) => kind,
             }
         } else {
             kind
@@ -811,6 +834,8 @@ impl<'a> Parser<'a> {
             {
                 // ADD DATA METRIC FUNCTION <name> ON (<cols>)
                 return self.parse_add_data_metric_function(add_span);
+            } else if let Some(action) = self.added_column_tag(add_tok.span) {
+                return Ok(action);
             } else if self.bare_added_column_at(self.idx) {
                 return self.parse_added_columns(add_span, None);
             }
@@ -824,6 +849,45 @@ impl<'a> Parser<'a> {
                     end,
                 },
             },
+        })
+    }
+
+    /// `TAG <tag>('<value>') ON COLUMN <col>` at the current token, after the
+    /// `ADD` at `add`, consumed: Snowflake's samples tag a column so. `None`,
+    /// consuming nothing, for anything else (`ADD tag VARCHAR(20)` adds a
+    /// column named `tag`).
+    fn added_column_tag(&mut self, add: Span) -> Option<AstAlterTableActionKind> {
+        let tag_span = self.peek_at(self.idx)?.span;
+        if !self.word_at(self.idx, "TAG") {
+            return None;
+        }
+        let (open, name) = self.object_ref_at(self.idx + 1, self.id_gen.next())?;
+        let close = self.parens_end(open)?;
+        let value = self.peek_at(open + 1)?;
+        if close != open + 3 || !value.kind.is_string_literal() {
+            return None;
+        }
+        let column_at = self.words_end(close, &["ON", "COLUMN"])?;
+        let column = self
+            .peek_at(column_at)
+            .filter(|t| self.can_be_identifier_token(t))?
+            .span;
+        self.idx = column_at + 1;
+        Some(AstAlterTableActionKind::SetColumnTag {
+            alter_span: None,
+            column_span: Some(self.tokens[column_at - 1].span),
+            column_name_span: column,
+            set_span: None,
+            tag_span: Some(tag_span),
+            assignments_span: Span {
+                start: add.start,
+                end: column.end,
+            },
+            added: true,
+            tags: vec![crate::ast::AstTagRef {
+                name,
+                value: Some(value.span),
+            }],
         })
     }
 
@@ -976,7 +1040,7 @@ impl<'a> Parser<'a> {
         column_span: Option<Span>,
     ) -> ParseResult<AstAlterTableActionKind> {
         let start = self.current_span().start;
-        self.consume_if_exists();
+        let if_exists = self.consume_if_exists();
         let (columns, list_end) = self.dropped_columns_at(self.idx);
         let end = match list_end {
             Some(list_end) => {
@@ -997,6 +1061,7 @@ impl<'a> Parser<'a> {
         Ok(AstAlterTableActionKind::DropColumn {
             drop_span,
             column_span,
+            if_exists,
             columns_span: Span { start, end },
             columns,
         })
@@ -1702,7 +1767,9 @@ impl<'a> Parser<'a> {
                         &["SET", "NOT", "NULL"],
                         &["DROP", "NOT", "NULL"],
                         &["SET", "DEFAULT"],
+                        &["SET", "WRITE", "DEFAULT"],
                         &["DROP", "DEFAULT"],
+                        &["DROP", "WRITE", "DEFAULT"],
                         &["SET", "MASK"],
                         &["DROP", "MASK"],
                         &["SET", "TAGS"],
@@ -1753,7 +1820,7 @@ impl<'a> Parser<'a> {
             }
         }
         let default_span = self
-            .words_end(op_first, &["SET", "DEFAULT"])
+            .any_words_end(op_first, SET_DEFAULT)
             .and_then(|at| self.peek_at(at))
             .map(|first| first.span.start)
             .filter(|start| *start < end)
@@ -1766,7 +1833,7 @@ impl<'a> Parser<'a> {
             AstAlteredNullability::Kept
         } else {
             AstAlteredNullability::Redefined {
-                not_null: self.null_written(op_first, self.idx) == Some(false),
+                null_written: self.null_written(op_first, self.idx),
             }
         };
         Ok(AstAlterTableActionKind::AlterColumn {
@@ -2070,7 +2137,8 @@ impl<'a> Parser<'a> {
                 if self.dialect.uses_optional_statement_terminators() {
                     names_or_all(self, past)
                 } else {
-                    self.object_name_end(past)
+                    self.any_words_end(past, &[&["ALL"], &["USER"]])
+                        .or_else(|| self.object_name_end(past))
                 }
             }
             N::Rebuild => match self.words_end(past, &["PARTITION"]) {
@@ -2283,6 +2351,7 @@ impl<'a> Parser<'a> {
             &["SET", "NOT", "NULL"],
             &["DROP", "NOT", "NULL"],
             &["DROP", "DEFAULT"],
+            &["DROP", "WRITE", "DEFAULT"],
             &["SET", "VISIBLE"],
             &["SET", "INVISIBLE"],
             &["DROP", "IDENTITY", "IF", "EXISTS"],
@@ -2300,10 +2369,8 @@ impl<'a> Parser<'a> {
         // T-SQL's.
         const PROPERTIES: &[&str] = &["ROWGUIDCOL", "PERSISTED", "SPARSE", "HIDDEN", "MASKED"];
         let writes_more = self
-            .any_words_end(
-                i,
-                &[&["TYPE"], &["SET", "DATA", "TYPE"], &["SET", "DEFAULT"]],
-            )
+            .any_words_end(i, &[&["TYPE"], &["SET", "DATA", "TYPE"]])
+            .or_else(|| self.any_words_end(i, SET_DEFAULT))
             .is_some();
         if writes_more || !self.column_operation_word_at(i) {
             return None;
@@ -2402,7 +2469,7 @@ impl<'a> Parser<'a> {
     /// whose expression is not parsed.
     fn redefined_column_end(&mut self, i: usize) -> Option<usize> {
         use crate::parser::create_table::ColumnValue;
-        if self.words_end(i, &["SET", "DEFAULT"]).is_some() {
+        if self.any_words_end(i, SET_DEFAULT).is_some() {
             return None;
         }
         let type_at = self
@@ -3087,6 +3154,7 @@ impl<'a> Parser<'a> {
             &["STATS_AUTO_RECALC"],
             &["STATS_PERSISTENT"],
             &["STATS_SAMPLE_PAGES"],
+            &["UNION"],
             &["DEFAULT", "CHARACTER", "SET"],
             &["DEFAULT", "CHARSET"],
             &["DEFAULT", "COLLATE"],
@@ -4427,6 +4495,7 @@ impl<'a> Parser<'a> {
                     set_span: verb_span,
                     tag_span: Some(tags_word),
                     assignments_span: list_span,
+                    added: false,
                     tags,
                 }
             } else {
@@ -4455,6 +4524,7 @@ impl<'a> Parser<'a> {
                 set_span: verb_span,
                 tag_span,
                 assignments_span,
+                added: false,
                 tags,
             })
         } else {
@@ -4928,7 +4998,8 @@ impl<'a> Parser<'a> {
 
     /// The columns listed at the current token, inside parentheses
     /// (`in_parens`) or not, where each ends where its definition does and
-    /// the list before a constraint.
+    /// the list before a constraint, or after one column where the dialect
+    /// says so ([`crate::dialect::Dialect::adds_one_column`]).
     fn parse_column_definitions(
         &mut self,
         in_parens: bool,
@@ -4941,7 +5012,10 @@ impl<'a> Parser<'a> {
 
             if let Some(tok) = self.peek_non_trivia() {
                 if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Comma)) {
-                    if !in_parens && self.table_constraint_end(self.idx + 1).is_some() {
+                    let ends = !in_parens
+                        && (self.dialect.adds_one_column()
+                            || self.table_constraint_end(self.idx + 1).is_some());
+                    if ends {
                         break;
                     }
                     let next_is_action = if let Some(next) = self.peek_at(self.idx + 1) {
@@ -5825,10 +5899,9 @@ impl<'a> Parser<'a> {
                     },
                 });
             }
-            // ALTER COLUMN <col> SET DEFAULT <expr>
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Default)) {
-                let default_tok = self.advance().expect_invariant("DEFAULT consumed");
-                let default_span = Some(default_tok.span);
+            // ALTER COLUMN <col> SET [WRITE] DEFAULT <expr>
+            if let Some(default_span) = self.take_default_words() {
+                let default_span = Some(default_span);
                 let expr_end = self.expr_end(self.idx).unwrap_or(self.idx);
                 let expr_span = self.consume_action_text(expr_end)?;
                 let expr = self.expr_written_at(expr_span).map(Box::new);
@@ -5848,9 +5921,14 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // Fallback: generic AlterColumn for unrecognized SET sub-actions
+        // Any other `SET` operation: the column's type, where it sets one,
+        // and `SET NOT NULL`.
         let op_start = set_tok.span.start;
         let altered_type = self.altered_type_at(set_at);
+        let nullability = match self.words_end(set_at, &["SET", "NOT", "NULL"]) {
+            Some(_) => AstAlteredNullability::NotNullSet,
+            None => AstAlteredNullability::Kept,
+        };
         let end = match self.column_operation_end(set_at) {
             Some(past) => self.consume_action_text(past)?.end,
             None => self.consume_until_comma_or_end()?,
@@ -5863,14 +5941,23 @@ impl<'a> Parser<'a> {
                 start: op_start,
                 end,
             },
-            nullability: AstAlteredNullability::Kept,
+            nullability,
             altered_type,
             default_span: None,
             placement: self.column_placement_in(set_at, self.idx),
         })
     }
 
-    /// Parse ALTER COLUMN <col> DROP { NOT NULL | DEFAULT }
+    /// Takes `[WRITE] DEFAULT` at the cursor and gives its span; `None`,
+    /// taking nothing, where it is not written there.
+    fn take_default_words(&mut self) -> Option<Span> {
+        let first = self.idx;
+        let past = self.any_words_end(first, DEFAULT_WORDS)?;
+        self.idx = past;
+        self.tokens_span(first, past)
+    }
+
+    /// Parse ALTER COLUMN <col> DROP { NOT NULL | [WRITE] DEFAULT }
     fn parse_bq_alter_column_drop(
         &mut self,
         alter_span: Option<Span>,
@@ -5911,10 +5998,9 @@ impl<'a> Parser<'a> {
                     null_span,
                 });
             }
-            // ALTER COLUMN <col> DROP DEFAULT
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Default)) {
-                let default_tok = self.advance().expect_invariant("DEFAULT consumed");
-                let default_span = Some(default_tok.span);
+            // ALTER COLUMN <col> DROP [WRITE] DEFAULT
+            if let Some(default_span) = self.take_default_words() {
+                let default_span = Some(default_span);
                 return Ok(AstAlterTableActionKind::AlterColumnDropDefault {
                     alter_span,
                     column_span,

@@ -73,6 +73,7 @@ pub fn format_batch(
             dbt_profile: dbt_profile.as_deref(),
             fail_on_missing_packages,
             quiet: quiet_mode,
+            dialect: &config.dialect,
             batch: true,
             projects,
         })?)
@@ -1192,6 +1193,7 @@ pub fn handle_fmt_command(args: &[String], ext: &dyn Extension) {
             dbt_profile: dbt_profile.as_deref(),
             fail_on_missing_packages,
             quiet: debug_tokens,
+            dialect: &config.dialect,
             batch: false,
             projects: &projects,
         }) {

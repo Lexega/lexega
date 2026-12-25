@@ -752,7 +752,8 @@ fn computed_at(binding: &ColumnBinding) -> Option<NodeId> {
         | ColumnOrigin::SetOp { .. }
         | ColumnOrigin::OuterRef { .. }
         | ColumnOrigin::RecursiveRef { .. }
-        | ColumnOrigin::Unattributed { .. } => None,
+        | ColumnOrigin::Unattributed { .. }
+        | ColumnOrigin::Variable { .. } => None,
     }
 }
 
@@ -766,7 +767,8 @@ fn table_origin(binding: &ColumnBinding) -> Option<(NodeId, &WrittenColumn)> {
         | ColumnOrigin::SetOp { .. }
         | ColumnOrigin::OuterRef { .. }
         | ColumnOrigin::RecursiveRef { .. }
-        | ColumnOrigin::Unattributed { .. } => None,
+        | ColumnOrigin::Unattributed { .. }
+        | ColumnOrigin::Variable { .. } => None,
     }
 }
 
@@ -1281,7 +1283,7 @@ mod tests {
         let on_block = ColumnId::new(bindings.len() as u32);
         bindings.insert(ColumnBinding {
             id: on_block,
-            display_name: "EMAIL".to_string(),
+            display_name: crate::ir::column::ColumnName::Written("EMAIL".to_string()),
             origin: ColumnOrigin::Table {
                 table_node: *node_id,
                 column: WrittenColumn::Name("email".to_string()),
@@ -1386,7 +1388,7 @@ mod tests {
         let stray = ColumnId::new(bindings.len() as u32);
         bindings.insert(ColumnBinding {
             id: stray,
-            display_name: "ID".to_string(),
+            display_name: crate::ir::column::ColumnName::Written("ID".to_string()),
             origin: ColumnOrigin::Table {
                 table_node: *node_id,
                 column: WrittenColumn::Name("id".to_string()),

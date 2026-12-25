@@ -21,7 +21,7 @@
 //! nullability, constraints — that hold at `RelPlan::ModelRef`
 //! boundaries.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::context::node_metadata::{
     ColumnRef, IdentKey, ModelOutputSchema, TableKey, TableRef, TaintLabel,
@@ -170,15 +170,16 @@ impl<'c> ModelResolution<'c> {
     }
 }
 
-/// The store of a [`ModelCatalog`].
+/// The store of a [`ModelCatalog`]. A copy shares the relations' entries: an
+/// insertion into one copies its own relation's.
 #[derive(Clone, Debug, Default)]
 struct Relations {
     /// Each relation, by its parts each folded, → each entry inserted for
     /// it, in insertion order.
-    entries: BTreeMap<TableKey, Vec<Inserted>>,
+    entries: im::OrdMap<TableKey, std::sync::Arc<Vec<std::sync::Arc<Inserted>>>>,
     /// The keys of the relations of each name, in the order of their first
     /// insertion.
-    by_name: HashMap<IdentKey, Vec<TableKey>>,
+    by_name: im::HashMap<IdentKey, std::sync::Arc<Vec<TableKey>>>,
     /// The folding the keys were made under, from the first key made inside
     /// a dialect scope.
     keyed_under: Option<NormalizationConfig>,
@@ -253,15 +254,19 @@ impl ModelCatalog {
     fn relations_mut(&mut self) -> &mut Relations {
         let relations = std::sync::Arc::make_mut(&mut self.relations);
         if let Some(horizon) = self.horizon.take() {
-            for inserted in relations.entries.values_mut() {
-                inserted.retain(|inserted| inserted.at < horizon);
-            }
-            relations.entries.retain(|_, inserted| !inserted.is_empty());
-            let entries = &relations.entries;
-            for keys in relations.by_name.values_mut() {
-                keys.retain(|key| entries.contains_key(key));
-            }
-            relations.by_name.retain(|_, keys| !keys.is_empty());
+            let entries = relations.entries.iter().filter_map(|(key, inserted)| {
+                let before = inserted.iter().filter(|inserted| inserted.at < horizon);
+                let before: Vec<_> = before.cloned().collect();
+                (!before.is_empty()).then(|| (key.clone(), std::sync::Arc::new(before)))
+            });
+            let entries: im::OrdMap<_, _> = entries.collect();
+            let by_name = relations.by_name.iter().filter_map(|(name, keys)| {
+                let there = keys.iter().filter(|key| entries.contains_key(*key));
+                let there: Vec<_> = there.cloned().collect();
+                (!there.is_empty()).then(|| (name.clone(), std::sync::Arc::new(there)))
+            });
+            relations.by_name = by_name.collect();
+            relations.entries = entries;
             relations.inserted = horizon;
         }
         relations
@@ -381,7 +386,7 @@ impl ModelCatalog {
             .by_name
             .get(reader.name())
             .into_iter()
-            .flatten()
+            .flat_map(|keys| keys.iter())
             .filter(|key| key.names(&reader))
             .filter_map(|key| self.read(key).map(|(t, e)| ModelResolution::Model(t, e)));
         let waiting = awaited
@@ -591,11 +596,8 @@ impl ModelCatalog {
         let key = self.key(table);
         let relations = self.relations_mut();
         if !relations.entries.contains_key(&key) {
-            relations
-                .by_name
-                .entry(key.name().clone())
-                .or_default()
-                .push(key.clone());
+            let named = relations.by_name.entry(key.name().clone()).or_default();
+            std::sync::Arc::make_mut(named).push(key.clone());
         }
         let at = relations.inserted;
         relations.inserted += 1;
@@ -605,7 +607,8 @@ impl ModelCatalog {
             entry,
         };
         // A replaced entry stays: a catalog `as_of` an earlier point reads it.
-        relations.entries.entry(key).or_default().push(inserted);
+        let entries = relations.entries.entry(key).or_default();
+        std::sync::Arc::make_mut(entries).push(std::sync::Arc::new(inserted));
     }
 }
 

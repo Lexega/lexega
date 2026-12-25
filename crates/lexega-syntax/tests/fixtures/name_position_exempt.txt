@@ -45,7 +45,7 @@ create_table.rs::assigned_option_end	an option's value where it is a name, read 
 create_table.rs::backup_set_clause_end	the backup set's name, read only to bound the clause; the clause is kept as text
 create_table.rs::column_type_end	the type's name, read only to bound the type; build_create_table_item keeps its text
 create_table.rs::created_policy_end	the policy's name, read only to bound its clause; policy_clause_at reads it
-create_table.rs::hive_format_end	the file format's name, read only to bound the option; the option is kept as text
+create_table.rs::hive_format_at	the file format's name of `STORED AS TEXTFILE`, kept as written: a format, no object a catalog holds
 create_table.rs::layout_key_end	a clustering or partition key's column or function, read only to bound the key; parse_cluster_by_expressions and partition_keys_at read the keys
 create_table.rs::named_column_at	the column's name, read only to bound its definition; build_create_table_item and parse_listed_column read it
 create_table.rs::partition_scheme_column_at	a partition scheme's name (T-SQL `ON scheme (column)`), read only to find the column after it; the clause is kept as written
@@ -54,8 +54,6 @@ create_table.rs::plain_column_option_end	a collation's, an index's or a filegrou
 create_table.rs::table_index_end	a filegroup's name, read only to bound the index; the item is kept as text
 create_table.rs::written_option_end	a collation's, a filegroup's, a connection's, a type's or a data source's name, read only to bound the option; read_unopened_table_option reads the data source's
 create_view.rs::parse_create_view_options	a storage format (Redshift `USING ICEBERG`), a word, not an object name
-expr.rs::type_parameters_end	an XML schema collection's name, read only to bound a typed `xml`; the type is kept as text
-expr.rs::type_suffix_end	a collation's name, read only to bound a type that takes one; the type is kept as text
 insert.rs::dml_target_hints	the target's name, read only to find the hints after it; dml_target_read reads the name
 mssql_audit.rs::event_session_clauses_end	an event's or target's package-qualified name, read only to bound the clause it is in; the clauses are kept as text
 mysql_load_data.rs::load_assignments_end	an assigned column's name, read only to bound its assignment; the assignments are kept as text
@@ -67,5 +65,6 @@ pg_utility.rs::sequence_option_end	an owner's, a schema's or a new name, read on
 scripting.rs::loadable_function_at	a lookahead that tells MySQL's loadable function from a CREATE FUNCTION with a body; try_parse_mysql_loadable_function reads the name
 scripting.rs::set_method_call_at	a lookahead that tells T-SQL's SET @v.method(…): the variable's name read on to the method's, then a `(`; the expression reader reads the call
 security_policy.rs::security_policy_end	a predicate's function and table names, read only to bound the policy; security_predicate_after reads them
+snowflake_account_ddl.rs::class_instance_at	the class's and the instance's names, read only to tell the statement; try_parse_create_class_instance reads the names kept
 sql_stmt.rs::describe_end	a schema's, a variable's or a table's name, read only to bound the statement a DESCRIBE explains; the statement is kept as text
 sql_stmt.rs::describe_named_end	the described object's name, read only to bound the DESCRIBE; describe_object reads it

@@ -3260,9 +3260,14 @@ fn a_tsql_create_proc_or_altered_module_is_read_as_its_create() {
             "{src}: {texts:?}"
         );
     }
-    // A function, or a trigger whose body is one statement, ends with its
-    // definition, `;` or not.
-    assert_tsql_statements_end_before_the_next(&[cases[5].0, cases[8].0, cases[10].0]);
+    // A function ends with its definition, `;` or not; a trigger's body runs
+    // to the end of its batch.
+    assert_tsql_statements_end_before_the_next(&[cases[5].0]);
+    for (trigger, ..) in [cases[8], cases[10]] {
+        let batch = format!("{trigger};\nDELETE FROM dbo.zz_t;");
+        let src = format!("{batch}\nGO\nSELECT 1");
+        assert_eq!(statement_texts(&src, &mssql)[0].trim_end(), batch, "{src}");
+    }
 }
 
 #[test]
@@ -4823,7 +4828,7 @@ fn a_secret_written_as_a_variable_is_its_place_and_not_its_value() {
         let places: Vec<&str> = script
             .secret_places
             .iter()
-            .map(|s| written(sql, *s))
+            .map(|s| written(sql, s.at))
             .collect();
         assert_eq!(places, [place], "{sql}");
         assert!(script.redaction_spans.is_empty(), "{sql}");

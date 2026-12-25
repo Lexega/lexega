@@ -11,8 +11,12 @@
 
 use lexega_core::api::analyze_risk;
 use lexega_core::ast::AstStmt;
-use lexega_core::facts::extract::derive_facts_from_table_plan;
-use lexega_core::ir::lower_create_table_to_table_plan;
+use lexega_core::facts::extract::{derive_facts_from_table_plan, ExpressionReader};
+use lexega_core::facts::reasoning::RecognitionOnly;
+use lexega_core::ir::lower::AroundStatement;
+use lexega_core::ir::{
+    lower_create_table_to_table_plan, CatalogDialect, FunctionCatalog, SessionContext,
+};
 use lexega_core::{format_sql_with_config, parse_sql, verify_formatting_safe, FormatterConfig};
 
 /// (`scoped`, `temporary`) flags from the first CREATE TABLE in `sql`.
@@ -32,7 +36,20 @@ fn scoped_temp_flags(sql: &str) -> (bool, bool) {
         })
         .expect("a CREATE TABLE statement");
     let plan = lower_create_table_to_table_plan(ct, sql);
-    let facts = derive_facts_from_table_plan(&plan, sql);
+    let functions = FunctionCatalog::for_dialect(CatalogDialect::Snowflake);
+    let session = SessionContext::default();
+    let expressions = ExpressionReader::new(
+        sql,
+        &functions,
+        &session,
+        AroundStatement::under(lexega_core::dialect::SyntaxMeaning::NOT_STATED),
+        None,
+        None,
+        &RecognitionOnly,
+        &[],
+        0,
+    );
+    let facts = derive_facts_from_table_plan(&plan, expressions);
     let opts = facts.ddl.expect("ddl facts present").options;
     (opts.scoped, opts.temporary)
 }

@@ -4,13 +4,14 @@
 //! Parser for CREATE MASKING POLICY statements.
 //! Follows the same pattern as alter_stage.rs for consistency.
 
+use crate::ast::AstCreateMaskingPolicy;
 use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
-use crate::ast::{AstCreateMaskingPolicy, AstPolicyParameter};
 use crate::cst::TokenId;
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
-use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
+use crate::lexer::{Keyword, Operator, Span, TokenKind};
 use crate::parser::core::Parser;
+use crate::parser::policy_signature::PolicySignature;
 
 /// Result of parsing an IF NOT EXISTS clause
 struct IfNotExistsClause {
@@ -94,8 +95,12 @@ impl<'a> Parser<'a> {
         let as_token_id = self.last_token_id();
 
         // Parse signature: ( arg1 type1, arg2 type2, ... )
-        let (signature_span, parameters, lparen_token_id, rparen_token_id) =
-            self.parse_masking_policy_signature()?;
+        let PolicySignature {
+            span: signature_span,
+            parameters,
+            lparen: lparen_token_id,
+            rparen: rparen_token_id,
+        } = self.parse_policy_signature()?;
 
         // RETURNS <type>
         let returns_tok = self
@@ -112,11 +117,7 @@ impl<'a> Parser<'a> {
         let returns_span = returns_tok.span;
         let returns_token_id = self.last_token_id();
 
-        // Return type (e.g., STRING, VARCHAR, VARIANT) - it's an identifier, not a keyword
-        let return_type_tok = self
-            .advance()
-            .ok_or_eof(self.current_span(), vec!["type name".to_string()])?;
-        let return_type_span = return_type_tok.span;
+        let return_type_span = self.parse_policy_type()?.span();
 
         // Arrow operator (->)
         let arrow_tok = self
@@ -265,110 +266,6 @@ impl<'a> Parser<'a> {
             not_token_id: None,
             exists_token_id: None,
         })
-    }
-
-    fn parse_masking_policy_signature(
-        &mut self,
-    ) -> ParseResult<(
-        Span,
-        Vec<AstPolicyParameter>,
-        crate::cst::TokenId,
-        crate::cst::TokenId,
-    )> {
-        // Expect left paren
-        let lparen_tok = self
-            .advance()
-            .ok_or_eof(self.current_span(), vec!["(".to_string()])?;
-        if !matches!(lparen_tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-            return Err(ParseError::new(
-                lparen_tok.span,
-                ParseErrorKind::InvalidStatement {
-                    message: "Expected ( for signature".to_string(),
-                },
-            ));
-        }
-        let lparen_token_id = self.last_token_id();
-        let start = lparen_tok.span.start;
-
-        let mut parameters = Vec::new();
-
-        // Parse at least one parameter
-        loop {
-            // Parameter name
-            let param_name_tok = self
-                .advance()
-                .ok_or_eof(self.current_span(), vec!["parameter name".to_string()])?;
-            if !matches!(param_name_tok.kind, TokenKind::Identifier { .. }) {
-                return Err(ParseError::new(
-                    param_name_tok.span,
-                    ParseErrorKind::InvalidStatement {
-                        message: "Expected parameter name".to_string(),
-                    },
-                ));
-            }
-            let param_name_span = param_name_tok.span;
-
-            // Parameter type
-            let param_type_tok = self
-                .advance()
-                .ok_or_eof(self.current_span(), vec!["parameter type".to_string()])?;
-            let param_type_span = param_type_tok.span;
-
-            let param_span = Span {
-                start: param_name_span.start,
-                end: param_type_span.end,
-            };
-
-            parameters.push(AstPolicyParameter {
-                node_id: self.id_gen.next(),
-                span: param_span,
-                name_span: param_name_span,
-                type_span: param_type_span,
-            });
-
-            // Check for comma or closing paren
-            if let Some(tok) = self.peek_non_trivia() {
-                if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Comma)) {
-                    self.advance(); // consume comma
-                    continue;
-                } else if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
-                    break;
-                } else {
-                    return Err(ParseError::new(
-                        tok.span,
-                        ParseErrorKind::InvalidStatement {
-                            message: "Expected , or ) in signature".to_string(),
-                        },
-                    ));
-                }
-            } else {
-                return Err(ParseError::new(
-                    self.current_span(),
-                    ParseErrorKind::InvalidStatement {
-                        message: "Unexpected end in signature".to_string(),
-                    },
-                ));
-            }
-        }
-
-        // Expect right paren
-        let rparen_tok = self
-            .advance()
-            .ok_or_eof(self.current_span(), vec![")".to_string()])?;
-        if !matches!(rparen_tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
-            return Err(ParseError::new(
-                rparen_tok.span,
-                ParseErrorKind::InvalidStatement {
-                    message: "Expected ) after signature".to_string(),
-                },
-            ));
-        }
-        let rparen_token_id = self.last_token_id();
-        let end = rparen_tok.span.end;
-
-        let signature_span = Span { start, end };
-
-        Ok((signature_span, parameters, lparen_token_id, rparen_token_id))
     }
 
     fn parse_optional_comment_masking(&mut self) -> ParseResult<Option<Span>> {

@@ -32,9 +32,9 @@
 //! All parsers maintain complete span information for source reconstruction.
 
 use crate::ast::{
-    AstDescribeKind, AstObjectKind, AstObjectRef, AstSelect, AstSetOpKind, AstSetSelect,
-    AstShowKind, AstStmt, ShowGrantsObject, ShowGrantsRelation, ShowGrantsSpec, ShowName,
-    ShowPolicyKind, ShowPrincipal, ShowPrincipalKind, ShowScope, ShowSubject,
+    AstDescribeKind, AstObjectKind, AstObjectRef, AstSelect, AstSetOpKind, AstShowKind, AstStmt,
+    ShowGrantsObject, ShowGrantsRelation, ShowGrantsSpec, ShowName, ShowPolicyKind, ShowPrincipal,
+    ShowPrincipalKind, ShowScope, ShowSubject,
 };
 use crate::lexer::{Keyword, Span, Token, TokenKind};
 use crate::parser::copy_into::try_parse_copy_into_stmt_with_parser;
@@ -253,7 +253,9 @@ fn consume_truncate_options(p: &mut Parser<'_>) -> crate::error::ParseResult<()>
 fn drop_object_at(p: &Parser<'_>, i: usize) -> Option<(bool, AstObjectKind, usize)> {
     let temporary = p.word_at(i, "TEMPORARY") || p.word_at(i, "TEMP");
     let at = i + usize::from(temporary);
-    p.object_kind_at(at)
+    p.class_name_end(at)
+        .map(|end| (AstObjectKind::ClassInstance, end))
+        .or_else(|| p.object_kind_at(at))
         .or_else(|| {
             p.is_word_at(at).then(|| {
                 let word = p.tokens[at].lexeme(p.source).to_ascii_uppercase();
@@ -690,58 +692,12 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
             // It's DROP STREAM - reset and use specialized parser
             p.idx = saved_idx - 1; // Back to before DROP
             return crate::parser::stream::try_parse_drop_stream(p);
-        } else if matches!(tok.kind, TokenKind::Keyword(crate::lexer::Keyword::Trigger)) {
-            // DROP TRIGGER — distinguish PG vs MSSQL via lookahead.
-            // PG:   DROP TRIGGER [IF EXISTS] name ON table_name [CASCADE|RESTRICT]
-            // MSSQL: DROP TRIGGER [IF EXISTS] name [,...n] [ON DATABASE|ALL SERVER]
-            // Key insight: PG always has ON <table_name>; MSSQL has no ON, comma list,
-            // or ON DATABASE / ON ALL SERVER.
-            p.advance(); // consume TRIGGER (already peeked)
-                         // Skip IF EXISTS
-            if let Some(t) = p.peek_non_trivia() {
-                if matches!(t.kind, TokenKind::Keyword(crate::lexer::Keyword::If)) {
-                    p.advance(); // IF
-                    if let Some(t2) = p.peek_non_trivia() {
-                        if matches!(t2.kind, TokenKind::Keyword(crate::lexer::Keyword::Exists)) {
-                            p.advance(); // EXISTS
-                        }
-                    }
-                }
-            }
-            // Skip the first name (or the one token where no name starts).
-            if p.take_name_span(crate::parser::core::NamePosition::Object)
-                .is_none()
-            {
-                p.advance();
-            }
-            // Now determine: PG if ON + normal table name; MSSQL otherwise
-            let is_pg = if let Some(t) = p.peek_non_trivia() {
-                if matches!(t.kind, TokenKind::Keyword(crate::lexer::Keyword::On)) {
-                    // Peek past ON to see what follows
-                    let on_saved = p.idx;
-                    p.advance(); // consume ON for peek
-                    let result = if let Some(t2) = p.peek_non_trivia() {
-                        // ON DATABASE or ON ALL SERVER → MSSQL DDL trigger
-                        let lex = t2.lexeme(p.source);
-                        !lex.eq_ignore_ascii_case("DATABASE")
-                            && !matches!(t2.kind, TokenKind::Keyword(crate::lexer::Keyword::All))
-                    } else {
-                        false
-                    };
-                    p.idx = on_saved;
-                    result
-                } else {
-                    false // no ON = MSSQL (comma list, semicolon, or EOF)
-                }
-            } else {
-                false
-            };
-            p.idx = saved_idx - 1; // restore to before DROP
-            if is_pg {
-                return p.try_parse_drop_pg_trigger_stmt();
-            } else {
-                return crate::parser::scripting::try_parse_drop_mssql_trigger(p);
-            }
+        } else if matches!(tok.kind, TokenKind::Keyword(crate::lexer::Keyword::Trigger))
+            || p.words_end(p.idx, &["EVENT", "TRIGGER"]).is_some()
+        {
+            // `TRIGGER` is reserved in MySQL, so no event is named so unquoted.
+            p.idx = saved_idx - 1; // Back to before DROP
+            return crate::parser::drop_trigger::parse_drop_trigger(p);
         } else if matches!(tok.kind, TokenKind::Identifier { .. })
             && tok.lexeme(p.source).eq_ignore_ascii_case("DOMAIN")
         {
@@ -3899,43 +3855,6 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
     Ok(AstStmt::Merge(Box::new(stmt)))
 }
 
-/// Build a new `AstSetSelect` node given the current left-hand
-/// statement, operator kind, ALL flag, and right-hand SELECT.
-///
-/// This is a pure helper with no dependency on `Parser` internals.
-pub fn build_set_select(
-    node_id: crate::ast::NodeId,
-    left_stmt: AstStmt,
-    op_kind: AstSetOpKind,
-    modifier: crate::ast::AstSetModifier,
-    set_op_syntax_id: Option<crate::syntax::SyntaxSetOperatorId>,
-    right_select: AstSelect,
-) -> AstSetSelect {
-    let right_stmt = AstStmt::Select(Box::new(right_select));
-    AstSetSelect {
-        node_id,
-        left: Box::new(left_stmt),
-        op: op_kind,
-        modifier,
-        right: Box::new(right_stmt),
-        pairing: None,
-        set_op_syntax_id,
-        semicolon_token: None,
-        paren_syntax_id: None,
-        paren_span: None,
-        order_by: None,
-        limit: None,
-        offset: None,
-        limit_keyword_span: None,
-        fetch_clause_span: None,
-        fetch_with_ties_span: None,
-        offset_keyword_span: None,
-        limit_offset_comma_span: None,
-        limit_all_span: None,
-        outer_tail: None,
-    }
-}
-
 pub fn build_set_quantifier_all() -> crate::ast::AstSetQuantifier {
     crate::ast::AstSetQuantifier::All
 }
@@ -4714,13 +4633,6 @@ pub fn is_set_op_keyword(kind: &crate::lexer::TokenKind) -> Option<AstSetOpKind>
         TokenKind::Keyword(Keyword::Except) => Some(AstSetOpKind::Except),
         TokenKind::Keyword(Keyword::Minus) => Some(AstSetOpKind::Minus),
         _ => None,
-    }
-}
-
-pub fn finalize_set_or_select(left_stmt: AstStmt, last_set: Option<AstSetSelect>) -> AstStmt {
-    match last_set {
-        Some(set) => AstStmt::SetSelect(set),
-        None => left_stmt,
     }
 }
 

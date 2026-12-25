@@ -7,17 +7,19 @@
 
 mod calls;
 pub(crate) mod ddl_facts;
-pub(crate) mod ddl_family;
+#[doc(hidden)]
+pub mod ddl_family;
 pub(crate) mod evaluate;
-pub(crate) mod query;
+#[doc(hidden)]
+pub mod query;
 
-use crate::context_fold::ScriptContextFold;
+use crate::facts::reasoning::ScriptFold;
 use crate::families::ddl_facts::{ddl_statement_facts, DdlReading};
 use crate::families::evaluate::{evaluate_raised, StatementFactsSink};
 use crate::families::query::{query_facts, QueryReading, ReadsLastStatement};
 use crate::flatten::{ctes_around, flatten_statement_tree, with_ctes_around};
 use crate::relations::ReadRelations;
-use crate::secrets::statements_literal_masked;
+use crate::secrets::{secrets_held_at, statements_literal_masked};
 use crate::{analyzer, ast, catalog, dialect, facts, ir, lexer, rules, template};
 
 /// A script as analysis has read it before its statements' facts are
@@ -26,7 +28,7 @@ pub(crate) struct ScriptRead<'a> {
     pub(crate) script: &'a ast::AstScript,
     pub(crate) render: &'a template::RenderArtifacts,
     /// Its fold, under the session the run starts in.
-    pub(crate) fold: &'a ScriptContextFold,
+    pub(crate) fold: &'a dyn ScriptFold,
     /// The dialect it was parsed in.
     pub(crate) dialect: &'a dyn dialect::Dialect,
     pub(crate) functions: &'a ir::ScriptFunctions,
@@ -52,9 +54,9 @@ pub(crate) fn evaluate_script_families(
     reasoning: &dyn facts::reasoning::Reasoning,
     script_reasoning: &mut dyn facts::reasoning::ScriptReasoning,
     sink: &mut StatementFactsSink<'_>,
-    trace: Option<&mut Vec<analyzer::StatementExplanation>>,
+    trace: Option<&mut evaluate::RuleTrace>,
     secrets: &std::rc::Rc<facts::secrets::Secrets>,
-    references: &mut Vec<lexer::token::Span>,
+    references: &mut Vec<lexega_syntax::secrets::SecretPlace>,
 ) -> Vec<(lexer::token::Span, rules::Finding)> {
     let ScriptRead {
         script,
@@ -115,14 +117,15 @@ pub(crate) fn evaluate_script_families(
                 None,
             );
             name_listed_objects(stmt, src, &mut readings.families);
+            let relations = query.relations.at(stmt.span().start, fold.reading());
             place_ddl_targets(
                 src,
                 fold,
                 stmt.span().start,
-                dialect.syntax_meaning().renamed_object_schema,
+                relations,
+                dialect.syntax_meaning(),
                 &mut readings.families,
             );
-            let relations = query.relations.relations.at(stmt.span().start);
             locate_relations(fold, stmt.span().start, relations, &mut readings.families);
             // A write a CTE holds reads the CTEs around it.
             let in_scope = around
@@ -141,6 +144,7 @@ pub(crate) fn evaluate_script_families(
                 &mut *script_reasoning,
                 sink,
                 Some((dialect, &mut found)),
+                nested_in(&readings.families),
             );
             locate_relations(
                 fold,
@@ -153,7 +157,7 @@ pub(crate) fn evaluate_script_families(
             for reference in found.references {
                 readings
                     .secrets
-                    .extend(fold.literals_held_at(src, dialect, reference));
+                    .extend(secrets_held_at(fold, src, dialect, reference));
                 references.push(reference);
             }
             // A string stored where the run runs it is SQL text: its
@@ -168,7 +172,12 @@ pub(crate) fn evaluate_script_families(
     )
 }
 
-/// Each object `stmt` names in a list (`DROP TABLE a, b`, `TRUNCATE a, b`,
+/// How many nested queries `found`, readings of one statement, hold.
+fn nested_in(found: &[facts::StatementFacts]) -> usize {
+    found.iter().map(|facts| facts.nested_queries.len()).sum()
+}
+
+/// Each object `stmt` names in a list (`DROP TABLE a, b`, `DROP TRIGGER a, b`, `TRUNCATE a, b`,
 /// `LOCK TABLE a, b`, `DROP PUBLICATION a, b`, MySQL `OPTIMIZE TABLE a, b`, the tables a MySQL
 /// `RENAME TABLE a TO x, b TO y` renames), as its facts name an object;
 /// empty where it names one or none.
@@ -181,6 +190,11 @@ fn listed_objects(stmt: &ast::AstStmt, sql: &str) -> Vec<facts::TableRef> {
         };
     let targets: Vec<ir::ddl_plan::DdlTarget> = if let ast::AstStmt::Drop(s) = stmt {
         names(&mut s.targets.iter().map(|target| &target.name))
+    } else if let ast::AstStmt::DropTrigger(s) = stmt {
+        s.trigger_names
+            .iter()
+            .filter_map(|name| ir::lower_ddl::target_from(*name, sql))
+            .collect()
     } else if let ast::AstStmt::Truncate(s) = stmt {
         names(&mut s.tables.iter().map(|table| &table.name))
     } else if let ast::AstStmt::PgLockTable(s) = stmt {
@@ -244,7 +258,7 @@ fn name_listed_objects(stmt: &ast::AstStmt, sql: &str, records: &mut [facts::Sta
 /// there: written where the statement writes or changes the table, read
 /// where it reads it.
 fn locate_relations(
-    fold: &ScriptContextFold,
+    fold: &dyn ScriptFold,
     position: u32,
     relations: catalog::RelationsAt<'_>,
     records: &mut [facts::StatementFacts],
@@ -299,6 +313,39 @@ fn locate_relations(
     }
 }
 
+/// The table the trigger a statement makes, changes or drops is on, where
+/// the statement names it.
+fn trigger_table(ddl: &mut facts::DdlFacts) -> Option<&mut facts::TableRef> {
+    use facts::ddl::TriggerOnFacts;
+    if let Some(create) = ddl.create_trigger.as_mut() {
+        return create.table.as_mut();
+    }
+    if let Some(alter) = ddl.trigger.as_mut() {
+        return alter.table.as_mut();
+    }
+    match &mut ddl.drop_trigger.as_mut()?.on {
+        TriggerOnFacts::Table { table } => Some(table),
+        TriggerOnFacts::Database | TriggerOnFacts::Server => None,
+    }
+}
+
+/// Whether the trigger a statement names is the database's or the server's: it
+/// is in no schema.
+fn trigger_of_no_table(ddl: &facts::DdlFacts) -> bool {
+    use facts::ddl::TriggerOnFacts;
+    let made = ddl.create_trigger.as_ref();
+    let altered = ddl.trigger.as_ref();
+    let state = ddl.trigger_state.as_ref();
+    let dropped = ddl.drop_trigger.as_ref();
+    made.is_some_and(|create| create.scope.is_some())
+        || altered.is_some_and(|alter| alter.table.is_none())
+        || state.is_some_and(|state| state.scope.is_some())
+        || dropped.is_some_and(|drop| match drop.on {
+            TriggerOnFacts::Table { .. } => false,
+            TriggerOnFacts::Database | TriggerOnFacts::Server => true,
+        })
+}
+
 /// Name each relation, function and procedure the DDL facts of `records`,
 /// those of the statement starting at `position`, act on (`target`,
 /// `targets`, `also_changes`; [`ir::lower_dispatch::placed_in_session`]) as the relational
@@ -307,27 +354,79 @@ fn locate_relations(
 /// there, or as computed when it runs where the values known there name
 /// nothing. Objects of other kinds keep the name as written. A flow's
 /// target and source, and the relations a table statement copies
-/// (`LIKE`, `CLONE`), appends from or keeps history in, are named so.
+/// (`LIKE`, `CLONE`), appends from or keeps history in, are named so, and
+/// the table a trigger is on; the trigger is in that table's schema. A
+/// temporary relation the statement makes, or one `relations` hold that a
+/// name alone names, is in the session's own schema of them, where `meaning`
+/// has one.
 fn place_ddl_targets(
     sql: &str,
-    fold: &ScriptContextFold,
+    fold: &dyn ScriptFold,
     position: u32,
-    renamed: dialect::RenamedObjectSchema,
+    relations: catalog::RelationsAt<'_>,
+    meaning: dialect::SyntaxMeaning,
     records: &mut [facts::StatementFacts],
 ) {
     let session = fold.session_context_at(position);
     let _values = fold.enter_statement(position);
+    let temporary_schema = meaning.temporary_tables.session_schema();
+    let in_schema_of_temporaries = |table: &facts::TableRef, made: bool| {
+        let schema = temporary_schema?;
+        let names_one = || {
+            table.schema.is_none()
+                && relations.temporary(&analyzer::facts_tableref_to_metadata(table), &session)
+        };
+        (made || names_one()).then(|| table.placed_in_schema(schema).with_written_in(sql))
+    };
     for ddl in records.iter_mut().filter_map(|record| record.ddl.as_mut()) {
+        let of_no_table = trigger_of_no_table(ddl);
+        let makes_temporary = ddl.action == facts::ddl::DdlAction::Create
+            && (ddl.options.temporary || ddl.table.as_ref().is_some_and(|table| table.temporary));
+        let on = trigger_table(ddl).map(|table| {
+            *table = in_schema_of_temporaries(table, false)
+                .unwrap_or_else(|| table.placed_in(sql, &session).with_written_in(sql));
+            table.clone()
+        });
+        // What a statement turns triggers on or off for is a table or a view.
+        let holds_triggers = ddl.trigger_state.is_some();
         for object in ddl.target.iter_mut().chain(ddl.targets.iter_mut()) {
-            if ir::lower_dispatch::placed_in_session(object.kind) {
-                object.name = object.name.placed_in(sql, &session).with_written_in(sql);
+            if object.kind == facts::ObjectKind::Trigger {
+                if of_no_table {
+                    continue;
+                }
+                let named = match &on {
+                    Some(table) => object.name.placed_beside(table),
+                    None => object.name.clone(),
+                };
+                object.name = named.placed_in(sql, &session).with_written_in(sql);
+            } else if let Some(name) = (holds_triggers
+                || ir::lower_dispatch::names_a_relation(object.kind))
+            .then_some(&object.name)
+            .and_then(|name| in_schema_of_temporaries(name, makes_temporary))
+            {
+                object.name = name;
+            } else if holds_triggers || ir::lower_dispatch::placed_in_session(object.kind) {
+                object.name = object
+                    .name
+                    .placed_in(sql, session.making())
+                    .with_written_in(sql);
+            }
+        }
+        // The triggers turned on or off are in the schema of their table.
+        if let Some(state) = ddl.trigger_state.as_mut().filter(|_| !of_no_table) {
+            for trigger in &mut state.triggers {
+                let named = match &ddl.target {
+                    Some(table) => trigger.placed_beside(&table.name),
+                    None => trigger.clone(),
+                };
+                *trigger = named.placed_in(sql, &session).with_written_in(sql);
             }
         }
         // Where the dialect keeps a renamed object in its schema, the only
         // other object its statements change is the name `RENAME TO` gives.
         let owner = ddl.target.as_ref().map(|target| target.name.clone());
         for object in ddl.also_changes.iter_mut() {
-            let beside = match renamed {
+            let beside = match meaning.renamed_object_schema {
                 dialect::RenamedObjectSchema::OwnSchema => true,
                 dialect::RenamedObjectSchema::CurrentExceptVolumes => {
                     object.kind == facts::ObjectKind::Volume
@@ -348,6 +447,19 @@ fn place_ddl_targets(
                 *table = table.placed_in(sql, &session);
             }
         }
+        // What a stream follows, and what a synonym stands for.
+        let followed = ddl
+            .stream
+            .iter_mut()
+            .filter_map(|stream| stream.source.as_mut())
+            .map(|source| &mut source.name);
+        let stood_for = ddl
+            .synonym
+            .iter_mut()
+            .filter_map(|synonym| synonym.stands_for.as_mut());
+        for named in followed.chain(stood_for) {
+            *named = named.placed_in(sql, &session).with_written_in(sql);
+        }
         // The relations a statement copies, appends from or keeps history in.
         for object in ddl
             .options
@@ -362,6 +474,17 @@ fn place_ddl_targets(
         if let Some(table) = ddl.table.as_mut() {
             for named in table.appended_from.iter_mut() {
                 *named = named.placed_in(sql, &session);
+            }
+            for trigger in table
+                .trigger_states
+                .iter_mut()
+                .flat_map(|state| state.triggers.iter_mut())
+            {
+                let beside = match owner.as_ref() {
+                    Some(owner) => trigger.placed_beside(owner),
+                    None => trigger.clone(),
+                };
+                *trigger = beside.placed_in(sql, &session).with_written_in(sql);
             }
             // A history table is in its table's database.
             if let (Some(history), Some(owner)) = (table.history_table.as_mut(), owner.as_ref()) {

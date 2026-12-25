@@ -428,7 +428,8 @@ pub fn source_column(root: &RelPlan, column: ColumnId) -> Option<ColumnId> {
 /// a bare-column projection item lists leads one step down, the plan's
 /// [`SlotIndex`] for the columns a reference lists, and every binding of
 /// the plan by its scope.
-pub(crate) struct PairingSteps<'p> {
+#[doc(hidden)]
+pub struct PairingSteps<'p> {
     steps: BTreeMap<ColumnId, Step>,
     slots: SlotIndex,
     bindings: BTreeMap<ScopeId, &'p CteBinding>,
@@ -436,7 +437,8 @@ pub(crate) struct PairingSteps<'p> {
 
 impl<'p> PairingSteps<'p> {
     /// One walk over `root`, nested plans included.
-    pub(crate) fn of(root: &'p RelPlan) -> Self {
+    #[doc(hidden)]
+    pub fn of(root: &'p RelPlan) -> Self {
         let mut steps = Self {
             steps: BTreeMap::new(),
             slots: SlotIndex::default(),
@@ -465,7 +467,8 @@ impl<'p> PairingSteps<'p> {
     /// The body column `column`, a column a `CteRef` or a `DerivedTable`
     /// of the plan lists, is paired with; `None` where it is listed by no
     /// reference or its pairing is none.
-    pub(crate) fn body_column(&self, column: ColumnId) -> Option<ColumnId> {
+    #[doc(hidden)]
+    pub fn body_column(&self, column: ColumnId) -> Option<ColumnId> {
         self.slots
             .pairing(column)?
             .body_column(|scope| self.bindings.get(&scope).copied())

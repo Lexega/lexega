@@ -255,11 +255,16 @@ pub fn is_temporal_function(func: &super::plan::ResolvedFunc, catalog: &Function
     }
 }
 
-/// True iff the catalog-declared data type is temporal (date/time
-/// related): matches `TIMESTAMP*`, `DATE*`, `TIME`.
+/// Whether `data_type`, as a catalog or a statement declares it, holds a
+/// date or a time.
 pub fn is_temporal_data_type(data_type: &str) -> bool {
-    let upper = data_type.to_uppercase();
-    upper.starts_with("TIMESTAMP") || upper.starts_with("DATE") || upper == "TIME"
+    use crate::facts::literal::DataTypeKind as K;
+    crate::facts::extract::written_type_kind(data_type).is_some_and(|kind| {
+        matches!(
+            kind,
+            K::Date | K::Time | K::Timestamp | K::TimestampTz | K::TimestampLtz | K::TimestampNtz
+        )
+    })
 }
 
 /// Per-session function catalog.
@@ -309,6 +314,11 @@ pub struct FunctionCatalog {
     /// The functions the dialect defines that `by_name` holds no signature
     /// of, by name, keyed as `by_name` is.
     builtin_names: HashSet<IdentKey>,
+    /// The other functions the dialect's reference lists, each by the parts
+    /// of its name (BigQuery `NET.HOST`). They tell a call of the dialect's
+    /// own from one of a user's ([`names_dialects_function`]) and nothing
+    /// else: what such a call is given is not shown as a built-in's is.
+    own_names: HashSet<Vec<IdentKey>>,
 }
 
 /// How many times a call of a function evaluates one of its arguments
@@ -399,7 +409,8 @@ impl ArgumentEvaluation {
 
 /// What some arguments of a call are, beside the values they hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ArgumentRoles {
+#[doc(hidden)]
+pub enum ArgumentRoles {
     /// Each argument from the `from`th, counting from 0, names a key of or
     /// a path into the document the first argument is: `GET_PATH(v,
     /// 'a.b')`, `JSON_VALUE(j, '$.a')`, `json_extract_path_text(j, 'a',
@@ -413,6 +424,10 @@ pub(crate) enum ArgumentRoles {
     /// argument is and the value set at it, in turn: `JSON_SET(j, '$.k',
     /// v)`, `jsonb_set(j, '{k}', v)`. The path's last key names the value.
     PathValuePairs { from: usize },
+    /// Its first two arguments are compared: a value with each element of an
+    /// array (`ARRAY_CONTAINS(v, a)`, `array_contains(a, v)`), or the elements
+    /// of two (`ARRAYS_OVERLAP(a, b)`).
+    Compared,
 }
 
 /// The columns a table function yields, by name, in order.
@@ -441,6 +456,7 @@ impl FunctionCatalog {
             argument_roles: HashMap::new(),
             evaluations: HashMap::new(),
             builtin_names: HashSet::new(),
+            own_names: HashSet::new(),
         }
     }
 
@@ -515,6 +531,13 @@ impl FunctionCatalog {
                     .map(|name| IdentKey::new_as(name, crate::dialect::NameKind::Routine)),
             );
         }
+        catalog
+            .own_names
+            .extend(own_functions(dialect).lines().map(|name| {
+                name.split('.')
+                    .map(|part| IdentKey::new_as(part, crate::dialect::NameKind::Routine))
+                    .collect()
+            }));
         if dialect == CatalogDialect::MySql {
             catalog.builtin_names.extend(
                 MYSQL_BUILTIN_FUNCTIONS
@@ -527,7 +550,8 @@ impl FunctionCatalog {
 
     /// The catalog of the functions `dialect` defines and nothing else (no
     /// routine a script defines), built once per dialect for the process.
-    pub(crate) fn dialect_defined(dialect: CatalogDialect) -> &'static FunctionCatalog {
+    #[doc(hidden)]
+    pub fn dialect_defined(dialect: CatalogDialect) -> &'static FunctionCatalog {
         static CATALOGS: [std::sync::OnceLock<FunctionCatalog>; 8] =
             [const { std::sync::OnceLock::new() }; 8];
         let at = match dialect {
@@ -780,7 +804,7 @@ pub struct ScriptFunctions {
 
 impl ScriptFunctions {
     /// The catalogs of the script `fold` was folded over, for `dialect`.
-    pub fn new(dialect: CatalogDialect, fold: &crate::context_fold::ScriptContextFold) -> Self {
+    pub fn new(dialect: CatalogDialect, fold: &dyn crate::facts::reasoning::ScriptFold) -> Self {
         Self::over(Arc::new(FunctionCatalog::for_dialect(dialect)), fold)
     }
 
@@ -789,12 +813,12 @@ impl ScriptFunctions {
     pub fn from_catalogs(
         catalogs: &DialectCatalogs,
         dialect: CatalogDialect,
-        fold: &crate::context_fold::ScriptContextFold,
+        fold: &dyn crate::facts::reasoning::ScriptFold,
     ) -> Self {
         Self::over(catalogs.for_dialect(dialect), fold)
     }
 
-    fn over(dialect: Arc<FunctionCatalog>, fold: &crate::context_fold::ScriptContextFold) -> Self {
+    fn over(dialect: Arc<FunctionCatalog>, fold: &dyn crate::facts::reasoning::ScriptFold) -> Self {
         let mut declared: Vec<(u32, FunctionCatalog)> = Vec::new();
         for (position, name, returns) in fold.declared_functions() {
             let mut catalog = declared
@@ -3542,6 +3566,7 @@ const BARE_VALUES: &[BareValues] = &[
             "CURRENT_DATE",
             "CURRENT_USER",
             "SESSION_USER",
+            "$ACTION",
             "SYSTEM_USER",
             "USER",
             "CURRENT_TIME",
@@ -3806,11 +3831,25 @@ const fn pairs_from(
     }
 }
 
+const fn compares(dialects: &'static [CatalogDialect], function: &'static str) -> DialectArguments {
+    DialectArguments {
+        dialects,
+        function,
+        roles: ArgumentRoles::Compared,
+    }
+}
+
 /// The functions each dialect's documentation gives a key or a path into a
-/// document, or keys and values in turn; `Default` has every row.
+/// document, keys and values in turn, or a value and an array to compare;
+/// `Default` has every row.
 const ARGUMENT_ROLES: &[DialectArguments] = {
     use CatalogDialect::{BigQuery, Databricks, MsSql, MySql, PostgreSql, Redshift, Snowflake};
     &[
+        // A value and an array, in either order, or two arrays.
+        compares(&[Snowflake, Databricks], "ARRAY_CONTAINS"),
+        compares(&[Snowflake, Databricks, PostgreSql], "ARRAY_POSITION"),
+        compares(&[PostgreSql], "ARRAY_POSITIONS"),
+        compares(&[Snowflake, Databricks], "ARRAYS_OVERLAP"),
         // Snowflake.
         path_from(&[Snowflake], "GET_PATH", 1),
         path_from(&[Snowflake], "GET", 1),
@@ -4622,6 +4661,8 @@ fn seed_common_scalars(catalog: &mut FunctionCatalog) {
         sig.determinism = Determinism::Stable;
         catalog.register(sig);
     }
+    // What a T-SQL `MERGE` did to the row its `OUTPUT` returns.
+    catalog.register(scalar("$ACTION", NullBehavior::NeverNull, unspec));
     for name in ["RANDOM", "RAND", "UUID_STRING", "GEN_RANDOM_UUID"] {
         catalog.register(scalar_volatile(name, unspec));
     }
@@ -4858,6 +4899,96 @@ const ONE_VALUE_FUNCTIONS: [&str; 12] = [
 // Tests
 // ────────────────────────────────────────────────────────────────────────
 
+/// Whether a call naming the parts `name` names a function `dialect`
+/// defines, which runs none of its arguments: written bare and known to its
+/// catalog, or written in the schema its built-ins are in. The dialect's
+/// catalog is built once for the process
+/// ([`FunctionCatalog::dialect_defined`]).
+#[doc(hidden)]
+pub fn names_builtin_function(
+    name: &[crate::IdentKey],
+    dialect: &dyn crate::dialect::Dialect,
+) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let catalog =
+        FunctionCatalog::dialect_defined(CatalogDialect::from_dialect_name(dialect.name()));
+    names_builtin_function_in(name, dialect, catalog)
+}
+
+/// The functions of `dialect`'s reference that neither a signature nor a list
+/// of its built-ins holds, one to a line.
+fn own_functions(dialect: CatalogDialect) -> &'static str {
+    match dialect {
+        // "All functions (alphabetical)", less those of a schema.
+        CatalogDialect::Snowflake => include_str!("own_functions/snowflake.txt"),
+        // "Alphabetical list of built-in functions".
+        CatalogDialect::Databricks => include_str!("own_functions/databricks.txt"),
+        // "Functions (alphabetical)".
+        CatalogDialect::BigQuery => include_str!("own_functions/bigquery.txt"),
+        CatalogDialect::PostgreSql
+        | CatalogDialect::MySql
+        | CatalogDialect::MsSql
+        | CatalogDialect::Redshift
+        | CatalogDialect::Default => "",
+    }
+}
+
+/// Whether a call naming the parts `name` names a function of `dialect`'s
+/// own, not a user's: a built-in, another its reference lists, or one in a
+/// schema or a database of the system's.
+#[doc(hidden)]
+pub fn names_dialects_function(
+    name: &[crate::IdentKey],
+    dialect: &dyn crate::dialect::Dialect,
+) -> bool {
+    let catalog =
+        FunctionCatalog::dialect_defined(CatalogDialect::from_dialect_name(dialect.name()));
+    names_dialects_function_in(name, dialect, catalog)
+}
+
+/// [`names_dialects_function`] against `catalog`, the dialect's.
+pub(crate) fn names_dialects_function_in(
+    name: &[crate::IdentKey],
+    dialect: &dyn crate::dialect::Dialect,
+    catalog: &FunctionCatalog,
+) -> bool {
+    let of_the_system = || {
+        let mut qualifier = name.iter().rev().skip(1).map(|part| part.as_str());
+        let Some(schema) = qualifier.next() else {
+            return false;
+        };
+        dialect.is_system_relation(qualifier.next(), Some(schema), "")
+    };
+    names_builtin_function_in(name, dialect, catalog)
+        || catalog.own_names.contains(name)
+        || catalog.own_names.contains(
+            &*name
+                .iter()
+                .map(FunctionCatalog::defined_key)
+                .collect::<Vec<_>>(),
+        )
+        || of_the_system()
+}
+
+/// [`names_builtin_function`] against `catalog`, the dialect's.
+pub(crate) fn names_builtin_function_in(
+    name: &[crate::IdentKey],
+    dialect: &dyn crate::dialect::Dialect,
+    catalog: &FunctionCatalog,
+) -> bool {
+    let Some((function, qualifier)) = name.split_last() else {
+        return false;
+    };
+    match qualifier.last() {
+        None => catalog.is_builtin(function),
+        Some(schema) => dialect
+            .builtin_function_schema()
+            .is_some_and(|builtin| crate::ir::lower::routine_name(builtin).last() == Some(schema)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4869,10 +5000,21 @@ mod tests {
     fn script_functions(sql: &str) -> (ScriptFunctions, Vec<u32>) {
         let script = crate::parse_sql_with_dialect(sql, crate::dialect::postgres().as_ref())
             .expect("parses");
-        let fold = crate::context_fold::read::build_script_context_fold(&script, sql);
+        let reader = &crate::context_fold::straight_line::StraightLineReader;
+        let (fold, _) = crate::script_reader::FoldReader::text_fold(
+            reader,
+            &script,
+            sql,
+            crate::dynamic_bodies::DynamicBodies::reading(
+                &crate::dialect::postgres(),
+                &crate::template::WithheldTexts::default(),
+                crate::dynamic_bodies::Keep::default(),
+                reader,
+            ),
+        );
         let starts = script.stmts.iter().map(|stmt| stmt.span().start).collect();
         (
-            ScriptFunctions::new(CatalogDialect::PostgreSql, &fold),
+            ScriptFunctions::new(CatalogDialect::PostgreSql, fold.as_ref()),
             starts,
         )
     }
@@ -5636,7 +5778,7 @@ rules:
                 - expr.kind: func_call
                 - expr.func_call.catalog_resolved: true
                 - expr.func_call.is_deterministic: true
-                - expr.func_call.name.raw:
+                - expr.func_call.name.normalized:
                     in: [IIF, IF]
 "#;
         let fires = |sql: &str, dialect: crate::dialect::DialectRef| {

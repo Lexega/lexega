@@ -188,7 +188,8 @@ fn a_table_functions_table_argument_is_read_as_a_table() {
             | AstFunctionArg::BulkArg { .. }
             | AstFunctionArg::Unparsed { .. }
             | AstFunctionArg::DataType { .. }
-            | AstFunctionArg::NonValue { .. } => None,
+            | AstFunctionArg::NonValue { .. }
+            | AstFunctionArg::Stage { .. } => None,
         });
         assert_eq!(
             found,

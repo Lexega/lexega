@@ -85,7 +85,7 @@ option_table! {
     }
 }
 
-fn resolve_default_catalog_sidecar(provider_name: Option<&str>) -> String {
+pub fn resolve_default_catalog_sidecar(provider_name: Option<&str>) -> String {
     let base_name = provider_name
         .and_then(lexega_core::catalog_provider_by_name)
         .unwrap_or_else(lexega_core::default_catalog_provider)
@@ -142,12 +142,13 @@ fn resolve_default_catalog_sidecar(provider_name: Option<&str>) -> String {
 /// analyze a supplied snapshot, but `pull` needs an external `--sidecar`. This
 /// list feeds the help text and the not-found error message — it is never the
 /// gate (a user may install their own extractor on PATH for any provider).
-pub(crate) const BUNDLED_PULL_PROVIDERS: &[&str] = &["snowflake", "databricks", "mssql"];
+pub(crate) const BUNDLED_PULL_PROVIDERS: &[&str] =
+    &["snowflake", "databricks", "mssql", "postgresql", "mysql"];
 
 /// Whether a resolved catalog sidecar can actually be run: a concrete file, a
 /// not-yet-built binary inside a Go module (built on demand by
 /// `maybe_rebuild_go_sidecar`), or a bare name resolvable on PATH.
-fn catalog_sidecar_is_runnable(sidecar: &str) -> bool {
+pub fn catalog_sidecar_is_runnable(sidecar: &str) -> bool {
     let p = Path::new(sidecar);
 
     // A concrete path (absolute, or relative with a separator).
@@ -274,6 +275,134 @@ fn maybe_rebuild_go_sidecar(sidecar: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Say how many definitions `snapshot` holds of each kind, and how many
+/// texts it lacks, by why.
+fn print_definitions(snapshot: &catalog::CatalogSnapshot) {
+    use std::collections::BTreeMap;
+
+    for unread in &snapshot.definitions_unread {
+        println!("  Not listed: {} ({})", unread.kind, unread.why);
+    }
+    if snapshot.definitions.is_empty() {
+        return;
+    }
+    println!("  Definitions: {}", snapshot.definitions.len());
+    let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut missing: BTreeMap<catalog::WhyUnavailable, usize> = BTreeMap::new();
+    for definition in &snapshot.definitions {
+        *kinds.entry(definition.kind.name()).or_default() += 1;
+        for text in definition.texts() {
+            if let catalog::TextHeld::Unavailable { unavailable } = &text.held {
+                *missing.entry(*unavailable).or_default() += 1;
+            }
+        }
+    }
+    for (kind, count) in kinds {
+        println!("    {kind}: {count}");
+    }
+    if !missing.is_empty() {
+        let missing: Vec<String> = missing
+            .into_iter()
+            .map(|(why, count)| format!("{count} {why}"))
+            .collect();
+        println!("  Definitions w/o SQL: {}", missing.join(", "));
+    }
+}
+
+/// Say which definitions differ between two snapshots: by what the object is
+/// and its SQL, not by when it was last changed.
+fn print_definition_changes(old: &catalog::CatalogSnapshot, new: &catalog::CatalogSnapshot) {
+    if old.definitions.is_empty() && new.definitions.is_empty() {
+        return;
+    }
+    let (old, new) = (definitions_by_name(old), definitions_by_name(new));
+    let changed = new
+        .iter()
+        .filter(|(name, now)| old.get(*name).is_some_and(|was| was != *now));
+    let only_in = |these: &DefinitionsByName, others: &DefinitionsByName| -> Vec<String> {
+        let only = these.keys().filter(|name| !others.contains_key(*name));
+        only.cloned().collect()
+    };
+    for (what, names) in [
+        ("added", only_in(&new, &old)),
+        ("removed", only_in(&old, &new)),
+        ("changed", changed.map(|(name, _)| name.clone()).collect()),
+    ] {
+        println!("  Definitions {what}: {}", names.len());
+        for name in names {
+            println!("    {name}");
+        }
+    }
+}
+
+type DefinitionsByName = std::collections::BTreeMap<String, catalog::CatalogDefinition>;
+
+/// Each definition by its kind and full name, without its time, and with
+/// every text it has by its hash wherever the snapshot keeps it.
+fn definitions_by_name(snapshot: &catalog::CatalogSnapshot) -> DefinitionsByName {
+    let definitions = snapshot.definitions.iter().map(|definition| {
+        let mut definition = definition.clone();
+        definition.last_altered = None;
+        for text in definition.texts_mut() {
+            if let catalog::TextHeld::Inline { text: inline } = &text.held {
+                text.held = crate::definition_store::as_stored(inline);
+            }
+        }
+        let name = &definition.name;
+        let parts = [
+            name.database.as_ref(),
+            name.schema.as_ref(),
+            Some(&name.name),
+        ];
+        let parts: Vec<&str> = parts
+            .into_iter()
+            .flatten()
+            .map(|part| part.name.as_str())
+            .collect();
+        let mut shown = format!(
+            "{} {}{}",
+            definition.kind.name(),
+            parts.join("."),
+            definition.signature.as_deref().unwrap_or_default()
+        );
+        // PostgreSQL lets two tables have a trigger of the same name.
+        if let catalog::DefinitionKind::Trigger { on, .. } = &definition.kind {
+            shown += &format!(" on {on}");
+        }
+        (shown, definition)
+    });
+    definitions.collect()
+}
+
+/// Read every text `snapshot`, the one at `uri`, keeps in the file beside it:
+/// each must be the one the snapshot refers to.
+fn check_definitions(
+    snapshot: &catalog::CatalogSnapshot,
+    uri: &str,
+) -> Result<(), catalog::CatalogError> {
+    let stored = |text: &&catalog::DefinitionText| match text.held {
+        catalog::TextHeld::Stored { .. } => true,
+        catalog::TextHeld::Inline { .. } | catalog::TextHeld::Unavailable { .. } => false,
+    };
+    let mut texts = snapshot
+        .definitions
+        .iter()
+        .flat_map(catalog::CatalogDefinition::texts)
+        .filter(stored)
+        .peekable();
+    if texts.peek().is_none() {
+        return Ok(());
+    }
+    let store = crate::definition_store::ZipStore::beside(Path::new(uri))?;
+    let store = store
+        .as_ref()
+        .map(|store| store as &dyn catalog::DefinitionStore);
+    for text in texts {
+        let _ = text.read(store)?;
+    }
+    Ok(())
+}
+
 pub fn handle_catalog_command(args: &[String], ext: &dyn Extension) {
     // Check for help flag first
     if args.len() >= 3
@@ -367,6 +496,11 @@ pub fn handle_catalog_command(args: &[String], ext: &dyn Extension) {
             println!("  Tables w/ row_count: {}", tables_with_row_count);
             println!("  Tables w/ bytes: {}", tables_with_bytes);
             println!("  Constraints: {}", constraint_count);
+            print_definitions(snapshot);
+            if let Err(e) = check_definitions(snapshot, uri) {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            }
         }
         "diff" => {
             if args.len() < 5 {
@@ -479,6 +613,7 @@ pub fn handle_catalog_command(args: &[String], ext: &dyn Extension) {
             println!("  Columns removed: {}", cols_removed);
             println!("  Constraints added: {}", constraints_added);
             println!("  Constraints removed: {}", constraints_removed);
+            print_definition_changes(old, new);
         }
         "pull" => {
             let mut out: Option<String> = None;
@@ -764,7 +899,11 @@ pub fn handle_catalog_command(args: &[String], ext: &dyn Extension) {
 
                 // The snapshot must load as `analyze --catalog` loads it. An
                 // older schema version usually means an older sidecar ran.
-                if let Err(e) = load_catalog_index_from_uri(&out, provider_name.as_deref(), &None) {
+                let loaded = load_catalog_index_from_uri(&out, provider_name.as_deref(), &None)
+                    .and_then(|index| {
+                        check_definitions(index.snapshot(), &out).map_err(|e| e.to_string())
+                    });
+                if let Err(e) = loaded {
                     eprintln!("Error: the extractor wrote a catalog snapshot that cannot be used.");
                     eprintln!("  Failed to load catalog: {e}");
                     eprintln!("  Using sidecar: {sidecar}");

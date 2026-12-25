@@ -75,6 +75,11 @@ pub fn walk_plan_predicates(plan: &RelPlan, visit: &mut dyn FnMut(&ScalarExpr)) 
             walk_plan_predicates(body, visit);
         }
         RelPlan::Explain { body, .. } => walk_plan_predicates(body, visit),
+        RelPlan::CreateTableForm { template, .. } => {
+            if let Some(t) = template {
+                walk_plan_predicates(t, visit);
+            }
+        }
         RelPlan::CreateAsQuery {
             body: Some(body), ..
         } => walk_plan_predicates(body, visit),
@@ -116,7 +121,6 @@ pub fn walk_plan_predicates(plan: &RelPlan, visit: &mut dyn FnMut(&ScalarExpr)) 
         | RelPlan::Values { .. }
         | RelPlan::TableFunction { .. }
         | RelPlan::CreateAsQuery { body: None, .. }
-        | RelPlan::CreateTableForm { .. }
         | RelPlan::ParseRecovery { .. }
         | RelPlan::Opaque { .. }
         | RelPlan::InvalidInput { .. } => {}

@@ -237,6 +237,7 @@ pub(crate) fn try_parse_create_stream(p: &mut Parser<'_>) -> ParseResult<AstStmt
                 insert_only_span: None,
                 comment_span: None,
                 clone_span,
+                clone_source_span: Some(source_name_span),
             };
             return Ok(AstStmt::CreateStream(Box::new(node)));
         }
@@ -538,6 +539,7 @@ pub(crate) fn try_parse_create_stream(p: &mut Parser<'_>) -> ParseResult<AstStmt
         insert_only_span,
         comment_span,
         clone_span,
+        clone_source_span: None,
     };
 
     Ok(AstStmt::CreateStream(Box::new(node)))

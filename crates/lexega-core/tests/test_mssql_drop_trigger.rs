@@ -6,7 +6,7 @@ use lexega_core::api::analyze_risk_with_policy_config;
 /// Tests for MSSQL DROP TRIGGER statement support.
 ///
 /// Tests cover:
-///   1. Parsing produces AstDropMssqlTrigger (not OpaqueContent)
+///   1. Parsing produces AstDropTrigger (not OpaqueContent)
 ///   2. Formatting preserves semantic tokens
 ///   3. Risk analysis emits TRIG-DROP findings
 use lexega_core::ast::AstStmt;
@@ -35,7 +35,7 @@ fn parse_mssql(sql: &str) -> Vec<AstStmt> {
 
 fn ast_variant_name(stmt: &AstStmt) -> &'static str {
     match stmt {
-        AstStmt::DropMssqlTrigger(_) => "DropMssqlTrigger",
+        AstStmt::DropTrigger(_) => "DropTrigger",
         AstStmt::OpaqueContent { .. } => "OpaqueContent",
         _ => "Other",
     }
@@ -93,22 +93,22 @@ fn analyze_mssql(sql: &str) -> HashSet<String> {
 
 #[test]
 fn test_drop_trigger_simple() {
-    format_verify_and_assert_variant("DROP TRIGGER trg_audit;", "DropMssqlTrigger");
+    format_verify_and_assert_variant("DROP TRIGGER trg_audit;", "DropTrigger");
 }
 
 #[test]
 fn test_drop_trigger_schema_qualified() {
-    format_verify_and_assert_variant("DROP TRIGGER dbo.trg_audit;", "DropMssqlTrigger");
+    format_verify_and_assert_variant("DROP TRIGGER dbo.trg_audit;", "DropTrigger");
 }
 
 #[test]
 fn test_drop_trigger_if_exists() {
-    format_verify_and_assert_variant("DROP TRIGGER IF EXISTS trg_audit;", "DropMssqlTrigger");
+    format_verify_and_assert_variant("DROP TRIGGER IF EXISTS trg_audit;", "DropTrigger");
 }
 
 #[test]
 fn test_drop_trigger_if_exists_schema_qualified() {
-    format_verify_and_assert_variant("DROP TRIGGER IF EXISTS dbo.trg_audit;", "DropMssqlTrigger");
+    format_verify_and_assert_variant("DROP TRIGGER IF EXISTS dbo.trg_audit;", "DropTrigger");
 }
 
 // ============================================================================
@@ -117,23 +117,17 @@ fn test_drop_trigger_if_exists_schema_qualified() {
 
 #[test]
 fn test_drop_trigger_comma_list() {
-    format_verify_and_assert_variant(
-        "DROP TRIGGER trg_one, trg_two, trg_three;",
-        "DropMssqlTrigger",
-    );
+    format_verify_and_assert_variant("DROP TRIGGER trg_one, trg_two, trg_three;", "DropTrigger");
 }
 
 #[test]
 fn test_drop_trigger_comma_list_schema_qualified() {
-    format_verify_and_assert_variant(
-        "DROP TRIGGER dbo.trg_one, sales.trg_two;",
-        "DropMssqlTrigger",
-    );
+    format_verify_and_assert_variant("DROP TRIGGER dbo.trg_one, sales.trg_two;", "DropTrigger");
 }
 
 #[test]
 fn test_drop_trigger_if_exists_comma_list() {
-    format_verify_and_assert_variant("DROP TRIGGER IF EXISTS trg_a, trg_b;", "DropMssqlTrigger");
+    format_verify_and_assert_variant("DROP TRIGGER IF EXISTS trg_a, trg_b;", "DropTrigger");
 }
 
 // ============================================================================
@@ -142,33 +136,30 @@ fn test_drop_trigger_if_exists_comma_list() {
 
 #[test]
 fn test_drop_trigger_on_database() {
-    format_verify_and_assert_variant("DROP TRIGGER trg_ddl ON DATABASE;", "DropMssqlTrigger");
+    format_verify_and_assert_variant("DROP TRIGGER trg_ddl ON DATABASE;", "DropTrigger");
 }
 
 #[test]
 fn test_drop_trigger_on_all_server() {
-    format_verify_and_assert_variant("DROP TRIGGER trg_server ON ALL SERVER;", "DropMssqlTrigger");
+    format_verify_and_assert_variant("DROP TRIGGER trg_server ON ALL SERVER;", "DropTrigger");
 }
 
 #[test]
 fn test_drop_trigger_if_exists_on_database() {
-    format_verify_and_assert_variant(
-        "DROP TRIGGER IF EXISTS trg_ddl ON DATABASE;",
-        "DropMssqlTrigger",
-    );
+    format_verify_and_assert_variant("DROP TRIGGER IF EXISTS trg_ddl ON DATABASE;", "DropTrigger");
 }
 
 #[test]
 fn test_drop_trigger_if_exists_on_all_server() {
     format_verify_and_assert_variant(
         "DROP TRIGGER IF EXISTS trg_srv ON ALL SERVER;",
-        "DropMssqlTrigger",
+        "DropTrigger",
     );
 }
 
 #[test]
 fn test_drop_trigger_comma_on_database() {
-    format_verify_and_assert_variant("DROP TRIGGER trg_a, trg_b ON DATABASE;", "DropMssqlTrigger");
+    format_verify_and_assert_variant("DROP TRIGGER trg_a, trg_b ON DATABASE;", "DropTrigger");
 }
 
 // ============================================================================
@@ -245,20 +236,19 @@ fn test_drop_trigger_multi_statement_evidence() {
 }
 
 // ============================================================================
-// PG DROP TRIGGER still routes correctly (regression)
+// DROP TRIGGER … ON <table> reads the table
 // ============================================================================
 
 #[test]
-fn test_pg_drop_trigger_not_affected() {
-    // PG DROP TRIGGER uses ON table_name syntax — should NOT become DropMssqlTrigger
+fn test_drop_trigger_on_table_reads_the_table() {
+    // `ON orders` names the table the trigger is on, not a scope.
     let sql = "DROP TRIGGER audit_trigger ON orders;";
-    let stmts = parse_mssql(sql); // using mssql dialect, but ON <table> → PG path
-    assert!(!stmts.is_empty());
-    // Should parse as PG trigger (DropPgTrigger), not MSSQL
-    let variant = ast_variant_name(&stmts[0]);
-    assert_ne!(
-        variant, "DropMssqlTrigger",
-        "PG-style DROP TRIGGER ON table should NOT parse as MSSQL. Got: {}",
-        variant
-    );
+    let stmts = parse_mssql(sql);
+    let [AstStmt::DropTrigger(drop)] = stmts.as_slice() else {
+        panic!("expected one DROP TRIGGER, got {stmts:?}");
+    };
+    let Some(lexega_core::ast::AstTriggerOn::Table(table)) = drop.on else {
+        panic!("expected ON <table>, got {:?}", drop.on);
+    };
+    assert_eq!(&sql[table.start as usize..table.end as usize], "orders");
 }

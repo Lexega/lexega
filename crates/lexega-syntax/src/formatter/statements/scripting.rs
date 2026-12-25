@@ -735,7 +735,6 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         | AstStmt::MysqlSet(_)
         | AstStmt::MysqlUnlockTables(_)
         | AstStmt::CreateMssqlTrigger(_)
-        | AstStmt::DropMssqlTrigger(_)
         | AstStmt::MssqlTriggerState(_)
         | AstStmt::Savepoint(_)
         | AstStmt::MssqlBulkInsert(_)
@@ -847,6 +846,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         | AstStmt::AlterService(_)
         | AstStmt::CreateNotebook(_)
         | AstStmt::CreateSnapshot(_)
+        | AstStmt::CreateClassInstance(_)
         | AstStmt::AlterSnapshot(_)
         | AstStmt::CreateContact(_)
         | AstStmt::AlterContact(_)
@@ -908,8 +908,9 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         | AstStmt::AlterSequence(_)
         | AstStmt::CreatePgTrigger(_)
         | AstStmt::PgCreateEventTrigger(_)
+        | AstStmt::PgAlterEventTrigger(_)
         | AstStmt::AlterPgTrigger(_)
-        | AstStmt::DropPgTrigger(_)
+        | AstStmt::DropTrigger(_)
         | AstStmt::CreateDomain(_)
         | AstStmt::AlterDomain(_)
         | AstStmt::DropDomain(_)
@@ -1328,15 +1329,14 @@ fn format_let(
         printer.push_span(ts);
     }
 
+    // `LET name TYPE` gives no value.
+    let Some(op_span) = assign_op_span else {
+        return Ok(());
+    };
     if printer.config().spaces_around_operators {
         printer.space();
     }
-    if let Some(op_span) = assign_op_span {
-        printer.push_span(op_span);
-    } else {
-        printer.push_char(':');
-        printer.push_char('=');
-    }
+    printer.push_span(op_span);
     if printer.config().spaces_around_operators {
         printer.space();
     }

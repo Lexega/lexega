@@ -30,11 +30,12 @@
 //!   COMMENT = 'Restrict by department';
 //! ```
 
-use crate::ast::{AstCreateRowAccessPolicy, AstPolicyParameter, AstStmt};
+use crate::ast::{AstCreateRowAccessPolicy, AstStmt};
 use crate::ast::{AstOrClause, AstOrWord};
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
 use crate::parser::core::Parser;
+use crate::parser::policy_signature::PolicySignature;
 use crate::syntax::SyntaxCreateRowAccessPolicy;
 
 impl<'a> Parser<'a> {
@@ -235,8 +236,12 @@ impl<'a> Parser<'a> {
         }
 
         // Parse signature: (arg_name type, ...)
-        let (signature_span, parameters, lparen_token_id, rparen_token_id) =
-            self.parse_row_access_signature(span)?;
+        let PolicySignature {
+            span: signature_span,
+            parameters,
+            lparen: lparen_token_id,
+            rparen: rparen_token_id,
+        } = self.parse_policy_signature()?;
         span.end = signature_span.end;
 
         // Optional RETURNS BOOLEAN clause
@@ -402,146 +407,6 @@ impl<'a> Parser<'a> {
         // Exit recursion guard
 
         Ok(AstStmt::CreateRowAccessPolicy(Box::new(ast)))
-    }
-
-    /// Parse policy signature: (arg_name type, arg_name type, ...)
-    fn parse_row_access_signature(
-        &mut self,
-        mut span: Span,
-    ) -> ParseResult<(
-        Span,
-        Vec<AstPolicyParameter>,
-        crate::cst::TokenId,
-        crate::cst::TokenId,
-    )> {
-        // Expect opening parenthesis
-        let lparen_tok = self
-            .peek_non_trivia()
-            .ok_or_eof(span, vec!["(".to_string()])?;
-        if !matches!(lparen_tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-            return Err(ParseError::new(
-                lparen_tok.span,
-                ParseErrorKind::InvalidSyntax {
-                    message: format!(
-                        "Expected '(' to start signature, found '{}'",
-                        lparen_tok.lexeme(self.source)
-                    ),
-                },
-            ));
-        }
-        let lparen = self
-            .advance()
-            .expect_invariant("Opening parenthesis should be available after validation");
-        let lparen_token_id = self.last_token_id();
-        let sig_start = lparen.span.start;
-        span.end = lparen.span.end;
-
-        let mut parameters = Vec::new();
-
-        // Parse parameters
-        loop {
-            // Check for closing paren
-            if let Some(tok) = self.peek_non_trivia() {
-                if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
-                    let rparen = self
-                        .advance()
-                        .expect_invariant("Closing parenthesis should be available after peek");
-                    let rparen_token_id = self.last_token_id();
-                    let sig_span = Span {
-                        start: sig_start,
-                        end: rparen.span.end,
-                    };
-                    return Ok((sig_span, parameters, lparen_token_id, rparen_token_id));
-                }
-            }
-
-            // Parse parameter: arg_name arg_type
-            let param_start = self.current_span().start;
-
-            // Parse parameter name
-            let name_tok = self
-                .peek_non_trivia()
-                .ok_or_eof(span, vec!["parameter_name".to_string()])?;
-            if !matches!(name_tok.kind, TokenKind::Identifier { .. }) {
-                return Err(ParseError::new(
-                    name_tok.span,
-                    ParseErrorKind::InvalidSyntax {
-                        message: format!(
-                            "Expected parameter name, found '{}'",
-                            name_tok.lexeme(self.source)
-                        ),
-                    },
-                ));
-            }
-            let name = self
-                .advance()
-                .expect_invariant("Parameter name should be available after validation");
-            let name_span = name.span;
-
-            // Parse parameter type (can be multiple tokens: e.g., VARCHAR(100))
-            let type_start_idx = self.idx;
-            let mut type_span = Span {
-                start: self.current_span().start,
-                end: self.current_span().start,
-            };
-
-            while let Some(tok) = self.peek_non_trivia() {
-                match tok.kind {
-                    TokenKind::Punctuation(Punctuation::Comma)
-                    | TokenKind::Punctuation(Punctuation::RParen) => {
-                        break;
-                    }
-                    _ => {
-                        let t = self.advance().expect_invariant(
-                            "Parameter type token should be available after peek",
-                        );
-                        type_span.end = t.span.end;
-                    }
-                }
-            }
-
-            if self.idx == type_start_idx {
-                return Err(ParseError::new(
-                    name_span,
-                    ParseErrorKind::InvalidSyntax {
-                        message: "Expected parameter type after parameter name".to_string(),
-                    },
-                ));
-            }
-
-            let param_span = Span {
-                start: param_start,
-                end: type_span.end,
-            };
-
-            parameters.push(AstPolicyParameter {
-                node_id: self.id_gen.next(),
-                span: param_span,
-                name_span,
-                type_span,
-            });
-
-            span.end = param_span.end;
-
-            // Check for comma (more parameters) or closing paren
-            if let Some(tok) = self.peek_non_trivia() {
-                if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Comma)) {
-                    self.advance();
-                    continue;
-                } else if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
-                    // Will be handled in next loop iteration
-                    continue;
-                }
-            }
-
-            // If we get here without comma or rparen, something is wrong
-            return Err(ParseError::new(
-                span,
-                ParseErrorKind::InvalidSyntax {
-                    message: "Expected ',' or ')' after parameter".to_string(),
-                },
-            ));
-        }
     }
 
     /// Parse BigQuery-style CREATE ROW ACCESS POLICY.

@@ -22,10 +22,9 @@
 use crate::ast::types::{
     AstAlterExtensionAction, AstAlterPgTrigger, AstAlterSequence, AstAlterType, AstAnalyzeStmt,
     AstColumnRef, AstCommentOn, AstCreateExtension, AstCreateIndex, AstCreatePgTrigger,
-    AstCreateSequence, AstCreateType, AstDoBlock, AstDropPgTrigger, AstExpr, AstExtensionMember,
-    AstIdentifier, AstObjectRef, AstPgAlterExtension, AstStmt, AstVacuum, PgAlterTriggerAction,
-    PgCascadeRestrict, PgDeferrableMode, PgForEachMode, PgReferencingEntry, PgTriggerEvent,
-    PgTriggerEventKind, PgTriggerTiming,
+    AstCreateSequence, AstCreateType, AstDoBlock, AstExpr, AstExtensionMember, AstIdentifier,
+    AstObjectRef, AstPgAlterExtension, AstStmt, AstVacuum, PgAlterTriggerAction, PgDeferrableMode,
+    PgForEachMode, PgReferencingEntry, PgTriggerEvent, PgTriggerEventKind, PgTriggerTiming,
 };
 use crate::ast::AstOrWord;
 use crate::cst::TokenId;
@@ -3371,6 +3370,50 @@ impl<'a> Parser<'a> {
         Ok(AstStmt::CreatePgTrigger(Box::new(ast)))
     }
 
+    /// `ALTER EVENT TRIGGER name { DISABLE | ENABLE [REPLICA | ALWAYS] |
+    /// OWNER TO new_owner | RENAME TO new_name }`, its `ALTER` the current
+    /// token.
+    pub(crate) fn try_parse_alter_pg_event_trigger_stmt(&mut self) -> ParseResult<AstStmt> {
+        use crate::ast::types::AstPgEventTriggerAction as Action;
+        use crate::error::ExpectInvariant;
+        let _depth = self.track_depth("alter_pg_event_trigger")?;
+        let start = self.expect_keyword(Keyword::Alter)?.start;
+        self.skip_trivia();
+        let Some(past) = self.words_end(self.idx, &["EVENT", "TRIGGER"]) else {
+            return Err(ParseError::invalid_statement(
+                self.current_span(),
+                "Expected EVENT TRIGGER after ALTER".to_string(),
+            ));
+        };
+        self.idx = past;
+        let name = self.parse_object_name_span()?;
+        self.skip_trivia();
+        let at = self.idx;
+        let action = if let Some((past, owner)) = self.owner_to_at(at) {
+            self.idx = past;
+            Action::OwnerTo { owner }
+        } else if let Some(past) = self.words_end(at, &["RENAME", "TO"]) {
+            self.idx = past;
+            Action::RenameTo {
+                name: self.parse_object_name_span()?,
+            }
+        } else {
+            Action::State(self.parse_trigger_state_action()?)
+        };
+        let end = self
+            .last_consumed_span()
+            .expect_invariant("the action consumed above")
+            .end;
+        Ok(AstStmt::PgAlterEventTrigger(Box::new(
+            crate::ast::types::AstPgAlterEventTrigger {
+                node_id: self.id_gen.next(),
+                span: Span { start, end },
+                name,
+                action,
+            },
+        )))
+    }
+
     // -----------------------------------------------------------------------
     // CREATE EVENT TRIGGER name
     //   ON event
@@ -4375,133 +4418,5 @@ impl<'a> Parser<'a> {
             action,
         };
         Ok(AstStmt::AlterPgTrigger(Box::new(ast)))
-    }
-
-    // -----------------------------------------------------------------------
-    // DROP TRIGGER [IF EXISTS] name ON table_name [CASCADE | RESTRICT]
-    // -----------------------------------------------------------------------
-
-    pub(crate) fn try_parse_drop_pg_trigger_stmt(&mut self) -> ParseResult<AstStmt> {
-        let _depth = self.track_depth("drop_pg_trigger")?;
-        let start_span = self.current_span();
-
-        // DROP
-        let drop_tok = self
-            .advance()
-            .ok_or_eof(start_span, vec!["DROP".to_string()])?;
-        let drop_keyword = self.last_token_id();
-        let start = drop_tok.span.start;
-
-        // TRIGGER
-        let trigger_tok = self.peek_non_trivia().ok_or_else(|| {
-            crate::error::ParseError::new(
-                self.current_span(),
-                crate::error::ParseErrorKind::InvalidStatement {
-                    message: "Expected TRIGGER keyword".to_string(),
-                },
-            )
-        })?;
-        if !matches!(trigger_tok.kind, TokenKind::Keyword(Keyword::Trigger)) {
-            return Err(crate::error::ParseError::new(
-                trigger_tok.span,
-                crate::error::ParseErrorKind::InvalidStatement {
-                    message: "Expected TRIGGER keyword".to_string(),
-                },
-            ));
-        }
-        self.advance(); // TRIGGER
-        let trigger_keyword = self.last_token_id();
-
-        // Optional: IF EXISTS
-        let mut if_exists = false;
-        let mut if_keyword = None;
-        let mut exists_keyword = None;
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::If)) {
-                self.advance(); // IF
-                if_keyword = Some(self.last_token_id());
-                if let Some(tok2) = self.peek_non_trivia() {
-                    if matches!(tok2.kind, TokenKind::Keyword(Keyword::Exists)) {
-                        self.advance(); // EXISTS
-                        exists_keyword = Some(self.last_token_id());
-                        if_exists = true;
-                    }
-                }
-            }
-        }
-
-        // Trigger name
-        let trigger_name = self.parse_qualified_name_span()?;
-
-        // ON table_name
-        let on_tok = self.peek_non_trivia().ok_or_else(|| {
-            crate::error::ParseError::new(
-                self.current_span(),
-                crate::error::ParseErrorKind::InvalidStatement {
-                    message: "Expected ON keyword after trigger name".to_string(),
-                },
-            )
-        })?;
-        if !matches!(on_tok.kind, TokenKind::Keyword(Keyword::On)) {
-            return Err(crate::error::ParseError::new(
-                on_tok.span,
-                crate::error::ParseErrorKind::InvalidStatement {
-                    message: "Expected ON keyword after trigger name".to_string(),
-                },
-            ));
-        }
-        self.advance(); // ON
-        let on_keyword = self.last_token_id();
-
-        let table_name = self.parse_qualified_name_span()?;
-        let mut end = table_name.end;
-
-        // Optional: CASCADE | RESTRICT (both are Identifiers, not Keywords!)
-        let mut cascade_restrict = None;
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Identifier { .. })
-                && tok.lexeme(self.source).eq_ignore_ascii_case("CASCADE")
-            {
-                let t = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec!["CASCADE".to_string()])?;
-                cascade_restrict = Some(PgCascadeRestrict::Cascade);
-                end = t.span.end;
-            } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                && tok.lexeme(self.source).eq_ignore_ascii_case("RESTRICT")
-            {
-                let t = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec!["RESTRICT".to_string()])?;
-                cascade_restrict = Some(PgCascadeRestrict::Restrict);
-                end = t.span.end;
-            }
-        }
-
-        let stmt_span = Span { start, end };
-
-        // Build CST node
-        let syntax_node = crate::syntax::SyntaxDropPgTriggerStmt {
-            drop_keyword,
-            trigger_keyword,
-            if_keyword,
-            exists_keyword,
-            trigger_name_span: trigger_name,
-            on_keyword,
-            table_name_span: table_name,
-            span: stmt_span,
-        };
-        let syntax_id = self.syntax_arena.alloc_drop_pg_trigger_stmt(syntax_node);
-
-        let ast = AstDropPgTrigger {
-            node_id: self.id_gen.next(),
-            span: stmt_span,
-            syntax_id: Some(syntax_id),
-            if_exists,
-            trigger_name,
-            table_name,
-            cascade_restrict,
-        };
-        Ok(AstStmt::DropPgTrigger(Box::new(ast)))
     }
 }

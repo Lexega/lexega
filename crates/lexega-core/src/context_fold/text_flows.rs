@@ -8,13 +8,25 @@
 use crate::context_fold::text_effects::{may_run_sql_text, names_builtin_function};
 use crate::context_fold::variables::{variable_key, FlowVariable, VariableNames, VariableScope};
 use crate::dynamic_bodies::{creates_routine, definition_unread};
+pub(crate) use crate::ir::dynamic_sql::{called_by_value, CalledByValue};
 use crate::routines::{bound_argument, routine_name, ParameterPlace};
-use crate::{analyzer, ast, dialect, driver, facts, ir, lexer, run_bodies, IdentKey};
+use crate::{analyzer, ast, dialect, facts, ir, lexer, run_bodies, IdentKey};
+use lexega_syntax::secrets::{Naming, SecretPlace};
 
 /// The text of a call's argument a routine runs ([`TextFlows::arguments_run`]):
 /// where the call's statement starts, the scope of its variables, the
 /// pieces of the text run.
 pub(super) type ArgumentText = (u32, VariableScope, Vec<ir::dynamic_sql::TextPiece>);
+
+/// A call's argument run as an operating-system command: where the call's
+/// statement starts, the scope of its variables, where the argument is
+/// written, and the pieces of its text.
+pub(super) struct CommandArgument {
+    pub(super) at: u32,
+    pub(super) scope: VariableScope,
+    pub(super) argument: lexer::token::Span,
+    pub(super) pieces: Vec<ir::dynamic_sql::TextPiece>,
+}
 
 /// The ways a text is written into the SQL text a statement runs: as that
 /// whole text, as an operand of the concatenation that builds it, and as a
@@ -26,6 +38,9 @@ struct RunWays {
     quoted: bool,
     /// It names the routine a statement runs (`EXEC @proc`).
     target: bool,
+    /// As the whole text of an operating-system command (`EXEC xp_cmdshell
+    /// @command`); written into one, it is an operand.
+    command: bool,
 }
 
 impl RunWays {
@@ -36,11 +51,12 @@ impl RunWays {
             operand: !variable.whole && !variable.quoted,
             quoted: !variable.whole && variable.quoted,
             target: false,
+            command: false,
         }
     }
 
     fn is_empty(self) -> bool {
-        !(self.whole || self.operand || self.quoted || self.target)
+        !(self.whole || self.operand || self.quoted || self.target || self.command)
     }
 
     fn union(self, other: Self) -> Self {
@@ -49,6 +65,7 @@ impl RunWays {
             operand: self.operand || other.operand,
             quoted: self.quoted || other.quoted,
             target: self.target || other.target,
+            command: self.command || other.command,
         }
     }
 
@@ -61,6 +78,7 @@ impl RunWays {
             operand: self.operand || self.whole,
             quoted: self.quoted,
             target: false,
+            command: false,
         }
     }
 
@@ -102,14 +120,14 @@ impl CreatedRoutine {
 /// Where the calls of a script bind arguments to routine parameters
 /// ([`TextFlows::arguments_run`]).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct BoundArguments {
+pub struct BoundArguments {
     /// Each argument bound to each parameter of a routine the script
     /// defines.
     pub(super) parameters: std::collections::BTreeMap<FlowVariable, Vec<lexer::token::Span>>,
     /// Each argument bound to a parameter of a routine another script
     /// defines that takes a secret: its name says so, or the routine writes
     /// it where a secret's value goes ([`facts::reasoning::ParameterRun::secret`]).
-    pub(super) secret_elsewhere: Vec<lexer::token::Span>,
+    pub(super) secret_elsewhere: Vec<SecretPlace>,
 }
 
 /// A call of a named routine ([`TextFlows`]): whether it is a statement
@@ -132,7 +150,7 @@ pub(crate) struct ScriptCall<'a> {
     /// The call's span ([`ir::dynamic_sql::RoutineCall::span`]).
     pub(super) span: lexer::token::Span,
     /// How many times it runs in one run of the statement.
-    pub(super) runs: driver::SiteRuns,
+    pub(super) runs: crate::statement_runs::SiteRuns,
     pub(super) arguments: Vec<(Option<IdentKey>, Option<&'a ast::AstExpr>)>,
     /// The value of each argument that is one string literal, in order.
     texts: Vec<Option<String>>,
@@ -168,14 +186,14 @@ impl ScriptCall<'_> {
     }
 }
 
-/// What [`script_context_fold`] reads of the routines a script creates
+/// What a script's fold reads of the routines a script creates
 /// and calls: which variable's text each variable's value writes, which
 /// variables the statements that run SQL text run, and each call. A call
 /// writes each argument to the parameter it is bound to, by name or by
 /// position, as an assignment does; a routine runs a parameter where its
 /// text reaches the text a statement of its body runs.
 #[derive(Default)]
-pub(super) struct TextFlows<'a> {
+pub struct TextFlows<'a> {
     pub(super) routines: Vec<CreatedRoutine>,
     /// The routines by the last part of their name.
     pub(super) named: std::collections::BTreeMap<IdentKey, Vec<usize>>,
@@ -217,18 +235,18 @@ enum AssignedShape {
 }
 
 /// A run of SQL text a statement of the script makes, as the fold reads
-/// it ([`ScriptContextFold::runs`]).
+/// it.
 #[derive(Debug, Clone)]
-pub(crate) struct ScriptRun {
+pub struct ScriptRun {
     /// The statement that makes it.
-    pub(crate) owner: lexer::token::Span,
+    pub owner: lexer::token::Span,
     /// Its text, or why no reading reads it.
-    pub(crate) text: ScriptRunText,
+    pub text: ScriptRunText,
 }
 
 /// The text of a [`ScriptRun`].
 #[derive(Debug, Clone)]
-pub(crate) enum ScriptRunText {
+pub enum ScriptRunText {
     /// Text written as pieces.
     Written(WrittenRun),
     /// Text no reading reads: a staged file, the rows of a query, an
@@ -241,7 +259,7 @@ pub(crate) enum ScriptRunText {
 
 /// What names the routine a [`ScriptRun`] runs.
 #[derive(Debug, Clone)]
-pub(crate) enum TargetRun {
+pub enum TargetRun {
     /// A variable's value (`EXEC @proc`): where that value comes from.
     Variable(Option<BodyText>),
     /// `IDENTIFIER(…)` written as the routine's name, at `name`, read under
@@ -251,7 +269,7 @@ pub(crate) enum TargetRun {
 
 /// Text a [`ScriptRun`] writes as pieces.
 #[derive(Debug, Clone)]
-pub(crate) struct WrittenRun {
+pub struct WrittenRun {
     pub(crate) pieces: Vec<ir::dynamic_sql::TextPiece>,
     /// What runs it.
     pub(crate) origin: run_bodies::RunOrigin,
@@ -279,43 +297,6 @@ pub(super) enum PendingRun {
     IdentifierTarget(lexer::token::Span),
     /// Why no reading reads it.
     NotRead(analyzer::RunUnread),
-}
-
-/// What names the routine `stmt` calls where a value may: the variable of
-/// `EXEC @proc`, or the `IDENTIFIER(…)` name of `CALL IDENTIFIER(…)`;
-/// `None` for a routine named as written.
-pub(crate) fn called_by_value(stmt: &ast::AstStmt) -> Option<CalledByValue<'_>> {
-    if let ast::AstStmt::MssqlExec(e) = stmt {
-        return match e.target {
-            ast::AstExecTarget::Variable { span } => {
-                Some(CalledByValue::Variable { exec: e, span })
-            }
-            ast::AstExecTarget::Text | ast::AstExecTarget::Procedure { .. } => None,
-        };
-    }
-    if let ast::AstStmt::Call {
-        procedure_name_span,
-        procedure_name,
-        ..
-    } = stmt
-    {
-        return procedure_name
-            .as_deref()
-            .map(|name| CalledByValue::Identifier(*procedure_name_span, name));
-    }
-    None
-}
-
-/// What names a routine a statement calls ([`called_by_value`]).
-pub(crate) enum CalledByValue<'s> {
-    /// A variable, at this span, in T-SQL's `EXEC @p …`.
-    Variable {
-        exec: &'s ast::AstMssqlExec,
-        span: lexer::token::Span,
-    },
-    /// A name written with `IDENTIFIER(…)`, at this span, as the parser
-    /// read its parts.
-    Identifier(lexer::token::Span, &'s ast::AstIdentifierName),
 }
 
 /// The variable whose whole text the name `name`, written as one
@@ -346,20 +327,13 @@ pub(super) fn run_whole_variable(
     scope: VariableScope,
     pieces: &[ir::dynamic_sql::TextPiece],
 ) -> Option<FlowVariable> {
-    match pieces {
-        [ir::dynamic_sql::TextPiece::Variable {
-            name,
-            quoting: ir::dynamic_sql::HoleQuoting::Raw,
-            session,
-            ..
-        }] => names.variable(scope, name, *session),
-        _ => None,
-    }
+    let (name, session) = ir::dynamic_sql::whole_variable(pieces)?;
+    names.variable(scope, &name, session)
 }
 
 /// Where the text a statement runs, held by a variable, comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BodyText {
+pub enum BodyText {
     /// Every value that reaches it is one parameter's.
     Parameter,
     /// A row a query returns reaches it.
@@ -372,10 +346,10 @@ pub(crate) enum BodyText {
 
 impl<'a> TextFlows<'a> {
     /// The scope of the variables of a statement that starts at `at` in
-    /// `batch`, the statements before it read: the routine whose body holds
+    /// the batch that starts at `batch`, the statements before it read: the routine whose body holds
     /// it, else the batch. `open` holds the routines whose bodies may hold
     /// it, innermost last, and loses those that end before `at`.
-    pub(super) fn scope_at(&self, open: &mut Vec<usize>, at: u32, batch: usize) -> VariableScope {
+    pub(super) fn scope_at(&self, open: &mut Vec<usize>, at: u32, batch: u32) -> VariableScope {
         while open
             .last()
             .and_then(|&id| self.routines.get(id))
@@ -383,9 +357,21 @@ impl<'a> TextFlows<'a> {
         {
             open.pop();
         }
-        match open.last() {
-            Some(&id) => VariableScope::Routine(id),
+        match open.last().and_then(|&id| self.routines.get(id)) {
+            Some(routine) => VariableScope::Routine(routine.span.start),
             None => VariableScope::Batch(batch),
+        }
+    }
+
+    /// The routine whose variables live in `scope`, by its place; `None` for
+    /// a scope that is no routine's own.
+    fn routine_of(&self, scope: VariableScope) -> Option<usize> {
+        match scope {
+            VariableScope::Routine(start) => self
+                .routines
+                .iter()
+                .position(|routine| routine.span.start == start),
+            VariableScope::Session | VariableScope::Batch(_) | VariableScope::Block(_) => None,
         }
     }
 
@@ -429,8 +415,10 @@ impl<'a> TextFlows<'a> {
                 ir::dynamic_sql::TextPiece::Value { .. } => AssignedShape::Value,
                 ir::dynamic_sql::TextPiece::Variable { .. }
                 | ir::dynamic_sql::TextPiece::QuotedLiteral(_)
+                | ir::dynamic_sql::TextPiece::QuotedName(_)
                 | ir::dynamic_sql::TextPiece::TemplateText { .. }
                 | ir::dynamic_sql::TextPiece::Verbatim(_)
+                | ir::dynamic_sql::TextPiece::Character { .. }
                 | ir::dynamic_sql::TextPiece::Rewritten { .. }
                 | ir::dynamic_sql::TextPiece::Choice { .. }
                 | ir::dynamic_sql::TextPiece::Break => AssignedShape::Built,
@@ -563,13 +551,9 @@ impl<'a> TextFlows<'a> {
     /// Whether `variable` is a parameter of the routine whose variable it is.
     pub(super) fn is_parameter(&self, variable: &FlowVariable) -> bool {
         let (scope, key) = variable;
-        match scope {
-            VariableScope::Routine(id) => self
-                .routines
-                .get(*id)
-                .is_some_and(|routine| routine.names(key)),
-            VariableScope::Session | VariableScope::Batch(_) => false,
-        }
+        self.routine_of(*scope)
+            .and_then(|id| self.routines.get(id))
+            .is_some_and(|routine| routine.names(key))
     }
 
     /// Whether `variable` is a parameter of the routine whose body runs it
@@ -577,12 +561,11 @@ impl<'a> TextFlows<'a> {
     /// assignment wrote, not the call's.
     fn parameter_assigned_before(&self, variable: &FlowVariable, at: u32) -> bool {
         let (scope, key) = variable;
-        let id = match scope {
-            VariableScope::Routine(id) => id,
-            VariableScope::Session | VariableScope::Batch(_) => return false,
+        let Some(id) = self.routine_of(*scope) else {
+            return false;
         };
         self.routines
-            .get(*id)
+            .get(id)
             .is_some_and(|routine| routine.names(key))
             && self
                 .first_assigned
@@ -697,313 +680,35 @@ impl<'a> TextFlows<'a> {
     /// ([`ArgumentsRun`]).
     pub(super) fn arguments_run(
         self,
+        uses: ArgumentUses,
         names: VariableNames<'_>,
         dialect: &dyn dialect::Dialect,
-        elsewhere: &dyn facts::reasoning::Reasoning,
         given_back: &dyn Fn(&FlowVariable) -> bool,
     ) -> ArgumentsRun {
-        use ir::dynamic_sql::TextPiece;
-        // Each argument bound to a parameter that takes a secret of a
-        // routine another script defines.
-        let mut secret_elsewhere: Vec<lexer::token::Span> = Vec::new();
-        // Each argument a parameter is bound to, as (call, argument).
-        // The script's routines each call binds to, by their places.
-        let mut bound_to: std::collections::BTreeMap<usize, Vec<usize>> =
-            std::collections::BTreeMap::new();
-        let mut bound: std::collections::BTreeMap<FlowVariable, Vec<(usize, usize)>> =
-            std::collections::BTreeMap::new();
-        // The calls a name binds to more than one routine of (a bare name
-        // over routines of several schemas, a routine several scripts
-        // define): their arguments are masked as the routines run them, and
-        // none is read as the statements run.
-        let mut ambiguous: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-        // Those whose name binds only to routines of the script, several of
-        // them: which runs is the paths' ([`ScriptContextFold::place_bound_runs`]).
-        let mut by_path: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-        // How each argument is run by a routine the script does not define.
-        let mut outside: std::collections::BTreeMap<(usize, usize), RunWays> =
-            std::collections::BTreeMap::new();
-        // The arguments a routine of the dialect runs as SQL.
-        let mut system_runs: std::collections::BTreeSet<(usize, usize)> =
-            std::collections::BTreeSet::new();
-        // The dialect's functions, read once the first call needs them.
-        for (c, call) in self.calls.iter().enumerate() {
-            let Some(last) = call.name.last() else {
-                continue;
-            };
-            let mut routines_bound = 0usize;
-            for &id in self.named.get(last).into_iter().flatten() {
-                let Some(routine) = self.routines.get(id) else {
-                    continue;
-                };
-                if !ir::lower::routine_names_agree(&routine.name, &call.name) {
-                    continue;
-                }
-                routines_bound += 1;
-                bound_to.entry(c).or_default().push(id);
-                // A routine whose body was not read may run any argument.
-                if routine.unread {
-                    for argument in 0..call.arguments.len() {
-                        outside.entry((c, argument)).or_default().operand = true;
-                    }
-                }
-                let places = call.places(routine, dialect);
-                for (position, (param, _)) in routine.params.iter().enumerate() {
-                    let Some(param) = param else {
-                        continue;
-                    };
-                    for argument in call.bound_arguments(&places, position) {
-                        bound
-                            .entry((VariableScope::Routine(id), param.clone()))
-                            .or_default()
-                            .push((c, argument));
-                    }
-                }
-            }
-            let definitions = elsewhere.routines_elsewhere(&call.name);
-            routines_bound += definitions.len();
-            if definitions.iter().any(|definition| definition.unread) {
-                for argument in 0..call.arguments.len() {
-                    outside.entry((c, argument)).or_default().operand = true;
-                }
-            }
-            for definition in &definitions {
-                // A definition another script holds gives its parameters in
-                // the order declared, each with how its mode takes a place.
-                let places: Vec<ParameterPlace<'_>> = definition
-                    .parameters
-                    .iter()
-                    .map(|param| ParameterPlace {
-                        name: param.name.as_ref(),
-                        place: param.binding.place(call.statement),
-                    })
-                    .collect();
-                for (position, param) in definition.parameters.iter().enumerate() {
-                    let named_secret = param
-                        .name
-                        .as_ref()
-                        .is_some_and(|name| lexega_syntax::secrets::is_secret_name(name.as_str()));
-                    if named_secret || param.secret {
-                        let values = call
-                            .bound_arguments(&places, position)
-                            .into_iter()
-                            .filter_map(|argument| call.arguments.get(argument))
-                            .filter_map(|(_, value)| *value);
-                        secret_elsewhere.extend(values.map(|value| value.span()));
-                    }
-                    let how = match param.run {
-                        Some(facts::reasoning::ArgumentRun::Whole) => RunWays {
-                            whole: true,
-                            ..RunWays::default()
-                        },
-                        Some(facts::reasoning::ArgumentRun::WrittenInto) => RunWays {
-                            operand: true,
-                            ..RunWays::default()
-                        },
-                        None => continue,
-                    };
-                    for argument in call.bound_arguments(&places, position) {
-                        let now = outside.entry((c, argument)).or_default();
-                        *now = now.union(how);
-                    }
-                }
-            }
-            // A routine the dialect defines does with each argument what it
-            // states, an argument it runs as SQL text read as text the call
-            // runs. What cannot be established is withheld: a routine the
-            // run holds no definition of may run any argument it is called
-            // with, and a function too where a function a user defines can
-            // run SQL text and the dialect defines none of its name.
-            if routines_bound == 0 {
-                let uses = match system_routine_uses(call, dialect) {
-                    Some(uses) => uses,
-                    None if call.statement
-                        || (may_run_sql_text(dialect, call.table)
-                            && !names_builtin_function(&call.name, dialect)) =>
-                    {
-                        vec![(None, None); call.arguments.len()]
-                    }
-                    None => Vec::new(),
-                };
-                for (argument, (reads, masked)) in uses.into_iter().enumerate() {
-                    let how = match (reads, masked) {
-                        (
-                            Some(
-                                dialect::ArgumentUse::Value
-                                | dialect::ArgumentUse::Server
-                                | dialect::ArgumentUse::Name
-                                | dialect::ArgumentUse::Flag
-                                | dialect::ArgumentUse::ConnectionString,
-                            ),
-                            _,
-                        ) => continue,
-                        (
-                            Some(
-                                dialect::ArgumentUse::RunsSql
-                                | dialect::ArgumentUse::RunsSqlRemotely
-                                | dialect::ArgumentUse::RunsSqlInJob
-                                | dialect::ArgumentUse::RunsSqlInOwnSession,
-                            ),
-                            _,
-                        ) => {
-                            system_runs.insert((c, argument));
-                            RunWays {
-                                whole: true,
-                                ..RunWays::default()
-                            }
-                        }
-                        // The forms the call fits read the argument apart,
-                        // as a name, an option, a connection or SQL text it
-                        // runs: masked as the SQL text, which masks the most
-                        // of those, and not read as statements.
-                        (
-                            None,
-                            Some(
-                                dialect::ArgumentUse::RunsSql
-                                | dialect::ArgumentUse::RunsSqlRemotely
-                                | dialect::ArgumentUse::RunsSqlInJob
-                                | dialect::ArgumentUse::RunsSqlInOwnSession,
-                            ),
-                        ) => RunWays {
-                            whole: true,
-                            ..RunWays::default()
-                        },
-                        (None, Some(dialect::ArgumentUse::ConnectionString)) => continue,
-                        (
-                            Some(dialect::ArgumentUse::Command | dialect::ArgumentUse::Credential),
-                            _,
-                        )
-                        | (
-                            None,
-                            Some(
-                                dialect::ArgumentUse::Value
-                                | dialect::ArgumentUse::Server
-                                | dialect::ArgumentUse::Name
-                                | dialect::ArgumentUse::Flag
-                                | dialect::ArgumentUse::Command
-                                | dialect::ArgumentUse::Credential,
-                            )
-                            | None,
-                        ) => RunWays {
-                            operand: true,
-                            ..RunWays::default()
-                        },
-                    };
-                    let now = outside.entry((c, argument)).or_default();
-                    *now = now.union(how);
-                }
-            }
-            if routines_bound > 1 {
-                ambiguous.insert(c);
-            }
-            if definitions.is_empty() && bound_to.get(&c).is_some_and(|ids| ids.len() > 1) {
-                by_path.insert(c);
-            }
-        }
-        // Where each argument bound to each parameter is written.
-        let parameters = bound
-            .iter()
-            .map(|(param, arguments)| {
-                let spans = arguments
-                    .iter()
-                    .filter_map(|&(c, a)| {
-                        self.calls
-                            .get(c)
-                            .and_then(|call| call.arguments.get(a))
-                            .and_then(|(_, value)| *value)
-                            .map(|value| value.span())
-                    })
-                    .collect();
-                (param.clone(), spans)
-            })
-            .collect();
-        let parameter_arguments = BoundArguments {
-            parameters,
-            secret_elsewhere,
-        };
+        let ArgumentUses {
+            bound_to,
+            bound,
+            ambiguous,
+            by_path,
+            outside,
+            system_runs,
+            parameters: parameter_arguments,
+            mut texts,
+            ways,
+            run_here: _,
+        } = uses;
         if bound.is_empty() && outside.is_empty() {
             return ArgumentsRun {
                 bound: parameter_arguments,
                 ..ArgumentsRun::default()
             };
         }
-        let mut texts: std::collections::BTreeMap<(usize, usize), Vec<TextPiece>> =
-            std::collections::BTreeMap::new();
-        let mut text_of = |(c, a): (usize, usize)| -> Vec<TextPiece> {
-            texts
-                .entry((c, a))
-                .or_insert_with(|| {
-                    self.calls
-                        .get(c)
-                        .and_then(|call| call.arguments.get(a))
-                        .and_then(|(_, value)| *value)
-                        .map(|value| ir::dynamic_sql::text_pieces(value, names.sql, dialect))
-                        .unwrap_or_default()
-                })
-                .clone()
+        let mut text_of = |(c, a): (usize, usize)| {
+            self.calls
+                .get(c)
+                .map(|call| texts.of(call, (c, a), names, dialect))
+                .unwrap_or_default()
         };
-        // How each variable's text is run, grown from the statements that
-        // run text until nothing grows.
-        let mut ways: std::collections::BTreeMap<FlowVariable, RunWays> =
-            std::collections::BTreeMap::new();
-        let mut pending: Vec<FlowVariable> = Vec::new();
-        fn reach(
-            ways: &mut std::collections::BTreeMap<FlowVariable, RunWays>,
-            pending: &mut Vec<FlowVariable>,
-            variable: FlowVariable,
-            how: RunWays,
-        ) {
-            let now = ways.entry(variable.clone()).or_default();
-            let grown = now.union(how);
-            if grown != *now {
-                *now = grown;
-                pending.push(variable);
-            }
-        }
-        for (variable, how, at) in &self.runs {
-            let how = if self.parameter_assigned_before(variable, *at) {
-                how.written_into()
-            } else {
-                *how
-            };
-            reach(&mut ways, &mut pending, variable.clone(), how);
-        }
-        // A variable an argument run outside the script writes is run as the
-        // argument is.
-        for (&(c, a), how) in &outside {
-            let Some(scope) = self.calls.get(c).map(|call| call.scope) else {
-                continue;
-            };
-            for written in ir::dynamic_sql::executed_variables(&text_of((c, a))) {
-                if let Some(variable) = names.variable(scope, &written.name, written.session) {
-                    reach(&mut ways, &mut pending, variable, how.carried_to(&written));
-                }
-            }
-        }
-        while let Some(variable) = pending.pop() {
-            let how = ways.get(&variable).copied().unwrap_or_default();
-            for (written, as_written, at) in self.written.get(&variable).into_iter().flatten() {
-                // A parameter assigned before its text is written into
-                // another variable's gives it what the assignment wrote.
-                let carried = how.carried_to(as_written);
-                let carried = if self.parameter_assigned_before(written, *at) {
-                    carried.written_into()
-                } else {
-                    carried
-                };
-                reach(&mut ways, &mut pending, written.clone(), carried);
-            }
-            for &(c, a) in bound.get(&variable).into_iter().flatten() {
-                let Some(scope) = self.calls.get(c).map(|call| call.scope) else {
-                    continue;
-                };
-                for written in ir::dynamic_sql::executed_variables(&text_of((c, a))) {
-                    if let Some(variable) = names.variable(scope, &written.name, written.session) {
-                        reach(&mut ways, &mut pending, variable, how.carried_to(&written));
-                    }
-                }
-            }
-        }
         // Each argument run, with every way a routine called runs it.
         // The arguments a routine the script does not define runs.
         let run_outside: std::collections::BTreeSet<(usize, usize)> =
@@ -1019,10 +724,7 @@ impl<'a> TextFlows<'a> {
             if how.is_empty() {
                 continue;
             }
-            let routine = match param.0 {
-                VariableScope::Routine(id) => Some(id),
-                VariableScope::Session | VariableScope::Batch(_) => None,
-            };
+            let routine = self.routine_of(param.0);
             for &argument in arguments {
                 let now = run.entry(argument).or_default();
                 *now = now.union(how);
@@ -1037,7 +739,9 @@ impl<'a> TextFlows<'a> {
             }
         }
         // The text of an argument a routine runs, as a run of the call.
-        let argument_run = |call: &ScriptCall<'_>, text: Vec<TextPiece>, origin| {
+        let argument_run = |call: &ScriptCall<'_>,
+                            text: Vec<ir::dynamic_sql::TextPiece>,
+                            origin| {
             let variable = run_whole_variable(names, call.scope, &text);
             ScriptRun {
                 owner: call.owner,
@@ -1057,6 +761,7 @@ impl<'a> TextFlows<'a> {
             .collect();
         let mut out = Vec::new();
         let mut may_run = Vec::new();
+        let mut commands = Vec::new();
         let mut bound_runs: Vec<BoundRun> = Vec::new();
         for ((c, a), how) in run {
             let Some(call) = self.calls.get(c) else {
@@ -1064,6 +769,15 @@ impl<'a> TextFlows<'a> {
             };
             let (at, scope) = (call.at, call.scope);
             let text = text_of((c, a));
+            if how.command {
+                let argument = call.arguments.get(a).and_then(|(_, value)| *value);
+                commands.extend(argument.map(|argument| CommandArgument {
+                    at,
+                    scope,
+                    argument: argument.span(),
+                    pieces: text.clone(),
+                }));
+            }
             let bound_here = bound_to.get(&c).cloned().unwrap_or_default();
             let path_decides = by_path.contains(&c) && !run_outside.contains(&(c, a));
             // A run only the script's routines make is one where a path to
@@ -1150,10 +864,365 @@ impl<'a> TextFlows<'a> {
         ArgumentsRun {
             run: out,
             may_run,
+            commands,
+            command_parameters: ways
+                .into_iter()
+                .filter(|(variable, how)| how.command && self.is_parameter(variable))
+                .map(|(variable, _)| variable)
+                .collect(),
             routine_runs,
             bound_runs,
             bound: parameter_arguments,
         }
+    }
+
+    /// What binds to and runs each argument of the script's calls, and how
+    /// the text of each variable is run, for [`Self::arguments_run`].
+    pub(super) fn argument_uses(
+        &self,
+        names: VariableNames<'_>,
+        dialect: &dyn dialect::Dialect,
+        elsewhere: &dyn facts::reasoning::Reasoning,
+    ) -> ArgumentUses {
+        // Each argument bound to a parameter that takes a secret of a
+        // routine another script defines.
+        let mut secret_elsewhere: Vec<SecretPlace> = Vec::new();
+        // Each argument a parameter is bound to, as (call, argument).
+        // The script's routines each call binds to, by their places.
+        let mut bound_to: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        let mut bound: std::collections::BTreeMap<FlowVariable, Vec<(usize, usize)>> =
+            std::collections::BTreeMap::new();
+        // The calls a name binds to more than one routine of (a bare name
+        // over routines of several schemas, a routine several scripts
+        // define): their arguments are masked as the routines run them, and
+        // none is read as the statements run.
+        let mut ambiguous: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        // Those whose name binds only to routines of the script, several of
+        // them: which runs is the paths'.
+        let mut by_path: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        // How each argument is run by a routine the script does not define.
+        let mut outside: std::collections::BTreeMap<(usize, usize), RunWays> =
+            std::collections::BTreeMap::new();
+        // The arguments a routine of the dialect runs as SQL.
+        let mut system_runs: std::collections::BTreeSet<(usize, usize)> =
+            std::collections::BTreeSet::new();
+        // The dialect's functions, read once the first call needs them.
+        for (c, call) in self.calls.iter().enumerate() {
+            let Some(last) = call.name.last() else {
+                continue;
+            };
+            let mut routines_bound = 0usize;
+            for &id in self.named.get(last).into_iter().flatten() {
+                let Some(routine) = self.routines.get(id) else {
+                    continue;
+                };
+                if !ir::lower::routine_names_agree(&routine.name, &call.name) {
+                    continue;
+                }
+                routines_bound += 1;
+                bound_to.entry(c).or_default().push(id);
+                // A routine whose body was not read may run any argument.
+                if routine.unread {
+                    for argument in 0..call.arguments.len() {
+                        outside.entry((c, argument)).or_default().operand = true;
+                    }
+                }
+                let places = call.places(routine, dialect);
+                for (position, (param, _)) in routine.params.iter().enumerate() {
+                    let Some(param) = param else {
+                        continue;
+                    };
+                    for argument in call.bound_arguments(&places, position) {
+                        bound
+                            .entry((VariableScope::Routine(routine.span.start), param.clone()))
+                            .or_default()
+                            .push((c, argument));
+                    }
+                }
+            }
+            let definitions = elsewhere.routines_elsewhere(&call.name);
+            routines_bound += definitions.len();
+            if definitions.iter().any(|definition| definition.unread) {
+                for argument in 0..call.arguments.len() {
+                    outside.entry((c, argument)).or_default().operand = true;
+                }
+            }
+            for definition in &definitions {
+                // A definition another script holds gives its parameters in
+                // the order declared, each with how its mode takes a place.
+                let places: Vec<ParameterPlace<'_>> = definition
+                    .parameters
+                    .iter()
+                    .map(|param| ParameterPlace {
+                        name: param.name.as_ref(),
+                        place: param.binding.place(call.statement),
+                    })
+                    .collect();
+                for (position, param) in definition.parameters.iter().enumerate() {
+                    let naming = param
+                        .name
+                        .as_ref()
+                        .map_or(Naming::Plain, |name| Naming::of(name.as_str()))
+                        .max(param.secret);
+                    if naming != Naming::Plain {
+                        let values = call
+                            .bound_arguments(&places, position)
+                            .into_iter()
+                            .filter_map(|argument| call.arguments.get(argument))
+                            .filter_map(|(_, value)| *value);
+                        secret_elsewhere.extend(values.map(|value| SecretPlace {
+                            at: value.span(),
+                            naming,
+                        }));
+                    }
+                    let (whole, operand) = match param.run {
+                        Some(facts::reasoning::ArgumentRun::Whole) => (true, false),
+                        Some(facts::reasoning::ArgumentRun::WrittenInto) => (false, true),
+                        None => (false, false),
+                    };
+                    let how = RunWays {
+                        whole,
+                        operand,
+                        command: param.command,
+                        ..RunWays::default()
+                    };
+                    if how.is_empty() {
+                        continue;
+                    }
+                    for argument in call.bound_arguments(&places, position) {
+                        let now = outside.entry((c, argument)).or_default();
+                        *now = now.union(how);
+                    }
+                }
+            }
+            // A routine the dialect defines does with each argument what it
+            // states, an argument it runs as SQL text read as text the call
+            // runs. What cannot be established is withheld: a routine the
+            // run holds no definition of may run any argument it is called
+            // with, and a function too where a function a user defines can
+            // run SQL text and the dialect defines none of its name.
+            if routines_bound == 0 {
+                let uses = match system_routine_uses(call, dialect) {
+                    Some(uses) => uses,
+                    None if call.statement
+                        || (may_run_sql_text(dialect, call.table)
+                            && !names_builtin_function(&call.name, dialect)) =>
+                    {
+                        vec![(None, None); call.arguments.len()]
+                    }
+                    None => Vec::new(),
+                };
+                for (argument, (reads, masked)) in uses.into_iter().enumerate() {
+                    let how = match (reads, masked) {
+                        (
+                            Some(
+                                dialect::ArgumentUse::Value
+                                | dialect::ArgumentUse::Server
+                                | dialect::ArgumentUse::Name
+                                | dialect::ArgumentUse::Flag
+                                | dialect::ArgumentUse::ConnectionString,
+                            ),
+                            _,
+                        ) => continue,
+                        (
+                            Some(
+                                dialect::ArgumentUse::RunsSql
+                                | dialect::ArgumentUse::RunsSqlRemotely
+                                | dialect::ArgumentUse::RunsSqlInJob
+                                | dialect::ArgumentUse::RunsSqlInOwnSession,
+                            ),
+                            _,
+                        ) => {
+                            system_runs.insert((c, argument));
+                            RunWays {
+                                whole: true,
+                                ..RunWays::default()
+                            }
+                        }
+                        // The forms the call fits read the argument apart,
+                        // as a name, an option, a connection or SQL text it
+                        // runs: masked as the SQL text, which masks the most
+                        // of those, and not read as statements.
+                        (
+                            None,
+                            Some(
+                                dialect::ArgumentUse::RunsSql
+                                | dialect::ArgumentUse::RunsSqlRemotely
+                                | dialect::ArgumentUse::RunsSqlInJob
+                                | dialect::ArgumentUse::RunsSqlInOwnSession,
+                            ),
+                        ) => RunWays {
+                            whole: true,
+                            ..RunWays::default()
+                        },
+                        (None, Some(dialect::ArgumentUse::ConnectionString)) => continue,
+                        (Some(dialect::ArgumentUse::Command), _)
+                        | (None, Some(dialect::ArgumentUse::Command)) => RunWays {
+                            operand: true,
+                            command: true,
+                            ..RunWays::default()
+                        },
+                        (Some(dialect::ArgumentUse::Credential), _)
+                        | (
+                            None,
+                            Some(
+                                dialect::ArgumentUse::Value
+                                | dialect::ArgumentUse::Server
+                                | dialect::ArgumentUse::Name
+                                | dialect::ArgumentUse::Flag
+                                | dialect::ArgumentUse::Credential,
+                            )
+                            | None,
+                        ) => RunWays {
+                            operand: true,
+                            ..RunWays::default()
+                        },
+                    };
+                    let now = outside.entry((c, argument)).or_default();
+                    *now = now.union(how);
+                }
+            }
+            if routines_bound > 1 {
+                ambiguous.insert(c);
+            }
+            if definitions.is_empty() && bound_to.get(&c).is_some_and(|ids| ids.len() > 1) {
+                by_path.insert(c);
+            }
+        }
+        // Where each argument bound to each parameter is written.
+        let parameters = bound
+            .iter()
+            .map(|(param, arguments)| {
+                let spans = arguments
+                    .iter()
+                    .filter_map(|&(c, a)| {
+                        self.calls
+                            .get(c)
+                            .and_then(|call| call.arguments.get(a))
+                            .and_then(|(_, value)| *value)
+                            .map(|value| value.span())
+                    })
+                    .collect();
+                (param.clone(), spans)
+            })
+            .collect();
+        let parameter_arguments = BoundArguments {
+            parameters,
+            secret_elsewhere,
+        };
+        let mut texts = ArgumentTexts::default();
+        // No call binds a parameter, and none runs an argument.
+        if bound.is_empty() && outside.is_empty() {
+            return ArgumentUses {
+                parameters: parameter_arguments,
+                ..ArgumentUses::default()
+            };
+        }
+        let mut text_of = |(c, a): (usize, usize)| {
+            let call = self.calls.get(c)?;
+            Some((call.scope, texts.of(call, (c, a), names, dialect)))
+        };
+        let runs = || {
+            self.runs.iter().map(|(variable, how, at)| {
+                let how = match self.parameter_assigned_before(variable, *at) {
+                    true => how.written_into(),
+                    false => *how,
+                };
+                (variable.clone(), how)
+            })
+        };
+        // The variables an argument run outside the script writes, each run
+        // as the argument is.
+        let mut written_outside = |of: &dyn Fn(&(usize, usize)) -> bool| {
+            let mut out: Vec<(FlowVariable, RunWays)> = Vec::new();
+            for (argument, how) in outside.iter().filter(|(argument, _)| of(argument)) {
+                let Some((scope, text)) = text_of(*argument) else {
+                    continue;
+                };
+                for written in ir::dynamic_sql::executed_variables(&text) {
+                    let variable = names.variable(scope, &written.name, written.session);
+                    out.extend(variable.map(|variable| (variable, how.carried_to(&written))));
+                }
+            }
+            out
+        };
+        let (withheld, by_dialect) = (
+            written_outside(&|_| true),
+            written_outside(&|argument| system_runs.contains(argument)),
+        );
+        let ways = self.grown_ways(runs().chain(withheld), &bound, names, &mut text_of);
+        let run_here = self.grown_ways(runs().chain(by_dialect), &bound, names, &mut text_of);
+        ArgumentUses {
+            bound_to,
+            bound,
+            ambiguous,
+            by_path,
+            outside,
+            system_runs,
+            parameters: parameter_arguments,
+            texts,
+            ways,
+            run_here: run_here.into_keys().collect(),
+        }
+    }
+
+    /// How each variable's text is run, grown from `seeds`, those of the
+    /// statements that run text, until nothing grows: through the values of
+    /// the variables, and through the arguments `bound` to the parameters,
+    /// each with its scope and text as `text_of` gives them.
+    fn grown_ways(
+        &self,
+        seeds: impl Iterator<Item = (FlowVariable, RunWays)>,
+        bound: &std::collections::BTreeMap<FlowVariable, Vec<(usize, usize)>>,
+        names: VariableNames<'_>,
+        text_of: &mut dyn FnMut(
+            (usize, usize),
+        )
+            -> Option<(VariableScope, Vec<ir::dynamic_sql::TextPiece>)>,
+    ) -> std::collections::BTreeMap<FlowVariable, RunWays> {
+        let mut ways: std::collections::BTreeMap<FlowVariable, RunWays> =
+            std::collections::BTreeMap::new();
+        let mut pending: Vec<FlowVariable> = Vec::new();
+        let reach = |ways: &mut std::collections::BTreeMap<FlowVariable, RunWays>,
+                     pending: &mut Vec<FlowVariable>,
+                     variable: FlowVariable,
+                     how: RunWays| {
+            let now = ways.entry(variable.clone()).or_default();
+            let grown = now.union(how);
+            if grown != *now {
+                *now = grown;
+                pending.push(variable);
+            }
+        };
+        for (variable, how) in seeds {
+            reach(&mut ways, &mut pending, variable, how);
+        }
+        while let Some(variable) = pending.pop() {
+            let how = ways.get(&variable).copied().unwrap_or_default();
+            for (written, as_written, at) in self.written.get(&variable).into_iter().flatten() {
+                // A parameter assigned before its text is written into
+                // another variable's gives it what the assignment wrote.
+                let carried = how.carried_to(as_written);
+                let carried = if self.parameter_assigned_before(written, *at) {
+                    carried.written_into()
+                } else {
+                    carried
+                };
+                reach(&mut ways, &mut pending, written.clone(), carried);
+            }
+            for &argument in bound.get(&variable).into_iter().flatten() {
+                let Some((scope, text)) = text_of(argument) else {
+                    continue;
+                };
+                for written in ir::dynamic_sql::executed_variables(&text) {
+                    if let Some(variable) = names.variable(scope, &written.name, written.session) {
+                        reach(&mut ways, &mut pending, variable, how.carried_to(&written));
+                    }
+                }
+            }
+        }
+        ways
     }
 }
 
@@ -1182,13 +1251,69 @@ impl RunsOf<'_> {
 /// A run of an argument only the script's routines run, by their places
 /// ([`ArgumentsRun::bound_runs`]).
 #[derive(Debug, Clone)]
-pub(crate) struct BoundRun {
-    pub(super) run: ScriptRun,
-    pub(super) routines: Vec<usize>,
+pub struct BoundRun {
+    pub run: ScriptRun,
+    pub routines: Vec<usize>,
     /// Where it is the run of one of several routines the call's name binds
     /// to, those: read where a path to the call finds no other of them in
     /// force, else not read, the routine not known.
-    pub(super) among: Option<Vec<usize>>,
+    pub among: Option<Vec<usize>>,
+}
+
+/// The pieces of the text of each argument asked for, by its call and its
+/// place in it, each read once.
+#[derive(Default)]
+struct ArgumentTexts(std::collections::BTreeMap<(usize, usize), Vec<ir::dynamic_sql::TextPiece>>);
+
+impl ArgumentTexts {
+    /// The text of the argument `at` places, one of `call`'s; empty where it
+    /// is not an expression.
+    fn of(
+        &mut self,
+        call: &ScriptCall<'_>,
+        at: (usize, usize),
+        names: VariableNames<'_>,
+        dialect: &dyn dialect::Dialect,
+    ) -> Vec<ir::dynamic_sql::TextPiece> {
+        self.0
+            .entry(at)
+            .or_insert_with(|| {
+                call.arguments
+                    .get(at.1)
+                    .and_then(|(_, value)| *value)
+                    .map(|value| ir::dynamic_sql::text_pieces(value, names.sql, dialect))
+                    .unwrap_or_default()
+            })
+            .clone()
+    }
+}
+
+/// What [`TextFlows::argument_uses`] reads of a script's calls, each argument
+/// by its call and its place in it.
+#[derive(Default)]
+pub(super) struct ArgumentUses {
+    /// The script's routines each call binds to, by their places.
+    bound_to: std::collections::BTreeMap<usize, Vec<usize>>,
+    /// Each argument each parameter is bound to.
+    bound: std::collections::BTreeMap<FlowVariable, Vec<(usize, usize)>>,
+    /// The calls a name binds to more than one routine of.
+    ambiguous: std::collections::BTreeSet<usize>,
+    /// Those whose name binds only to routines of the script.
+    by_path: std::collections::BTreeSet<usize>,
+    /// How each argument is run by a routine the script does not define.
+    outside: std::collections::BTreeMap<(usize, usize), RunWays>,
+    /// The arguments a routine of the dialect runs as SQL.
+    system_runs: std::collections::BTreeSet<(usize, usize)>,
+    /// Where the calls bind arguments to parameters.
+    parameters: BoundArguments,
+    texts: ArgumentTexts,
+    /// How each variable's text is run, or withheld as text that may be.
+    ways: std::collections::BTreeMap<FlowVariable, RunWays>,
+    /// The variables whose text a statement of the script runs, whole or
+    /// written into the text it runs, or names the routine it runs by;
+    /// through the values of other variables and the parameters they are
+    /// passed to.
+    pub(super) run_here: std::collections::BTreeSet<FlowVariable>,
 }
 
 /// What [`TextFlows::arguments_run`] reads of a script's calls.
@@ -1200,6 +1325,10 @@ pub(super) struct ArgumentsRun {
     /// whole, where another may not: what it masks is read, never the
     /// statements it runs.
     pub(super) may_run: Vec<ArgumentText>,
+    /// Each argument run as an operating-system command.
+    pub(super) commands: Vec<CommandArgument>,
+    /// The parameters run, whole, as operating-system commands.
+    pub(super) command_parameters: Vec<FlowVariable>,
     /// Each argument a routine runs as SQL, as a run of its call; a call
     /// one of several routines may answer is not read.
     pub(super) routine_runs: Vec<ScriptRun>,
@@ -1283,11 +1412,13 @@ fn written_quoted(piece: &ir::dynamic_sql::TextPiece) -> ir::dynamic_sql::TextPi
             at,
             quoting: HoleQuoting::Raw,
             session,
+            cut,
         } => TextPiece::Variable {
             name: *name,
             at: *at,
             quoting: HoleQuoting::LitQuoter,
             session: *session,
+            cut: *cut,
         },
         TextPiece::Choice { at, choices } => TextPiece::Choice {
             at: *at,
@@ -1297,8 +1428,10 @@ fn written_quoted(piece: &ir::dynamic_sql::TextPiece) -> ir::dynamic_sql::TextPi
                 .collect(),
         },
         TextPiece::QuotedLiteral(_)
+        | TextPiece::QuotedName(_)
         | TextPiece::TemplateText { .. }
         | TextPiece::Verbatim(_)
+        | TextPiece::Character { .. }
         | TextPiece::Variable { .. }
         | TextPiece::Value { .. }
         | TextPiece::Rewritten { .. }

@@ -158,6 +158,20 @@ pub enum PrivilegeObject {
     /// permission), by the name the script's `USE` before it gives
     /// ([`PrivilegePlan::settle_current_database`]).
     CurrentDatabase { name: Option<String> },
+    /// MySQL's `ON db.*` and `ON *`: the privileges at a database's level,
+    /// on every object in it, those created in it later included.
+    DatabaseLevel { database: LevelDatabase },
+}
+
+/// The database a database-level grant is on
+/// ([`PrivilegeObject::DatabaseLevel`]).
+#[derive(Debug, Clone)]
+pub enum LevelDatabase {
+    /// The database named before `.*`.
+    Named { name_span: Span },
+    /// `*`: the database the statement runs in, by the name the script's
+    /// `USE` before it gives ([`PrivilegePlan::settle_current_database`]).
+    Current { name: Option<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -244,7 +258,8 @@ impl PrivilegeObject {
             | PrivilegeObject::FutureInScope { .. }
             | PrivilegeObject::All { .. }
             | PrivilegeObject::Default { .. }
-            | PrivilegeObject::CurrentDatabase { .. } => None,
+            | PrivilegeObject::CurrentDatabase { .. }
+            | PrivilegeObject::DatabaseLevel { .. } => None,
         }
     }
 }
@@ -281,7 +296,8 @@ impl PrivilegePlan {
             | PrivilegeObject::AllInScope { .. }
             | PrivilegeObject::FutureInScope { .. }
             | PrivilegeObject::All { .. }
-            | PrivilegeObject::Default { .. } => false,
+            | PrivilegeObject::Default { .. }
+            | PrivilegeObject::DatabaseLevel { .. } => false,
         };
         // A server permission is written with no `ON`.
         let (namespace, grantees): (Option<PrincipalNamespace>, Vec<&mut PrivilegeGrantee>) =
@@ -400,8 +416,22 @@ impl PrivilegePlan {
             | PrivilegeShape::Unparsed { .. } => Vec::new(),
         };
         for object in objects {
-            if let PrivilegeObject::CurrentDatabase { name: held } = object {
-                *held = name.map(str::to_string);
+            match object {
+                PrivilegeObject::CurrentDatabase { name: held }
+                | PrivilegeObject::DatabaseLevel {
+                    database: LevelDatabase::Current { name: held },
+                } => *held = name.map(str::to_string),
+                PrivilegeObject::Account
+                | PrivilegeObject::Metastore
+                | PrivilegeObject::Nameless(_)
+                | PrivilegeObject::Single { .. }
+                | PrivilegeObject::AllInScope { .. }
+                | PrivilegeObject::FutureInScope { .. }
+                | PrivilegeObject::All { .. }
+                | PrivilegeObject::Default { .. }
+                | PrivilegeObject::DatabaseLevel {
+                    database: LevelDatabase::Named { .. },
+                } => {}
             }
         }
     }
@@ -428,6 +458,8 @@ pub enum PrivilegeGrantee {
     },
     Share {
         name_span: Span,
+        /// The share is an application package's, which the name names.
+        application_package: bool,
     },
     DatabaseRole {
         name_span: Span,
@@ -695,6 +727,14 @@ fn lower_grant_object(obj: &AstGrantObject) -> PrivilegeObject {
         },
         AstGrantObject::All { kind, .. } => PrivilegeObject::All { kind: kind.clone() },
         AstGrantObject::Default { kind, .. } => PrivilegeObject::Default { kind: kind.clone() },
+        AstGrantObject::DatabaseLevel { database, .. } => PrivilegeObject::DatabaseLevel {
+            database: match database {
+                Some(name_span) => LevelDatabase::Named {
+                    name_span: *name_span,
+                },
+                None => LevelDatabase::Current { name: None },
+            },
+        },
     }
 }
 
@@ -795,8 +835,13 @@ pub(crate) fn lower_grantee(g: &AstGrantee) -> PrivilegeGrantee {
         AstGrantee::User { name_span, .. } => PrivilegeGrantee::User {
             name_span: *name_span,
         },
-        AstGrantee::Share { name_span, .. } => PrivilegeGrantee::Share {
+        AstGrantee::Share {
+            name_span,
+            application_package,
+            ..
+        } => PrivilegeGrantee::Share {
             name_span: *name_span,
+            application_package: *application_package,
         },
         AstGrantee::DatabaseRole { name_span, .. } => PrivilegeGrantee::DatabaseRole {
             name_span: *name_span,

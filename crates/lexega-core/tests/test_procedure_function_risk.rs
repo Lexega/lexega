@@ -547,12 +547,11 @@ fn test_procedure_with_nested_loops() {
 /// Test loop with dynamic SQL should flag PROC-DYNSQL
 #[test]
 fn test_loop_with_dynamic_sql() {
-    let sql = r#"CREATE PROCEDURE dynamic_loop()
+    let sql = r#"CREATE PROCEDURE dynamic_loop(table_list ARRAY)
 RETURNS VARCHAR
 AS
 $$
 DECLARE
-    table_list ARRAY := ARRAY_CONSTRUCT('table1', 'table2', 'table3');
     i INT := 0;
 BEGIN
     WHILE (i < ARRAY_SIZE(table_list)) DO

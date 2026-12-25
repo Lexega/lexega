@@ -76,6 +76,18 @@ pub enum ValueExposure {
     Derived,
 }
 
+/// What declares a column's type, or whether it may be NULL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DeclaredFrom {
+    /// The catalog.
+    #[default]
+    Catalog,
+    /// A `CREATE TABLE` or `ALTER TABLE` in the files checked.
+    Statement,
+}
+
 /// Per-column nullability. Match `nullability.kind: derived_nullable`
 /// plus `nullability.reason: left_join_outer_side` to discriminate why
 /// a column may be NULL.
@@ -84,9 +96,12 @@ pub enum ValueExposure {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[derive(Default)]
 pub enum Nullability {
-    /// Catalog says column is NOT NULL (constraint exists).
+    /// The catalog, or a `CREATE TABLE` or `ALTER TABLE` in the files
+    /// checked, declares the column `NOT NULL`; `nullability_from` says which.
     CatalogNonNullable,
-    /// Catalog says column is nullable.
+    /// The catalog, or a `CREATE TABLE` or `ALTER TABLE` in the files
+    /// checked, declares a column that may be NULL; `nullability_from` says
+    /// which.
     CatalogNullable,
     /// Analysis concluded the column is always non-NULL in this scope.
     DerivedNonNullable { reason: NonNullableReason },
@@ -94,7 +109,7 @@ pub enum Nullability {
     DerivedNullable { reason: NullableReason },
     /// A predicate (e.g. `IS NOT NULL`) ensures non-null in this scope.
     FilteredNonNullable,
-    /// No catalog attached and analysis could not decide.
+    /// Nothing declares the column, and analysis could not decide.
     #[default]
     Unknown,
 }
@@ -144,19 +159,22 @@ pub enum NullableReason {
     DerivedFromNullableInputs,
 }
 
-/// Trace from a column reference back to its base-table origin. Match
-/// against `lineage.base_table.canonical` plus the chain of CTE /
-/// derived-table / view intermediates in `transitive_chain`.
+/// The table column a column is, unchanged: `d.e` read from `(SELECT email
+/// AS e FROM customers) d` is `customers.email`. A computed column has none:
+/// what it is drawn from is in the `sources` of the select item or the
+/// written column that computes it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct ColumnLineage {
+    /// The table, or a view whose own query is not read.
     pub base_table: TableRef,
     pub base_column: IdentName,
+    /// The queries the column was read through, the outermost first: empty
+    /// for a column read from its table.
     pub transitive_chain: Vec<LineageHop>,
-    /// `false` when a hop in the chain could not be fully resolved
-    /// (CTE body not analyzable, view definition not in the catalog,
-    /// etc.).
+    /// `false` when the catalog says `base_table` is a view: the column
+    /// comes from what the view reads.
     pub fully_resolved: bool,
 }
 
@@ -165,7 +183,8 @@ pub struct ColumnLineage {
 #[serde(rename_all = "snake_case")]
 pub struct LineageHop {
     pub kind: LineageHopKind,
-    pub name: IdentName,
+    /// Absent for a derived table with no alias.
+    pub name: Option<IdentName>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -178,4 +197,6 @@ pub enum LineageHopKind {
     View,
     MaterializedView,
     Model,
+    /// A variable that held the value.
+    Variable,
 }
