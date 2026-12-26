@@ -272,6 +272,8 @@ pub struct AstCreateTable {
     pub partition_keys: Vec<Span>,
     pub time_travel: Option<Box<AstTimeTravelClause>>,
     pub table_options_span: Option<Span>,
+    /// `CLUSTER BY …`, after the column list or, as Snowflake's `GET_DDL`
+    /// writes it, before.
     pub cluster_by_span: Option<Span>,
     pub cluster_by_exprs: Option<Vec<AstExpr>>,
     /// Redshift `DISTSTYLE { EVEN | KEY | ALL | AUTO }` (typed value).
@@ -733,6 +735,9 @@ pub enum AstTableKind {
     Hybrid,
     /// `CREATE EVENT TABLE` — log/trace event-capture table.
     Event,
+    /// `CREATE INTERACTIVE TABLE` — a table an interactive warehouse serves,
+    /// filled by its query, again and again where it has a `TARGET_LAG`.
+    Interactive,
     /// T-SQL `AS FILETABLE`: its rows are the files and directories of a
     /// Windows share.
     FileTable,
@@ -1259,6 +1264,8 @@ pub struct AstCreateDynamicTable {
     pub initialize_span: Option<Span>,
     /// Optional span covering CLUSTER BY (...)
     pub cluster_by_span: Option<Span>,
+    /// Each `CLUSTER BY` key, as written.
+    pub cluster_keys: Vec<Span>,
     /// Optional span covering DATA_RETENTION_TIME_IN_DAYS = ...
     pub data_retention_span: Option<Span>,
     /// Optional span covering MAX_DATA_EXTENSION_TIME_IN_DAYS = ...

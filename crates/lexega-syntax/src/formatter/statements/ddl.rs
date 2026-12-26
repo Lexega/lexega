@@ -1060,6 +1060,14 @@ fn emit_opt_keyword(printer: &mut Printer, span: Option<Span>, first: bool) {
     }
 }
 
+/// Whether the table's `CLUSTER BY` stands before its column list.
+fn leading_cluster_by(table: &AstCreateTable) -> bool {
+    table
+        .cluster_by_span
+        .zip(table.columns_span)
+        .is_some_and(|(cluster_by, columns)| cluster_by.start < columns.start)
+}
+
 /// Emit table options (CLUSTER BY, COPY GRANTS, TAG, etc.) as one span,
 /// from the first option to the last, so the trivia between them is
 /// written once. Returns true if any options were emitted.
@@ -1072,7 +1080,7 @@ fn emit_table_options(
         end: a.end.max(b.end),
     };
     let individual = [
-        table.cluster_by_span,
+        table.cluster_by_span.filter(|_| !leading_cluster_by(table)),
         table.partition_by_span,
         table.copy_grants_span,
         table.copy_tags_span,
@@ -1206,7 +1214,7 @@ pub fn format_create_table(
         printer.push_span(temp_span);
     }
 
-    // ICEBERG/HYBRID/EVENT table-kind variant (if present)
+    // ICEBERG/HYBRID/EVENT/INTERACTIVE table-kind variant (if present)
     if let Some(kind_span) = table.table_kind_span {
         printer.space();
         printer.push_span(kind_span);
@@ -1247,6 +1255,13 @@ pub fn format_create_table(
         start: name_start,
         end: table.name.span.end,
     });
+
+    // `CLUSTER BY (…)` before the column list.
+    if let Some(cluster_by) = table.cluster_by_span.filter(|_| leading_cluster_by(table)) {
+        printer.emit_comments_before(cluster_by.start);
+        printer.space();
+        printer.push_span(cluster_by);
+    }
 
     // Handle different CREATE TABLE variants
     match table.variant {

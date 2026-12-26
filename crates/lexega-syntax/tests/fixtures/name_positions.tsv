@@ -3864,3 +3864,9 @@ sf_class_instance_create__kwpart	sf	CREATE <class>	instance name	kwpart	snowflak
 sf_class_instance_class__bare	sf	CREATE <class>	class name	bare	snowflake_account_ddl.rs::try_parse_create_class_instance	parsed=1 skipped=0 name=kept	CREATE «FORECAST» m (INPUT_DATA => 'v');
 sf_class_instance_class__q3	sf	CREATE <class>	class name	q3	snowflake_account_ddl.rs::try_parse_create_class_instance	parsed=1 skipped=0 name=kept	CREATE «SNOWFLAKE.ML.FORECAST» m (INPUT_DATA => 'v');
 sf_class_instance_drop__q3	sf	DROP <class>	class name	q3	snowflake_account_ddl.rs::class_name_end	parsed=1 skipped=0 name=kept	DROP «SNOWFLAKE.ML.FORECAST» IF EXISTS m;
+ms_identity_insert__bare	mssql	SET IDENTITY_INSERT	table name	bare	scripting.rs::read_mssql_set_value	parsed=1 skipped=0 name=kept	SET IDENTITY_INSERT «stock» ON;
+ms_identity_insert__q2	mssql	SET IDENTITY_INSERT	table name	q2	scripting.rs::read_mssql_set_value	parsed=1 skipped=0 name=kept	SET IDENTITY_INSERT «s1.stock» ON;
+ms_identity_insert__q3	mssql	SET IDENTITY_INSERT	table name	q3	scripting.rs::read_mssql_set_value	parsed=1 skipped=0 name=kept	SET IDENTITY_INSERT «d1.s1.stock» ON;
+ms_identity_insert__quoted	mssql	SET IDENTITY_INSERT	table name	quoted	scripting.rs::read_mssql_set_value	parsed=1 skipped=0 name=kept	SET IDENTITY_INSERT «"D1"."S 1"."STOCK X"» ON;
+ms_identity_insert__tmpl	mssql	SET IDENTITY_INSERT	table name	tmpl	scripting.rs::read_mssql_set_value	parsed=1 skipped=0 name=kept	SET IDENTITY_INSERT «{{ target.schema }}.stock» ON;
+ms_identity_insert__quoted2	mssql	SET IDENTITY_INSERT	table name	quoted2	scripting.rs::read_mssql_set_value	parsed=1 skipped=0 name=kept	SET IDENTITY_INSERT «"S 1"."STOCK X"» ON;

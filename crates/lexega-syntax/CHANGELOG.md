@@ -4,6 +4,30 @@
 describe behaviour visible to users of the crate: what parses, what the AST
 carries, and how formatting changes.
 
+## 3.5.1
+
+### Breaking
+
+- `SystemRoutine::reaches_sql` replaces `runs_sql`, and also counts the new `ArgumentUse::WritesIntoSql`.
+- New fields: `AstMssqlSetOption` has `table`. `AstCreateProcedureStmt` has `if_not_exists_span`. `AstCreateType` has `labels`. `AstReturnsClause` has `type_span`. `DecodedString` has `plain`. `AstCreateDynamicTable` has `cluster_keys`, and `AstAlterDynamicTableActionKind::ClusterBy` has `keys`. `AstCreateWarehouse` has `interactive_span`, `tables_span`, `tables`, `fallback_warehouse_span` and `fallback_warehouse`.
+- New variants: `AstTableKind` and `AstAlteredTable` have `Interactive`. `AstNamedTableAction` has `IdentifierFields`, `DropSnapshotName`, `Refresh`, `SuspendRefresh` and `ResumeRefresh`. `AstAlterWarehouseActionKind` has `AddTables` and `DropTables`.
+- `DROP BRANCH`, `DROP TAG` and `DROP IDENTIFIER FIELDS` are no longer `DropColumn`.
+- `ALTER TABLE … CLUSTER BY AUTO` has `AUTO` in `exprs`, which was `None`.
+
+### Added
+
+- `Dialect` has new methods, each with a default, such as `format_writes`, `code_page_types` and `first_argument_typed_functions`.
+- `AstStmt::code_string` gives the code that a statement writes as a string, such as the body in `DO '…'`.
+
+### Fixed
+
+- A T-SQL `SET` option with a value no longer takes the statements after it when there is no `;`.
+- In T-SQL, words such as `show`, `call`, `copy` and `try` can be the name of a column or a table.
+- `a$b` is one name in PostgreSQL and MySQL.
+- `CREATE`, `ALTER` and `DROP SERVER role` are about a PostgreSQL foreign server named `role`.
+- In a Snowflake column of type `OBJECT(b INT NOT NULL)`, `NOT NULL` belongs to `b`.
+- These now parse: T-SQL `DELETE t` at the end of a batch, `RECEIVE CAST(…)` and a procedure with an empty body, `IF (SELECT …) THEN`, a PostgreSQL loop over a query that ends in `CASE … END`, MySQL `ON DUPLICATE KEY UPDATE t.c = 1`, Snowflake `SHOW … LIKE :variable`, Snowflake's interactive tables and warehouses, `CLUSTER BY` before a table's columns, and `WITH TAG (…)` in `CREATE WAREHOUSE`.
+
 ## 3.5.0
 
 ### Breaking

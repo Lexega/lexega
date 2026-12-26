@@ -15695,6 +15695,7 @@ ddl.drop_trigger.on.table.unknown.cause
 ddl.drop_trigger.on.table.unknown.parts =NamePart
 ddl.drop_trigger.on.table.unknown.position
 ddl.drop_trigger.on.table.written
+ddl.dynamic_table.cluster_by
 ddl.dynamic_table.masking_policy_added
 ddl.dynamic_table.masking_policy_removed
 ddl.dynamic_table.query_unparseable
@@ -17034,6 +17035,9 @@ ddl.volume.is_external
 ddl.volume.location_present
 ddl.volume.storage_locations >StorageLocationFacts
 ddl.warehouse.auto_suspend_zero
+ddl.warehouse.fallback_warehouse.normalized
+ddl.warehouse.fallback_warehouse.raw
+ddl.warehouse.interactive
 ddl.warehouse.large_size
 ddl.warehouse.multi_cluster
 ddl.warehouse.queries_aborted
@@ -17044,6 +17048,8 @@ ddl.warehouse.set
 ddl.warehouse.set_changes_size
 ddl.warehouse.snowpark_optimized
 ddl.warehouse.suspended
+ddl.warehouse.tables_added >TableReference
+ddl.warehouse.tables_removed >TableReference
 ddl.warehouse.tag_set
 ddl.warehouse.tag_unset
 declare.cursor.held_by =CursorHolder

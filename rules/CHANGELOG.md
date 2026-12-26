@@ -3,6 +3,20 @@
 The rule corpus is versioned in lockstep with the Lexega engine. Entries
 describe rules added, removed or renamed, and changes in what a rule matches.
 
+## 3.5.1
+
+No rule was added, removed or renamed.
+
+- With a license key, `DYNSQL-CONCAT` now fires when quoted text is run as code, such as the text of `DO %L`. It also fires on SQL Server when text quoted as `nvarchar` goes into a `varchar`.
+- With a license key, the `DYNSQL-*` rules and `PROC-DYNSQL` now check the SQL text that JavaScript, Python, Perl and Tcl routines run. They don't check Java or Scala.
+- The `DYNSQL-*` rules now check the SQL text given to more routines, such as `sp_MSforeachdb`, `crosstab`, `query_to_xml` and `run_command_on_workers`.
+- With a license key, the `DYNSQL-*` rules and `PROC-DYNSQL` stay quiet on more SQL text that is built from safe values. `DYNSQL-PARAM-CLEAN` (info) reports it instead.
+- With a license key, those rules also stay quiet on a call to a procedure that doesn't run the argument as SQL. If Lexega can't tell which procedure gets the argument, they fire.
+- With a license key, `mssql_exec.procedure_name` for `EXEC @sp` is now the procedure in `@sp`, such as `xp_cmdshell`. If Lexega can't tell which procedure it is, the fact is still `@sp`.
+- `ddl.target` for `CREATE PROCEDURE IF NOT EXISTS load(…)` is now `load`. It was `IF`.
+- With a license key, `Q-FLOW-DROP-REF` flags the right table when two procedures call the same one.
+- `INFO-DBX-TBL-CLUSTER-CFG` no longer tells Snowflake users to run `OPTIMIZE`.
+
 ## 3.5.0
 
 The `lexega` command reads a script's statements in the order they are written. It doesn't use the tables, views and procedures that earlier statements create, so an entry below that depends on them doesn't apply to it. It also leaves `script_context.routine_calls` empty, which it used to fill. A custom rule on that fact doesn't fire there. `crates/lexega-cli/CHANGELOG.md` says more.

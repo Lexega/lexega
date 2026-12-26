@@ -1842,7 +1842,37 @@ pub enum DefinedRoutineKind {
     Event,
 }
 
+/// Code a statement writes as a string ([`AstStmt::code_string`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeString<'a> {
+    /// The text that holds the string: the string itself, or it between the
+    /// parentheses around it.
+    pub at: Span,
+    pub code: StringCode<'a>,
+}
+
+/// What the code of a [`CodeString`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StringCode<'a> {
+    /// A procedure's or function's body, in this language.
+    Routine(&'a AstRoutineLanguage),
+    /// A `DO` block, in the language named there; in the dialect's
+    /// procedural SQL where none is.
+    Block { language: Option<Span> },
+    /// A query.
+    Query,
+}
+
 impl AstStmt {
+    /// The code this statement writes as a string and runs, or defines a
+    /// routine with: `DO '…'`, `CREATE FUNCTION f() … AS '…'`, Redshift's
+    /// `UNLOAD ('…')`. A `DO` block's is given between dollar quotes too.
+    /// `None` for code written out, and for SQL text a value of the
+    /// statement gives.
+    pub fn code_string(&self) -> Option<CodeString<'_>> {
+        self.bodies_held().code
+    }
+
     /// The statement bodies this statement holds, in the order written:
     /// the blocks, branches, loops and handlers of a scripting statement,
     /// the body of a routine, trigger, event, task or `DO` block, the
@@ -1852,7 +1882,7 @@ impl AstStmt {
     /// given. A query a statement defines or holds as a value (a view's, a
     /// cursor's, a prepared statement's) is no body.
     pub fn bodies(&self) -> Vec<StatementBody<'_>> {
-        self.bodies_held().1
+        self.bodies_held().bodies
     }
 
     /// The name of the `RESULTSET` a cursor is declared over, in place of a
@@ -1877,13 +1907,14 @@ impl AstStmt {
     /// The statement whose bodies this statement's are, where it holds any
     /// kind of body, whether or not each was parsed.
     pub fn body_holder(&self) -> Option<BodyHolder> {
-        self.bodies_held().0
+        self.bodies_held().holder
     }
 
-    /// [`Self::body_holder`] and [`Self::bodies`].
-    fn bodies_held(&self) -> (Option<BodyHolder>, Vec<StatementBody<'_>>) {
+    /// [`Self::body_holder`], [`Self::bodies`] and [`Self::code_string`].
+    fn bodies_held(&self) -> BodiesHeld<'_> {
         let mut found: Vec<(BodyRole, &[AstStmt])> = Vec::new();
         let mut defined = None;
+        let mut code = None;
         let mut push = |role: BodyRole, stmts| found.push((role, stmts));
         // Each arm that gives bodies says what holds them.
         let holder = match self {
@@ -1966,6 +1997,7 @@ impl AstStmt {
                     p.code.body().and_then(|body| body.stmt.as_deref()),
                 );
                 push(BodyRole::Routine, p.code.statements());
+                code = routine_code(p.code.body(), &p.language);
                 defined = Some(DefinedRoutine {
                     kind: DefinedRoutineKind::Procedure,
                     name_span: p.name_span,
@@ -1978,6 +2010,9 @@ impl AstStmt {
             AstStmt::CreateFunction(f) => {
                 push_routine(&mut push, f.body().and_then(|body| body.stmt.as_deref()));
                 push(BodyRole::Routine, f.statements());
+                code = f
+                    .routine()
+                    .and_then(|routine| routine_code(routine.code.body(), &routine.language));
                 defined = Some(DefinedRoutine {
                     kind: DefinedRoutineKind::Function,
                     name_span: f.name_span,
@@ -2001,6 +2036,7 @@ impl AstStmt {
             }
             AstStmt::CreateDataMetricFunction(f) => {
                 push_routine(&mut push, f.body.as_ref().and_then(|b| b.stmt.as_deref()));
+                code = routine_code(f.body.as_ref(), &AstRoutineLanguage::Sql);
                 defined = Some(DefinedRoutine {
                     kind: DefinedRoutineKind::Function,
                     name_span: f.name_span,
@@ -2012,6 +2048,12 @@ impl AstStmt {
             }
             AstStmt::DoBlock(d) => {
                 push_routine(&mut push, d.body_stmt.as_deref());
+                code = Some(CodeString {
+                    at: d.body_span,
+                    code: StringCode::Block {
+                        language: d.language,
+                    },
+                });
                 Some(BodyHolder::DoBlock)
             }
             AstStmt::CreateFlow(f) => {
@@ -2189,6 +2231,14 @@ impl AstStmt {
                 }
                 Some(BodyHolder::InsertExec)
             }
+            // Its query is a statement held beside it, no body.
+            AstStmt::Unload { query_span, .. } => {
+                code = Some(CodeString {
+                    at: *query_span,
+                    code: StringCode::Query,
+                });
+                None
+            }
             AstStmt::Select(_)
             | AstStmt::Perform(_)
             | AstStmt::SetSelect(_)
@@ -2293,7 +2343,6 @@ impl AstStmt {
             | AstStmt::Commit { .. }
             | AstStmt::Continue { .. }
             | AstStmt::CopyIntoLocation { .. }
-            | AstStmt::Unload { .. }
             | AstStmt::RedshiftCopy { .. }
             | AstStmt::CopyIntoTable { .. }
             | AstStmt::CreateAggregationPolicy(_)
@@ -2527,20 +2576,47 @@ impl AstStmt {
             | AstStmt::Return { .. } => None,
         };
         // Every body of a routine's definition is its body.
-        let Some(held_by) = holder else {
-            return (None, Vec::new());
-        };
-        let bodies = found
-            .into_iter()
-            .map(|(role, stmts)| StatementBody {
-                role,
-                stmts,
-                routine: defined,
-                holder: held_by,
-            })
-            .collect();
-        (holder, bodies)
+        let bodies = holder.map_or_else(Vec::new, |holder| {
+            found
+                .into_iter()
+                .map(|(role, stmts)| StatementBody {
+                    role,
+                    stmts,
+                    routine: defined,
+                    holder,
+                })
+                .collect()
+        });
+        BodiesHeld {
+            holder,
+            bodies,
+            code,
+        }
     }
+}
+
+/// What [`AstStmt::bodies_held`] finds in a statement.
+struct BodiesHeld<'a> {
+    holder: Option<BodyHolder>,
+    bodies: Vec<StatementBody<'a>>,
+    code: Option<CodeString<'a>>,
+}
+
+/// The code of a routine's `body` in `language`, where a string may hold it.
+fn routine_code<'a>(
+    body: Option<&AstRoutineBody>,
+    language: &'a AstRoutineLanguage,
+) -> Option<CodeString<'a>> {
+    let body = body?;
+    let at = match language {
+        AstRoutineLanguage::Sql => body.literal,
+        // All of it is a string, whichever quotes the dialect writes it in.
+        AstRoutineLanguage::Other(_) => body.literal.or(body.span),
+    };
+    Some(CodeString {
+        at: at?,
+        code: StringCode::Routine(language),
+    })
 }
 
 /// Give `body`, a routine's body of one statement, where it was parsed.

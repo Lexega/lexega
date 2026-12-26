@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "lexega-cli"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "dunce",
  "glob",
@@ -800,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "lexega-core"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "chrono",
  "dirs",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "lexega-syntax"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "criterion",
  "phf",

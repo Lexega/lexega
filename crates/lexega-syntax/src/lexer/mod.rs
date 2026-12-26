@@ -305,6 +305,9 @@ pub struct DecodedString {
     pub content: Span,
     /// Whether the closing delimiter is written.
     pub closed: bool,
+    /// Whether it is read as the same text with no prefix is: a quoted string
+    /// with none, with `N` or with a charset introducer.
+    pub plain: bool,
 }
 
 /// Decodes the string literal written as `text`, read as `dialect` reads
@@ -359,21 +362,22 @@ pub fn decode_string_literal(
                 .collect(),
             content: span(tag_len, end),
             closed,
+            plain: false,
         });
     }
     let open = text.find(['\'', '"'])?;
     let prefix = &text[..open];
-    let plain = dialect.backslash_escapes_in_single_quoted_strings();
-    let escapes =
-        if prefix.is_empty() || prefix.eq_ignore_ascii_case("N") || is_charset_introducer(prefix) {
-            plain
-        } else if prefix.eq_ignore_ascii_case("E") {
-            true
-        } else if prefix.eq_ignore_ascii_case("R") || prefix.eq_ignore_ascii_case("U&") {
-            false
-        } else {
-            return None;
-        };
+    let plain =
+        prefix.is_empty() || prefix.eq_ignore_ascii_case("N") || is_charset_introducer(prefix);
+    let escapes = if plain {
+        dialect.backslash_escapes_in_single_quoted_strings()
+    } else if prefix.eq_ignore_ascii_case("E") {
+        true
+    } else if prefix.eq_ignore_ascii_case("R") || prefix.eq_ignore_ascii_case("U&") {
+        false
+    } else {
+        return None;
+    };
     let quote = if text[open..].starts_with('"') {
         '"'
     } else {
@@ -462,6 +466,7 @@ pub fn decode_string_literal(
         sources,
         content: span(body, body_end),
         closed,
+        plain,
     })
 }
 

@@ -11,7 +11,7 @@ use crate::{ast, dialect, facts, ir, lexer, IdentKey};
 /// What kind of context a body runs in: where it is written, at a call, a
 /// trigger's or a rule's write, as SQL text, as a prepared statement, or as
 /// a `DO` block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ContextKind {
     /// A routine's body where it is defined: its changes reach its own
     /// later statements only.

@@ -67,6 +67,8 @@ pub mod script_state;
 #[allow(rustdoc::private_intra_doc_links)] // hidden: its docs link the private items beside them
 pub mod secrets;
 #[doc(hidden)]
+pub mod span_order;
+#[doc(hidden)]
 pub mod statement_coverage;
 #[doc(hidden)]
 #[allow(rustdoc::private_intra_doc_links)] // hidden: its docs link the private items beside them

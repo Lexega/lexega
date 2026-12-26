@@ -1214,15 +1214,15 @@ fn test_snowflake_extra_identifier_chars() {
 }
 
 #[test]
-fn test_pg_extra_identifier_chars_empty() {
+fn test_pg_extra_identifier_chars() {
     let d = lexega_core::dialect::PostgresDialect;
-    assert!(d.extra_identifier_chars().is_empty());
+    assert_eq!(d.extra_identifier_chars(), ['$']);
 }
 
 #[test]
-fn test_mysql_extra_identifier_chars_empty() {
+fn test_mysql_extra_identifier_chars() {
     let d = lexega_core::dialect::MySqlDialect;
-    assert!(d.extra_identifier_chars().is_empty());
+    assert_eq!(d.extra_identifier_chars(), ['$']);
 }
 
 #[test]
@@ -1273,10 +1273,10 @@ fn test_snowflake_hash_in_identifier() {
 }
 
 #[test]
-fn test_pg_dollar_not_in_identifier() {
-    // In PostgreSQL, data$x should NOT be a single identifier
+fn test_pg_dollar_in_identifier() {
+    // In PostgreSQL, data$x is a single identifier
     let lexemes = token_lexemes("SELECT data$x;", &lexega_core::dialect::PostgresDialect);
-    assert_eq!(lexemes[1], "data"); // stops at $
+    assert_eq!(lexemes[1], "data$x");
 }
 
 #[test]

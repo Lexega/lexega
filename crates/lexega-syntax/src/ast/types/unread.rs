@@ -1243,6 +1243,8 @@ impl HoldsUnread for AstAlterWarehouseActionKind {
             | AstAlterWarehouseActionKind::Set { .. }
             | AstAlterWarehouseActionKind::Unset { .. }
             | AstAlterWarehouseActionKind::SetTag { .. }
+            | AstAlterWarehouseActionKind::AddTables { .. }
+            | AstAlterWarehouseActionKind::DropTables { .. }
             | AstAlterWarehouseActionKind::UnsetTag { .. } => {}
         }
     }

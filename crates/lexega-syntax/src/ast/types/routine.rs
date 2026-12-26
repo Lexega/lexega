@@ -489,6 +489,8 @@ pub struct AstCreateProcedureStmt {
     /// Snowflake `SECURE`: the definition is shown only to the owner.
     pub secure_keyword_span: Option<Span>,
     pub procedure_keyword_span: Span,
+    /// `IF NOT EXISTS`, where written.
+    pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
     /// The number of T-SQL's `; <number>` after the name: which procedure of
     /// the group sharing the name it is.
@@ -851,6 +853,8 @@ pub enum AstResourceKind {
 pub struct AstReturnsClause {
     /// From `RETURNS` to the end of the return type.
     pub span: Span,
+    /// The return type, with what is written before it in the clause (`SETOF`).
+    pub type_span: Span,
     /// What the clause says one call returns.
     pub kind: AstFunctionReturns,
 }

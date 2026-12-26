@@ -317,8 +317,9 @@ fn significant_tokens<'t>(tokens: &'t [Token], source: &str) -> Vec<&'t Token> {
 /// significant tokens the same and in order (only the insertions
 /// [`inserted_token_count`] names added), and no two tokens written against
 /// each other set apart where that changes how they read
-/// ([`reads_as_one_with`]), and every batch separator where it was
-/// ([`check_batch_separators`]).
+/// ([`reads_as_one_with`]), nor two operators set apart written against each
+/// other where it does ([`check_operators_kept_apart`]), and every batch
+/// separator where it was ([`check_batch_separators`]).
 fn verify_token_streams(
     original: &str,
     formatted: &str,
@@ -344,7 +345,45 @@ fn verify_token_streams(
     };
     check_batch_separators(&streams, &orig, &fmt, &matched, dialect)?;
     check_sqlcmd_lines(&streams, dialect)?;
+    check_operators_kept_apart(&streams, &orig, &fmt, &matched, dialect)?;
     check_tokens_kept_together(&orig, &fmt, &matched, original, formatted)
+}
+
+/// Rejects formatted text that writes two operators the original sets apart
+/// against each other where they then read as something else.
+/// `matched[i]` is the formatted index of original token `i`.
+fn check_operators_kept_apart(
+    streams: &TokenStreams<'_>,
+    orig: &[&Token],
+    fmt: &[&Token],
+    matched: &[usize],
+    dialect: &dyn dialect::Dialect,
+) -> Result<(), String> {
+    let operator = |token: &Token| matches!(token.kind, TokenKind::Operator(_));
+    for (pair, at) in orig.windows(2).zip(matched.windows(2)) {
+        let (left, right) = (pair[0], pair[1]);
+        if !operator(left) || !operator(right) || left.span.end == right.span.start {
+            continue;
+        }
+        let (written, next) = (
+            left.lexeme(streams.original),
+            right.lexeme(streams.original),
+        );
+        if fmt[at[0]].span.end == fmt[at[1]].span.start
+            && dialect.operators_read_as_one(written, next)
+        {
+            return Err(format!(
+                "Operators joined!\n\
+                 Original: {:?}\n\
+                 Formatted: {:?}\n\
+                 \n\
+                 The original sets these operators apart; written against each other, they read differently.",
+                format!("{written} {next}"),
+                format!("{written}{next}")
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Rejects `formatted` where the sqlcmd command lines

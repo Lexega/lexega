@@ -22,7 +22,7 @@ use crate::context_fold::text_flows::ScriptRun;
 use crate::context_fold::variables::{bound_markers, VariableNames, VariableScope};
 use crate::dynamic_bodies::DynamicBodies;
 use crate::flatten::held_statements;
-use crate::ir::statement_values::{BoundValue, StatementValues};
+use crate::ir::statement_values::{BoundValue, KnownValues, StatementValues};
 use crate::lexer::token::Span;
 use crate::read_relations::ReadRelations;
 use crate::script_reader::{FoldReader, RunsFold, ScriptRequest};
@@ -591,8 +591,8 @@ impl<'p> Lines<'p> {
         match set.scope {
             SetScope::Session => {
                 let used = set.pending.as_ref().map(|pending| {
-                    let (values, bound) = values_in(self.prepass, self.bound, before, start);
-                    let _values = StatementValues::enter(values, bound);
+                    let (texts, bound) = values_in(self.prepass, self.bound, before, start);
+                    let _values = StatementValues::enter(KnownValues { texts, bound });
                     pending.used()
                 });
                 state.session.apply(set, used);
@@ -1083,18 +1083,26 @@ impl facts::reasoning::ScriptFold for StraightLineFold {
         }
     }
 
+    fn bodies_of(&self, span: Span) -> Vec<facts::EnclosingKind> {
+        self.prepass.bodies_of(span)
+    }
+
     fn enter_statement(&self, position: u32) -> StatementValues {
-        let (values, bound) = values_in(
+        let (texts, bound) = values_in(
             &self.prepass,
             &self.bound,
             self.state_at(position),
             position,
         );
-        StatementValues::enter(values, bound)
+        StatementValues::enter(KnownValues { texts, bound })
     }
 
     fn readings_of(&self, _span: Span) -> Vec<facts::reasoning::Reading> {
         Vec::new()
+    }
+
+    fn read_in_each(&self, _span: Span, read: &mut dyn FnMut(bool)) {
+        read(true);
     }
 
     fn reading(&self) -> Option<facts::reasoning::Reading> {

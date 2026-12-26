@@ -482,7 +482,8 @@ impl<'a> Parser<'a> {
 // ============================================================================
 
 /// Whether the token at `at` starts a `RECEIVE`: the word, then `TOP`, `*`,
-/// or what starts a column specifier (a name, a variable, a literal).
+/// or what starts a column specifier (a name, a variable, a literal, a
+/// `CAST`, a `CASE`, a parenthesis).
 pub(crate) fn is_mssql_receive_at(p: &Parser<'_>, at: usize) -> bool {
     let receive = p
         .tokens
@@ -493,8 +494,9 @@ pub(crate) fn is_mssql_receive_at(p: &Parser<'_>, at: usize) -> bool {
         && next.is_some_and(|tok| {
             matches!(
                 tok.kind,
-                TokenKind::Keyword(Keyword::Top)
+                TokenKind::Keyword(Keyword::Top | Keyword::Cast | Keyword::Case)
                     | TokenKind::Operator(Operator::Star)
+                    | TokenKind::Punctuation(Punctuation::LParen)
                     | TokenKind::Identifier { .. }
                     | TokenKind::Literal(LiteralKind::String | LiteralKind::Number)
             )

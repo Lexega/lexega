@@ -1433,8 +1433,8 @@ impl Parser<'_> {
                     .map_or(past, |(credential, _)| credential),
             );
         }
-        if let Some(keys) = self.words_end(i, &["CLUSTER", "BY"]) {
-            return self.comma_list_end(keys, |k| self.layout_key_end(k));
+        if self.words_end(i, &["CLUSTER", "BY"]).is_some() {
+            return self.cluster_by_end(i);
         }
         if let Some(keys) = self.words_end(i, &["PARTITION", "BY"]) {
             return self
@@ -1486,6 +1486,27 @@ impl Parser<'_> {
                 buckets: self.tokens_span(count, buckets)?,
             },
         ))
+    }
+
+    /// The index past the `CLUSTER BY` clause at `i`.
+    fn cluster_by_end(&self, i: usize) -> Option<usize> {
+        let keys = self.words_end(i, &["CLUSTER", "BY"])?;
+        self.comma_list_end(keys, |k| self.layout_key_end(k))
+    }
+
+    /// The `CLUSTER BY` clause the parser is at, read past its end, and each of
+    /// its keys: those of a list in parentheses, a call (`LINEAR (…)`) or a word
+    /// (`AUTO`). `None`, and nothing read, where none ends there.
+    pub(crate) fn cluster_by_clause(&mut self) -> Option<(Span, Vec<AstExpr>)> {
+        let from = self.idx;
+        let past = self.cluster_by_end(from)?;
+        let span = self.tokens_span(from, past)?;
+        let keys = self.parse_cluster_by_expressions(from, past);
+        if keys.is_none() {
+            self.record_unparsed_secrets(from, past);
+        }
+        self.idx = past;
+        Some((span, keys.unwrap_or_default()))
     }
 
     /// The index past a key of `CLUSTER BY` or `PARTITION BY` at `i`: a
@@ -2926,8 +2947,8 @@ impl Parser<'_> {
             }
         }
 
-        // Optional Snowflake table-kind variant: ICEBERG | HYBRID | EVENT,
-        // captured only when immediately followed by TABLE (so a bare
+        // Optional Snowflake table-kind variant: ICEBERG | HYBRID | EVENT |
+        // INTERACTIVE, captured only when immediately followed by TABLE (so a bare
         // `CREATE EVENT <name>` is left for other handlers).
         if let Some(tok) = self.peek() {
             let kind = if tok.lexeme(self.source).eq_ignore_ascii_case("ICEBERG") {
@@ -2936,6 +2957,8 @@ impl Parser<'_> {
                 Some(crate::ast::AstTableKind::Hybrid)
             } else if tok.lexeme(self.source).eq_ignore_ascii_case("EVENT") {
                 Some(crate::ast::AstTableKind::Event)
+            } else if tok.lexeme(self.source).eq_ignore_ascii_case("INTERACTIVE") {
+                Some(crate::ast::AstTableKind::Interactive)
             } else {
                 None
             };
@@ -3118,6 +3141,18 @@ impl Parser<'_> {
             name = Some(read);
         }
 
+        // `CLUSTER BY (…)` before the column list, as Snowflake's `GET_DDL`
+        // writes it.
+        let list_at = self
+            .cluster_by_end(self.idx)
+            .filter(|past| self.parens_end(*past).is_some() && !self.bare_query_at(*past));
+        let mut leading_options = TableOptionClauses::default();
+        if let Some(past) = list_at {
+            let from = self.idx;
+            self.idx = past;
+            leading_options = self.read_created_options(from, past);
+        }
+
         // Optional column list starting with '('. Capture balanced parentheses.
         // MySQL's `t (SELECT …)` has a query there.
         if let Some(tok) = self.peek() {
@@ -3228,7 +3263,8 @@ impl Parser<'_> {
             self.advance()
                 .expect_invariant("table option token should be available after peek");
         }
-        let mut options = self.read_created_options(options_start_idx, options_end_idx);
+        let read = self.read_created_options(options_start_idx, options_end_idx);
+        let mut options = leading_options.or(read);
 
         // Set table_options_span from parsed options
         let mut table_options_span = self.tokens_span(options_start_idx, options_end_idx);
@@ -4364,24 +4400,31 @@ impl Parser<'_> {
                 // The type's text ends before a policy clause in its run.
                 let mut data_type_span: Option<Span> = None;
                 let mut policy_seen = false;
-                // Inside `STRUCT<…>` / `ARRAY<…>` a field's own `COMMENT` or
-                // `NOT NULL` belongs to the type.
+                // Inside `STRUCT<…>`, `ARRAY<…>` or `OBJECT(…)` a field's own
+                // `COMMENT` or `NOT NULL` belongs to the type.
                 let mut angle_depth: u32 = 0;
+                let mut paren_depth: u32 = 0;
                 while i < end_idx {
                     let t = &self.tokens[i];
-                    let in_angles = angle_depth > 0;
+                    let in_fields = angle_depth > 0 || paren_depth > 0;
                     angle_depth = self.type_angle_depth_after(i, angle_depth);
+                    let is = |mark| t.kind == TokenKind::Punctuation(mark);
+                    if is(crate::lexer::Punctuation::LParen) {
+                        paren_depth += 1;
+                    } else if is(crate::lexer::Punctuation::RParen) {
+                        paren_depth = paren_depth.saturating_sub(1);
+                    }
                     // A type the dialect collates keeps its `COLLATE name`.
                     let type_collation = self.collated_type_at(after_name, false)
                         && self.collation_suffix_end(i).is_some();
-                    if !in_angles
+                    if !in_fields
                         && !type_collation
                         && (is_column_tail_clause_lexeme(t.lexeme(self.source))
                             || self.words_end(i, &["WITH", "OPTIONS"]).is_some())
                     {
                         break;
                     }
-                    if !in_angles
+                    if !in_fields
                         && (matches!(t.kind, TokenKind::Keyword(Keyword::As))
                             || self.is_generated_clause_at(i, end_idx))
                     {

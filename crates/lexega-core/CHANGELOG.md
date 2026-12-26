@@ -1,5 +1,27 @@
 # Changelog
 
+## 3.5.1
+
+### Breaking
+
+- `ScriptFold` requires two more methods: `read_in_each` and `bodies_of`.
+- `scalar_text_pieces`, `format_text_pieces` and `scalar_format_text_pieces` take a `&Reading` in place of a `&dyn Dialect`.
+- `sql_run_named` also takes the `ScriptSynonyms`. `collect_function_dynamic_sql_calls` also takes the statement and its routine's parameters.
+- `with_plain_values` takes a function that gives a `KnownText`. `StatementValues::enter` takes a `ValuesHeld`. `budget_scope_in` takes a `SpanOrder`.
+- `SettleInputs::routine_order` replaces `routine_spans`. `ValueOf::Call` has `makes` in place of `rearranges`.
+- New fields: `ValueOf::Column` has `name`, `cut` and `narrowed`. `TextPiece::Variable` and `TextPiece::Rewritten` have `narrowed`. `ScriptPrepass` has `routine_order`, and `CallSite` has `callee`. `DynamicTableFacts` has `cluster_by`. `WarehouseFacts` has `interactive`, `tables_added`, `tables_removed` and `fallback_warehouse`.
+- New variants: `ValueOf` has `Digits`, `Clause`, `Quoted` and `Narrowed`. `RunText` has `Part`. `CreateTableKind` has `Interactive`. `TableAlterAction` has `Refresh`, `SuspendRefresh` and `ResumeRefresh`.
+- A call that runs several SQL texts has a `DynamicSqlCall` for each. `EXEC @p` has a `StatementFacts` for each procedure that `DynamicSqlClassifier::procedures_named` gives.
+- `template::deployvars::preprocess` leaves `${name}` as written in JavaScript, Perl, Tcl and Scala bodies.
+
+### Added
+
+- `ScriptReasoning::runs_in_another_language` and `DynamicSqlClassifier::procedures_named`, each with a default, and `ScriptSynonyms::called`.
+
+### Fixed
+
+- `TableFacts::renames` and `ColumnRenamePair::table` now have the database and schema that the session gives a name.
+
 ## 3.5.0
 
 ### Breaking

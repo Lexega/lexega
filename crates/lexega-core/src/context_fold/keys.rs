@@ -9,11 +9,11 @@ use crate::{facts, ir, IdentKey};
 
 /// A variable of the script, by its place among those it names
 /// ([`StaticKeys`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VarId(pub u32);
 
 /// A principal's name, by its place among those the script names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrincipalId(pub u32);
 
 /// Keys of one kind, each once, by the place it was first met.

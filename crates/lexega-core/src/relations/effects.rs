@@ -811,7 +811,8 @@ pub enum ChangeBesidePlan {
 /// What T-SQL's `EXEC sp_rename objname, newname [, objtype]` renames, by
 /// position or by name: a `COLUMN` renames the column `objname` ends in,
 /// no type or `OBJECT` renames the table `objname` names, and any other
-/// type renames no table or column.
+/// type renames no table or column. A call by a database's name
+/// (`EXEC reports..sp_rename`) renames what is in that database.
 #[derive(Debug, Clone)]
 pub enum ProcedureRename {
     /// The table `from`, renamed `to`.
@@ -916,11 +917,14 @@ pub fn procedure_rename(exec: &ast::AstMssqlExec, sql: &str) -> Option<Procedure
         None => Some(String::new()),
         Some(kind) => literal(kind).map(|kind| kind.trim_end_matches(' ').to_ascii_lowercase()),
     };
+    let called_in = exec
+        .called_name_span()
+        .and_then(|span| ir::lower_ddl::target_from(span, sql)?.db);
     let table_of = |parts: &[String]| -> Option<ir::ddl_plan::DdlTarget> {
         let (name, qualifiers) = parts.split_last()?;
         let mut qualifiers = qualifiers.iter().rev();
         let schema = qualifiers.next().cloned();
-        let db = qualifiers.next().cloned();
+        let db = qualifiers.next().or(called_in.as_ref()).cloned();
         Some(ir::ddl_plan::DdlTarget {
             name: name.clone(),
             schema,

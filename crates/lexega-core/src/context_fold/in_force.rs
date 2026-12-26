@@ -135,12 +135,13 @@ pub enum DroppedRoutine {
 }
 
 /// A procedure's or a function's name as the session fills it, each part
-/// normalized.
+/// normalized: in order by its own name, so those a name may be stand
+/// together.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RoutineName {
-    pub database: Option<IdentKey>,
-    pub schema: Option<IdentKey>,
     pub name: IdentKey,
+    pub schema: Option<IdentKey>,
+    pub database: Option<IdentKey>,
 }
 
 impl RoutineName {

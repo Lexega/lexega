@@ -15,8 +15,15 @@ pub fn documented_routine(
     name: Option<lexer::token::Span>,
 ) -> Option<&'static dialect::SystemRoutine> {
     let written = ir::utils::slice_span(sql, name?)?;
-    let parts = ir::lower::routine_name(written);
-    let parts: Vec<&str> = parts.iter().map(IdentKey::as_str).collect();
+    documented_routine_named(&ir::lower::routine_name(written))
+}
+
+/// The routine the dialect documents of the name with the parts `name`, where
+/// it is one.
+pub(crate) fn documented_routine_named(
+    name: &[IdentKey],
+) -> Option<&'static dialect::SystemRoutine> {
+    let parts: Vec<&str> = name.iter().map(IdentKey::as_str).collect();
     ir::normalize::dialect_in_force().system_routine(&parts)
 }
 

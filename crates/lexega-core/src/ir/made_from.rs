@@ -67,6 +67,18 @@ impl DrawnColumn {
     pub fn name(&self) -> &ColumnName {
         &self.0.name
     }
+
+    /// Whether `other`, the same column, reads as this one does too: its
+    /// names written alike, as much known of its table.
+    fn reads_as(&self, other: &Self) -> bool {
+        let table = match (&self.0.table, &other.0.table) {
+            (Some(own), Some(other)) => own.reads_as(other),
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+        Arc::ptr_eq(&self.0, &other.0)
+            || table && self.0.of_function == other.0.of_function && self.0.name == other.0.name
+    }
 }
 
 impl PartialEq for DrawnColumn {
@@ -91,8 +103,10 @@ pub struct SameColumn {
     pub hops: Vec<(LineageHopKind, Option<String>)>,
 }
 
-/// Where the values of a column of a relation a script made come from.
-#[derive(Debug, Clone, PartialEq)]
+/// Where the values of a column of a relation a script made come from. Two
+/// are equal where nothing read of them differs, how a column's table is
+/// written included.
+#[derive(Debug, Clone)]
 pub struct MadeFrom {
     /// The columns they are drawn from, each once.
     pub drawn: Arc<[DrawnColumn]>,
@@ -107,6 +121,33 @@ pub struct MadeFrom {
     /// Whether `drawn` is every column they are drawn from: not where rows
     /// or a value not known are among them.
     pub complete: bool,
+}
+
+impl PartialEq for MadeFrom {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            drawn,
+            read,
+            itself,
+            is,
+            complete,
+        } = self;
+        let columns = |own: &Arc<[DrawnColumn]>, other: &Arc<[DrawnColumn]>| {
+            let each = || own.iter().zip(other.iter()).all(|(a, b)| a.reads_as(b));
+            Arc::ptr_eq(own, other) || own.len() == other.len() && each()
+        };
+        let is = match (is, &other.is) {
+            (Some(own), Some(other)) => {
+                own.hops == other.hops && own.column.reads_as(&other.column)
+            }
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+        is && *itself == other.itself
+            && *complete == other.complete
+            && columns(drawn, &other.drawn)
+            && columns(read, &other.read)
+    }
 }
 
 impl MadeFrom {

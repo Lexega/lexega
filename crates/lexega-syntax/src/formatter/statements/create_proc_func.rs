@@ -73,6 +73,10 @@ pub fn format_create_procedure(
     // PROCEDURE keyword - use push_span for trivia preservation
     printer.space();
     printer.push_keyword_span(procedure_keyword_span);
+    if let Some(if_not_exists) = stmt.if_not_exists_span {
+        printer.space();
+        printer.push_span(if_not_exists);
+    }
     printer.space();
 
     // Procedure name, identifier-cased, and its parameters. Where no

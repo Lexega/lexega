@@ -467,6 +467,8 @@ pub struct RunReading {
     withheld: template::WithheldTexts,
     /// How the fold of each text the run reads is read.
     pub(crate) reader: &'static dyn FoldReader,
+    /// What an analysis keeps for the run ([`DynamicBodies::kept`]).
+    kept: std::cell::OnceCell<Box<dyn std::any::Any>>,
 }
 
 impl RunReading {
@@ -641,6 +643,7 @@ impl DynamicBodies {
             judged: std::cell::Cell::new(0),
             withheld: withheld.clone(),
             reader,
+            kept: std::cell::OnceCell::new(),
         });
         Self::at(0, run, keep)
     }
@@ -691,6 +694,15 @@ impl DynamicBodies {
             built_steps: Vec::new(),
             decoded: DecodedLiterals::new(),
         }
+    }
+
+    /// What an analysis keeps for as long as the run lasts, empty until it
+    /// first asks; `None` where the run keeps a value of another type.
+    pub fn kept<T: Default + 'static>(&self) -> Option<&T> {
+        self.run
+            .kept
+            .get_or_init(|| Box::new(T::default()))
+            .downcast_ref()
     }
 
     /// Whether the run may read `bytes` more of the texts a text it runs may

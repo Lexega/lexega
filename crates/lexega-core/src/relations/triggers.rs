@@ -355,6 +355,8 @@ pub(crate) fn table_links(stmt: &ast::AstStmt, sql: &str) -> Vec<LinkRead> {
                 | ast::AstNamedTableAction::DropPeriod
                 | ast::AstNamedTableAction::DropSystemVersioning
                 | ast::AstNamedTableAction::DropPrivacyPolicy
+                | ast::AstNamedTableAction::IdentifierFields
+                | ast::AstNamedTableAction::DropSnapshotName
                 | ast::AstNamedTableAction::AddPrimaryKey
                 | ast::AstNamedTableAction::AddUnique
                 | ast::AstNamedTableAction::AddCheck
@@ -389,6 +391,9 @@ pub(crate) fn table_links(stmt: &ast::AstStmt, sql: &str) -> Vec<LinkRead> {
                 | ast::AstNamedTableAction::ReplaceColumns
                 | ast::AstNamedTableAction::RefreshSchedule
                 | ast::AstNamedTableAction::RefreshFiles
+                | ast::AstNamedTableAction::Refresh
+                | ast::AstNamedTableAction::SuspendRefresh
+                | ast::AstNamedTableAction::ResumeRefresh
                 | ast::AstNamedTableAction::AddFiles
                 | ast::AstNamedTableAction::RemoveFiles
                 | ast::AstNamedTableAction::PredictiveOptimization

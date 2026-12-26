@@ -215,6 +215,7 @@ pub(crate) fn try_parse_create_dynamic_table(p: &mut Parser<'_>) -> ParseResult<
     let mut refresh_mode_span: Option<Span> = None;
     let mut initialize_span: Option<Span> = None;
     let mut cluster_by_span: Option<Span> = None;
+    let mut cluster_keys: Vec<Span> = Vec::new();
     let mut data_retention_span: Option<Span> = None;
     let mut max_data_extension_span: Option<Span> = None;
     let mut comment_span: Option<Span> = None;
@@ -268,11 +269,10 @@ pub(crate) fn try_parse_create_dynamic_table(p: &mut Parser<'_>) -> ParseResult<
             let parsed = parse_property_clause(p)?;
             span.end = parsed.end;
             initialize_span = Some(parsed);
-        } else if lexeme.eq_ignore_ascii_case("CLUSTER") {
-            // CLUSTER BY (...)
-            let parsed = parse_cluster_by_clause(p)?;
-            span.end = parsed.end;
-            cluster_by_span = Some(parsed);
+        } else if let Some((clause, keys)) = p.cluster_by_clause() {
+            span.end = clause.end;
+            cluster_by_span = Some(clause);
+            cluster_keys = keys.iter().map(|key| key.span()).collect();
         } else if lexeme.eq_ignore_ascii_case("DATA_RETENTION_TIME_IN_DAYS") {
             let parsed = parse_property_clause(p)?;
             span.end = parsed.end;
@@ -418,6 +418,7 @@ pub(crate) fn try_parse_create_dynamic_table(p: &mut Parser<'_>) -> ParseResult<
         refresh_mode_span,
         initialize_span,
         cluster_by_span,
+        cluster_keys,
         data_retention_span,
         max_data_extension_span,
         comment_span,
@@ -476,35 +477,6 @@ fn skip_to_matching_paren(p: &mut Parser<'_>) -> ParseResult<u32> {
             message: "Unmatched parenthesis".to_string(),
         },
     ))
-}
-
-/// Parse CLUSTER BY (...) clause
-fn parse_cluster_by_clause(p: &mut Parser<'_>) -> ParseResult<Span> {
-    let cluster_tok = p
-        .advance()
-        .ok_or_eof(p.current_span(), vec!["CLUSTER".to_string()])?;
-    let start = cluster_tok.span.start;
-    let mut end = cluster_tok.span.end;
-
-    // Expect BY
-    if let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::By)) {
-            let by = p
-                .advance()
-                .expect_invariant("BY keyword consumed after match in CLUSTER BY");
-            end = by.span.end;
-
-            // Expect (...)
-            if let Some(lparen) = p.peek_non_trivia() {
-                if matches!(lparen.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-                    p.advance();
-                    end = skip_to_matching_paren(p)?;
-                }
-            }
-        }
-    }
-
-    Ok(Span { start, end })
 }
 
 /// Parse COPY GRANTS clause
@@ -1355,6 +1327,7 @@ fn parse_action_unset_adt(p: &mut Parser<'_>) -> ParseResult<AstAlterDynamicTabl
 
 /// CLUSTER BY (<exprs>)
 fn parse_action_cluster_by_adt(p: &mut Parser<'_>) -> ParseResult<AstAlterDynamicTableActionKind> {
+    let from = p.idx;
     let cluster_tok = p.advance().expect_invariant("CLUSTER consumed");
 
     // BY
@@ -1372,11 +1345,13 @@ fn parse_action_cluster_by_adt(p: &mut Parser<'_>) -> ParseResult<AstAlterDynami
 
     // Parenthesized expressions
     let exprs_span = consume_balanced_parens_adt(p)?;
+    let keys = p.parse_cluster_by_expressions(from, p.idx);
 
     Ok(AstAlterDynamicTableActionKind::ClusterBy {
         cluster_span: cluster_tok.span,
         by_span: by_tok.span,
         exprs_span,
+        keys: keys.iter().flatten().map(|key| key.span()).collect(),
     })
 }
 

@@ -505,6 +505,14 @@ impl<'src> Lexer<'src> {
         is_identifier_continue(ch) || self.dialect.extra_identifier_chars().contains(&ch)
     }
 
+    /// Whether the word read so far goes on with `ch`, the character at the
+    /// current position: no `$` that starts the client's delimiter does
+    /// (`END$$` after `DELIMITER $$`).
+    fn word_goes_on(&self, ch: char) -> bool {
+        is_identifier_continue(ch)
+            || self.is_ident_continue(ch) && self.client_delimiter_at().is_none()
+    }
+
     /// Validate dialect flag consistency. Called once during lexer construction.
     #[inline]
     fn validate_dialect_flags(dialect: &dyn crate::dialect::Dialect) {
@@ -2087,7 +2095,7 @@ impl<'src> Lexer<'src> {
             if self.at_dollar_words_close(start) {
                 break;
             }
-            if self.is_ident_continue(c) {
+            if self.word_goes_on(c) {
                 self.bump();
             } else {
                 break;
@@ -2319,7 +2327,7 @@ impl<'src> Lexer<'src> {
 
         // Consume identifier body
         while let Some(c) = self.peek_char() {
-            if self.is_ident_continue(c) {
+            if self.word_goes_on(c) {
                 self.bump();
             } else {
                 break;
@@ -2352,7 +2360,7 @@ impl<'src> Lexer<'src> {
 
         // Consume identifier body
         while let Some(c) = self.peek_char() {
-            if self.is_ident_continue(c) {
+            if self.word_goes_on(c) {
                 self.bump();
             } else {
                 break;
@@ -3898,6 +3906,26 @@ impl<'src> Lexer<'src> {
             if self.dialect.supports_at_sign_identifiers() {
                 // T-SQL: @var (local variable) or @@var (system variable)
                 self.lex_at_identifier(leading_trivia)
+            } else if let Some(length) = self
+                .source
+                .get(self.pos..)
+                .and_then(|rest| self.dialect.substituted_name(rest))
+            {
+                while self.pos < start as usize + length {
+                    self.bump();
+                }
+                Token {
+                    kind: TokenKind::Identifier {
+                        kind: IdentifierKind::Unquoted,
+                        word_operator: None,
+                    },
+                    span: Span {
+                        start,
+                        end: self.current_pos(),
+                    },
+                    leading_trivia,
+                    trailing_trivia: Vec::new(),
+                }
             } else if let Some('>') = self.peek_next_char() {
                 // PostgreSQL array contains: @>
                 self.bump();

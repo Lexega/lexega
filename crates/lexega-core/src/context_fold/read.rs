@@ -45,6 +45,7 @@ use crate::context_fold::{
 use crate::dynamic_bodies::{BudgetScope, BuiltSteps, DynamicBodies};
 use crate::flatten::flatten_statement_tree;
 use crate::routines::{routine_name, routine_own_name, routine_parts_identity, script_synonyms};
+use crate::span_order::{InRanges, SpanOrder};
 use crate::statement_runs::{holding_body, is_routine_body, routine_context};
 use crate::{analyzer, ast, dialect, facts, ir, lexer, run_bodies, IdentKey};
 use lexega_syntax::secrets::Naming as SecretNaming;
@@ -111,7 +112,7 @@ pub fn read_prepass<'s>(
     let mut routine_leaves: Vec<Leaves> = Vec::new();
     let mut routine_search_paths: Vec<(std::ops::Range<u32>, Vec<facts::IdentName>)> = Vec::new();
     // The bodies of routines the dialect runs in the routine's own namespace.
-    let mut routine_namespaces: Vec<(std::ops::Range<u32>, RoutineNamespace, OwnNamespaceBy)> =
+    let mut routine_namespaces: Vec<(std::ops::Range<u32>, (RoutineNamespace, OwnNamespaceBy))> =
         Vec::new();
     let body_namespace = dialect.syntax_meaning().routine_body_namespace;
     let mut named_in_callers_schema: Vec<std::ops::Range<u32>> = Vec::new();
@@ -481,7 +482,7 @@ pub fn read_prepass<'s>(
                     None => trigger_namespace(inner, sql, body_namespace),
                 };
                 if let Some((own, by)) = own {
-                    routine_namespaces.push((first.span().start..last.span().end, own, by));
+                    routine_namespaces.push((first.span().start..last.span().end, (own, by)));
                 }
             }
             text_events.extend(
@@ -534,7 +535,8 @@ pub fn read_prepass<'s>(
                         run_bodies::RunOrigin::Statement,
                         run_whole_variable(names, scope, &pieces),
                     ),
-                    ir::dynamic_sql::RunText::ArgumentNotRead => {
+                    ir::dynamic_sql::RunText::Part(_)
+                    | ir::dynamic_sql::RunText::ArgumentNotRead => {
                         PendingRun::NotRead(analyzer::RunUnread::ArgumentNotRead)
                     }
                     ir::dynamic_sql::RunText::QueryRows => {
@@ -822,9 +824,10 @@ pub fn read_prepass<'s>(
     }
     let routine_spans: Vec<lexer::token::Span> =
         flows.routines.iter().map(|routine| routine.span).collect();
+    let routine_order = SpanOrder::of(routine_spans.iter().copied().enumerate());
     let held_runs: Vec<PreparedRun<'_>> = held_runs
         .into_iter()
-        .map(|held| PreparedRun::of(held, &assigned_texts, sql, dialect))
+        .map(|held| PreparedRun::of(held, &assigned_texts, &synonyms, sql, dialect))
         .collect();
     drop(assigned_texts);
     // A value that names only routines that run SQL text names no routine:
@@ -866,7 +869,7 @@ pub fn read_prepass<'s>(
             keys: &mut static_keys,
             reading: &mut reading,
             text_starts: &mut text_starts,
-            routine_spans: &routine_spans,
+            routine_order: &routine_order,
             named: &flows.named,
             holders: &routine_holders,
             leaves: &routine_leaves,
@@ -1018,7 +1021,7 @@ pub fn read_prepass<'s>(
     // statement runs it.
     for executed in &dynamic_sql_literals[read_where_run..] {
         reading.spend_as(budget_scope_in(
-            &routine_spans,
+            &routine_order,
             executed_literal_span(executed),
         ));
         let as_written = match executed {
@@ -1038,10 +1041,10 @@ pub fn read_prepass<'s>(
         static_keys: std::sync::Arc::new(static_keys),
         dialect: Some(read_as.clone()),
         within: Vec::new(),
-        routine_search_paths,
-        routine_namespaces,
+        routine_search_paths: InRanges::of(routine_search_paths),
+        routine_namespaces: InRanges::of(routine_namespaces),
         named_in_callers_schema,
-        schema_element_scopes,
+        schema_element_scopes: InRanges::of(schema_element_scopes),
         default_search_path: match dialect.syntax_meaning().default_search_path {
             dialect::DefaultSearchPath::Schemas(schemas) => schemas,
             dialect::DefaultSearchPath::SessionSchema | dialect::DefaultSearchPath::NotStated => {
@@ -1055,8 +1058,13 @@ pub fn read_prepass<'s>(
         runs_read: runs,
         bound_runs,
         routine_spans,
+        routine_order,
         statements,
-        span_order: crate::context_fold::prepass::SpanOrder::of(&statement_at),
+        span_order: SpanOrder::of(
+            statement_at
+                .iter()
+                .map(|(&(start, end), &index)| (index, lexer::token::Span { start, end })),
+        ),
         statement_at,
         batch_starts,
         held_literals,
@@ -1088,15 +1096,11 @@ pub fn read_prepass<'s>(
 /// innermost of `routines`, the spans of the statements that create the
 /// script's routines by their place, whose body holds it; else the
 /// script's top-level statements'.
-pub fn budget_scope_in(routines: &[lexer::token::Span], span: lexer::token::Span) -> BudgetScope {
+pub fn budget_scope_in(routines: &SpanOrder, span: lexer::token::Span) -> BudgetScope {
     routines
-        .iter()
-        .enumerate()
-        .filter(|(_, routine)| {
-            routine.start <= span.start && span.end <= routine.end && **routine != span
-        })
-        .min_by_key(|(_, routine)| routine.end.saturating_sub(routine.start))
-        .map_or(BudgetScope::Script, |(at, _)| BudgetScope::Routine(at))
+        .holding(span)
+        .find(|(routine, _)| *routine != span)
+        .map_or(BudgetScope::Script, |(_, at)| BudgetScope::Routine(at))
 }
 
 /// Where the literal `executed` is written: the literal, or its first part.

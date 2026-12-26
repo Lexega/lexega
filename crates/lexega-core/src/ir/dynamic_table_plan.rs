@@ -33,6 +33,8 @@ pub struct DynamicTablePlan {
     /// `CREATE DYNAMIC TABLE … AS <query>` where the query body did
     /// not parse. Always `false` for ALTER / DROP.
     pub query_unparseable: bool,
+    /// Each `CLUSTER BY` key of a CREATE, as written.
+    pub cluster_by: Vec<Span>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -89,6 +91,8 @@ pub struct DynamicTableAlterFlags {
     pub row_access_policy_removed: bool,
     pub masking_policy_added: bool,
     pub masking_policy_removed: bool,
+    /// Each key `CLUSTER BY` gives the table, as written.
+    pub cluster_by: Vec<Span>,
 }
 
 /// Lower a typed [`AstCreateDynamicTable`] into a [`DynamicTablePlan`].
@@ -113,6 +117,7 @@ pub fn lower_create_dynamic_table_to_dynamic_table_plan(
         },
         alter_flags: DynamicTableAlterFlags::default(),
         query_unparseable: matches!(s.query, Some(Err(_))),
+        cluster_by: s.cluster_keys.clone(),
         node_id: s.node_id,
         span: s.span,
     }
@@ -145,6 +150,7 @@ pub fn lower_alter_dynamic_table_to_dynamic_table_plan(
         },
         alter_flags: flags,
         query_unparseable: false,
+        cluster_by: Vec::new(),
         node_id: s.node_id,
         span: s.span,
     }
@@ -179,6 +185,7 @@ pub fn lower_drop_dynamic_table_to_dynamic_table_plan(
         },
         alter_flags: DynamicTableAlterFlags::default(),
         query_unparseable: false,
+        cluster_by: Vec::new(),
         node_id: s.node_id,
         span: s.span,
     }
@@ -213,6 +220,7 @@ fn classify_alter_action(
         }
         K::SetColumnMaskingPolicy { .. } => flags.masking_policy_added = true,
         K::UnsetColumnMaskingPolicy { .. } => flags.masking_policy_removed = true,
+        K::ClusterBy { keys, .. } => flags.cluster_by.clone_from(keys),
 
         // Actions that do not map to any SNW-DYNTBL-* rule.
         K::Refresh { .. }
@@ -220,7 +228,6 @@ fn classify_alter_action(
         | K::Unset { .. }
         | K::SetComment { .. }
         | K::UnsetComment { .. }
-        | K::ClusterBy { .. }
         | K::DropClusteringKey { .. }
         | K::SetColumnComment { .. }
         | K::UnsetColumnComment { .. }

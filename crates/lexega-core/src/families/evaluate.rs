@@ -192,6 +192,9 @@ pub(crate) struct StatementReadings {
     pub(crate) families: Vec<facts::StatementFacts>,
     /// What the query family derives.
     pub(crate) query: Option<facts::StatementFacts>,
+    /// A record for each text the statement's body, written in another
+    /// language, runs.
+    pub(super) inside: Vec<facts::StatementFacts>,
     /// The span of each literal the statement's walk finds to be a
     /// secret's value ([`facts::secrets::plan_secrets`]).
     pub(super) secrets: Vec<lexer::token::Span>,
@@ -202,22 +205,43 @@ impl StatementReadings {
     /// every carrier the others and the query record derive
     /// ([`facts::StatementFacts::absorb`]), so its kind is the kind that
     /// family reads; the query record alone where no other family reads
-    /// the statement; `None` where none does.
-    fn into_record(self) -> Option<facts::StatementFacts> {
+    /// the statement; none where none does. An `EXEC` of a procedure a
+    /// variable names is one for each procedure the variable may name.
+    fn into_records(self) -> Vec<facts::StatementFacts> {
         let StatementReadings {
             families,
             query,
+            inside: _,
             secrets: _,
         } = self;
-        let mut families = families.into_iter();
-        let Some(mut record) = families.next() else {
-            return query;
-        };
-        for facts in families.chain(query) {
-            record.absorb(facts);
+        if families.is_empty() {
+            return query.into_iter().collect();
         }
-        record.complete_targets();
-        Some(record)
+        let mut records: Vec<facts::StatementFacts> = Vec::new();
+        for facts in families.into_iter().chain(query) {
+            let called = facts.mssql_exec.as_ref();
+            // Facts that name no procedure are of each.
+            let mut of_it: Vec<&mut facts::StatementFacts> = records
+                .iter_mut()
+                .filter(|record| {
+                    called.is_none()
+                        || record.mssql_exec.is_none()
+                        || record.mssql_exec.as_ref() == called
+                })
+                .collect();
+            let Some(last) = of_it.pop() else {
+                records.push(facts);
+                continue;
+            };
+            for record in of_it {
+                record.absorb(facts.clone());
+            }
+            last.absorb(facts);
+        }
+        records
+            .iter_mut()
+            .for_each(facts::StatementFacts::complete_targets);
+        records
     }
 }
 
@@ -246,10 +270,11 @@ pub(crate) fn evaluate_statements<'s, 'k>(
 /// statements: the findings, statement by statement, each with the span of
 /// the statement it was raised on.
 ///
-/// Each statement is one fact record. `read` hands what every family it
+/// Each statement is one fact record, or one for each procedure a variable
+/// names for it to call. `read` hands what every family it
 /// reads derives for the statement at `position` to a
-/// [`StatementReadings`], which makes them one record; the sink, the
-/// trace and the rules see that record once. No family evaluates or
+/// [`StatementReadings`], which makes them that record; the sink, the
+/// trace and the rules see it once. No family evaluates or
 /// records facts of its own. `secrets` takes the secrets each statement's
 /// walk finds before its record is printed.
 pub(super) fn evaluate_raised<'s, 'k>(
@@ -284,29 +309,30 @@ pub(super) fn evaluate_raised<'s, 'k>(
         let raised_from = findings.len();
         // The statement is read in each context that runs it, else where it
         // is written; the ledger counts it once.
-        let runs = fold.readings_of(span);
-        let reading_count = runs.len().max(1);
-        for reading in 0..reading_count {
-            let _reading = runs
-                .get(reading)
-                .map(|&run| facts::reasoning::ReadingScope::open(fold, run));
+        fold.read_in_each(span, &mut |first| {
             let mut readings = StatementReadings::default();
             read(position, stmt, sink.as_deref_mut(), &mut readings);
             secrets.add(&readings.secrets);
-            if let Some(facts) = readings.into_record() {
+            let inside = std::mem::take(&mut readings.inside);
+            let own = readings.into_records();
+            for (at, facts) in own.iter().chain(&inside).enumerate() {
                 evaluate_facts_into(
                     fold,
                     secrets,
-                    &facts,
+                    facts,
                     corpus,
                     stmt.span(),
+                    match at < own.len() {
+                        true => stmt.span(),
+                        false => facts.source_span.unwrap_or(stmt.span()),
+                    },
                     &mut findings,
                     sink.as_deref_mut(),
                     trace.as_deref_mut(),
-                    reading == 0,
+                    first && at == 0,
                 );
             }
-        }
+        });
         // Readings that give one finding at one place report it once.
         let mut seen: Vec<(String, Option<lexer::token::Span>, String)> = Vec::new();
         let mut kept = Vec::new();
@@ -357,6 +383,8 @@ pub(super) fn evaluate_raised<'s, 'k>(
 /// `stmt_span` is the span of the statement (or sub-statement, e.g. a
 /// nested `DECLARE HANDLER`) the facts derive from. Used purely for
 /// the explain surface — passed through to `build_statement_explanation`.
+/// `written_at` is where what they are of is written, in the statement or it:
+/// the context the script gives them is that place's.
 /// A message's placeholder values and an explanation's fact values are
 /// printed as `secrets` prints the statement's facts.
 fn evaluate_facts_into(
@@ -365,6 +393,7 @@ fn evaluate_facts_into(
     facts: &facts::StatementFacts,
     rules_corpus: &[rules::Rule],
     stmt_span: lexer::token::Span,
+    written_at: lexer::token::Span,
     findings_out: &mut Vec<rules::Finding>,
     mut facts_out: Option<&mut StatementFactsSink<'_>>,
     trace_out: Option<&mut RuleTrace>,
@@ -375,7 +404,10 @@ fn evaluate_facts_into(
     // no session state is in effect — the common no-`USE ROLE` case.
     let overlaid;
     let facts = {
-        let ctx = fold.context_for(stmt_span);
+        let mut ctx = fold.context_for(written_at);
+        if written_at != stmt_span {
+            ctx.enclosing = fold.bodies_of(stmt_span);
+        }
         if ctx == facts::ScriptContext::default() {
             facts
         } else {

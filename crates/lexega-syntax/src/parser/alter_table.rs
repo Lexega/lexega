@@ -148,20 +148,18 @@ impl<'a> Parser<'a> {
         let alter_span = alter_tok.span;
         let alter_keyword = self.last_token_id();
 
-        // TABLE, with Databricks' STREAMING or Snowflake's EXTERNAL or
-        // ICEBERG before it: each is a table.
+        // TABLE, with Databricks' STREAMING or Snowflake's EXTERNAL, ICEBERG
+        // or INTERACTIVE before it: each is a table.
         let qualified = [
             ("STREAMING", crate::ast::AstAlteredTable::Streaming),
             ("EXTERNAL", crate::ast::AstAlteredTable::External),
             ("ICEBERG", crate::ast::AstAlteredTable::Iceberg),
+            ("INTERACTIVE", crate::ast::AstAlteredTable::Interactive),
         ]
         .into_iter()
         .find(|(word, _)| self.words_end(self.idx, &[word, "TABLE"]).is_some())
         .map(|(_, kind)| (self.tokens[self.idx].span, kind));
         let table_kind = qualified.map_or(crate::ast::AstAlteredTable::Table, |(_, kind)| kind);
-        let streaming = qualified
-            .filter(|(_, kind)| *kind == crate::ast::AstAlteredTable::Streaming)
-            .map(|(word, _)| word);
         if qualified.is_some() {
             self.idx += 1;
         }
@@ -196,10 +194,9 @@ impl<'a> Parser<'a> {
         // every statement setting one records it.
         let actions_start = self.current_span().start;
         let actions_first = self.idx;
-        // A streaming table's `DROP SCHEDULE` drops no column.
-        let drop_schedule = streaming.and_then(|_| self.words_end(self.idx, &["DROP", "SCHEDULE"]));
-        let (actions, action_ids, commas) = match drop_schedule {
-            Some(past) => {
+        let own_action = self.own_table_action_at(table_kind, self.idx);
+        let (actions, action_ids, commas) = match own_action {
+            Some((past, named)) => {
                 let span = Span {
                     start: self.tokens[self.idx].span.start,
                     end: self.tokens[past - 1].span.end,
@@ -216,7 +213,7 @@ impl<'a> Parser<'a> {
                     span,
                     syntax_id: Some(syntax_id),
                     kind: AstAlterTableActionKind::NamedAction {
-                        kind: crate::ast::AstNamedTableAction::RefreshSchedule,
+                        kind: named,
                         span,
                         name_span: None,
                         location_spans: Vec::new(),
@@ -561,8 +558,15 @@ impl<'a> Parser<'a> {
             } else if let Some(owner) = self.take_owner_to()? {
                 // Databricks `SET OWNER TO principal`.
                 kind = owner;
-            } else if self.words_end(self.idx, &["SET", "LOCATION"]).is_some() {
-                // Databricks / Hive `SET LOCATION '…'`.
+            } else if self
+                .any_words_end(
+                    self.idx,
+                    &[&["SET", "LOCATION"], &["SET", "IDENTIFIER", "FIELDS"]],
+                )
+                .is_some()
+            {
+                // Databricks / Hive `SET LOCATION '…'`, Iceberg `SET IDENTIFIER
+                // FIELDS …`.
                 let start = start_tok.span.start;
                 let end = self.consume_until_comma_or_end()?;
                 kind = AstAlterTableActionKind::Unknown {
@@ -687,6 +691,8 @@ impl<'a> Parser<'a> {
                         | crate::ast::AstNamedTableAction::DropPeriod
                         | crate::ast::AstNamedTableAction::DropSystemVersioning
                         | crate::ast::AstNamedTableAction::DropPrivacyPolicy
+                        | crate::ast::AstNamedTableAction::IdentifierFields
+                        | crate::ast::AstNamedTableAction::DropSnapshotName
                         | crate::ast::AstNamedTableAction::AddPrimaryKey
                         | crate::ast::AstNamedTableAction::AddUnique
                         | crate::ast::AstNamedTableAction::AddCheck
@@ -722,6 +728,9 @@ impl<'a> Parser<'a> {
                         | crate::ast::AstNamedTableAction::ReplaceColumns
                         | crate::ast::AstNamedTableAction::AppendFrom
                         | crate::ast::AstNamedTableAction::RefreshFiles
+                        | crate::ast::AstNamedTableAction::Refresh
+                        | crate::ast::AstNamedTableAction::SuspendRefresh
+                        | crate::ast::AstNamedTableAction::ResumeRefresh
                         | crate::ast::AstNamedTableAction::AddFiles
                         | crate::ast::AstNamedTableAction::RemoveFiles => Vec::new(),
                     },
@@ -740,6 +749,8 @@ impl<'a> Parser<'a> {
                         | crate::ast::AstNamedTableAction::DropPeriod
                         | crate::ast::AstNamedTableAction::DropSystemVersioning
                         | crate::ast::AstNamedTableAction::DropPrivacyPolicy
+                        | crate::ast::AstNamedTableAction::IdentifierFields
+                        | crate::ast::AstNamedTableAction::DropSnapshotName
                         | crate::ast::AstNamedTableAction::AddPrimaryKey
                         | crate::ast::AstNamedTableAction::AddUnique
                         | crate::ast::AstNamedTableAction::AddCheck
@@ -774,6 +785,9 @@ impl<'a> Parser<'a> {
                         | crate::ast::AstNamedTableAction::SetLocation
                         | crate::ast::AstNamedTableAction::RefreshSchedule
                         | crate::ast::AstNamedTableAction::RefreshFiles
+                        | crate::ast::AstNamedTableAction::Refresh
+                        | crate::ast::AstNamedTableAction::SuspendRefresh
+                        | crate::ast::AstNamedTableAction::ResumeRefresh
                         | crate::ast::AstNamedTableAction::AddFiles
                         | crate::ast::AstNamedTableAction::RemoveFiles
                         | crate::ast::AstNamedTableAction::PredictiveOptimization => {
@@ -2053,6 +2067,30 @@ impl<'a> Parser<'a> {
         written
     }
 
+    /// The action at `i` only a table of `kind` has, and the index past it: a
+    /// streaming table's `DROP SCHEDULE` drops no column, and an interactive
+    /// table's `REFRESH` runs its query.
+    fn own_table_action_at(
+        &self,
+        kind: crate::ast::AstAlteredTable,
+        i: usize,
+    ) -> Option<(usize, crate::ast::AstNamedTableAction)> {
+        use crate::ast::AstAlteredTable as T;
+        use crate::ast::AstNamedTableAction as N;
+        let own: &[(&[&str], N)] = match kind {
+            T::Streaming => &[(&["DROP", "SCHEDULE"], N::RefreshSchedule)],
+            T::Interactive => &[
+                (&["REFRESH"], N::Refresh),
+                (&["SUSPEND"], N::SuspendRefresh),
+                (&["RESUME"], N::ResumeRefresh),
+            ],
+            T::Table | T::External | T::Iceberg => &[],
+        };
+        own.iter()
+            .find_map(|(words, named)| Some((self.words_end(i, words)?, *named)))
+            .filter(|(past, _)| !self.word_at(*past, "RECLUSTER"))
+    }
+
     /// What the action whose first token is at `i` is, by its leading
     /// words, for an action the parser keeps as written.
     fn named_table_action_at(&self, i: usize) -> Option<crate::ast::AstNamedTableAction> {
@@ -2095,6 +2133,12 @@ impl<'a> Parser<'a> {
             N::DropSystemVersioning => Some(past),
             // "DROP PRIVACY POLICY <policy_name>".
             N::DropPrivacyPolicy => self.object_name_end(past),
+            // "ALTER TABLE prod.db.sample DROP IDENTIFIER FIELDS id, data".
+            N::IdentifierFields => self.comma_list_end(past, |k| self.object_name_end(k)),
+            // "ALTER TABLE prod.db.sample DROP BRANCH `audit-branch`".
+            N::DropSnapshotName => {
+                self.object_name_end(self.words_end(past, &["IF", "EXISTS"]).unwrap_or(past))
+            }
             N::AddPartition => {
                 if let Some(k) = self.words_end(past, &["PARTITIONS"]) {
                     return self.number_end(k).map(|end| (end, named));
@@ -2241,6 +2285,7 @@ impl<'a> Parser<'a> {
             }
             N::SetLocation => literal(self, past),
             N::RefreshSchedule => self.refresh_schedule_end(i),
+            N::Refresh | N::SuspendRefresh | N::ResumeRefresh => Some(past),
             N::RefreshFiles => Some(
                 literal(self, past)
                     .or_else(|| self.words_end(past, &["COPY", "SESSION"]))
@@ -3347,6 +3392,10 @@ impl<'a> Parser<'a> {
             (&["DROP", "PERIOD"], N::DropPeriod),
             (&["DROP", "SYSTEM", "VERSIONING"], N::DropSystemVersioning),
             (&["DROP", "PRIVACY", "POLICY"], N::DropPrivacyPolicy),
+            (&["DROP", "IDENTIFIER", "FIELDS"], N::IdentifierFields),
+            (&["SET", "IDENTIFIER", "FIELDS"], N::IdentifierFields),
+            (&["DROP", "BRANCH"], N::DropSnapshotName),
+            (&["DROP", "TAG"], N::DropSnapshotName),
             (&["ADD", "PRIMARY", "KEY"], N::AddPrimaryKey),
             (&["ADD", "UNIQUE"], N::AddUnique),
             (&["ADD", "CHECK"], N::AddCheck),
@@ -3507,22 +3556,19 @@ impl<'a> Parser<'a> {
 
         let start = self.current_span().start;
 
-        // Check for CLUSTER BY NONE or CLUSTER BY AUTO (Databricks)
+        // CLUSTER BY NONE (Databricks) or CLUSTER BY AUTO, whose key is the
+        // word.
         if let Some(tok) = self.peek_non_trivia() {
             let lex = tok.lexeme(self.source);
             if lex.eq_ignore_ascii_case("NONE") || lex.eq_ignore_ascii_case("AUTO") {
                 let is_none = lex.eq_ignore_ascii_case("NONE");
-                let kw_tok = self
-                    .advance()
-                    .expect_invariant("NONE/AUTO consumed after match");
+                let span = tok.span;
+                let key = self.parse_expr()?;
                 return Ok(AstAlterTableActionKind::ClusterBy {
                     cluster_span,
                     by_span,
-                    exprs_span: Span {
-                        start: kw_tok.span.start,
-                        end: kw_tok.span.end,
-                    },
-                    exprs: None,
+                    exprs_span: span,
+                    exprs: (!is_none).then(|| vec![key]),
                     is_none,
                 });
             }

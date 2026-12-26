@@ -18,9 +18,9 @@ use crate::flatten::flat_stmts_for_rules;
 use crate::pipeline::comparison::{KeptAnalysis, KeptFindings, RaisedOn, ScriptAnalysis};
 use crate::pipeline::hooks::{commented_statements, hook_analysis, HookAnalysis};
 use crate::pipeline::report::{
-    build_catalog_info, fold_findings, innermost_holding, quoted_comments, reported_position,
-    rule_finding_to_report_finding, unparsed_construct, AnalyzedText, Placing, QuotedSource,
-    QuotedText,
+    build_catalog_info, fold_findings, innermost_holding, looked_up, quoted_comments,
+    reported_position, rule_finding_to_report_finding, unparsed_construct, AnalyzedText, Placing,
+    QuotedSource, QuotedText,
 };
 use crate::run_scripts::CarriedRelations;
 use crate::script_reader::{reader_for, RunsFold, ScriptRequest};
@@ -556,6 +556,7 @@ pub fn analyze_with_run_bodies(
     // names its statement by its place in them.
     let subject_spans: Vec<lexer::token::Span> =
         metrics.entries.values().map(|entry| entry.span).collect();
+    let subject_spans = looked_up(&subject_spans);
     let analyzed_text = AnalyzedText::new(src);
     let to_report = |statement, finding| {
         rule_finding_to_report_finding(
@@ -632,12 +633,12 @@ pub fn analyze_with_run_bodies(
     // render could not resolve, by where it starts: SQL text the run cannot
     // see stands in it.
     let holding_unresolved_macro: std::collections::BTreeSet<u32> = {
-        let statements: Vec<lexer::token::Span> = body_flat.iter().map(|s| s.span()).collect();
+        let statements = looked_up(&body_flat.iter().map(|s| s.span()).collect::<Vec<_>>());
         render
             .unresolved_macro_spans
             .iter()
             .filter_map(|stand_in| innermost_holding(&statements, stand_in.start as usize))
-            .map(|statement| statement.start)
+            .map(|(statement, _)| statement.start)
             .collect()
     };
     // Each choice of the template that rests on a value the run does not
@@ -645,7 +646,7 @@ pub fn analyze_with_run_bodies(
     // strictly inside (one at a statement's start is the template's, not
     // the statement's), else the template's own.
     let (held_choices, loose_choices) = {
-        let statements: Vec<lexer::token::Span> = body_flat.iter().map(|s| s.span()).collect();
+        let statements = looked_up(&body_flat.iter().map(|s| s.span()).collect::<Vec<_>>());
         let mut held: std::collections::BTreeMap<u32, Vec<String>> =
             std::collections::BTreeMap::new();
         let mut loose: Vec<&template::UnknownChoice> = Vec::new();
@@ -655,15 +656,11 @@ pub fn analyze_with_run_bodies(
             .filter(|choice| choice.holds_text)
         {
             let holder = choice.output_at.and_then(|at| {
-                let around: Vec<lexer::token::Span> = statements
-                    .iter()
-                    .filter(|span| span.start as usize != at)
-                    .copied()
-                    .collect();
-                innermost_holding(&around, at)
+                let mut around = statements.around(u32::try_from(at).ok()?);
+                around.find(|(span, _)| span.start as usize != at)
             });
             match holder {
-                Some(statement) => held
+                Some((statement, _)) => held
                     .entry(statement.start)
                     .or_default()
                     .push(choice.condition.clone()),
@@ -1360,13 +1357,14 @@ pub fn analyze_with_run_bodies(
     // the innermost statement holding the position it is reported at (the
     // string's, where a statement before assigns it). Merged by the body's
     // own analysis, it is one place of this report.
-    let statements: Vec<lexer::token::Span> = body_flat.iter().map(|s| s.span()).collect();
+    let statements = looked_up(&body_flat.iter().map(|s| s.span()).collect::<Vec<_>>());
     for (runs, finding) in &mut body_outcome.findings {
         let mut raised_on = vec![*runs];
         raised_on.extend(
             reported_position(finding)
                 .and_then(|(line, column)| read_lines.offset_at(src, line, column))
                 .and_then(|offset| innermost_holding(&statements, offset))
+                .map(|(holding, _)| holding)
                 .filter(|holding| holding != runs),
         );
         let analyzer::RuleMatch::Analysis(found) = finding;

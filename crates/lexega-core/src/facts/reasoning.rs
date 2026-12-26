@@ -195,6 +195,9 @@ pub enum CallSiteKind {
 pub struct CallSite<'a> {
     pub span: Span,
     pub callee_name_span: Option<Span>,
+    /// The routine, by the parts of its name, where a variable written at
+    /// `callee_name_span` names it (`EXEC @p …`).
+    pub callee: Option<&'a [IdentKey]>,
     pub args_span: Option<Span>,
     pub args: &'a [AstCallArg],
     pub node_id: NodeId,
@@ -202,6 +205,26 @@ pub struct CallSite<'a> {
     /// The keys of the parameters of the procedure or function whose body
     /// holds the call; none at the top level.
     pub parameters: &'a [IdentKey],
+}
+
+/// The procedures the variable an `EXEC` calls its procedure by may name
+/// ([`DynamicSqlClassifier::procedures_named`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProceduresNamed {
+    /// Each by the parts of its name, once.
+    pub names: Vec<Vec<IdentKey>>,
+    /// Whether its value may be one not known.
+    pub others: bool,
+}
+
+impl ProceduresNamed {
+    /// Those of a value not known.
+    pub fn not_known() -> Self {
+        Self {
+            names: Vec::new(),
+            others: true,
+        }
+    }
 }
 
 /// A definition, in another script of the run, of a routine a call names
@@ -358,6 +381,11 @@ impl DynamicBodyOutcome {
 ///
 /// Under [`RecognitionOnly`] each of these holds its default, so a rule
 /// that reads one sees less than a provider would show it.
+///
+/// What an `EXEC @p` calls is no field here: every `EXEC` that names its
+/// procedure reads the same without a provider, and only one that leaves
+/// the name to a variable needs its value
+/// ([`DynamicSqlClassifier::procedures_named`]).
 pub const REASONING_FIELDS: &[(&str, &str)] = &[
     // How the run read a routine call: its body run where it is called.
     ("routine_calls", "reading"),
@@ -769,6 +797,13 @@ pub trait ScriptReasoning {
         parameters: &[AstProcedureParam],
     ) -> Vec<DynamicSqlCallIr>;
 
+    /// The SQL text the body of `stmt`, a routine written in another language,
+    /// runs through its interface to the database: a call for each, where the
+    /// body writes it.
+    fn runs_in_another_language(&self, _stmt: &AstStmt) -> Vec<DynamicSqlCallIr> {
+        Vec::new()
+    }
+
     /// Attach references to tables and columns that DDL which may run
     /// before the statement dropped or renamed. `position` is the
     /// statement's index in the order [`crate::flatten::flatten_stmts_for_rules`]
@@ -821,6 +856,12 @@ pub trait DynamicSqlClassifier {
     /// argument that flows into the callee's sink, each argument read as
     /// the classifier reads variables.
     fn call_site_calls(&self, site: &CallSite<'_>) -> Vec<DynamicSqlCallIr>;
+
+    /// The procedures the variable written at `variable`, which an `EXEC`
+    /// calls its procedure by, may name, as the classifier reads variables.
+    fn procedures_named(&self, _variable: Span, _source: &str) -> ProceduresNamed {
+        ProceduresNamed::not_known()
+    }
 
     /// The parameter of `parameters`, those of the routine whose body
     /// runs the argument, that the argument is: written alone, or, read as
@@ -890,12 +931,19 @@ pub trait ScriptFold {
     fn namespace_left(&self) -> crate::analyzer::NamespaceLeft;
     /// The script context overlaid on the facts of the statement at `span`.
     fn context_for(&self, span: Span) -> crate::facts::ScriptContext;
+    /// The bodies that hold what the body of the statement at `span` runs,
+    /// outermost first: those that hold the statement, then its own.
+    fn bodies_of(&self, span: Span) -> Vec<crate::facts::EnclosingKind>;
     /// The values the script's variables hold at the statement starting at
     /// `position`, in force while the guard lives.
     fn enter_statement(&self, position: u32) -> crate::ir::statement_values::StatementValues;
     /// The readings of the statement at `span`: each context that runs it
     /// apart from where it is written; none where it is read where written.
     fn readings_of(&self, span: Span) -> Vec<Reading>;
+    /// Read the statement at `span` in each context that runs it, else where
+    /// it is written: `read` is called with each reading open, `true` at the
+    /// first.
+    fn read_in_each(&self, span: Span, read: &mut dyn FnMut(bool));
     /// The reading open now ([`ReadingScope`]); `None` reads each statement
     /// where it is written.
     fn reading(&self) -> Option<Reading>;

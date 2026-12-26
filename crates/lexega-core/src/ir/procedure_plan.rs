@@ -240,7 +240,7 @@ pub fn lower_create_procedure_to_procedure_plan(
         },
         target: Some(target_from_span(source, s.name_span)),
         options: ProcedureOptions {
-            disposition: CreateDisposition::of(s.or_clause, false),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
             temporary: s.temp_keyword_span.is_some(),
             secure: s.secure_keyword_span.is_some(),

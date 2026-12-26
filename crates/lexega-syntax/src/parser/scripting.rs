@@ -777,6 +777,9 @@ fn walk_compound_level(
         Keyword::Loop,
     ];
     let mut depth = 1usize;
+    // The levels a `CASE` opened: a `CASE` expression's `END` takes no
+    // keyword after it (`CASE … END LOOP` ends a loop's header).
+    let mut cases = Vec::new();
     let mut i = next_non_trivia_idx(tokens, after + 1)?;
     loop {
         if i >= bound {
@@ -790,7 +793,14 @@ fn walk_compound_level(
             return None;
         }
         if matches!(tok.kind, TokenKind::Keyword(Keyword::End)) {
-            let kind = keyword_at(next_non_trivia_idx(tokens, i + 1), COMPOUND);
+            let closes: &[Keyword] = match cases.last() == Some(&depth) {
+                true => {
+                    cases.pop();
+                    &[Keyword::Case]
+                }
+                false => COMPOUND,
+            };
+            let kind = keyword_at(next_non_trivia_idx(tokens, i + 1), closes);
             depth -= 1;
             if depth == 0 {
                 return kind
@@ -810,9 +820,10 @@ fn walk_compound_level(
             if transaction.is_none() {
                 depth += 1;
             }
-        } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Case))
-            || p.starts_statement(i, StatementContext::CompoundOpener)
-        {
+        } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Case)) {
+            depth += 1;
+            cases.push(depth);
+        } else if p.starts_statement(i, StatementContext::CompoundOpener) {
             depth += 1;
         }
         i = next_non_trivia_idx(tokens, i + 1)?;
@@ -950,7 +961,8 @@ pub(crate) fn try_parse_scripting_stmt(
         // to its dedicated parser. A quoted `"foreach"` carries quote characters in
         // its lexeme and is therefore excluded.
         (TokenKind::Identifier { .. }, _)
-            if tok.lexeme(p.source).eq_ignore_ascii_case("foreach") =>
+            if tok.lexeme(p.source).eq_ignore_ascii_case("foreach")
+                && !(p.dialect.supports_statement_labels() && is_mssql_label_at(p, p.idx)) =>
         {
             try_parse_foreach_stmt_in_block(p, begin_start, None)
         }
@@ -2553,16 +2565,28 @@ pub(crate) fn parse_loop_body(
 
 // === IF/CASE helpers ===
 
+/// Whether the `(` at token `open` is a subquery's: a query starts after it.
+fn opens_subquery(p: &Parser<'_>, open: usize) -> bool {
+    next_non_trivia_idx(p.tokens, open + 1).is_some_and(|i| {
+        matches!(
+            p.tokens[i].kind,
+            TokenKind::Keyword(Keyword::Select | Keyword::With)
+        )
+    })
+}
+
 /// Result-based IF statement parser with detailed error messages
 /// Whether an `IF` or `ELSEIF` condition is written in parentheses of its
 /// own: a `(` whose `)` is followed by `THEN`. In `IF (SELECT …) > 0 THEN`
-/// the parentheses are the condition's first operand.
+/// the parentheses are the condition's first operand, and in `IF (SELECT …)
+/// THEN` the subquery's.
 fn if_condition_wrapped(p: &mut Parser<'_>) -> bool {
     let opens = matches!(
         p.peek_non_trivia().map(|t| &t.kind),
         Some(TokenKind::Punctuation(crate::lexer::Punctuation::LParen))
     );
     opens
+        && !opens_subquery(p, p.idx)
         && p.parens_end(p.idx).is_some_and(|end| {
             p.tokens
                 .get(end)
@@ -3303,14 +3327,15 @@ pub(crate) fn try_parse_while_stmt_in_block(
             matches!(
                 p.tokens[open].kind,
                 TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-            ) && match opener {
-                Some(end) => {
-                    p.closing_paren_index(open)
-                        .and_then(|close| next_non_trivia_idx(p.tokens, close + 1))
-                        == Some(end)
+            ) && !opens_subquery(p, open)
+                && match opener {
+                    Some(end) => {
+                        p.closing_paren_index(open)
+                            .and_then(|close| next_non_trivia_idx(p.tokens, close + 1))
+                            == Some(end)
+                    }
+                    None => true,
                 }
-                None => true,
-            }
         });
         let lparen_token_id = if wrapped {
             let tok_id = p.current_token_id();
@@ -8171,6 +8196,13 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     }
     let procedure_keyword_span = proc_kw.span;
 
+    p.skip_trivia();
+    let clause = ["IF", "NOT", "EXISTS"];
+    let has_clause = (p.idx..).zip(clause).all(|(at, word)| p.word_at(at, word));
+    let if_not_exists_span = match has_clause {
+        true => p.parse_optional_if_not_exists()?,
+        false => None,
+    };
     let name_span = p.parse_object_name_span()?;
 
     // Parse parameter list in parentheses (optional in MSSQL)
@@ -8424,6 +8456,7 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     p.record_setting_clause_secrets(clauses_first, p.idx);
 
     // Expect AS keyword (optional in BigQuery where BEGIN follows directly)
+    let mut as_tok = None;
     if found_as {
         let as_span = p.current_span();
         let as_kw = p.advance().ok_or_eof(as_span, vec!["AS".to_string()])?;
@@ -8435,6 +8468,7 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
                 },
             ));
         }
+        as_tok = Some(as_kw);
     }
 
     // Parse procedure body
@@ -8444,15 +8478,20 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
 
     p.skip_trivia();
     let body_span = p.current_span();
-    let body_start_tok = p
-        .peek_non_trivia()
+    let body_tok = p.peek_non_trivia();
+    // `AS` with nothing after it, a body of no statement.
+    let empty_body = as_tok
+        .filter(|_| p.dialect.procedure_body_may_be_empty())
+        .filter(|_| body_tok.is_none_or(|t| matches!(t.kind, TokenKind::Eof)));
+    let body_start_tok = empty_body
+        .or(body_tok)
         .ok_or_eof(body_span, vec!["procedure body".to_string()])?;
     // A routine whose code a stage holds names its handler and writes no
     // body: it ends where its clauses do.
     let staged_handler = handler_clauses
         .handler
         .filter(|_| !found_as && ends_statement(body_start_tok));
-    let bodiless = staged_handler.is_some();
+    let bodiless = staged_handler.is_some() || empty_body.is_some();
     if !found_as && !bodiless && ends_procedure_header(p, body_start_tok) {
         return Err(ParseError::new(
             body_start_tok.span,
@@ -8761,6 +8800,7 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
             temp_keyword_span,
             secure_keyword_span,
             procedure_keyword_span,
+            if_not_exists_span,
             name_span,
             number_span,
             params_span,
@@ -9785,8 +9825,13 @@ fn read_returns_clause(p: &mut Parser<'_>) -> Option<AstReturnsClause> {
                 .filter(|_| type_first + k < p.idx)
         };
         let end = p.last_consumed_span().map_or(end, |last| last.end);
+        let type_start = p.tokens.get(type_first).map_or(end, |tok| tok.span.start);
         return Some(AstReturnsClause {
             span: Span { start, end },
+            type_span: Span {
+                start: type_start,
+                end,
+            },
             kind: function_returns([word(0), word(1)], p.source),
         });
     }
@@ -9809,8 +9854,13 @@ fn read_returns_clause(p: &mut Parser<'_>) -> Option<AstReturnsClause> {
         }
         end = t.span.end;
     }
+    let [type_first, _] = first_words;
     Some(AstReturnsClause {
         span: Span { start, end },
+        type_span: Span {
+            start: type_first.map_or(end, |tok| tok.span.start),
+            end,
+        },
         kind: function_returns(first_words, p.source),
     })
 }
@@ -13215,17 +13265,12 @@ pub(crate) fn try_parse_mssql_set_option(p: &mut Parser<'_>) -> ParseResult<AstS
     let option_span = option_tok.span;
     let option_kind = classify_mssql_set_option_kind(option_tok.lexeme(p.source));
 
-    // Consume everything until ON, OFF, semicolon, EOF, or block-ending keyword.
-    // Handles:
-    //   SET NOCOUNT ON              → ON/OFF terminated
-    //   SET IDENTITY_INSERT dbo.T ON → ON/OFF with intermediate tokens
-    //   SET LOCK_TIMEOUT 30000     → numeric value, semicolon/EOF terminated
-    //   SET DEADLOCK_PRIORITY LOW  → identifier value, semicolon/EOF terminated
-    let mut end = option_tok.span.end;
+    let end;
     let value_span;
     let value;
     let mut isolation_level = None;
     let mut further_kinds = Vec::new();
+    let mut table = None;
     if option_kind == AstMssqlSetOptionKind::TransactionIsolationLevel {
         // SET TRANSACTION ISOLATION LEVEL <level> — consume ISOLATION + LEVEL
         // and the 1–2 word level, captured typed (the generic last-token
@@ -13236,82 +13281,11 @@ pub(crate) fn try_parse_mssql_set_option(p: &mut Parser<'_>) -> ParseResult<AstS
         value = AstMssqlSetOptionValue::Identifier;
         isolation_level = lvl;
     } else {
-        let mut last_value_span = option_tok.span; // fallback: option name itself as value
-        let mut last_value_kind = AstMssqlSetOptionValue::Unparsed;
-        let mut after_comma = false;
-        loop {
-            let tok = match p.peek_non_trivia() {
-                Some(t) => t,
-                None => {
-                    // EOF — use last consumed token as value
-                    value_span = last_value_span;
-                    value = last_value_kind;
-                    break;
-                }
-            };
-            match &tok.kind {
-                TokenKind::Keyword(Keyword::On) => {
-                    let on_tok = p
-                        .advance()
-                        .ok_or_eof(p.current_span(), vec!["ON".to_string()])?;
-                    value_span = on_tok.span;
-                    end = on_tok.span.end;
-                    value = AstMssqlSetOptionValue::On;
-                    break;
-                }
-                TokenKind::Identifier { .. }
-                    if tok.lexeme(p.source).eq_ignore_ascii_case("OFF") =>
-                {
-                    let off_tok = p
-                        .advance()
-                        .ok_or_eof(p.current_span(), vec!["OFF".to_string()])?;
-                    value_span = off_tok.span;
-                    end = off_tok.span.end;
-                    value = AstMssqlSetOptionValue::Off;
-                    break;
-                }
-                // Statement terminators — use last consumed value token
-                TokenKind::Punctuation(crate::lexer::Punctuation::Semi) | TokenKind::Eof => {
-                    value_span = last_value_span;
-                    value = last_value_kind;
-                    break;
-                }
-                // Block-ending keywords — don't consume, return what we have
-                TokenKind::Keyword(Keyword::End)
-                | TokenKind::Keyword(Keyword::Else)
-                | TokenKind::Keyword(Keyword::Begin) => {
-                    value_span = last_value_span;
-                    value = last_value_kind;
-                    break;
-                }
-                _ => {
-                    // Consume intermediate tokens (e.g., table name in IDENTITY_INSERT dbo.MyTable ON,
-                    // or numeric value in LOCK_TIMEOUT 30000, or identifier value in DEADLOCK_PRIORITY LOW)
-                    // Track the typed shape of the last consumed token so a
-                    // terminator-terminated form (LOCK_TIMEOUT 30000;) carries
-                    // typed value identity in the AST.
-                    let kind_classifier = match tok.kind {
-                        TokenKind::Literal { .. } => AstMssqlSetOptionValue::NumericLiteral,
-                        TokenKind::Identifier { .. } => AstMssqlSetOptionValue::Identifier,
-                        _ => AstMssqlSetOptionValue::Unparsed,
-                    };
-                    // `SET NOCOUNT, XACT_ABORT ON`: each option after a comma.
-                    if after_comma {
-                        further_kinds.push(classify_mssql_set_option_kind(tok.lexeme(p.source)));
-                    }
-                    after_comma = matches!(
-                        tok.kind,
-                        TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                    );
-                    let t = p
-                        .advance()
-                        .ok_or_eof(p.current_span(), vec!["SET value token".to_string()])?;
-                    last_value_span = t.span;
-                    last_value_kind = kind_classifier;
-                    end = t.span.end;
-                }
-            }
-        }
+        let read = read_mssql_set_value(p, option_tok, &mut further_kinds)?;
+        end = read.span.end;
+        value_span = read.span;
+        value = read.value;
+        table = read.table;
     }
 
     // Capture semicolon if present (don't consume - block loop will skip it)
@@ -13335,12 +13309,157 @@ pub(crate) fn try_parse_mssql_set_option(p: &mut Parser<'_>) -> ParseResult<AstS
             option_span,
             value_span,
             option_kind,
+            table,
             further_kinds,
             value,
             isolation_level,
             semicolon_token,
         },
     )))
+}
+
+/// The value a T-SQL `SET <option>` gives, and where it is written.
+struct MssqlSetValue {
+    /// The table `IDENTITY_INSERT` names.
+    table: Option<crate::ast::AstObjectRef>,
+    span: Span,
+    value: AstMssqlSetOptionValue,
+}
+
+/// Whether the T-SQL option is set to a value written after it (`SET
+/// ROWCOUNT 0`) and not turned `ON` or `OFF`.
+fn mssql_set_option_takes_value(option: &str) -> bool {
+    [
+        "CONTEXT_INFO",
+        "DATEFIRST",
+        "DATEFORMAT",
+        "DEADLOCK_PRIORITY",
+        "FIPS_FLAGGER",
+        "LANGUAGE",
+        "LOCK_TIMEOUT",
+        "QUERY_GOVERNOR_COST_LIMIT",
+        "ROWCOUNT",
+        "TEXTSIZE",
+    ]
+    .iter()
+    .any(|name| option.eq_ignore_ascii_case(name))
+}
+
+/// Reads what follows the option of a T-SQL `SET`: one value, a number with
+/// its sign, or `[, option …] {ON | OFF}` after what the option names (the
+/// table of `IDENTITY_INSERT`, a word of `STATISTICS` or `OFFSETS`). The
+/// statement ends there, with or without a `;`: what follows is the next
+/// statement.
+fn read_mssql_set_value(
+    p: &mut Parser<'_>,
+    option: &crate::lexer::Token,
+    further_kinds: &mut Vec<AstMssqlSetOptionKind>,
+) -> ParseResult<MssqlSetValue> {
+    let name = option.lexeme(p.source);
+    if mssql_set_option_takes_value(name) {
+        let sign = p
+            .peek_non_trivia()
+            .filter(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Operator(
+                        crate::lexer::Operator::Minus | crate::lexer::Operator::Plus
+                    )
+                )
+            })
+            .map(|t| t.span);
+        if sign.is_some() {
+            p.advance().expect_invariant("a sign peeked above");
+        }
+        let expected = || vec![format!("a value for {name}")];
+        let tok = p
+            .peek_non_trivia()
+            .ok_or_eof(p.current_span(), expected())?;
+        let lexeme = tok.lexeme(p.source);
+        let value = if matches!(tok.kind, TokenKind::Literal(_)) {
+            AstMssqlSetOptionValue::NumericLiteral
+        } else if matches!(tok.kind, TokenKind::Identifier { .. }) {
+            if lexeme.eq_ignore_ascii_case("OFF") {
+                AstMssqlSetOptionValue::Off
+            } else {
+                AstMssqlSetOptionValue::Identifier
+            }
+        } else if matches!(tok.kind, TokenKind::Keyword(_))
+            && !p.dialect.is_reserved_keyword(lexeme)
+        {
+            AstMssqlSetOptionValue::Unparsed
+        } else {
+            return Err(ParseError::unexpected_token(
+                tok.span,
+                expected(),
+                Parser::token_description(tok, p.source),
+            ));
+        };
+        p.advance().expect_invariant("the value peeked above");
+        return Ok(MssqlSetValue {
+            table: None,
+            span: Span {
+                start: sign.unwrap_or(tok.span).start,
+                end: tok.span.end,
+            },
+            value,
+        });
+    }
+
+    let word = |p: &mut Parser<'_>| -> ParseResult<AstMssqlSetOptionKind> {
+        let expected = || vec!["an option".to_string()];
+        let tok = p
+            .peek_non_trivia()
+            .ok_or_eof(p.current_span(), expected())?;
+        if !matches!(
+            tok.kind,
+            TokenKind::Identifier { .. } | TokenKind::Keyword(_)
+        ) {
+            return Err(ParseError::unexpected_token(
+                tok.span,
+                expected(),
+                Parser::token_description(tok, p.source),
+            ));
+        }
+        p.advance().expect_invariant("the option peeked above");
+        Ok(classify_mssql_set_option_kind(tok.lexeme(p.source)))
+    };
+    let mut table = None;
+    if name.eq_ignore_ascii_case("IDENTITY_INSERT") {
+        table = Some(p.parse_required_object_ref()?);
+    } else if name.eq_ignore_ascii_case("STATISTICS") || name.eq_ignore_ascii_case("OFFSETS") {
+        word(p)?;
+    }
+    while p.peek_non_trivia().is_some_and(|t| {
+        matches!(
+            t.kind,
+            TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+        )
+    }) {
+        p.advance().expect_invariant("a comma peeked above");
+        further_kinds.push(word(p)?);
+    }
+    let expected = || vec!["ON".to_string(), "OFF".to_string()];
+    let tok = p
+        .peek_non_trivia()
+        .ok_or_eof(p.current_span(), expected())?;
+    let value = if matches!(tok.kind, TokenKind::Keyword(Keyword::On)) {
+        AstMssqlSetOptionValue::On
+    } else if tok.lexeme(p.source).eq_ignore_ascii_case("OFF") {
+        AstMssqlSetOptionValue::Off
+    } else {
+        return Err(ParseError::unexpected_token(
+            tok.span,
+            expected(),
+            Parser::token_description(tok, p.source),
+        ));
+    };
+    p.advance().expect_invariant("ON or OFF peeked above");
+    Ok(MssqlSetValue {
+        table,
+        span: tok.span,
+        value,
+    })
 }
 
 /// Parse the tail of `SET TRANSACTION ISOLATION LEVEL <level>` after the

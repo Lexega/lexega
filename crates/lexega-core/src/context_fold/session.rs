@@ -463,10 +463,8 @@ impl<'a> SessionReader<'a> {
         }
         self.prepass
             .routine_search_paths
-            .iter()
-            .rev()
-            .find(|(range, _)| range.contains(&position))
-            .map(|(_, listed)| listed.as_slice())
+            .at(position)
+            .map(Vec::as_slice)
     }
     /// The namespace of the innermost routine whose body holds `position`,
     /// where the body runs in the routine's own. A body read where a call
@@ -475,14 +473,12 @@ impl<'a> SessionReader<'a> {
     pub fn routine_namespace_at(&self, position: u32) -> Option<&'a RoutineNamespace> {
         self.prepass
             .routine_namespaces
-            .iter()
-            .rev()
-            .find(|(range, _, _)| range.contains(&position))
-            .filter(|(_, _, by)| match by {
+            .at(position)
+            .filter(|(_, by)| match by {
                 OwnNamespaceBy::Dialect => true,
                 OwnNamespaceBy::Rights => self.where_written,
             })
-            .map(|(_, own, _)| own)
+            .map(|(own, _)| own)
     }
     /// Whether the statement at `position` of a routine's body names its
     /// objects in the schema of the session that runs it, where the dialect
@@ -498,11 +494,7 @@ impl<'a> SessionReader<'a> {
     /// The schema whose `CREATE SCHEMA` holds `position` among its
     /// schema elements.
     pub(crate) fn schema_of_elements_at(&self, position: u32) -> Option<&'a facts::IdentName> {
-        self.prepass
-            .schema_element_scopes
-            .iter()
-            .find(|(covered, _)| covered.contains(&position))
-            .map(|(_, schema)| schema)
+        self.prepass.schema_element_scopes.at(position)
     }
 }
 

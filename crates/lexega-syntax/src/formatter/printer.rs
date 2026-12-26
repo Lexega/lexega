@@ -1556,6 +1556,33 @@ impl<'a> Printer<'a> {
         tokens.get(at).map(|t| t.span)
     }
 
+    /// Whether the token at `span` is an operator the source sets apart from
+    /// one just written, where the two would read as something else against
+    /// each other.
+    fn needs_space_after_operator(&self, span: Span) -> bool {
+        let symbol = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_punctuation);
+        let written = self.output.as_bytes().last();
+        if !symbol(written) || !symbol(self.source.as_bytes().get(span.start as usize)) {
+            return false;
+        }
+        let Some(cst) = self.cst else {
+            return false;
+        };
+        let at = cst.tokens.partition_point(|t| t.span.start < span.start);
+        let before = cst.tokens[..at].iter().rfind(|t| t.span.start < t.span.end);
+        let (Some(before), Some(token)) = (before, cst.tokens.get(at)) else {
+            return false;
+        };
+        let operator =
+            |t: &crate::lexer::Token| matches!(t.kind, crate::lexer::TokenKind::Operator(_));
+        before.span.end < token.span.start
+            && operator(before)
+            && operator(token)
+            && self
+                .dialect()
+                .operators_read_as_one(before.lexeme(self.source), token.lexeme(self.source))
+    }
+
     /// The span of the token with text ending at `end`; `None` where none
     /// does or no CST is attached.
     pub(crate) fn token_span_ending_at(&self, end: u32) -> Option<Span> {
@@ -2181,6 +2208,9 @@ impl<'a> Printer<'a> {
 
         // V2 ARCHITECTURE: Emit all trivia in the gap from current position to span start
         self.emit_trivia_until(span.start, false);
+        if self.needs_space_after_operator(span) {
+            self.space();
+        }
 
         // Token tracking path needs allocation
         if self.token_tracking_enabled {

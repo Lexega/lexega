@@ -305,6 +305,12 @@ pub(crate) enum IrTableAlterAction {
     RowLevelSecurity { mode: IrRowLevelSecurityMode },
     /// An external table's `REFRESH`.
     RefreshFiles,
+    /// An interactive table's `REFRESH`.
+    Refresh,
+    /// An interactive table's `SUSPEND`.
+    SuspendRefresh,
+    /// An interactive table's `RESUME`.
+    ResumeRefresh,
     /// An external table's `ADD FILES (…)`.
     AddFiles,
     /// An external table's `REMOVE FILES (…)`.
@@ -338,13 +344,14 @@ pub(crate) enum IrCloneShape {
 }
 
 /// IR-internal mirror of [`crate::ast::AstTableKind`] — the Snowflake
-/// `CREATE { ICEBERG | HYBRID | EVENT } TABLE` variant. Public-facts
+/// `CREATE { ICEBERG | HYBRID | EVENT | INTERACTIVE } TABLE` variant. Public-facts
 /// mirror: `src/facts/ddl.rs::CreateTableKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum IrCreateTableKind {
     Iceberg,
     Hybrid,
     Event,
+    Interactive,
     FileTable,
     Node,
     Edge,
@@ -921,6 +928,7 @@ pub fn lower_create_table_to_table_plan(s: &AstCreateTable, source: &str) -> Tab
             crate::ast::AstTableKind::Iceberg => IrCreateTableKind::Iceberg,
             crate::ast::AstTableKind::Hybrid => IrCreateTableKind::Hybrid,
             crate::ast::AstTableKind::Event => IrCreateTableKind::Event,
+            crate::ast::AstTableKind::Interactive => IrCreateTableKind::Interactive,
             crate::ast::AstTableKind::FileTable => IrCreateTableKind::FileTable,
             crate::ast::AstTableKind::Node => IrCreateTableKind::Node,
             crate::ast::AstTableKind::Edge => IrCreateTableKind::Edge,
@@ -1216,7 +1224,8 @@ pub fn lower_alter_table_to_table_plan(s: &AstAlterTable, source: &str) -> Table
         object_kind: match s.table_kind {
             crate::ast::AstAlteredTable::Table
             | crate::ast::AstAlteredTable::Streaming
-            | crate::ast::AstAlteredTable::Iceberg => crate::facts::ObjectKind::Table,
+            | crate::ast::AstAlteredTable::Iceberg
+            | crate::ast::AstAlteredTable::Interactive => crate::facts::ObjectKind::Table,
             crate::ast::AstAlteredTable::External => crate::facts::ObjectKind::ExternalTable,
         },
         target: Some(target_from_name(source, &s.name)),
@@ -1722,6 +1731,13 @@ fn classify_alter_action(
             crate::ast::AstNamedTableAction::RefreshFiles => {
                 actions.push(IrTableAlterAction::RefreshFiles)
             }
+            crate::ast::AstNamedTableAction::Refresh => actions.push(IrTableAlterAction::Refresh),
+            crate::ast::AstNamedTableAction::SuspendRefresh => {
+                actions.push(IrTableAlterAction::SuspendRefresh)
+            }
+            crate::ast::AstNamedTableAction::ResumeRefresh => {
+                actions.push(IrTableAlterAction::ResumeRefresh)
+            }
             crate::ast::AstNamedTableAction::AddFiles => actions.push(IrTableAlterAction::AddFiles),
             crate::ast::AstNamedTableAction::RemoveFiles => {
                 actions.push(IrTableAlterAction::RemoveFiles)
@@ -1734,6 +1750,8 @@ fn classify_alter_action(
             | crate::ast::AstNamedTableAction::DropPeriod
             | crate::ast::AstNamedTableAction::DropSystemVersioning
             | crate::ast::AstNamedTableAction::DropPrivacyPolicy
+            | crate::ast::AstNamedTableAction::IdentifierFields
+            | crate::ast::AstNamedTableAction::DropSnapshotName
             | crate::ast::AstNamedTableAction::AddPrimaryKey
             | crate::ast::AstNamedTableAction::AddUnique
             | crate::ast::AstNamedTableAction::AddCheck

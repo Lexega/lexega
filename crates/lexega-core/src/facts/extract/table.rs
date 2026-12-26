@@ -39,14 +39,17 @@ pub fn derive_facts_from_dynamic_table_plan(
     source: &str,
 ) -> StatementFacts {
     with_clone_origin(
-        project_dynamic_table_statement(plan),
+        project_dynamic_table_statement(plan, source),
         plan.clone_origin.as_ref(),
         ObjectKind::DynamicTable,
         source,
     )
 }
 
-pub(super) fn project_dynamic_table_statement(plan: &DynamicTablePlan) -> StatementFacts {
+pub(super) fn project_dynamic_table_statement(
+    plan: &DynamicTablePlan,
+    source: &str,
+) -> StatementFacts {
     let kind = match plan.action {
         DynamicTableAction::Create => StatementKind::CreateDynamicTable,
         DynamicTableAction::Alter => StatementKind::AlterDynamicTable,
@@ -64,6 +67,12 @@ pub(super) fn project_dynamic_table_statement(plan: &DynamicTablePlan) -> Statem
         row_access_policy_removed: plan.alter_flags.row_access_policy_removed,
         masking_policy_added: plan.alter_flags.masking_policy_added,
         masking_policy_removed: plan.alter_flags.masking_policy_removed,
+        cluster_by: plan
+            .cluster_by
+            .iter()
+            .chain(&plan.alter_flags.cluster_by)
+            .map(|&span| written_span(span, source))
+            .collect(),
     };
     let ddl = DdlFacts {
         targets: Vec::new(),
@@ -420,6 +429,9 @@ pub(super) fn project_table_alter_action(a: IrTableAlterAction) -> TableAlterAct
         }
         IrTableAlterAction::SwapWith => TableAlterAction::SwapWith,
         IrTableAlterAction::RefreshFiles => TableAlterAction::RefreshFiles,
+        IrTableAlterAction::Refresh => TableAlterAction::Refresh,
+        IrTableAlterAction::SuspendRefresh => TableAlterAction::SuspendRefresh,
+        IrTableAlterAction::ResumeRefresh => TableAlterAction::ResumeRefresh,
         IrTableAlterAction::AddFiles => TableAlterAction::AddFiles,
         IrTableAlterAction::RemoveFiles => TableAlterAction::RemoveFiles,
     }
@@ -438,6 +450,7 @@ pub(super) fn project_create_table_kind(k: IrCreateTableKind) -> CreateTableKind
         IrCreateTableKind::Iceberg => CreateTableKind::Iceberg,
         IrCreateTableKind::Hybrid => CreateTableKind::Hybrid,
         IrCreateTableKind::Event => CreateTableKind::Event,
+        IrCreateTableKind::Interactive => CreateTableKind::Interactive,
         IrCreateTableKind::FileTable => CreateTableKind::FileTable,
         IrCreateTableKind::Node => CreateTableKind::Node,
         IrCreateTableKind::Edge => CreateTableKind::Edge,

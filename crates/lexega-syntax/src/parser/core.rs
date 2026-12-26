@@ -3094,6 +3094,7 @@ impl<'a> Parser<'a> {
                             .get(self.idx + 1)
                             .map(|t| t.lexeme(self.source).eq_ignore_ascii_case("ROLE"))
                             .unwrap_or(false)
+                        && !self.alters_foreign_server_named_role(self.idx)
                     {
                         // ALTER SERVER ROLE (T-SQL) — principal substrate
                         // with server scope. (Token stream is significant-
@@ -3595,8 +3596,13 @@ impl<'a> Parser<'a> {
                 {
                     // CREATE DYNAMIC TABLE
                     crate::parser::dynamic_table::try_parse_create_dynamic_table(self)
-                } else if kind_is(&[K::IcebergTable, K::HybridTable, K::EventTable]) {
-                    // CREATE { ICEBERG | HYBRID | EVENT } TABLE — Snowflake table
+                } else if kind_is(&[
+                    K::IcebergTable,
+                    K::HybridTable,
+                    K::EventTable,
+                    K::InteractiveTable,
+                ]) {
+                    // CREATE { ICEBERG | HYBRID | EVENT | INTERACTIVE } TABLE — Snowflake table
                     // variants. The kind keyword is captured by the table parser;
                     // routing only needs to reach it. These are treated as
                     // table-kind modifiers ONLY when immediately followed by TABLE,
@@ -3990,6 +3996,11 @@ impl<'a> Parser<'a> {
                     && create_type_next_lexeme
                         .map(|s| s.eq_ignore_ascii_case("ROLE"))
                         .unwrap_or(false)
+                    && !crate::parser::foreign_server::is_foreign_server_at(
+                        self.tokens,
+                        saved_idx,
+                        self.source,
+                    )
                 {
                     // CREATE SERVER ROLE | CREATE APPLICATION ROLE (T-SQL) —
                     // dialect-neutral principal substrate. Must win over the
@@ -6227,6 +6238,26 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether the statement word `kw` at `at` is a name, where the dialect's
+    /// statements need no terminator: a word the dialect does not reserve
+    /// (`SELECT a copy FROM t`), but for `COPY INTO`, a block's `TRY` or
+    /// `CATCH`, and `OUTPUT`.
+    fn names_where_unterminated(&self, at: usize, kw: Keyword) -> bool {
+        if !self.dialect.uses_optional_statement_terminators()
+            || self
+                .dialect
+                .is_reserved_keyword(self.tokens[at].lexeme(self.source))
+        {
+            return false;
+        }
+        let copy_into = kw == Keyword::Copy && self.word_at(at + 1, "INTO");
+        let block_part = matches!(kw, Keyword::Try | Keyword::Catch)
+            && at
+                .checked_sub(1)
+                .is_some_and(|open| self.word_at(open, "BEGIN") || self.word_at(open, "END"));
+        !(copy_into || block_part || kw == Keyword::Output)
+    }
+
     /// The kind of statement the word at `at` leads, if it leads one: a
     /// keyword of [`STATEMENT_LEADERS`] (`FETCH` where it reads a cursor),
     /// a dialect's word written as a name, a sqlcmd command line, or a
@@ -6257,6 +6288,7 @@ impl<'a> Parser<'a> {
                 .iter()
                 .find(|(keyword, _)| *keyword == kw)
                 .map(|(_, leader)| *leader)
+                .filter(|_| !self.names_where_unterminated(at, kw))
                 .or(label.then_some(Leader::TsqlWord));
         }
         if self.is_sqlcmd_command(tok) {

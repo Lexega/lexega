@@ -34,7 +34,7 @@ use crate::parser::core::{
     ends_statement, split_last_part, NamePosition, Parser, StatementContext,
 };
 use crate::parser::principal::{
-    is_bind_reference, is_placeholder_token, next_non_trivia_idx, LiteralSpelling,
+    is_bind_reference, is_placeholder_token, is_skippable, next_non_trivia_idx, LiteralSpelling,
 };
 
 /// How `COMMENT ON` writes an object after its kind.
@@ -1950,6 +1950,7 @@ impl<'a> Parser<'a> {
         let mut body_l_paren: Option<crate::cst::TokenId> = None;
         let mut body_r_paren: Option<crate::cst::TokenId> = None;
         let mut body_inner_span: Option<Span> = None;
+        let mut labels: Option<Vec<Span>> = None;
         let mut data_type_span: Option<Span> = None;
         let mut trailing_span: Option<Span> = None;
 
@@ -1962,9 +1963,11 @@ impl<'a> Parser<'a> {
                 end = t.span.end;
 
                 // Check for sub-keyword: ENUM or RANGE
+                let mut is_enum = false;
                 if let Some(next) = self.peek_non_trivia() {
                     let lex = next.lexeme(self.source);
-                    if lex.eq_ignore_ascii_case("ENUM") || lex.eq_ignore_ascii_case("RANGE") {
+                    is_enum = lex.eq_ignore_ascii_case("ENUM");
+                    if is_enum || lex.eq_ignore_ascii_case("RANGE") {
                         let sk = self
                             .advance()
                             .ok_or_eof(self.current_span(), vec!["ENUM or RANGE".to_string()])?;
@@ -1983,7 +1986,10 @@ impl<'a> Parser<'a> {
                             .ok_or_eof(self.current_span(), vec!["(".to_string()])?;
                         body_l_paren = Some(self.last_token_id());
                         // The body closes before its statement or batch ends.
-                        self.closing_paren_or_err(self.idx - 1)?;
+                        let close = self.closing_paren_or_err(self.idx - 1)?;
+                        if is_enum {
+                            labels = self.tokens.get(self.idx..close).and_then(enum_labels);
+                        }
                         let inner_start = lp.span.end;
                         end = lp.span.end;
 
@@ -2184,6 +2190,7 @@ impl<'a> Parser<'a> {
             body_inner_span,
             alias,
             properties,
+            labels,
         })))
     }
 
@@ -4419,4 +4426,25 @@ impl<'a> Parser<'a> {
         };
         Ok(AstStmt::AlterPgTrigger(Box::new(ast)))
     }
+}
+
+/// The labels an enum type lists between its parentheses, `list` the tokens
+/// there; `None` where one is no string literal.
+fn enum_labels(list: &[crate::lexer::Token]) -> Option<Vec<Span>> {
+    let mut labels = Vec::new();
+    let mut after_label = false;
+    for token in list.iter().filter(|token| !is_skippable(token)) {
+        let expected = match after_label {
+            true => matches!(token.kind, TokenKind::Punctuation(Punctuation::Comma)),
+            false => token.kind.is_string_literal(),
+        };
+        if !expected {
+            return None;
+        }
+        if !after_label {
+            labels.push(token.span);
+        }
+        after_label = !after_label;
+    }
+    (after_label || labels.is_empty()).then_some(labels)
 }

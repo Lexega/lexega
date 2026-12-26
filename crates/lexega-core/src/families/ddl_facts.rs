@@ -5,14 +5,16 @@
 //! and what the families read a script's statements with ([`DdlReading`]).
 
 use crate::facts::reasoning::ScriptFold;
-use crate::families::calls::{routine_calls, split_calls, statement_calls_at, StatementCalls};
+use crate::families::calls::{
+    each_procedure, routine_calls, split_calls, statement_calls_at, StatementCalls,
+};
 use crate::families::ddl_family::{ddl_family, DdlFamily, FamilyReader, Stub};
 use crate::families::evaluate::StatementFactsSink;
 use crate::families::nested_in;
 use crate::families::query::{unload_query_facts, with_expressions, QueryReading};
 use crate::flatten::collect_declare_handlers;
 use crate::relations::effects::{procedure_rename, ProcedureRename};
-use crate::routines::documented_routine;
+use crate::routines::{documented_routine, documented_routine_named};
 use crate::{ast, facts, ir, lexer};
 
 /// Pushes onto `out` the facts `project` makes, in a frame of its own. The
@@ -1004,8 +1006,8 @@ pub(crate) fn ddl_statement_facts(
         }
         DdlFamily::ExecuteImmediate(span) => {
             let calls = statement_calls_at(stmt, ddl, dynamic_sql);
-            let (run_call, _) = split_calls(calls.as_deref());
-            if let Some(call_ir) = run_call {
+            let (runs, _) = split_calls(calls.as_deref());
+            for call_ir in runs {
                 let call = facts::extract::project_dynamic_sql_call(call_ir);
                 push_facts(out, || {
                     facts::extract::derive_facts_dynamic_sql_stmt(
@@ -1030,14 +1032,14 @@ pub(crate) fn ddl_statement_facts(
         }
         DdlFamily::PgPrepare(p) => {
             let calls = statement_calls_at(stmt, ddl, dynamic_sql);
-            let (run_call, _) = split_calls(calls.as_deref());
+            let (runs, _) = split_calls(calls.as_deref());
             // Top-level `PREPARE`. PG form (`PREPARE … AS <stmt>`)
             // carries a parsed body and is not itself a dynamic-SQL
             // surface (the AS branch executes a known statement). MySQL
             // form (`PREPARE … FROM <expr>`) IS a dynamic-SQL surface
             // — classify the FROM expression's shape and attach.
             push_facts(out, || {
-                let mut facts = match run_call {
+                let mut facts = match runs.first() {
                     Some(c) => facts::extract::derive_facts_dynamic_sql_stmt(
                         facts::StatementKind::PgPrepare,
                         p.span,
@@ -1260,140 +1262,139 @@ pub(crate) fn ddl_statement_facts(
         }
         DdlFamily::MssqlExec(e) => {
             let calls = statement_calls_at(stmt, ddl, dynamic_sql);
-            let (run_call, reached_calls) = split_calls(calls.as_deref());
-            // Distinguish dynamic-SQL surfaces (`EXEC(@sql)` and
-            // `EXEC sp_executesql ...`) from ordinary stored-procedure
-            // calls (`EXEC proc_name args`). Also capture the typed
-            // `mssql_exec` facts (lowercased procedure_name + args_text)
-            // so rules like MSSQL-XP-CMDSHELL can predicate on the
-            // specific procedure being invoked.
-            // Base name part only (`xp_cmdshell` in `master.dbo.xp_cmdshell`),
-            // quote-stripped via the central normalizer, then lowercased per
-            // the facts contract — qualified and bracket-quoted invocations
-            // must match the same rule predicate.
-            let procedure_name_lower = e.called_base_name_span().map(|s| {
-                crate::dialect::normalize_identifier_as(
-                    sql.get(s.start as usize..s.end as usize).unwrap_or(""),
-                    crate::dialect::NameKind::Routine,
-                )
-                .to_ascii_lowercase()
-            });
-            let args_text_lower = e.args_span.map(|s| {
-                facts::identity::WrittenText::at(
-                    sql.get(s.start as usize..s.end as usize)
-                        .unwrap_or("")
-                        .to_ascii_lowercase(),
-                    s,
-                )
-            });
-            // Text not read has no typed argument.
-            let args = e.args.as_deref().unwrap_or_default();
-            // `EXEC (…) AS { LOGIN | USER } = '…'`: the text runs as that
-            // principal, an impersonation as `EXECUTE AS` is.
-            let impersonation = e.run_as.map(|run_as| {
-                let raw = ir::utils::slice_span(sql, run_as.principal_span).unwrap_or("");
-                facts::ddl::ImpersonationFacts {
-                    principal_kind: impersonation_principal_kind(run_as.principal_kind),
-                    principal: facts::identity::IdentName::written_as(
-                        ir::span_extract::literal_value_or_text(raw),
-                        run_as.principal_span,
-                        crate::dialect::NameKind::Principal,
-                    ),
-                    no_revert: false,
-                }
-            });
-            let routine = documented_routine(sql, e.called_name_span());
-            let command_passwords = ddl.fold.command_passwords();
-            let mssql_exec_facts = Some(facts::ddl::MssqlExecFacts {
-                procedure_name: procedure_name_lower.clone(),
-                args_text: args_text_lower,
-                args: facts::extract::project_call_arguments(args, sql, routine, command_passwords),
-            });
-            // An `EXEC` of a procedure names it as a `CALL` does, with its
-            // arguments; `EXEC (@sql)` calls none.
-            let procedure = e.called_name_span().map(|_| {
-                let plan =
-                    command_plan(stmt, sql, placeholders, function_catalog, query, reasoning);
-                let mut ddl = facts::extract::derive_facts_from_command(
-                    facts::extract::CommandKind::MssqlExec,
-                    e.span,
-                    plan.as_ref(),
-                    sql,
-                )
-                .ddl;
-                // `EXEC sp_rename` of a table renames it as `RENAME TABLE` does,
-                // of a column as `ALTER TABLE … RENAME COLUMN` does.
-                let renames = procedure_rename(e, sql).and_then(|rename| match rename {
-                    ProcedureRename::Table { from, to } => Some(facts::ddl::TableFacts {
-                        renamed: true,
-                        renames: vec![facts::ddl::TableRenamePair {
-                            from: facts::extract::ddl_target_name(&from),
-                            to: facts::extract::ddl_target_name(&to),
-                        }],
-                        ..facts::ddl::TableFacts::default()
-                    }),
-                    ProcedureRename::Column { table, from, to } => {
-                        let name = |name: String| {
-                            facts::identity::IdentName::of_as(
-                                name,
-                                facts::identity::TextOrigin::NameIn(e.span),
-                                crate::dialect::NameKind::Column,
-                            )
-                        };
-                        Some(facts::ddl::TableFacts {
-                            renamed_columns: vec![facts::ddl::ColumnRenamePair {
-                                from: name(from),
-                                to: name(to),
-                                table: Some(facts::extract::ddl_target_name(&table)),
-                            }],
-                            ..facts::ddl::TableFacts::default()
-                        })
-                    }
-                    ProcedureRename::Unread { .. } => None,
+            // `EXEC @p` is a call of each procedure the variable may name,
+            // each with facts of its own.
+            for (held, calls) in each_procedure(calls.as_deref()) {
+                let (runs, reached_calls) = split_calls(calls);
+                // Distinguish dynamic-SQL surfaces (`EXEC(@sql)` and
+                // `EXEC sp_executesql ...`) from ordinary stored-procedure
+                // calls (`EXEC proc_name args`). Also capture the typed
+                // `mssql_exec` facts (lowercased procedure_name + args_text)
+                // so rules like MSSQL-XP-CMDSHELL can predicate on the
+                // specific procedure being invoked.
+                // Base name part only (`xp_cmdshell` in `master.dbo.xp_cmdshell`),
+                // quote-stripped via the central normalizer, then lowercased per
+                // the facts contract — qualified and bracket-quoted invocations
+                // must match the same rule predicate.
+                let written_name = || {
+                    e.called_base_name_span().map(|s| {
+                        crate::dialect::normalize_identifier_as(
+                            sql.get(s.start as usize..s.end as usize).unwrap_or(""),
+                            crate::dialect::NameKind::Routine,
+                        )
+                        .to_ascii_lowercase()
+                    })
+                };
+                let procedure_name_lower = match held {
+                    Some(parts) => parts.last().map(|name| name.as_str().to_ascii_lowercase()),
+                    None => written_name(),
+                };
+                let args_text_lower = e.args_span.map(|s| {
+                    facts::identity::WrittenText::at(
+                        sql.get(s.start as usize..s.end as usize)
+                            .unwrap_or("")
+                            .to_ascii_lowercase(),
+                        s,
+                    )
                 });
-                if let (Some(ddl), Some(renames)) = (ddl.as_mut(), renames) {
-                    ddl.table = Some(renames);
-                }
-                let call = facts::ddl::CallFacts {
-                    arguments: facts::extract::project_call_arguments(
+                // Text not read has no typed argument.
+                let args = e.args.as_deref().unwrap_or_default();
+                // `EXEC (…) AS { LOGIN | USER } = '…'`: the text runs as that
+                // principal, an impersonation as `EXECUTE AS` is.
+                let impersonation = e.run_as.map(|run_as| {
+                    let raw = ir::utils::slice_span(sql, run_as.principal_span).unwrap_or("");
+                    facts::ddl::ImpersonationFacts {
+                        principal_kind: impersonation_principal_kind(run_as.principal_kind),
+                        principal: facts::identity::IdentName::written_as(
+                            ir::span_extract::literal_value_or_text(raw),
+                            run_as.principal_span,
+                            crate::dialect::NameKind::Principal,
+                        ),
+                        no_revert: false,
+                    }
+                });
+                let routine = match held {
+                    Some(parts) => documented_routine_named(parts),
+                    None => documented_routine(sql, e.called_name_span()),
+                };
+                let command_passwords = ddl.fold.command_passwords();
+                let mssql_exec_facts = Some(facts::ddl::MssqlExecFacts {
+                    procedure_name: procedure_name_lower.clone(),
+                    args_text: args_text_lower,
+                    args: facts::extract::project_call_arguments(
                         args,
                         sql,
                         routine,
                         command_passwords,
                     ),
-                };
-                (ddl, call)
-            });
-            let named = |mut facts: facts::StatementFacts| {
-                if let Some((ddl, call)) = &procedure {
-                    facts.ddl = ddl.clone();
-                    facts.call = Some(call.clone());
-                }
-                facts.impersonation = impersonation.clone();
-                facts
-            };
-
-            // `EXEC (…)` and `EXEC sp_executesql …` run SQL text; any other
-            // `EXEC` calls a procedure.
-            if let Some(call_ir) = run_call {
-                push_facts(out, || {
-                    let call = facts::extract::project_dynamic_sql_call(call_ir);
-                    let mut facts = facts::extract::derive_facts_dynamic_sql_stmt(
-                        facts::StatementKind::MssqlExec,
-                        e.span,
-                        call,
-                    );
-                    facts.mssql_exec = mssql_exec_facts;
-                    named(facts)
                 });
-            } else {
-                // Ordinary EXEC <proc_name> — no dynamic SQL at the
-                // call itself, but the callee's body may pass an
-                // argument on to a sink. Emit one row per sink it
-                // reaches, each carrying its provenance chain. Always
-                // also surface `mssql_exec` facts so procedure-name-keyed
-                // rules (xp_cmdshell, …) fire.
-                for call_ir in reached_calls {
+                // An `EXEC` of a procedure names it as a `CALL` does, with its
+                // arguments; `EXEC (@sql)` calls none.
+                let procedure = e.called_name_span().map(|_| {
+                    let plan =
+                        command_plan(stmt, sql, placeholders, function_catalog, query, reasoning);
+                    let mut ddl = facts::extract::derive_facts_from_command(
+                        facts::extract::CommandKind::MssqlExec,
+                        e.span,
+                        plan.as_ref(),
+                        sql,
+                    )
+                    .ddl;
+                    // `EXEC sp_rename` of a table renames it as `RENAME TABLE` does,
+                    // of a column as `ALTER TABLE … RENAME COLUMN` does.
+                    let renames = procedure_rename(e, sql).and_then(|rename| match rename {
+                        ProcedureRename::Table { from, to } => Some(facts::ddl::TableFacts {
+                            renamed: true,
+                            renames: vec![facts::ddl::TableRenamePair {
+                                from: facts::extract::ddl_target_name(&from),
+                                to: facts::extract::ddl_target_name(&to),
+                            }],
+                            ..facts::ddl::TableFacts::default()
+                        }),
+                        ProcedureRename::Column { table, from, to } => {
+                            let name = |name: String| {
+                                facts::identity::IdentName::of_as(
+                                    name,
+                                    facts::identity::TextOrigin::NameIn(e.span),
+                                    crate::dialect::NameKind::Column,
+                                )
+                            };
+                            Some(facts::ddl::TableFacts {
+                                renamed_columns: vec![facts::ddl::ColumnRenamePair {
+                                    from: name(from),
+                                    to: name(to),
+                                    table: Some(facts::extract::ddl_target_name(&table)),
+                                }],
+                                ..facts::ddl::TableFacts::default()
+                            })
+                        }
+                        ProcedureRename::Unread { .. } => None,
+                    });
+                    if let (Some(ddl), Some(renames)) = (ddl.as_mut(), renames) {
+                        ddl.table = Some(renames);
+                    }
+                    let call = facts::ddl::CallFacts {
+                        arguments: facts::extract::project_call_arguments(
+                            args,
+                            sql,
+                            routine,
+                            command_passwords,
+                        ),
+                    };
+                    (ddl, call)
+                });
+                let named = |mut facts: facts::StatementFacts| {
+                    if let Some((ddl, call)) = &procedure {
+                        facts.ddl = ddl.clone();
+                        facts.call = Some(call.clone());
+                    }
+                    facts.impersonation = impersonation.clone();
+                    facts
+                };
+
+                // `EXEC (…)` and `EXEC sp_executesql …` run SQL text; any other
+                // `EXEC` calls a procedure.
+                for call_ir in runs {
                     push_facts(out, || {
                         let call = facts::extract::project_dynamic_sql_call(call_ir);
                         let mut facts = facts::extract::derive_facts_dynamic_sql_stmt(
@@ -1405,14 +1406,34 @@ pub(crate) fn ddl_statement_facts(
                         named(facts)
                     });
                 }
-                push_facts(out, || {
-                    let mut facts = facts::extract::derive_facts_stmt_kind_only(
-                        facts::StatementKind::MssqlExec,
-                        e.span,
-                    );
-                    facts.mssql_exec = mssql_exec_facts;
-                    named(facts)
-                });
+                if runs.is_empty() {
+                    // Ordinary EXEC <proc_name> — no dynamic SQL at the
+                    // call itself, but the callee's body may pass an
+                    // argument on to a sink. Emit one row per sink it
+                    // reaches, each carrying its provenance chain. Always
+                    // also surface `mssql_exec` facts so procedure-name-keyed
+                    // rules (xp_cmdshell, …) fire.
+                    for call_ir in reached_calls {
+                        push_facts(out, || {
+                            let call = facts::extract::project_dynamic_sql_call(call_ir);
+                            let mut facts = facts::extract::derive_facts_dynamic_sql_stmt(
+                                facts::StatementKind::MssqlExec,
+                                e.span,
+                                call,
+                            );
+                            facts.mssql_exec = mssql_exec_facts.clone();
+                            named(facts)
+                        });
+                    }
+                    push_facts(out, || {
+                        let mut facts = facts::extract::derive_facts_stmt_kind_only(
+                            facts::StatementKind::MssqlExec,
+                            e.span,
+                        );
+                        facts.mssql_exec = mssql_exec_facts;
+                        named(facts)
+                    });
+                }
             }
         }
         DdlFamily::Call(span, name, args) => {

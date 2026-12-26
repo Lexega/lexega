@@ -18,6 +18,7 @@ use crate::context_fold::text_effects::{text_place, text_session_kept, TextStart
 use crate::context_fold::touches::{CarriedInto, Leaves, ScriptTouches};
 use crate::context_fold::variables::{FlowVariable, VariableScope};
 use crate::dynamic_bodies::{BuiltSteps, DynamicBodies};
+use crate::span_order::SpanOrder;
 use crate::{ast, dialect, ir, lexer, IdentKey};
 
 /// A statement whose SQL text writes a variable raw, or that calls the
@@ -62,6 +63,7 @@ impl<'s> PreparedRun<'s> {
     pub(super) fn of(
         held: HeldRun<'s>,
         assigned: &AssignedTexts<'_>,
+        synonyms: &ir::dynamic_sql::ScriptSynonyms,
         sql: &str,
         dialect: &dyn dialect::Dialect,
     ) -> Self {
@@ -85,7 +87,9 @@ impl<'s> PreparedRun<'s> {
                     .map_or((Vec::new(), true), |texts| routine_names(&texts.list, sql));
                 let running: Vec<ir::dynamic_sql::SqlRun<'s>> = names
                     .iter()
-                    .filter_map(|name| ir::dynamic_sql::sql_run_named(exec, name.clone(), sql))
+                    .filter_map(|name| {
+                        ir::dynamic_sql::sql_run_named(exec, name.clone(), sql, synonyms)
+                    })
                     .collect();
                 let session = dialect.script_flow().run_session;
                 let alike = running.split_first().is_some_and(|(first, rest)| {
@@ -193,7 +197,7 @@ pub struct SettleInputs<'a> {
     pub keys: &'a mut StaticKeys,
     pub reading: &'a mut DynamicBodies,
     pub text_starts: &'a mut std::collections::BTreeMap<(u32, u32), TextStart>,
-    pub routine_spans: &'a [lexer::token::Span],
+    pub routine_order: &'a SpanOrder,
     pub named: &'a std::collections::BTreeMap<IdentKey, Vec<usize>>,
     pub holders: &'a [Option<usize>],
     /// What a run of each routine leaves its caller.
@@ -224,7 +228,7 @@ pub fn settle_runs(
         keys,
         reading,
         text_starts,
-        routine_spans,
+        routine_order,
         named,
         holders,
         leaves,
@@ -239,7 +243,7 @@ pub fn settle_runs(
         else {
             continue;
         };
-        reading.spend_as(budget_scope_in(routine_spans, held.stmt.span()));
+        reading.spend_as(budget_scope_in(routine_order, held.stmt.span()));
         if let Some(run) = &held.run {
             // The value names a routine that runs SQL text: the
             // statement runs it as that routine does.

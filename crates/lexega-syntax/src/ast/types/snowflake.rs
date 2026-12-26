@@ -333,6 +333,8 @@ pub struct AstCreateWarehouse {
     pub span: Span,
     /// Span covering the CREATE keyword
     pub create_span: Span,
+    /// `INTERACTIVE`: a warehouse that serves interactive tables.
+    pub interactive_span: Option<Span>,
     /// Span covering WAREHOUSE keyword (note: Identifier, not Keyword)
     pub warehouse_span: Span,
     /// The `OR <word>` clause, where written.
@@ -373,6 +375,14 @@ pub struct AstCreateWarehouse {
     pub max_cluster_count_span: Option<Span>,
     /// Optional span covering SCALING_POLICY = 'STANDARD'|'ECONOMY'
     pub scaling_policy_span: Option<Span>,
+    /// Optional span covering `TABLES (<name> [, …])` of an interactive warehouse
+    pub tables_span: Option<Span>,
+    /// The tables of that list.
+    pub tables: Vec<AstObjectRef>,
+    /// Optional span covering `FALLBACK_WAREHOUSE = <name>`
+    pub fallback_warehouse_span: Option<Span>,
+    /// The warehouse it names.
+    pub fallback_warehouse: Option<Span>,
     /// Optional span covering TAG (key = 'value', ...)
     pub tag_span: Option<Span>,
     /// The tags of the clause, each name read as an object name.
@@ -451,6 +461,16 @@ pub enum AstAlterWarehouseActionKind {
         names_span: Span,
         /// The tags, each name read as an object name.
         tags: Vec<AstTagRef>,
+    },
+    /// `ADD TABLES (<name> [, …])`: the interactive warehouse serves them.
+    AddTables {
+        tables_span: Span,
+        tables: Vec<AstObjectRef>,
+    },
+    /// `DROP TABLES (<name> [, …])`: it no longer does. No table is dropped.
+    DropTables {
+        tables_span: Span,
+        tables: Vec<AstObjectRef>,
     },
     /// An action the parser does not read, kept as written.
     Unknown { text: UnreadText },

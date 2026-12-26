@@ -64,6 +64,33 @@ pub(crate) fn is_foreign_server_at(tokens: &[Token], idx: usize, source: &str) -
 }
 
 impl<'a> Parser<'a> {
+    /// Whether `SERVER ROLE` at `i`, after ALTER, is a foreign server named
+    /// `role` and no server role: a clause of a foreign server's follows it.
+    pub(crate) fn alters_foreign_server_named_role(&self, i: usize) -> bool {
+        let clause = i + 2;
+        let next_is =
+            |is: fn(&TokenKind) -> bool| self.tokens.get(clause + 1).is_some_and(|t| is(&t.kind));
+        self.any_words_end(clause, &[&["OWNER", "TO"], &["RENAME", "TO"]])
+            .is_some()
+            || self.word_at(clause, "VERSION") && next_is(TokenKind::is_string_text)
+            || self.word_at(clause, "OPTIONS")
+                && next_is(|kind| matches!(kind, TokenKind::Punctuation(Punctuation::LParen)))
+    }
+
+    /// Whether `SERVER ROLE` at `i`, after DROP, is a foreign server named
+    /// `role` and no server role: no name follows it.
+    pub(crate) fn drops_foreign_server_named_role(&self, i: usize) -> bool {
+        let next = i + 2;
+        self.any_words_end(next, &[&["CASCADE"], &["RESTRICT"]])
+            .is_some()
+            || self.tokens.get(next).is_none_or(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Eof | TokenKind::Punctuation(Punctuation::Semi | Punctuation::Comma)
+                )
+            })
+    }
+
     pub(crate) fn try_parse_create_foreign_server(&mut self) -> ParseResult<AstStmt> {
         let _depth = self.track_depth("create_foreign_server")?;
         let start_span = self.current_span();

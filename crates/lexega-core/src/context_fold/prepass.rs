@@ -18,6 +18,7 @@ use crate::context_fold::variables::{DeclaredScopes, FlowVariable, VariableNames
 use crate::context_fold::{namespace, FoldStatement, RoutinePlace};
 use crate::dynamic_bodies::BudgetScope;
 use crate::secrets::{literals_written, CommandPasswords};
+use crate::span_order::{InRanges, SpanOrder};
 use crate::{ast, dialect, facts, ir, lexer, IdentKey};
 use lexega_syntax::secrets::{Naming, SecretPlace};
 
@@ -55,14 +56,10 @@ pub struct ScriptPrepass {
     /// The bodies of routines a `SET search_path` clause of their own runs
     /// under that path, each by the range of the script it covers and the
     /// schemas it lists.
-    pub(crate) routine_search_paths: Vec<(std::ops::Range<u32>, Vec<facts::IdentName>)>,
+    pub(crate) routine_search_paths: InRanges<Vec<facts::IdentName>>,
     /// The bodies of routines that run in the routine's own namespace, each
     /// by the range of the script it covers and the parts its name gives.
-    pub(crate) routine_namespaces: Vec<(
-        std::ops::Range<u32>,
-        RoutineNamespace,
-        namespace::OwnNamespaceBy,
-    )>,
+    pub(crate) routine_namespaces: InRanges<(RoutineNamespace, namespace::OwnNamespaceBy)>,
     /// Where the dialect looks for a query's names in the schema of the
     /// routine whose body holds it, the statements of bodies that name theirs
     /// in the caller's: each by the range of the script it covers, in order.
@@ -70,7 +67,7 @@ pub struct ScriptPrepass {
     /// The schema elements of each T-SQL `CREATE SCHEMA`, by the range of
     /// the script they cover: a name written without a schema there is one
     /// of the new schema, whatever the session's is.
-    pub(crate) schema_element_scopes: Vec<(std::ops::Range<u32>, facts::IdentName)>,
+    pub(crate) schema_element_scopes: InRanges<facts::IdentName>,
     /// The schemas the dialect looks for a name written without one in,
     /// where the script sets none; empty where the connection decides.
     pub(crate) default_search_path: &'static [&'static str],
@@ -88,12 +85,14 @@ pub struct ScriptPrepass {
     pub bound_runs: Vec<BoundRun>,
     /// The span of each routine the script creates, by its place.
     pub routine_spans: Vec<lexer::token::Span>,
+    /// `routine_spans`, looked up by position.
+    pub routine_order: SpanOrder,
     /// Every statement at every depth, in the order
     /// [`flatten_stmts_for_rules`](crate::flatten_stmts_for_rules) gives them.
     pub statements: Vec<FoldStatement>,
     /// The index in `statements` of the statement written at each span.
     pub statement_at: std::collections::BTreeMap<(u32, u32), usize>,
-    /// `statement_at` in order, for [`Self::statement_holding`].
+    /// `statement_at`, looked up by position.
     pub(crate) span_order: SpanOrder,
     /// Where each batch after the first starts.
     pub(crate) batch_starts: Vec<u32>,
@@ -135,42 +134,6 @@ pub struct ScriptPrepass {
     /// The statements, by span, that run SQL text in the caller's session,
     /// with the session the text starts in.
     pub text_starts: std::collections::BTreeMap<(u32, u32), TextStart>,
-}
-
-/// The statements of a script by their spans, in order, each with the
-/// last statement before it that ends after it.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct SpanOrder {
-    /// `(start, end, index among the statements)`, by `(start, end)`.
-    spans: Vec<(u32, u32, usize)>,
-    /// For each of `spans`, the last before it that ends after it.
-    longer_before: Vec<Option<usize>>,
-}
-
-impl SpanOrder {
-    pub(crate) fn of(statement_at: &std::collections::BTreeMap<(u32, u32), usize>) -> Self {
-        let spans: Vec<(u32, u32, usize)> = statement_at
-            .iter()
-            .map(|(&(start, end), &index)| (start, end, index))
-            .collect();
-        let mut longer_before = Vec::with_capacity(spans.len());
-        let mut open: Vec<usize> = Vec::new();
-        for (i, &(_, end, _)) in spans.iter().enumerate() {
-            while open
-                .last()
-                .and_then(|&j| spans.get(j))
-                .is_some_and(|&(_, before, _)| before <= end)
-            {
-                open.pop();
-            }
-            longer_before.push(open.last().copied());
-            open.push(i);
-        }
-        Self {
-            spans,
-            longer_before,
-        }
-    }
 }
 
 impl ScriptPrepass {
@@ -215,12 +178,7 @@ impl ScriptPrepass {
         std::collections::BTreeMap<IdentKey, ir::statement_values::BoundValue>,
     ) {
         let local = self.scope_at(position);
-        let scope_of = |key: &IdentKey| {
-            self.session_variables
-                .scope(key.as_str(), false, local, || {
-                    self.declared.scope_at(key, position)
-                })
-        };
+        let scope_of = |key: &IdentKey| self.scope_read_at(key, position, local);
         let variables = &self.static_keys.variables;
         let mut values: std::collections::BTreeMap<_, _> = held
             .filter_map(|(id, text)| {
@@ -240,6 +198,29 @@ impl ScriptPrepass {
         };
         let read = self.markers_at(bound, position, is_set, &mut values);
         (values, read)
+    }
+
+    /// Where the variable the statement starting at `position`, whose own
+    /// scope is `own`, reads by the name `key` lives.
+    fn scope_read_at(&self, key: &IdentKey, position: u32, own: VariableScope) -> VariableScope {
+        self.session_variables.scope(key.as_str(), false, own, || {
+            self.declared.scope_at(key, position)
+        })
+    }
+
+    /// The variable the statement starting at `position` reads by `name`;
+    /// `None` where no statement names it.
+    pub fn variable_read_at(
+        &self,
+        (session, key): &ir::statement_values::ReadVariable,
+        position: u32,
+    ) -> Option<VarId> {
+        let scope = match session {
+            true => VariableScope::Session,
+            false => self.scope_read_at(key, position, self.scope_at(position)),
+        };
+        let id = self.static_keys.variables.id(&(scope, key.clone()))?;
+        Some(VarId(id))
     }
 
     /// The values of `bound`, those the caller binds to markers, that the
@@ -294,26 +275,10 @@ impl ScriptPrepass {
     }
 
     /// The innermost statement holding `span`, with its span and its index
-    /// among the statements: the last to start at or before it that ends at
-    /// or after it, the shortest of those starting together.
+    /// among the statements.
     pub fn statement_holding(&self, span: lexer::token::Span) -> Option<((u32, u32), usize)> {
-        let spans = &self.span_order.spans;
-        let last = spans
-            .partition_point(|&(start, _, _)| start <= span.start)
-            .checked_sub(1)?;
-        // Each statement stepped over ends no later than the one before it
-        // that ends too early.
-        let mut at = Some(last);
-        while let Some(i) = at {
-            let &(start, end, _) = spans.get(i)?;
-            if end >= span.end {
-                let shortest = spans.partition_point(|&(s, e, _)| (s, e) < (start, span.end));
-                let &(start, end, index) = spans.get(shortest)?;
-                return Some(((start, end), index));
-            }
-            at = self.span_order.longer_before.get(i).copied().flatten();
-        }
-        None
+        let (holder, index) = self.span_order.holding(span).next()?;
+        Some(((holder.start, holder.end), index))
     }
 
     /// The step of the `PREPARE` whose statement `stmt`, an `EXECUTE` of
@@ -348,6 +313,19 @@ impl ScriptPrepass {
         out
     }
 
+    /// The bodies that hold what the body of the statement at `span` runs,
+    /// outermost first: those that hold the statement, then its own.
+    pub fn bodies_of(&self, span: lexer::token::Span) -> Vec<facts::EnclosingKind> {
+        let own = self
+            .statement_at
+            .get(&(span.start, span.end))
+            .and_then(|&at| self.statements.get(at))
+            .and_then(|statement| statement.body.clone());
+        let mut out = self.bodies_holding(span);
+        out.extend(own);
+        out
+    }
+
     /// The prepass of SQL text run by a statement the bodies `within` hold,
     /// outermost first.
     pub fn run_within(&self, within: Vec<facts::EnclosingKind>) -> Self {
@@ -359,7 +337,7 @@ impl ScriptPrepass {
     /// Whose text budget the statement at `span` of the fold's script
     /// spends ([`BudgetScope`]).
     pub(crate) fn budget_scope(&self, span: lexer::token::Span) -> BudgetScope {
-        budget_scope_in(&self.routine_spans, span)
+        budget_scope_in(&self.routine_order, span)
     }
     /// The span of the statement creating the procedure or function whose
     /// body the statement at `span` stands in, which its callers run
@@ -368,11 +346,8 @@ impl ScriptPrepass {
         if !self.in_called_body(span) {
             return None;
         }
-        self.routine_spans
-            .iter()
-            .filter(|routine| routine.start <= span.start && span.end <= routine.end)
-            .min_by_key(|routine| routine.end - routine.start)
-            .copied()
+        let (routine, _) = self.routine_order.holding(span).next()?;
+        Some(routine)
     }
     /// The variables and routine parameters declared around the
     /// statement that starts at `position`.
@@ -655,24 +630,16 @@ impl ScriptPrepass {
         &self,
         span: lexer::token::Span,
     ) -> Option<(usize, RoutineTouches)> {
-        let at = self
-            .routine_spans
-            .iter()
-            .position(|created| *created == span)?;
+        let at = self.routine_created_by(span)?;
         Some((at, self.touches.of(RoutinePlace::Script(at))?.clone()))
     }
     /// The scope a statement that starts at `position` reads its own
     /// variables in: the innermost routine whose body holds it, else its
     /// batch.
     pub fn scope_at(&self, position: u32) -> VariableScope {
-        let routine = self
-            .routine_spans
-            .iter()
-            .enumerate()
-            .filter(|(_, span)| span.start < position && position < span.end)
-            .max_by_key(|(_, span)| span.start);
-        match routine {
-            Some((_, span)) => VariableScope::Routine(span.start),
+        let mut around = self.routine_order.around(position);
+        match around.find(|(routine, _)| routine.start < position) {
+            Some((routine, _)) => VariableScope::Routine(routine.start),
             None => VariableScope::Batch(self.batch_at(position)),
         }
     }
@@ -690,9 +657,14 @@ impl ScriptPrepass {
     /// The routine whose creating statement starts at `start`, by its place
     /// among the script's.
     pub fn routine_from(&self, start: u32) -> Option<usize> {
-        self.routine_spans
-            .iter()
-            .position(|span| span.start == start)
+        let (_, place) = self.routine_order.starting_at(start)?;
+        Some(place)
+    }
+    /// The routine the statement at `span` creates, by its place among the
+    /// script's.
+    pub fn routine_created_by(&self, span: lexer::token::Span) -> Option<usize> {
+        let (created, place) = self.routine_order.holding(span).next()?;
+        (created == span).then_some(place)
     }
     /// The scope of the variables of the script's routine at `place` among
     /// its routines.

@@ -5,14 +5,15 @@
 //! that gives it is written ([`ValueOf`]).
 
 use super::{
-    call_evaluation, call_name, cuts_text, dialect_catalog, positional_argument, text_pieces,
-    unparenthesized, HoleQuoting, TextFill, TextPiece,
+    call_evaluation, call_name, cuts_text, dialect_catalog, is_code_page_type, positional_argument,
+    text_pieces_with, type_written, unparenthesized, writes_digits, HoleQuoting, Narrowed, Reading,
+    TextFill, TextPiece,
 };
 use crate::ast::{
     AstExpr, AstFunctionArg, AstLiteral, AstProjectionKind, AstResultFormatKind, AstResultMode,
     AstSelect, AstStmt, BinaryOperator, ProjectionItemKind,
 };
-use crate::dialect::Dialect;
+use crate::dialect::{Dialect, WrittenClause};
 use crate::ir::catalog::{Determinism, FunctionCatalog, FunctionKind};
 use crate::lexer::token::Span;
 
@@ -33,16 +34,48 @@ pub enum ValueOf {
         separator: Vec<TextPiece>,
         many: bool,
     },
-    /// A call whose value depends on these arguments and on nothing else;
-    /// `rearranges` where its text is made of characters of theirs alone.
+    /// A call whose value depends on these arguments and on nothing else.
     Call {
         arguments: Vec<Vec<TextPiece>>,
-        rearranges: bool,
+        makes: CallText,
     },
-    /// The column the name at the span names, whatever it holds.
-    Column(Span),
+    /// The digits of the binary value `pieces` give, where they give one; else
+    /// their text, or, where it `cuts`, maybe only its start.
+    Digits { pieces: Vec<TextPiece>, cuts: bool },
+    /// The column `name` names, whatever it holds, or, where `cut`, maybe only
+    /// its start; `narrowed` where a character of it may be another
+    /// ([`Conversion::narrows`]).
+    Column {
+        name: Span,
+        cut: bool,
+        narrowed: bool,
+    },
+    /// A piece of SQL the server writes out of its catalog, whatever it is
+    /// asked for: the names and the strings in it are quoted.
+    Clause(WrittenClause),
     /// A number, a date, a time or an id: its text holds no quote.
     Plain,
+    /// The text of `pieces`, written as the value's [`HoleQuoting`] says:
+    /// `quote_literal(a || b)`; `narrowed` where what is written is converted
+    /// after it ([`Conversion::narrows`]).
+    Quoted {
+        pieces: Vec<TextPiece>,
+        narrowed: bool,
+    },
+    /// The text of `pieces`, converted so that a character of it may be another
+    /// ([`Conversion::narrows`]).
+    Narrowed { pieces: Vec<TextPiece> },
+}
+
+/// What the text of a call ([`ValueOf::Call`]) is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallText {
+    /// It is the text of one of the arguments, whole: `MAX(v)`.
+    OneOfThem,
+    /// Of characters of theirs alone: `LOWER(v)`.
+    TheirCharacters,
+    /// Of any text.
+    Other,
 }
 
 impl ValueOf {
@@ -51,14 +84,53 @@ impl ValueOf {
     /// value is one.
     pub(super) fn start(self, at: Span) -> Self {
         match self {
-            ValueOf::Plain | ValueOf::Column(_) => self,
-            ValueOf::Cut { .. } | ValueOf::Rows { .. } | ValueOf::Call { .. } => ValueOf::Call {
+            ValueOf::Plain => self,
+            ValueOf::Column { name, narrowed, .. } => ValueOf::Column {
+                name,
+                cut: true,
+                narrowed,
+            },
+            ValueOf::Clause(_)
+            | ValueOf::Cut { .. }
+            | ValueOf::Rows { .. }
+            | ValueOf::Digits { .. }
+            | ValueOf::Quoted { .. }
+            | ValueOf::Narrowed { .. }
+            | ValueOf::Call { .. } => ValueOf::Call {
                 arguments: vec![vec![TextPiece::Value {
                     at,
                     quoting: HoleQuoting::Raw,
                     of: Some(Box::new(self)),
                 }]],
-                rearranges: true,
+                makes: CallText::TheirCharacters,
+            },
+        }
+    }
+}
+
+impl ValueOf {
+    /// What this says of the text written at `at`, where that is converted so
+    /// that a character of it may be another ([`Conversion::narrows`]).
+    pub(super) fn narrowed(self, at: Span) -> Self {
+        match self {
+            ValueOf::Plain => self,
+            ValueOf::Column { name, cut, .. } => ValueOf::Column {
+                name,
+                cut,
+                narrowed: true,
+            },
+            ValueOf::Clause(_)
+            | ValueOf::Cut { .. }
+            | ValueOf::Rows { .. }
+            | ValueOf::Digits { .. }
+            | ValueOf::Quoted { .. }
+            | ValueOf::Narrowed { .. }
+            | ValueOf::Call { .. } => ValueOf::Narrowed {
+                pieces: vec![TextPiece::Value {
+                    at,
+                    quoting: HoleQuoting::Raw,
+                    of: Some(Box::new(self)),
+                }],
             },
         }
     }
@@ -119,6 +191,7 @@ const PLAIN: &[&str] = &[
 /// theirs, or a plain value written as a format says.
 const REARRANGE: &[&str] = &[
     "ANY_VALUE",
+    "ARRAY_TO_STRING",
     "FIRST_VALUE",
     "FORMAT",
     "GREATEST",
@@ -134,6 +207,7 @@ const REARRANGE: &[&str] = &[
     "MIN",
     "NTH_VALUE",
     "NULLIF",
+    "PARSENAME",
     "REVERSE",
     "RIGHT",
     "RPAD",
@@ -143,6 +217,7 @@ const REARRANGE: &[&str] = &[
     "SUBSTR",
     "SUBSTRING",
     "TO_CHAR",
+    "TO_VARCHAR",
     "TRIM",
     "UPPER",
 ];
@@ -173,41 +248,326 @@ pub fn keeps_plain_values(name: &str, catalog: &FunctionCatalog) -> bool {
         || call_evaluation(name, catalog).is_some()
 }
 
-/// `pieces`, each name in them, at any depth, that `plain` says names a column
-/// of plain values read as one ([`ValueOf::Plain`]).
-pub fn with_plain_values(pieces: Vec<TextPiece>, plain: &dyn Fn(Span) -> bool) -> Vec<TextPiece> {
+/// The functions whose every value is one of the values given, whole.
+const CHOOSE: &[&str] = &[
+    "ANY_VALUE",
+    "FIRST_VALUE",
+    "GREATEST",
+    "LAG",
+    "LAST_VALUE",
+    "LEAD",
+    "LEAST",
+    "MAX",
+    "MIN",
+    "NTH_VALUE",
+    "NULLIF",
+];
+
+/// Whether every value of the function `name` of `catalog` is one of the values
+/// it is given, whole.
+pub fn gives_one_of_its_values(name: &str, catalog: &FunctionCatalog) -> bool {
+    CHOOSE.iter().any(|one| name.eq_ignore_ascii_case(one))
+        || call_evaluation(name, catalog).is_some()
+}
+
+/// What is known of the text of a column's every value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KnownText {
+    /// It is a plain value's ([`ValueOf::Plain`]).
+    Plain,
+    /// It is one word of the script's own.
+    Word,
+    /// It is one of the string literals of the script written there.
+    Literals(Vec<Span>),
+    /// It is names written quoted, with nothing but `.` and words of the
+    /// script's own between them.
+    Name,
+    /// It is a piece of SQL the server writes ([`ValueOf::Clause`]).
+    Clause(WrittenClause),
+    /// It is any text of a type of one code page
+    /// ([`crate::dialect::Dialect::code_page_types`]).
+    CodePage,
+}
+
+/// `pieces`, each name in them, at any depth, that `known` says names a column
+/// whose text is known read as one.
+pub fn with_plain_values(
+    pieces: Vec<TextPiece>,
+    known: &dyn Fn(Span) -> Option<KnownText>,
+) -> Vec<TextPiece> {
     changed(pieces, &|piece| {
+        // Whatever it holds, no conversion makes a quote of it.
+        if let TextPiece::Variable {
+            name,
+            session: false,
+            ..
+        } = piece
+        {
+            if known(name) == Some(KnownText::CodePage) {
+                return of_a_code_page(piece);
+            }
+        }
         let named = if let TextPiece::Variable {
             name,
             at,
             quoting: HoleQuoting::Raw,
             session: false,
-            ..
+            cut,
+            narrowed,
         } = &piece
         {
-            Some((*name, *at))
+            Some((*name, *at, *cut, *narrowed == Narrowed::Written))
         } else if let TextPiece::Value {
             at, of: Some(of), ..
         } = &piece
         {
             match **of {
-                ValueOf::Column(name) => Some((name, *at)),
+                ValueOf::Column {
+                    name,
+                    cut,
+                    narrowed,
+                } => Some((name, *at, cut, narrowed)),
                 ValueOf::Cut { .. }
                 | ValueOf::Rows { .. }
                 | ValueOf::Call { .. }
+                | ValueOf::Digits { .. }
+                | ValueOf::Clause(_)
+                | ValueOf::Quoted { .. }
+                | ValueOf::Narrowed { .. }
                 | ValueOf::Plain => None,
             }
         } else {
             None
         };
         match named {
-            Some((name, at)) if plain(name) => TextPiece::Value {
-                at,
-                quoting: HoleQuoting::Raw,
-                of: Some(Box::new(ValueOf::Plain)),
+            Some((name, at, cut, narrowed)) => match known(name) {
+                Some(KnownText::Plain) => TextPiece::Value {
+                    at,
+                    quoting: HoleQuoting::Raw,
+                    of: Some(Box::new(ValueOf::Plain)),
+                },
+                Some(KnownText::Word) => TextPiece::Value {
+                    at,
+                    quoting: HoleQuoting::OwnText,
+                    of: None,
+                },
+                // The start of a quoted name may lack its closing quote.
+                Some(KnownText::Name) if !cut => {
+                    let quoted = TextPiece::Value {
+                        at,
+                        quoting: HoleQuoting::IdentQuoter,
+                        of: None,
+                    };
+                    match narrowed {
+                        true => TextPiece::Value {
+                            at,
+                            quoting: HoleQuoting::Raw,
+                            of: Some(Box::new(ValueOf::Narrowed {
+                                pieces: vec![quoted],
+                            })),
+                        },
+                        false => quoted,
+                    }
+                }
+                Some(KnownText::Clause(clause)) if !cut => TextPiece::Value {
+                    at,
+                    quoting: HoleQuoting::Raw,
+                    of: Some(Box::new(ValueOf::Clause(clause))),
+                },
+                Some(KnownText::Literals(literals)) if !cut => match literals.as_slice() {
+                    [literal] => TextPiece::Literal(*literal),
+                    [_, ..] | [] => TextPiece::Choice {
+                        at,
+                        choices: literals
+                            .into_iter()
+                            .map(|literal| vec![TextPiece::Literal(literal)])
+                            .collect(),
+                    },
+                },
+                Some(KnownText::CodePage) => of_a_code_page(piece),
+                Some(KnownText::Name | KnownText::Clause(_) | KnownText::Literals(_)) | None => {
+                    piece
+                }
             },
-            Some(_) | None => piece,
+            None => piece,
         }
+    })
+}
+
+/// `piece`, a variable or a column whose type is one of one code page.
+fn of_a_code_page(piece: TextPiece) -> TextPiece {
+    match piece {
+        TextPiece::Variable {
+            name,
+            at,
+            quoting,
+            session,
+            cut,
+            ..
+        } => TextPiece::Variable {
+            name,
+            at,
+            quoting,
+            session,
+            cut,
+            narrowed: Narrowed::Before,
+        },
+        TextPiece::Value {
+            at,
+            quoting,
+            of: Some(of),
+        } => TextPiece::Value {
+            at,
+            quoting,
+            of: Some(Box::new(of.narrowed(at))),
+        },
+        TextPiece::Value { .. }
+        | TextPiece::Literal(_)
+        | TextPiece::QuotedLiteral(_)
+        | TextPiece::QuotedName(_)
+        | TextPiece::TemplateText { .. }
+        | TextPiece::Verbatim(_)
+        | TextPiece::Character { .. }
+        | TextPiece::Rewritten { .. }
+        | TextPiece::Choice { .. }
+        | TextPiece::Break => piece,
+    }
+}
+
+/// `pieces`, each column in them, at any depth, and each value not known what
+/// it is computed from, that `held` says is known, by where it is written and,
+/// of a column, where its own name is, read as the variable written where it
+/// answers.
+pub fn with_columns_held(
+    pieces: Vec<TextPiece>,
+    held: &dyn Fn(Span, Option<Span>) -> Option<Span>,
+) -> Vec<TextPiece> {
+    // The column's name, whether what the value gives may be only its start, and
+    // whether it is narrowed; `None` where it is no column.
+    let column = |of: Option<&ValueOf>| match of {
+        None => Some((None, false, false)),
+        Some(ValueOf::Column {
+            name,
+            cut,
+            narrowed,
+        }) => Some((Some(*name), *cut, *narrowed)),
+        Some(
+            ValueOf::Cut { .. }
+            | ValueOf::Rows { .. }
+            | ValueOf::Call { .. }
+            | ValueOf::Digits { .. }
+            | ValueOf::Clause(_)
+            | ValueOf::Quoted { .. }
+            | ValueOf::Narrowed { .. }
+            | ValueOf::Plain,
+        ) => None,
+    };
+    changed(pieces, &|piece| match &piece {
+        TextPiece::Value {
+            at,
+            quoting: HoleQuoting::Raw,
+            of,
+        } => {
+            let read = column(of.as_deref())
+                .and_then(|(name, cut, narrowed)| Some((held(*at, name)?, cut, narrowed)));
+            match read {
+                Some((name, cut, narrowed)) => TextPiece::Variable {
+                    name,
+                    at: *at,
+                    quoting: HoleQuoting::Raw,
+                    session: false,
+                    cut,
+                    narrowed: match narrowed {
+                        true => Narrowed::Written,
+                        false => Narrowed::Nowhere,
+                    },
+                },
+                None => piece,
+            }
+        }
+        TextPiece::Value { .. }
+        | TextPiece::Literal(_)
+        | TextPiece::QuotedLiteral(_)
+        | TextPiece::QuotedName(_)
+        | TextPiece::TemplateText { .. }
+        | TextPiece::Verbatim(_)
+        | TextPiece::Character { .. }
+        | TextPiece::Variable { .. }
+        | TextPiece::Rewritten { .. }
+        | TextPiece::Choice { .. }
+        | TextPiece::Break => piece,
+    })
+}
+
+/// `pieces` as they are with no conversion of them to a type of one code page.
+pub fn with_no_character_changed(pieces: Vec<TextPiece>) -> Vec<TextPiece> {
+    changed(pieces, &|piece| match piece {
+        TextPiece::Variable {
+            name,
+            at,
+            quoting,
+            session,
+            cut,
+            narrowed: _,
+        } => TextPiece::Variable {
+            name,
+            at,
+            quoting,
+            session,
+            cut,
+            narrowed: Narrowed::Nowhere,
+        },
+        TextPiece::Rewritten {
+            at,
+            quoting,
+            pieces,
+            fill,
+            narrowed: _,
+        } => TextPiece::Rewritten {
+            at,
+            quoting,
+            pieces,
+            fill,
+            narrowed: false,
+        },
+        TextPiece::Value {
+            at,
+            quoting,
+            of: Some(of),
+        } => TextPiece::Value {
+            at,
+            quoting,
+            of: Some(Box::new(match *of {
+                ValueOf::Narrowed { pieces } => ValueOf::Call {
+                    arguments: vec![pieces],
+                    makes: CallText::OneOfThem,
+                },
+                ValueOf::Quoted { pieces, .. } => ValueOf::Quoted {
+                    pieces,
+                    narrowed: false,
+                },
+                ValueOf::Column { name, cut, .. } => ValueOf::Column {
+                    name,
+                    cut,
+                    narrowed: false,
+                },
+                of @ (ValueOf::Cut { .. }
+                | ValueOf::Rows { .. }
+                | ValueOf::Call { .. }
+                | ValueOf::Digits { .. }
+                | ValueOf::Clause(_)
+                | ValueOf::Plain) => of,
+            })),
+        },
+        piece @ (TextPiece::Value { of: None, .. }
+        | TextPiece::Literal(_)
+        | TextPiece::QuotedLiteral(_)
+        | TextPiece::QuotedName(_)
+        | TextPiece::TemplateText { .. }
+        | TextPiece::Verbatim(_)
+        | TextPiece::Character { .. }
+        | TextPiece::Choice { .. }
+        | TextPiece::Break) => piece,
     })
 }
 
@@ -242,15 +602,24 @@ fn changed(pieces: Vec<TextPiece>, change: &dyn Fn(TextPiece) -> TextPiece) -> V
                                 separator: each(separator),
                                 many,
                             },
-                            ValueOf::Call {
-                                arguments,
-                                rearranges,
-                            } => ValueOf::Call {
+                            ValueOf::Call { arguments, makes } => ValueOf::Call {
                                 arguments: all(arguments),
-                                rearranges,
+                                makes,
                             },
-                            ValueOf::Column(name) => ValueOf::Column(name),
-                            ValueOf::Plain => ValueOf::Plain,
+                            ValueOf::Digits { pieces, cuts } => ValueOf::Digits {
+                                pieces: each(pieces),
+                                cuts,
+                            },
+                            ValueOf::Quoted { pieces, narrowed } => ValueOf::Quoted {
+                                pieces: each(pieces),
+                                narrowed,
+                            },
+                            ValueOf::Narrowed { pieces } => ValueOf::Narrowed {
+                                pieces: each(pieces),
+                            },
+                            of @ (ValueOf::Column { .. } | ValueOf::Clause(_) | ValueOf::Plain) => {
+                                of
+                            }
                         })
                     }),
                 },
@@ -259,9 +628,11 @@ fn changed(pieces: Vec<TextPiece>, change: &dyn Fn(TextPiece) -> TextPiece) -> V
                     quoting,
                     pieces,
                     fill,
+                    narrowed,
                 } => TextPiece::Rewritten {
                     at,
                     quoting,
+                    narrowed,
                     pieces: each(pieces),
                     fill: fill.map(|fill| {
                         Box::new(TextFill {
@@ -305,23 +676,37 @@ pub struct TextCut {
     pub after: Vec<TextPiece>,
 }
 
-/// What the value of `expr` is computed from, read as `dialect` reads it;
-/// `None` where that is not known.
-pub(super) fn value_of(expr: &AstExpr, source: &str, dialect: &dyn Dialect) -> Option<ValueOf> {
+/// What the value of `expr` is computed from, read as `reading` says; `None`
+/// where that is not known.
+pub(super) fn value_of(expr: &AstExpr, source: &str, reading: &Reading<'_>) -> Option<ValueOf> {
     // An expression nested deeper than the stack lets the analyzer walk is
     // not read.
     let _frame = crate::ir::lower::enter_nested()?;
-    let reader = Reader { source, dialect };
-    if let AstExpr::Ident { column_ref, .. } = expr {
-        Some(ValueOf::Column(column_ref.name.span))
+    let dialect = reading.dialect;
+    let reader = Reader {
+        source,
+        dialect,
+        reading,
+    };
+    if gives_plain_text(expr, source, dialect) {
+        Some(ValueOf::Plain)
+    } else if let AstExpr::Ident { column_ref, .. } = expr {
+        Some(ValueOf::Column {
+            name: column_ref.name.span,
+            cut: false,
+            narrowed: false,
+        })
     } else if let AstExpr::FunctionCall {
         func_name, args, ..
     } = expr
     {
         let written = source.get(func_name.span.start as usize..func_name.span.end as usize)?;
         let name = call_name(written)?;
-        if reader.plain(name.as_str()) {
-            return Some(ValueOf::Plain);
+        if let Some(clause) = dialect.written_clause(name.as_str(), args.len()) {
+            return Some(ValueOf::Clause(clause));
+        }
+        if let Some(digits) = reader.digits(name.as_str(), args) {
+            return Some(digits);
         }
         // A word of the call's own is no value.
         let args: Vec<&AstExpr> = args
@@ -356,40 +741,82 @@ pub(super) fn value_of(expr: &AstExpr, source: &str, dialect: &dyn Dialect) -> O
         // One of the array's elements, whichever.
         Some(ValueOf::Call {
             arguments: vec![reader.pieces(base)],
-            rearranges: false,
+            makes: CallText::Other,
         })
     } else if let AstExpr::Array { elements, .. } = expr {
         let elements: Vec<_> = elements.iter().map(|each| reader.pieces(each)).collect();
         (!elements.is_empty()).then_some(ValueOf::Call {
             arguments: elements,
-            rearranges: false,
+            makes: CallText::Other,
         })
-    } else if let AstExpr::WindowFn { func_name, .. } = expr {
-        let name = call_name(reader.written(func_name.span))?;
-        reader.plain(name.as_str()).then_some(ValueOf::Plain)
-    } else if let AstExpr::Extract { .. } | AstExpr::Position { .. } = expr {
-        Some(ValueOf::Plain)
-    } else if let AstExpr::BinaryOp {
-        operator: BinaryOperator::Minus,
-        ..
-    } = expr
-    {
-        dialect
-            .minus_gives_a_plain_value()
-            .then_some(ValueOf::Plain)
     } else {
         None
     }
 }
 
+/// Whether what `expr` is, its operands apart, says its every value is plain
+/// ([`ValueOf::Plain`]).
+pub(super) fn gives_plain_text(expr: &AstExpr, source: &str, dialect: &dyn Dialect) -> bool {
+    let named = |name: Span| {
+        source
+            .get(name.start as usize..name.end as usize)
+            .and_then(call_name)
+    };
+    if let AstExpr::FunctionCall {
+        func_name, args, ..
+    } = expr
+    {
+        named(func_name.span).is_some_and(|name| {
+            function_gives_plain_value(name.as_str(), dialect)
+                || is_plain_property(name.as_str(), args, source, dialect)
+        })
+    } else if let AstExpr::WindowFn { func_name, .. } = expr {
+        named(func_name.span).is_some_and(|name| function_gives_plain_value(name.as_str(), dialect))
+    } else if let AstExpr::BinaryOp {
+        operator: BinaryOperator::Minus,
+        ..
+    } = expr
+    {
+        dialect.minus_gives_a_plain_value()
+    } else {
+        matches!(expr, AstExpr::Extract { .. } | AstExpr::Position { .. })
+    }
+}
+
+/// Whether the call of `name` asks for a property whose every value is plain.
+fn is_plain_property(
+    name: &str,
+    args: &[Box<AstFunctionArg>],
+    source: &str,
+    dialect: &dyn Dialect,
+) -> bool {
+    let Some((function, properties)) = dialect.plain_properties() else {
+        return false;
+    };
+    let [arg] = args else {
+        return false;
+    };
+    let asked = positional_argument(arg).and_then(|property| {
+        let at = unparenthesized(property).span();
+        let written = source.get(at.start as usize..at.end as usize)?;
+        crate::ir::span_extract::string_literal_value(written)
+    });
+    name.eq_ignore_ascii_case(function)
+        && asked.is_some_and(|asked| {
+            let mut plain = properties.iter();
+            plain.any(|one| asked.trim().eq_ignore_ascii_case(one))
+        })
+}
+
 struct Reader<'a> {
     source: &'a str,
     dialect: &'a dyn Dialect,
+    reading: &'a Reading<'a>,
 }
 
 impl Reader<'_> {
     fn pieces(&self, expr: &AstExpr) -> Vec<TextPiece> {
-        text_pieces(expr, self.source, self.dialect)
+        text_pieces_with(expr, self.source, self.reading)
     }
 
     fn written(&self, span: Span) -> &str {
@@ -398,9 +825,37 @@ impl Reader<'_> {
             .unwrap_or("")
     }
 
-    /// Whether every value of the function `name` is plain.
-    fn plain(&self, name: &str) -> bool {
-        function_gives_plain_value(name, self.dialect)
+    /// What `CONVERT(type, value, style)` gives where the style writes a binary
+    /// value's digits.
+    fn digits(&self, name: &str, args: &[Box<AstFunctionArg>]) -> Option<ValueOf> {
+        let is = |one: &str| name.eq_ignore_ascii_case(one);
+        let [to, value, style @ ..] = args else {
+            return None;
+        };
+        let AstFunctionArg::DataType { data_type, .. } = to.as_ref() else {
+            return None;
+        };
+        if !(is("CONVERT") || is("TRY_CONVERT")) || !writes_digits(style, self.source) {
+            return None;
+        }
+        let value = unparenthesized(positional_argument(value)?);
+        let hashed = if let AstExpr::FunctionCall { func_name, .. } = value {
+            call_name(self.written(func_name.span)).is_some_and(|name| {
+                let functions = self.dialect.binary_value_functions();
+                functions
+                    .iter()
+                    .any(|one| name.as_str().eq_ignore_ascii_case(one))
+            })
+        } else {
+            false
+        };
+        Some(match hashed {
+            true => ValueOf::Plain,
+            false => ValueOf::Digits {
+                pieces: self.pieces(value),
+                cuts: cuts_text(type_written(data_type, self.source), self.dialect),
+            },
+        })
     }
 
     fn call(&self, name: &str, args: &[&AstExpr]) -> Option<ValueOf> {
@@ -409,9 +864,15 @@ impl Reader<'_> {
         if is(&["FORMAT"]) && self.dialect.format_function_builds_sql() {
             return None;
         }
-        if is(&["STRING_AGG", "LISTAGG"]) {
-            let (value, separator) = match args {
-                [value] => (value, Vec::new()),
+        let elements = match args {
+            [array, separator] if is(&["ARRAY_TO_STRING"]) => self
+                .elements_of_rows(array)
+                .map(|value| vec![value, *separator]),
+            [..] => None,
+        };
+        if elements.is_some() || is(&["STRING_AGG", "LISTAGG"]) {
+            let (value, separator) = match elements.as_deref().unwrap_or(args) {
+                [value] => (value, self.own_separator(name, value)),
                 [value, separator] => (value, self.pieces(separator)),
                 [..] => return None,
             };
@@ -424,7 +885,7 @@ impl Reader<'_> {
         if let ([array, _], true) = (args, is(&["GET"])) {
             return Some(ValueOf::Call {
                 arguments: vec![self.pieces(array)],
-                rearranges: false,
+                makes: CallText::Other,
             });
         }
         if let Some(cut) = self.cut(name, args) {
@@ -437,27 +898,95 @@ impl Reader<'_> {
         let signature = catalog.lookup(name).and_then(|id| catalog.signature(id));
         // A plain value written as a format says: what the format writes itself
         // holds no quote either.
-        if let ([value, format], true) = (args, is(&["FORMAT", "TO_CHAR", "DATE_FORMAT"])) {
+        let formatted = match args {
+            [value, format] if is(&["FORMAT", "TO_CHAR", "TO_VARCHAR", "DATE_FORMAT"]) => {
+                Some((value, format))
+            }
+            // A zone after the value is a text of its own.
+            [format, value]
+                if is(&[
+                    "FORMAT_DATE",
+                    "FORMAT_DATETIME",
+                    "FORMAT_TIME",
+                    "FORMAT_TIMESTAMP",
+                ]) =>
+            {
+                Some((value, format))
+            }
+            [..] => None,
+        };
+        if let Some((value, format)) = formatted {
             let format = crate::ir::span_extract::string_literal_value(
                 self.written(unparenthesized(format).span()),
             );
             if format.is_some_and(|format| !format.contains(['\'', '"', '[', ']', '`', '\\'])) {
                 return Some(ValueOf::Call {
                     arguments: vec![self.pieces(value)],
-                    rearranges: true,
+                    makes: CallText::TheirCharacters,
                 });
             }
         }
-        let rearranges = is(REARRANGE);
-        let computes = rearranges
+        let makes = if is(CHOOSE) {
+            CallText::OneOfThem
+        } else if is(REARRANGE) {
+            CallText::TheirCharacters
+        } else {
+            CallText::Other
+        };
+        let computes = makes != CallText::Other
             || signature.is_some_and(|signature| {
                 signature.kind == FunctionKind::Scalar
                     && signature.determinism == Determinism::Deterministic
             });
+        // Any but the first is converted to the first's type.
+        let functions = self.dialect.first_argument_typed_functions();
+        let typed_by = args.first().filter(|_| is(functions));
+        let narrows = typed_by.is_some_and(|first| (self.reading.converts)(first).narrows);
+        let argument = |(place, arg): (usize, &&AstExpr)| match narrows && place > 0 {
+            true => vec![TextPiece::Value {
+                at: arg.span(),
+                quoting: HoleQuoting::Raw,
+                of: Some(Box::new(ValueOf::Narrowed {
+                    pieces: self.pieces(arg),
+                })),
+            }],
+            false => self.pieces(arg),
+        };
         (computes && !args.is_empty()).then(|| ValueOf::Call {
-            arguments: args.iter().map(|arg| self.pieces(arg)).collect(),
-            rearranges,
+            arguments: args.iter().enumerate().map(argument).collect(),
+            makes,
         })
+    }
+
+    /// What the aggregate `name` writes between two values where the call, given
+    /// `value`, writes no separator: `STRING_AGG`'s comma.
+    fn own_separator(&self, name: &str, value: &AstExpr) -> Vec<TextPiece> {
+        let at = value.span();
+        let comma = name.eq_ignore_ascii_case("STRING_AGG");
+        comma
+            .then(|| TextPiece::TemplateText {
+                literal: at,
+                within: at,
+                text: Some(",".to_string()),
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// The value each row gives an element of the array `expr` is, where it is
+    /// `ARRAY_AGG(value)`.
+    fn elements_of_rows<'e>(&self, expr: &'e AstExpr) -> Option<&'e AstExpr> {
+        let AstExpr::FunctionCall {
+            func_name, args, ..
+        } = unparenthesized(expr)
+        else {
+            return None;
+        };
+        let name = call_name(self.written(func_name.span))?;
+        let [value] = args.as_slice() else {
+            return None;
+        };
+        positional_argument(value).filter(|_| name.as_str().eq_ignore_ascii_case("ARRAY_AGG"))
     }
 
     /// What the call of `name` cuts off its first argument, where it says how
@@ -670,11 +1199,16 @@ impl Reader<'_> {
         {
             return None;
         }
+        let narrows = is_code_page_type(&literal(kind)?, self.dialect);
         let AstExpr::ScalarSubquery { subquery, .. } = unparenthesized(base) else {
             return None;
         };
         let rows = self.rows(subquery)?;
-        matches!(rows, ValueOf::Rows { many: true, .. }).then_some(rows)
+        let rows = matches!(rows, ValueOf::Rows { many: true, .. }).then_some(rows)?;
+        Some(match narrows {
+            true => rows.narrowed(base.span()),
+            false => rows,
+        })
     }
 
     /// `pieces`, written in a query, each bare name in them a column's value:
@@ -687,14 +1221,32 @@ impl Reader<'_> {
                 quoting,
                 session: false,
                 cut,
+                narrowed,
             } = piece
             {
                 if !self.marked(name) {
+                    let raw = cut || quoting == HoleQuoting::Raw;
+                    let column = |narrowed: bool| {
+                        Box::new(ValueOf::Column {
+                            name,
+                            cut,
+                            narrowed,
+                        })
+                    };
                     return TextPiece::Value {
                         at,
                         quoting: if cut { HoleQuoting::Raw } else { quoting },
-                        of: (cut || quoting == HoleQuoting::Raw)
-                            .then(|| Box::new(ValueOf::Column(name))),
+                        of: Some(match raw {
+                            true => column(narrowed != Narrowed::Nowhere),
+                            false => Box::new(ValueOf::Quoted {
+                                pieces: vec![TextPiece::Value {
+                                    at: name,
+                                    quoting: HoleQuoting::Raw,
+                                    of: Some(column(narrowed == Narrowed::Before)),
+                                }],
+                                narrowed: narrowed == Narrowed::Written,
+                            }),
+                        }),
                     };
                 }
             }

@@ -2168,11 +2168,12 @@ pub(super) fn project_alert_alter_action(
 /// Build a public `StatementFacts` directly from a lowered
 /// [`WarehousePlan`]. Catalog is not consulted — the typed plan
 /// already carries the required structural data.
-pub fn derive_facts_from_warehouse_plan(plan: &WarehousePlan, _source: &str) -> StatementFacts {
-    project_warehouse_statement(plan)
+pub fn derive_facts_from_warehouse_plan(plan: &WarehousePlan, source: &str) -> StatementFacts {
+    project_warehouse_statement(plan, source)
 }
 
-pub(super) fn project_warehouse_statement(plan: &WarehousePlan) -> StatementFacts {
+pub(super) fn project_warehouse_statement(plan: &WarehousePlan, source: &str) -> StatementFacts {
+    let table = |span: &Span| super::parse_table_ref(*span, source);
     let kind = match plan.action {
         WarehouseAction::Create => StatementKind::CreateWarehouse,
         WarehouseAction::Alter => StatementKind::AlterWarehouse,
@@ -2192,6 +2193,22 @@ pub(super) fn project_warehouse_statement(plan: &WarehousePlan) -> StatementFact
         set_changes_size: plan.alter_flags.set_changes_size,
         tag_set: plan.alter_flags.tag_set,
         tag_unset: plan.alter_flags.tag_unset,
+        interactive: plan.create_flags.interactive,
+        tables_added: plan
+            .create_flags
+            .tables
+            .iter()
+            .chain(&plan.alter_flags.tables_added)
+            .map(table)
+            .collect(),
+        tables_removed: plan.alter_flags.tables_removed.iter().map(table).collect(),
+        fallback_warehouse: plan.create_flags.fallback_warehouse.map(|span| {
+            IdentName::written_as(
+                span_slice(span, source),
+                span,
+                crate::dialect::NameKind::Relation,
+            )
+        }),
     };
     let ddl = DdlFacts {
         targets: Vec::new(),

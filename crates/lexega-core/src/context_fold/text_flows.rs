@@ -1021,6 +1021,7 @@ impl<'a> TextFlows<'a> {
                                 | dialect::ArgumentUse::Server
                                 | dialect::ArgumentUse::Name
                                 | dialect::ArgumentUse::Flag
+                                | dialect::ArgumentUse::WritesIntoSql
                                 | dialect::ArgumentUse::ConnectionString,
                             ),
                             _,
@@ -1071,6 +1072,7 @@ impl<'a> TextFlows<'a> {
                                 | dialect::ArgumentUse::Server
                                 | dialect::ArgumentUse::Name
                                 | dialect::ArgumentUse::Flag
+                                | dialect::ArgumentUse::WritesIntoSql
                                 | dialect::ArgumentUse::Credential,
                             )
                             | None,
@@ -1413,12 +1415,14 @@ fn written_quoted(piece: &ir::dynamic_sql::TextPiece) -> ir::dynamic_sql::TextPi
             quoting: HoleQuoting::Raw,
             session,
             cut,
+            narrowed,
         } => TextPiece::Variable {
             name: *name,
             at: *at,
             quoting: HoleQuoting::LitQuoter,
             session: *session,
             cut: *cut,
+            narrowed: *narrowed,
         },
         TextPiece::Choice { at, choices } => TextPiece::Choice {
             at: *at,

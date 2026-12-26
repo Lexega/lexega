@@ -26,6 +26,10 @@
 //!   content would corrupt values; the text already parses) but still
 //!   recorded, so confidence reflects it.
 //!
+//! - in the body of a routine whose language writes `${name}` itself
+//!   (JavaScript's templates, Perl, Tcl, Scala), it is that language's: left
+//!   verbatim, and no variable of the deployment.
+//!
 //! A **resolved** marker substitutes everywhere, code and strings —
 //! deployment-tool substitution is textual, exactly like the tools it replays.
 //! Markers inside comments are never touched or recorded.
@@ -250,7 +254,12 @@ pub fn preprocess<'a>(
     let lex = crate::ir::normalize::tokenize_in_force(src, d);
     let comments = comment_spans(&lex.tokens);
     let strings = string_spans(&lex.tokens);
-    let (out, placeholders) = substitute(src, config, &comments, &strings, ext_vars);
+    let regions = Regions {
+        comments: &comments,
+        strings: &strings,
+        own: &bodies_with_markers_of_their_own(src, &lex.tokens),
+    };
+    let (out, placeholders) = substitute(src, config, &regions, ext_vars);
     if out == src {
         // Record offsets index `src`, which IS the output — composes with
         // `extend_placeholder_spans_if_current` without an owned copy.
@@ -266,15 +275,101 @@ pub fn preprocess<'a>(
     }
 }
 
+/// The parts of a source in which a marker is read apart, each in order.
+struct Regions<'a> {
+    comments: &'a [(usize, usize)],
+    strings: &'a [(usize, usize)],
+    /// Routine bodies whose language writes `${name}` itself.
+    own: &'a [(usize, usize)],
+}
+
+/// Whether the language a `LANGUAGE` clause names writes the value of a
+/// variable into a string as `${name}`.
+fn writes_markers(language: &str) -> bool {
+    const LANGUAGES: &[&str] = &[
+        "javascript",
+        "plv8",
+        "plperl",
+        "plperlu",
+        "pltcl",
+        "pltclu",
+        "scala",
+    ];
+    let name = language.trim_matches(['\'', '"']);
+    LANGUAGES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// The bodies of `src`, of `tokens`, that a `LANGUAGE` clause of their
+/// statement says are in such a language ([`writes_markers`]): each
+/// dollar-quoted text of the statement, and the string after its `AS`.
+fn bodies_with_markers_of_their_own(
+    src: &str,
+    tokens: &[crate::lexer::Token],
+) -> Vec<(usize, usize)> {
+    use crate::lexer::token::{IdentifierKind, LiteralKind, Punctuation};
+    use crate::lexer::TokenKind;
+    let written = |token: &crate::lexer::Token| {
+        src.get(token.span.start as usize..token.span.end as usize)
+            .unwrap_or("")
+    };
+    let is_word = |token: Option<&crate::lexer::Token>, word: &str| {
+        token.is_some_and(|token| written(token).eq_ignore_ascii_case(word))
+    };
+    let mut own = Vec::new();
+    let mut bodies: Vec<(usize, usize)> = Vec::new();
+    let mut open: Option<(usize, &str)> = None;
+    let mut writes = false;
+    for (at, token) in tokens.iter().enumerate() {
+        let (start, end) = (token.span.start as usize, token.span.end as usize);
+        let delimits = matches!(
+            token.kind,
+            TokenKind::Identifier {
+                kind: IdentifierKind::DollarQuoteDelimiter,
+                ..
+            }
+        );
+        if let Some((from, tag)) = open {
+            if delimits && written(token) == tag {
+                bodies.push((from, end));
+                open = None;
+            }
+            continue;
+        }
+        let before = at.checked_sub(1).and_then(|before| tokens.get(before));
+        if delimits {
+            open = Some((start, written(token)));
+        } else if is_word(before, "LANGUAGE") {
+            writes |= writes_markers(written(token));
+        } else if token.kind == TokenKind::Literal(LiteralKind::String) && is_word(before, "AS") {
+            bodies.push((start, end));
+        } else if token.kind == TokenKind::Punctuation(Punctuation::Semi) {
+            let ended = std::mem::take(&mut bodies);
+            if std::mem::take(&mut writes) {
+                own.extend(ended);
+            }
+        }
+    }
+    if writes {
+        own.extend(bodies);
+    }
+    own
+}
+
 /// Line-preserving substitution pass. Comment regions are copied verbatim;
 /// markers are recognized in code and strings per the module contract.
 fn substitute(
     src: &str,
     config: &SubstitutionConfig,
-    comments: &[(usize, usize)],
-    strings: &[(usize, usize)],
+    regions: &Regions<'_>,
     ext: Option<&VariableContext>,
 ) -> (String, Vec<PlaceholderRecord>) {
+    let Regions {
+        comments,
+        strings,
+        own,
+    } = *regions;
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
@@ -305,6 +400,7 @@ fn substitute(
                 start: p,
                 name,
                 in_string,
+                own: crate::template::spans::in_spans(p, own),
             };
             emit_marker(&marker, ext, &mut out, &mut placeholders);
             p = marker_end;
@@ -350,12 +446,14 @@ fn read_marker<'a>(
 }
 
 /// One recognized marker occurrence: its full source text, byte offset, the
-/// variable name inside it, and whether it sits inside a string literal.
+/// variable name inside it, whether it sits inside a string literal, and
+/// whether in a body whose language writes such markers itself.
 struct Marker<'a> {
     text: &'a str,
     start: usize,
     name: &'a str,
     in_string: bool,
+    own: bool,
 }
 
 /// Emit the marker's value if resolved; otherwise degrade per the module
@@ -369,6 +467,10 @@ fn emit_marker(
 ) {
     if let Some(value) = ext.and_then(|ctx| ctx.get_ci(marker.name)) {
         out.push_str(&value_to_string(value));
+        return;
+    }
+    if marker.own {
+        out.push_str(marker.text);
         return;
     }
     let start = out.len();

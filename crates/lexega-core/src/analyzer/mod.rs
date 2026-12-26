@@ -32,6 +32,7 @@ pub use sarif::{to_sarif, SarifReport, ToolRun};
 
 use chrono::Utc;
 
+use crate::span_order::SpanOrder;
 use serde::{Deserialize, Serialize};
 
 /// Source of a policy finding
@@ -1374,6 +1375,15 @@ impl AnalysisReport {
         statement_text: impl Fn(crate::lexer::token::Span) -> Option<String>,
     ) {
         let subjects = &self.subjects;
+        // Of two at one span, the first answers.
+        let holders = SpanOrder::of(
+            subjects
+                .iter()
+                .enumerate()
+                .filter(|(_, subject)| !subject.objects.is_empty())
+                .map(|(at, subject)| (at, subject.span))
+                .rev(),
+        );
         for entry in self.findings.iter_mut().chain(self.context.iter_mut()) {
             let RuleMatch::Analysis(finding) = entry;
             for evidence in &mut finding.evidence {
@@ -1387,7 +1397,7 @@ impl AnalysisReport {
                         let Some(statement) = subject.and_then(|at| subjects.get(at)) else {
                             continue;
                         };
-                        *within = within_of(subjects, statement);
+                        *within = within_of(subjects, &holders, statement);
                         let Some(text) = statement_text(statement.span) else {
                             continue;
                         };
@@ -2607,21 +2617,19 @@ pub enum RiskEvidence {
 /// The routine whose body holds `statement`, one of `subjects`, where it is
 /// a statement of a body: the first object of the innermost other statement
 /// holding it that names one (the statement that defines the body, not a
-/// block or a branch within it).
-fn within_of(subjects: &[StatementSubject], statement: &StatementSubject) -> Option<WithinObject> {
+/// block or a branch within it), of `holders`, those that do.
+fn within_of(
+    subjects: &[StatementSubject],
+    holders: &SpanOrder,
+    statement: &StatementSubject,
+) -> Option<WithinObject> {
     if !statement.defined {
         return None;
     }
-    let holds = |holder: &StatementSubject| {
-        holder.span.start <= statement.span.start
-            && statement.span.end <= holder.span.end
-            && holder.span != statement.span
-            && !holder.objects.is_empty()
-    };
-    let holder = subjects
-        .iter()
-        .filter(|holder| holds(holder))
-        .min_by_key(|holder| holder.span.end - holder.span.start)?;
+    let (_, holder) = holders
+        .holding(statement.span)
+        .find(|(span, _)| *span != statement.span)?;
+    let holder = subjects.get(holder)?;
     holder.objects.first().map(|object| WithinObject {
         kind: object.kind,
         name: object.name.clone(),

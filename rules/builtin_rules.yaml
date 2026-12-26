@@ -6276,7 +6276,7 @@ rules:
 
   - id: INFO-DBX-TBL-CLUSTER-CFG
     risk_level: info
-    message: "Liquid clustering configured on Delta table. Run OPTIMIZE to apply clustering to existing data."
+    message: "Sets the clustering keys of a table. On Databricks, run OPTIMIZE to apply them to the rows the table already has. Snowflake does that in the background."
     triggers:
       all_of:
         - kind: alter_table

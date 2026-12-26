@@ -6,6 +6,7 @@
 //! comments as the report quotes them.
 
 use crate::facts::reasoning::ScriptFold;
+use crate::span_order::SpanOrder;
 use crate::{analyzer, facts, ir, lexer, rules, template};
 use std::borrow::Cow;
 
@@ -254,7 +255,7 @@ pub(super) fn rule_finding_to_report_finding(
     placing: Placing<'_>,
     fold: &dyn ScriptFold,
     quoted: QuotedSource<'_>,
-    statements: &[lexer::token::Span],
+    statements: &SpanOrder,
 ) -> analyzer::RuleMatch {
     let statement_preview = finding
         .source_span
@@ -283,7 +284,8 @@ pub(super) fn rule_finding_to_report_finding(
         position: None,
         subject: finding
             .source_span
-            .and_then(|span| innermost_holding_at(statements, span.start as usize)),
+            .and_then(|span| innermost_holding(statements, span.start as usize))
+            .map(|(_, at)| at),
         assumed_role: assumed_role.clone(),
         message: None,
         policy_action: None,
@@ -517,22 +519,18 @@ pub(crate) fn reported_position(finding: &analyzer::RuleMatch) -> Option<(usize,
     })
 }
 
-/// The span of the innermost of `statements` holding byte `offset`.
-pub(super) fn innermost_holding(
-    statements: &[lexer::token::Span],
-    offset: usize,
-) -> Option<lexer::token::Span> {
-    innermost_holding_at(statements, offset).map(|at| statements[at])
+/// `spans`, looked up by position: of two alike, the first answers.
+pub(super) fn looked_up(spans: &[lexer::token::Span]) -> SpanOrder {
+    SpanOrder::of(spans.iter().copied().enumerate().rev())
 }
 
-/// The place in `statements` of the narrowest span holding `offset`.
-fn innermost_holding_at(statements: &[lexer::token::Span], offset: usize) -> Option<usize> {
-    statements
-        .iter()
-        .enumerate()
-        .filter(|(_, span)| (span.start as usize) <= offset && offset < span.end as usize)
-        .min_by_key(|(_, span)| span.end - span.start)
-        .map(|(at, _)| at)
+/// The span of the innermost of `statements` holding byte `offset`, with
+/// its place among them.
+pub(super) fn innermost_holding(
+    statements: &SpanOrder,
+    offset: usize,
+) -> Option<(lexer::token::Span, usize)> {
+    statements.around(u32::try_from(offset).ok()?).next()
 }
 
 /// Fold per-occurrence findings as a report lists them: one finding per

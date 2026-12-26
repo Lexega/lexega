@@ -992,8 +992,10 @@ pub(crate) fn query_facts(
     // expression, not a dedicated statement type.
     let function_calls = ir::dynamic_sql::collect_function_dynamic_sql_calls(
         &rel_plan,
+        stmt,
         script_reasoning.dynamic_sql(),
         sql,
+        query.fold.parameters_at(stmt.span()),
     );
     for call_ir in &function_calls {
         facts

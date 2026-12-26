@@ -64,6 +64,7 @@ const OBJECT_PHRASES: &[ObjectPhrase] = {
         phrase(&["DATABASE"], &[], Database),
         phrase(&["DATABASE", "ROLE"], &[], Role),
         phrase(&["WAREHOUSE"], &[], Warehouse),
+        phrase(&["INTERACTIVE", "WAREHOUSE"], &[], Warehouse),
         phrase(&["USER"], &[], User),
         phrase(&["ROLE"], &[], Role),
         phrase(&["SHARE"], &[], Share),

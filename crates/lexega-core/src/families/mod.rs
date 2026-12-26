@@ -116,6 +116,14 @@ pub(crate) fn evaluate_script_families(
                 &mut readings.families,
                 None,
             );
+            let inside = script_reasoning.runs_in_another_language(stmt);
+            readings.inside.extend(inside.iter().map(|call| {
+                facts::extract::derive_facts_dynamic_sql_stmt(
+                    facts::StatementKind::ExecuteImmediate,
+                    call.source_span,
+                    facts::extract::project_dynamic_sql_call(call),
+                )
+            }));
             name_listed_objects(stmt, src, &mut readings.families);
             let relations = query.relations.at(stmt.span().start, fold.reading());
             place_ddl_targets(
@@ -354,7 +362,7 @@ fn trigger_of_no_table(ddl: &facts::DdlFacts) -> bool {
 /// there, or as computed when it runs where the values known there name
 /// nothing. Objects of other kinds keep the name as written. A flow's
 /// target and source, and the relations a table statement copies
-/// (`LIKE`, `CLONE`), appends from or keeps history in, are named so, and
+/// (`LIKE`, `CLONE`), appends from, renames or keeps history in, are named so, and
 /// the table a trigger is on; the trigger is in that table's schema. A
 /// temporary relation the statement makes, or one `relations` hold that a
 /// name alone names, is in the session's own schema of them, where `meaning`
@@ -472,7 +480,20 @@ fn place_ddl_targets(
             }
         }
         if let Some(table) = ddl.table.as_mut() {
-            for named in table.appended_from.iter_mut() {
+            let renamed = table
+                .renames
+                .iter_mut()
+                .flat_map(|pair| [&mut pair.from, &mut pair.to]);
+            let of_renamed = table
+                .renamed_columns
+                .iter_mut()
+                .filter_map(|column| column.table.as_mut());
+            for named in table
+                .appended_from
+                .iter_mut()
+                .chain(renamed)
+                .chain(of_renamed)
+            {
                 *named = named.placed_in(sql, &session);
             }
             for trigger in table

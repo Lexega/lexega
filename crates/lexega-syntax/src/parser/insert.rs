@@ -1412,8 +1412,14 @@ impl<'a> Parser<'a> {
                         TokenKind::Identifier { .. } | TokenKind::Keyword(_)
                     ) =>
                 {
-                    let name = tok.lexeme(self.source).to_string();
-                    self.advance();
+                    // `t.col`: the target table, the only one the clause
+                    // writes, before its column.
+                    let qualified = self
+                        .name_parts_at(self.idx, crate::parser::core::NamePosition::Object)
+                        .filter(|&(_, parts)| parts > 1);
+                    let column = qualified.map_or(self.idx, |(past, _)| past - 1);
+                    let name = self.tokens[column].lexeme(self.source).to_string();
+                    self.idx = column + 1;
                     name
                 }
                 _ => break,

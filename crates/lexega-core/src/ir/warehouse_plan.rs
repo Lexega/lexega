@@ -82,6 +82,12 @@ pub struct WarehouseCreateFlags {
     /// `MAX_CLUSTER_COUNT` or `MIN_CLUSTER_COUNT` clause present (any
     /// value). Drives SNW-WH-MULTICLUSTER.
     pub multi_cluster: bool,
+    /// `CREATE INTERACTIVE WAREHOUSE`.
+    pub interactive: bool,
+    /// The tables `TABLES (…)` has it serve.
+    pub tables: Vec<Span>,
+    /// The name `FALLBACK_WAREHOUSE = <name>` gives.
+    pub fallback_warehouse: Option<Span>,
 }
 
 /// Per-action typed flags collected from [`AstAlterWarehouseActionKind`].
@@ -109,6 +115,10 @@ pub struct WarehouseAlterFlags {
     /// `ALTER WAREHOUSE … UNSET TAG …` action present. Drives
     /// SNW-WH-TAG-UNSET.
     pub tag_unset: bool,
+    /// The tables of `ADD TABLES (…)`.
+    pub tables_added: Vec<Span>,
+    /// The tables of `DROP TABLES (…)`.
+    pub tables_removed: Vec<Span>,
 }
 
 /// Lower a typed [`AstCreateWarehouse`] into a [`WarehousePlan`].
@@ -137,6 +147,9 @@ pub fn lower_create_warehouse_to_warehouse_plan(
         auto_suspend_zero,
         resource_monitor_set,
         multi_cluster,
+        interactive: s.interactive_span.is_some(),
+        tables: s.tables.iter().map(|table| table.span).collect(),
+        fallback_warehouse: s.fallback_warehouse,
     };
 
     WarehousePlan {
@@ -220,6 +233,12 @@ fn classify_alter_action(
         }
         K::SetTag { .. } => flags.tag_set = true,
         K::UnsetTag { .. } => flags.tag_unset = true,
+        K::AddTables { tables, .. } => {
+            flags.tables_added = tables.iter().map(|table| table.span).collect();
+        }
+        K::DropTables { tables, .. } => {
+            flags.tables_removed = tables.iter().map(|table| table.span).collect();
+        }
         // An action the parser did not read sets no flag.
         K::Unknown { .. } => {}
     }

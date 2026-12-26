@@ -164,6 +164,27 @@ pub enum UnknownName {
     RemoteQuery,
 }
 
+impl TableRef {
+    /// Whether `other` reads as this one does: each part written alike, and
+    /// as much known of the table. Two references to one table need not.
+    pub(crate) fn reads_as(&self, other: &Self) -> bool {
+        let Self {
+            server,
+            db,
+            schema,
+            name,
+            // Where it is written is no part of what it says.
+            span: _,
+            unknown,
+        } = self;
+        *server == other.server
+            && *db == other.db
+            && *schema == other.schema
+            && *name == other.name
+            && *unknown == other.unknown
+    }
+}
+
 impl PartialEq for TableRef {
     fn eq(&self, other: &Self) -> bool {
         // Compare using normalize_identifier which handles quote detection and case normalization
@@ -282,17 +303,48 @@ impl TableRef {
 
     /// The reference, a name of `scope`, placed in `session`
     /// ([`crate::ir::ddl_plan::NameScope::place`]): the parts it leaves out
-    /// filled as its scope places them, and where one of them is a part the
-    /// session does not know, the reference names no table the check knows.
+    /// filled as its scope places them, the schema of the system's own relation
+    /// for a name of one ([`Self::system_schema`]), and where one of them is a
+    /// part the session does not know, the reference names no table the check
+    /// knows.
     pub fn place_in(
         &mut self,
         scope: crate::ir::ddl_plan::NameScope,
         session: &crate::ir::SessionContext,
     ) {
-        let unknown = scope.place(session, &mut self.db, &mut self.schema);
+        let system = self.system_schema(session);
+        let mut unknown = scope.place(session, &mut self.db, &mut self.schema);
+        if let Some(system) = system {
+            self.schema = Some(system.to_string());
+            unknown.retain(|part| *part != crate::ir::SessionPart::Schema);
+        }
         if !unknown.is_empty() {
             self.unknown = Some(UnknownName::SessionParts(unknown));
         }
+    }
+
+    /// The schema of the system's own relation the reference names, written
+    /// with no schema, where `session` looks for names in one that does not
+    /// hold it: the system's are found before those of any schema.
+    pub(crate) fn system_schema(
+        &self,
+        session: &crate::ir::SessionContext,
+    ) -> Option<&'static str> {
+        if self.db.is_some() || self.schema.is_some() {
+            return None;
+        }
+        let dialect = crate::ir::normalize::dialect_in_force();
+        let unknown = session.unknown.contains(&crate::ir::SessionPart::Schema);
+        let elsewhere = session
+            .schema
+            .as_deref()
+            .is_some_and(|schema| !dialect.default_schema_holds_system_names(schema));
+        (unknown || elsewhere)
+            .then(|| {
+                let name = crate::dialect::identifier_quoted_inner(&self.name);
+                dialect.schema_of_system_relation(name.as_deref().unwrap_or(&self.name))
+            })
+            .flatten()
     }
 
     /// The table `name` names, written at `span`.

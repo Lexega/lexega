@@ -26,6 +26,9 @@
 //! | MIN_CLUSTER_COUNT | Identifier | Property |
 //! | MAX_CLUSTER_COUNT | Identifier | Property |
 //! | SCALING_POLICY | Identifier | Property |
+//! | INTERACTIVE | Identifier | Before WAREHOUSE in CREATE |
+//! | TABLES | Identifier | List of an interactive warehouse |
+//! | FALLBACK_WAREHOUSE | Identifier | Property |
 //! | SUSPEND | Identifier | ALTER action |
 //! | RESUME | Identifier | ALTER action |
 //! | ABORT_ALL_QUERIES | Identifier | ALTER action (or ABORT + ALL + QUERIES) |
@@ -40,24 +43,27 @@
 use crate::ast::AstOrWord;
 use crate::ast::{
     AstAlterWarehouse, AstAlterWarehouseAction, AstAlterWarehouseActionKind, AstCreateWarehouse,
-    AstDropWarehouse, AstStmt, AstTagRef, AstUnknownClause, UnknownKind,
+    AstDropWarehouse, AstObjectRef, AstStmt, AstTagRef, AstUnknownClause, UnknownKind,
 };
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
-use crate::parser::core::{parse_property_clause, Parser};
+use crate::parser::core::{parse_property_clause, Parser, PropertyValue};
 use crate::parser::tag::TagListShape;
 
 // ============================================================================
 // Shared helpers
 // ============================================================================
 
-/// Parse TAG (key = 'value', ...) clause including the TAG keyword.
-/// Returns span covering the full TAG (...) construct.
+/// Parse `[WITH] TAG (key = 'value', ...)`, the parser at its first word.
+/// Returns span covering the full clause.
 fn parse_tag_clause(p: &mut Parser<'_>) -> ParseResult<(Span, Vec<AstTagRef>)> {
+    let start = p.current_span().start;
+    if let Some(past) = p.words_end(p.idx, &["WITH"]) {
+        p.idx = past;
+    }
     let tag_tok = p
         .advance()
         .ok_or_eof(p.current_span(), vec!["TAG".to_string()])?;
-    let start = tag_tok.span.start;
     let mut end = tag_tok.span.end;
     let mut tags = Vec::new();
 
@@ -71,11 +77,28 @@ fn parse_tag_clause(p: &mut Parser<'_>) -> ParseResult<(Span, Vec<AstTagRef>)> {
     Ok((Span { start, end }, tags))
 }
 
+impl Parser<'_> {
+    /// `words (name {, name}*)`, the parser at its first word: its span and
+    /// its names. `None`, and nothing read, where it is not written so.
+    fn table_list_clause(&mut self, words: &[&str]) -> Option<(Span, Vec<AstObjectRef>)> {
+        let open = self.words_end(self.idx, words)?;
+        let past = self.parens_end(open)?;
+        let names = self.object_ref_list_at(open);
+        if names.is_empty() {
+            return None;
+        }
+        let span = self.tokens_span(self.idx, past)?;
+        self.idx = past;
+        Some((span, names))
+    }
+}
+
 // ============================================================================
 // CREATE WAREHOUSE
 // ============================================================================
 
-/// Parse CREATE [OR REPLACE] WAREHOUSE [IF NOT EXISTS] name [properties...]
+/// Parse CREATE [OR REPLACE] [INTERACTIVE] WAREHOUSE [IF NOT EXISTS] name
+/// [TABLES (...)] [properties...]
 ///
 /// Entry: parser positioned at CREATE token.
 pub(crate) fn try_parse_create_warehouse(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
@@ -92,6 +115,12 @@ pub(crate) fn try_parse_create_warehouse(p: &mut Parser<'_>) -> ParseResult<AstS
     let or_clause = p.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
     if let Some(clause) = or_clause.span {
         span.end = clause.end;
+    }
+
+    let mut interactive_span = None;
+    if let Some(past) = p.words_end(p.idx, &["INTERACTIVE"]) {
+        interactive_span = p.tokens_span(p.idx, past);
+        p.idx = past;
     }
 
     // WAREHOUSE identifier
@@ -140,6 +169,14 @@ pub(crate) fn try_parse_create_warehouse(p: &mut Parser<'_>) -> ParseResult<AstS
     let name_span = p.parse_qualified_name_span()?;
     span.end = name_span.end;
 
+    let (tables_span, tables) = match p.table_list_clause(&["TABLES"]) {
+        Some((clause, tables)) => {
+            span.end = clause.end;
+            (Some(clause), tables)
+        }
+        None => (None, Vec::new()),
+    };
+
     // Optional WITH keyword (skip it — syntactic sugar)
     if let Some(tok) = p.peek_non_trivia() {
         if matches!(tok.kind, TokenKind::Keyword(Keyword::With)) {
@@ -164,6 +201,8 @@ pub(crate) fn try_parse_create_warehouse(p: &mut Parser<'_>) -> ParseResult<AstS
     let mut min_cluster_count_span: Option<Span> = None;
     let mut max_cluster_count_span: Option<Span> = None;
     let mut scaling_policy_span: Option<Span> = None;
+    let mut fallback_warehouse_span: Option<Span> = None;
+    let mut fallback_warehouse: Option<Span> = None;
     let mut tag_span: Option<Span> = None;
     let mut tags: Vec<AstTagRef> = Vec::new();
     let mut extras: Vec<AstUnknownClause> = Vec::new();
@@ -176,8 +215,10 @@ pub(crate) fn try_parse_create_warehouse(p: &mut Parser<'_>) -> ParseResult<AstS
 
         let lexeme = tok.lexeme(p.source);
 
-        // TAG keyword
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::Tag)) {
+        // [WITH] TAG (…)
+        if matches!(tok.kind, TokenKind::Keyword(Keyword::Tag))
+            || p.words_end(p.idx, &["WITH", "TAG"]).is_some()
+        {
             let (clause, read) = parse_tag_clause(p)?;
             tag_span = Some(clause);
             tags = read;
@@ -250,6 +291,11 @@ pub(crate) fn try_parse_create_warehouse(p: &mut Parser<'_>) -> ParseResult<AstS
             let parsed = parse_property_clause(p)?;
             span.end = parsed.end;
             scaling_policy_span = Some(parsed);
+        } else if lexeme.eq_ignore_ascii_case("FALLBACK_WAREHOUSE") {
+            let clause = p.parse_property(PropertyValue::Name)?;
+            fallback_warehouse_span = Some(clause.span);
+            fallback_warehouse = clause.name;
+            span.end = clause.span.end;
         } else {
             // Unknown property — preserve via extras (defensive design)
             let introducer_span = tok.span;
@@ -267,6 +313,7 @@ pub(crate) fn try_parse_create_warehouse(p: &mut Parser<'_>) -> ParseResult<AstS
         node_id: p.id_gen.next(),
         span,
         create_span,
+        interactive_span,
         warehouse_span,
         or_clause: or_clause.clause(),
         if_not_exists_span,
@@ -286,6 +333,10 @@ pub(crate) fn try_parse_create_warehouse(p: &mut Parser<'_>) -> ParseResult<AstS
         min_cluster_count_span,
         max_cluster_count_span,
         scaling_policy_span,
+        tables_span,
+        tables,
+        fallback_warehouse_span,
+        fallback_warehouse,
         tag_span,
         tags,
         extras,
@@ -532,6 +583,16 @@ fn parse_alter_warehouse_action(
                 properties_span: unset_tok.span,
             }
         }
+    } else if let Some((tables_span, tables)) = p.table_list_clause(&["ADD", "TABLES"]) {
+        AstAlterWarehouseActionKind::AddTables {
+            tables_span,
+            tables,
+        }
+    } else if let Some((tables_span, tables)) = p.table_list_clause(&["DROP", "TABLES"]) {
+        AstAlterWarehouseActionKind::DropTables {
+            tables_span,
+            tables,
+        }
     } else {
         AstAlterWarehouseActionKind::Unknown {
             text: crate::ast::UnreadText {
@@ -558,6 +619,8 @@ fn parse_alter_warehouse_action(
             assignments_span, ..
         } => assignments_span.end,
         AstAlterWarehouseActionKind::UnsetTag { names_span, .. } => names_span.end,
+        AstAlterWarehouseActionKind::AddTables { tables_span, .. }
+        | AstAlterWarehouseActionKind::DropTables { tables_span, .. } => tables_span.end,
     };
 
     let action_span = Span {

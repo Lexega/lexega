@@ -143,8 +143,12 @@ pub enum ArgumentUse {
     /// Agent job step's T-SQL.
     RunsSqlInJob,
     /// SQL text the routine runs at once in a session of its own, which
-    /// sees none of the caller's variables: Database Mail's `@query`.
+    /// sees none of the caller's variables: Database Mail's `@query`, the
+    /// command Citus sends its nodes.
     RunsSqlInOwnSession,
+    /// Text it writes, as given, into SQL of its own that it runs: a table's
+    /// name or a condition (`connectby`, `sp_MSforeachtable`'s `@whereand`).
+    WritesIntoSql,
     /// An operating-system command, or a script or package a job runs.
     Command,
     /// A password.
@@ -170,10 +174,17 @@ impl ArgumentUse {
             | ArgumentUse::Server
             | ArgumentUse::Name
             | ArgumentUse::Flag
+            | ArgumentUse::WritesIntoSql
             | ArgumentUse::Command
             | ArgumentUse::Credential
             | ArgumentUse::ConnectionString => false,
         }
+    }
+
+    /// Whether what the argument holds is run as SQL: as text of its own
+    /// ([`Self::runs_sql`]), or as part of the routine's.
+    pub fn reaches_sql(self) -> bool {
+        self.runs_sql() || self == ArgumentUse::WritesIntoSql
     }
 }
 
@@ -668,10 +679,10 @@ impl SystemRoutine {
     pub fn masking_uses(&self, arguments: &[WrittenArgument<'_>]) -> Vec<Option<ArgumentUse>> {
         use ArgumentUse::{
             Command, ConnectionString, Credential, Flag, Name, RunsSql, RunsSqlInJob,
-            RunsSqlInOwnSession, RunsSqlRemotely, Server, Value,
+            RunsSqlInOwnSession, RunsSqlRemotely, Server, Value, WritesIntoSql,
         };
         let masks = |reads: ArgumentUse| match reads {
-            Value | Server | Name | Flag => Some(0),
+            Value | Server | Name | Flag | WritesIntoSql => Some(0),
             ConnectionString => Some(1),
             RunsSql | RunsSqlRemotely | RunsSqlInJob | RunsSqlInOwnSession => Some(2),
             Command | Credential => None,
@@ -736,14 +747,15 @@ impl SystemRoutine {
         agreed.unwrap_or_else(|| vec![None; arguments.len()])
     }
 
-    /// Whether some form of the routine runs an argument as SQL text.
-    pub fn runs_sql(&self) -> bool {
+    /// Whether some form of the routine runs an argument as SQL text, or
+    /// writes one into SQL it runs.
+    pub fn reaches_sql(&self) -> bool {
         self.forms.iter().any(|form| {
             form.parameters
                 .iter()
                 .flat_map(SystemParameter::uses)
                 .chain(form.rest)
-                .any(ArgumentUse::runs_sql)
+                .any(ArgumentUse::reaches_sql)
         })
     }
 }
@@ -3221,6 +3233,42 @@ impl ScriptFlow {
     };
 }
 
+/// How a `FORMAT` placeholder writes its argument ([`Dialect::format_writes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatWrites {
+    /// As its text is.
+    Text,
+    /// As a quoted identifier.
+    QuotedName,
+    /// As a literal of its type, a text quoted and escaped.
+    QuotedLiteral,
+    /// As a number: it takes no other argument.
+    Number,
+}
+
+/// A piece of SQL a function of the server's own writes out of its catalog,
+/// each name and string in it quoted where it has to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WrittenClause {
+    /// The name of a type or of an object, or the types a routine takes or
+    /// gives.
+    Name,
+    /// An expression: a default, a check, a column of an index.
+    Expression,
+    /// A constraint, as `ADD CONSTRAINT c` takes it.
+    Constraint,
+    /// The query of a view.
+    Query,
+    /// The statement that creates an index.
+    Index,
+    /// The statement that creates a trigger.
+    Trigger,
+    /// The statement that creates a function.
+    Function,
+    /// How a table is partitioned: `RANGE (a)`.
+    PartitionKey,
+}
+
 /// Trait defining dialect-specific SQL behavior.
 ///
 /// Each SQL dialect (Snowflake, PostgreSQL, MySQL, etc.) has different:
@@ -3300,9 +3348,8 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
 
     /// Extra non-alphanumeric characters allowed in unquoted identifiers (beyond `_`).
     ///
-    /// Snowflake/MSSQL allow `$` and `#` in unquoted identifiers.
-    /// PostgreSQL and MySQL do not — `#` is an operator/comment and `$` is for
-    /// dollar-quoting/parameters.
+    /// Snowflake and T-SQL allow `$` and `#`; PostgreSQL, Redshift and MySQL
+    /// allow `$` only, as `#` is an operator or a comment there.
     fn extra_identifier_chars(&self) -> &'static [char] {
         &[] // Conservative default: only alphanumeric + underscore
     }
@@ -3718,6 +3765,19 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         is_one_of(schema, &["INFORMATION_SCHEMA"])
     }
 
+    /// The schema of the system's own relation `name`, in any case, where a
+    /// name written with no schema is that relation before any other of the
+    /// name (`pg_class`).
+    fn schema_of_system_relation(&self, _name: &str) -> Option<&'static str> {
+        None
+    }
+
+    /// Whether a name of a relation of the system's is that relation in the
+    /// schema `schema` too, where no other can have it.
+    fn default_schema_holds_system_names(&self, _schema: &str) -> bool {
+        false
+    }
+
     /// Whether a type's parentheses may hold simple constants and names as
     /// its modifiers, as many as written (PostgreSQL `geometry(Point,
     /// 4326)`), where they are no precision and scale.
@@ -3906,6 +3966,24 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether the operators `left` and `right`, written against each other,
+    /// read as something else than the two of them: a comment, or where
+    /// operators are PostgreSQL's one longer operator (`@-`), which ends in `+`
+    /// or `-` only if it holds one of ``~ ! @ # % ^ & | ` ?``.
+    fn operators_read_as_one(&self, left: &str, right: &str) -> bool {
+        if left.ends_with('-') && right.starts_with('-')
+            || left.ends_with('/') && right.starts_with('*')
+        {
+            return true;
+        }
+        let symbols = |text: &str| text.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c));
+        let holds_special = |text: &str| text.contains(|c| "~!@#%^&|`?".contains(c));
+        self.supports_postgres_operator_symbols()
+            && symbols(left)
+            && symbols(right)
+            && (!right.ends_with(['+', '-']) || holds_special(left) || holds_special(right))
+    }
+
     /// The operator the bare word `word` is in this dialect. `None`, the
     /// default, leaves it an identifier.
     fn word_operator(&self, _word: &str) -> Option<WordOperator> {
@@ -3995,6 +4073,13 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
 
     /// Whether `GO` is a batch separator statement (MSSQL/T-SQL).
     fn supports_go_batch_separator(&self) -> bool {
+        false
+    }
+
+    /// Whether a procedure's `AS` may be the last text of its batch, its body
+    /// having no statement (T-SQL: `CREATE PROCEDURE p AS`, the stub an
+    /// installer creates before it runs `ALTER PROCEDURE p`).
+    fn procedure_body_may_be_empty(&self) -> bool {
         false
     }
 
@@ -4212,6 +4297,23 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// How `FORMAT` writes the argument of the conversion the letter
+    /// `conversion` names, where it builds SQL
+    /// ([`Self::format_function_builds_sql`]).
+    fn format_writes(&self, conversion: u8) -> FormatWrites {
+        match conversion {
+            b'I' => FormatWrites::QuotedName,
+            b'L' => FormatWrites::QuotedLiteral,
+            _ => FormatWrites::Text,
+        }
+    }
+
+    /// The flags a `FORMAT` placeholder may write before its conversion that
+    /// are not flags in every dialect.
+    fn format_flags(&self) -> &'static [u8] {
+        &[]
+    }
+
     /// SQL **identifier**-quoting builtins in this dialect — functions that
     /// escape a runtime value into a quoted identifier slot it cannot break
     /// out of (PostgreSQL/Redshift `quote_ident`, T-SQL `QUOTENAME`). Lets
@@ -4317,16 +4419,92 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         ]
     }
 
+    /// The length of the token `text` starts with that the engine replaces with a
+    /// name, quoted where it has to be, before it reads the script: it stands
+    /// where a name does.
+    fn substituted_name(&self, _text: &str) -> Option<usize> {
+        None
+    }
+
+    /// The types whose every value names an object and is written, as text, as
+    /// that name, quoted where it has to be, by each name in lower case.
+    /// Recognition only.
+    fn quoted_name_types(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Whether a variable declared with the type written as `name` holds a row,
+    /// each column of it by its name. Recognition only.
+    fn type_holds_a_row(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Whether a select item with no alias has the name of the column it
+    /// converts or of the function it calls: `r.format` reads
+    /// `SELECT format('%I', c)`.
+    fn names_an_item_by_what_it_holds(&self) -> bool {
+        false
+    }
+
+    /// The characters that open and close a quoted name where writing the closing
+    /// one twice in it is all it takes to hold any text.
+    fn doubled_name_quotes(&self) -> &'static [(char, char)] {
+        &[('"', '"')]
+    }
+
+    /// The types whose every value is binary, by each name in lower case
+    /// without a length.
+    fn binary_types(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The character types, by each name in lower case without a length, that
+    /// hold the characters of one code page and write any other as the one of
+    /// those most like it: here, none.
+    fn code_page_types(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The types, named so, that hold any character as it is, where
+    /// [`Self::code_page_types`] do not.
+    fn unicode_types(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The functions whose every value is binary.
+    fn binary_value_functions(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The styles with which `CONVERT` writes a binary value as its
+    /// hexadecimal digits.
+    fn binary_digit_styles(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Whether a value converted to a character type written with no length
     /// is cut to a length the type implies: here, it is kept whole.
     fn conversion_cuts_text_of_no_length(&self) -> bool {
         false
     }
 
-    /// The functions of its own whose every value is a number, a date, a time
-    /// or an id, whatever they are given: its text holds no quote.
+    /// The functions of its own whose every value is a number, a date, a time,
+    /// an id, the digits of a hash or a word of the server's own, whatever they
+    /// are given: its text holds no quote.
     fn plain_value_functions(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// The function of its own whose value, given the text of one argument, is
+    /// a number, a version or a word: its name and each such text.
+    fn plain_properties(&self) -> Option<(&'static str, &'static [&'static str])> {
+        None
+    }
+
+    /// The piece of SQL its own function `name`, given so many arguments,
+    /// writes ([`WrittenClause`]).
+    fn written_clause(&self, _name: &str, _arguments: usize) -> Option<WrittenClause> {
+        None
     }
 
     /// The system variables whose every value is a number.
@@ -4343,6 +4521,18 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// Whether a text assigned to a variable whose type is too short for it is
     /// cut to that length, with no error.
     fn assignment_cuts_text(&self) -> bool {
+        false
+    }
+
+    /// The functions whose value has the type of their first argument, any
+    /// other they give converted to it.
+    fn first_argument_typed_functions(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Whether `LIKE` reads `[a-z]` as any one of the characters, and `[^a-z]`
+    /// as any other.
+    fn like_reads_character_classes(&self) -> bool {
         false
     }
 
@@ -4433,7 +4623,10 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
             return None;
         }
         let config = NormalizationConfig::from_dialect(self.name()).with_env_overrides();
-        self.system_routines().iter().find(|known| {
+        // Folding changes the case of a name written bare, and nothing else.
+        let near = self.system_routines().iter();
+        let mut near = near.filter(|known| known.name.eq_ignore_ascii_case(routine));
+        near.find(|known| {
             config
                 .routine_parts(&[known.name])
                 .last()
@@ -4469,6 +4662,13 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// otherwise.
     fn unnamed_index_takes_column_name(&self) -> bool {
         false
+    }
+
+    /// Which argument of the dialect's function `name`, counted from 0, is a
+    /// query it has another database run, written in that database's SQL
+    /// (BigQuery's `EXTERNAL_QUERY`); `None` where it takes none.
+    fn foreign_query_argument(&self, _name: &str) -> Option<usize> {
+        None
     }
 
     /// Whether a routine whose `LANGUAGE` clause names `name` (unquoted,
@@ -5144,6 +5344,43 @@ impl Dialect for SnowflakeDialect {
 
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         SNOWFLAKE_TYPE_SYNONYMS
+    }
+    fn plain_value_functions(&self) -> &'static [&'static str] {
+        &[
+            "DATE_FROM_PARTS",
+            "DATE_TRUNC",
+            "DAYOFMONTH",
+            "DAYOFWEEK",
+            "DAYOFYEAR",
+            "LAST_DAY",
+            "MD5",
+            "MONTHS_BETWEEN",
+            "SHA1",
+            "SHA2",
+            "SYSTIMESTAMP",
+            "TIMEDIFF",
+            "TIMESTAMPADD",
+            "TIMESTAMPDIFF",
+            "TO_DATE",
+            "TO_DECIMAL",
+            "TO_DOUBLE",
+            "TO_NUMBER",
+            "TO_NUMERIC",
+            "TO_TIME",
+            "TO_TIMESTAMP",
+            "TO_TIMESTAMP_LTZ",
+            "TO_TIMESTAMP_NTZ",
+            "TO_TIMESTAMP_TZ",
+            "TRY_TO_DATE",
+            "TRY_TO_DECIMAL",
+            "TRY_TO_DOUBLE",
+            "TRY_TO_NUMBER",
+            "TRY_TO_NUMERIC",
+            "TRY_TO_TIME",
+            "TRY_TO_TIMESTAMP",
+            "UUID_STRING",
+            "WEEK",
+        ]
     }
     fn numeric_types(&self) -> &'static [&'static str] {
         &[
@@ -6248,6 +6485,202 @@ pub(crate) fn normalize_routine_name_in(dialect: &dyn Dialect, written: &[&str])
         .routine_parts(written)
 }
 
+/// The tables and views of PostgreSQL 16's `pg_catalog`.
+const POSTGRESQL_SYSTEM_RELATIONS: &[&str] = &[
+    "pg_aggregate",
+    "pg_am",
+    "pg_amop",
+    "pg_amproc",
+    "pg_attrdef",
+    "pg_attribute",
+    "pg_auth_members",
+    "pg_authid",
+    "pg_available_extension_versions",
+    "pg_available_extensions",
+    "pg_backend_memory_contexts",
+    "pg_cast",
+    "pg_class",
+    "pg_collation",
+    "pg_config",
+    "pg_constraint",
+    "pg_conversion",
+    "pg_cursors",
+    "pg_database",
+    "pg_db_role_setting",
+    "pg_default_acl",
+    "pg_depend",
+    "pg_description",
+    "pg_enum",
+    "pg_event_trigger",
+    "pg_extension",
+    "pg_file_settings",
+    "pg_foreign_data_wrapper",
+    "pg_foreign_server",
+    "pg_foreign_table",
+    "pg_group",
+    "pg_hba_file_rules",
+    "pg_ident_file_mappings",
+    "pg_index",
+    "pg_indexes",
+    "pg_inherits",
+    "pg_init_privs",
+    "pg_language",
+    "pg_largeobject",
+    "pg_largeobject_metadata",
+    "pg_locks",
+    "pg_matviews",
+    "pg_namespace",
+    "pg_opclass",
+    "pg_operator",
+    "pg_opfamily",
+    "pg_parameter_acl",
+    "pg_partitioned_table",
+    "pg_policies",
+    "pg_policy",
+    "pg_prepared_statements",
+    "pg_prepared_xacts",
+    "pg_proc",
+    "pg_publication",
+    "pg_publication_namespace",
+    "pg_publication_rel",
+    "pg_publication_tables",
+    "pg_range",
+    "pg_replication_origin",
+    "pg_replication_origin_status",
+    "pg_replication_slots",
+    "pg_rewrite",
+    "pg_roles",
+    "pg_rules",
+    "pg_seclabel",
+    "pg_seclabels",
+    "pg_sequence",
+    "pg_sequences",
+    "pg_settings",
+    "pg_shadow",
+    "pg_shdepend",
+    "pg_shdescription",
+    "pg_shmem_allocations",
+    "pg_shseclabel",
+    "pg_stat_activity",
+    "pg_stat_all_indexes",
+    "pg_stat_all_tables",
+    "pg_stat_archiver",
+    "pg_stat_bgwriter",
+    "pg_stat_database",
+    "pg_stat_database_conflicts",
+    "pg_stat_gssapi",
+    "pg_stat_io",
+    "pg_stat_progress_analyze",
+    "pg_stat_progress_basebackup",
+    "pg_stat_progress_cluster",
+    "pg_stat_progress_copy",
+    "pg_stat_progress_create_index",
+    "pg_stat_progress_vacuum",
+    "pg_stat_recovery_prefetch",
+    "pg_stat_replication",
+    "pg_stat_replication_slots",
+    "pg_stat_slru",
+    "pg_stat_ssl",
+    "pg_stat_subscription",
+    "pg_stat_subscription_stats",
+    "pg_stat_sys_indexes",
+    "pg_stat_sys_tables",
+    "pg_stat_user_functions",
+    "pg_stat_user_indexes",
+    "pg_stat_user_tables",
+    "pg_stat_wal",
+    "pg_stat_wal_receiver",
+    "pg_stat_xact_all_tables",
+    "pg_stat_xact_sys_tables",
+    "pg_stat_xact_user_functions",
+    "pg_stat_xact_user_tables",
+    "pg_statio_all_indexes",
+    "pg_statio_all_sequences",
+    "pg_statio_all_tables",
+    "pg_statio_sys_indexes",
+    "pg_statio_sys_sequences",
+    "pg_statio_sys_tables",
+    "pg_statio_user_indexes",
+    "pg_statio_user_sequences",
+    "pg_statio_user_tables",
+    "pg_statistic",
+    "pg_statistic_ext",
+    "pg_statistic_ext_data",
+    "pg_stats",
+    "pg_stats_ext",
+    "pg_stats_ext_exprs",
+    "pg_subscription",
+    "pg_subscription_rel",
+    "pg_tables",
+    "pg_tablespace",
+    "pg_timezone_abbrevs",
+    "pg_timezone_names",
+    "pg_transform",
+    "pg_trigger",
+    "pg_ts_config",
+    "pg_ts_config_map",
+    "pg_ts_dict",
+    "pg_ts_parser",
+    "pg_ts_template",
+    "pg_type",
+    "pg_user",
+    "pg_user_mapping",
+    "pg_user_mappings",
+    "pg_views",
+];
+
+/// Tables and views Redshift adds to `pg_catalog` ("System tables and views").
+const REDSHIFT_SYSTEM_RELATIONS: &[&str] = &[
+    "stl_query",
+    "stv_inflight",
+    "stv_recents",
+    "stv_sessions",
+    "svv_table_info",
+];
+
+/// "System Compatibility Views": found from every schema.
+const MSSQL_COMPATIBILITY_VIEWS: &[&str] = &[
+    "sysaltfiles",
+    "syscacheobjects",
+    "syscharsets",
+    "syscolumns",
+    "syscomments",
+    "sysconfigures",
+    "sysconstraints",
+    "syscscontainers",
+    "syscurconfigs",
+    "syscursorcolumns",
+    "syscursorrefs",
+    "syscursors",
+    "syscursortables",
+    "sysdatabases",
+    "sysdepends",
+    "sysdevices",
+    "sysfilegroups",
+    "sysfiles",
+    "sysforeignkeys",
+    "sysfulltextcatalogs",
+    "sysindexes",
+    "sysindexkeys",
+    "syslanguages",
+    "syslockinfo",
+    "syslogins",
+    "sysmembers",
+    "sysmessages",
+    "sysobjects",
+    "sysoledbusers",
+    "sysopentapes",
+    "sysperfinfo",
+    "syspermissions",
+    "sysprocesses",
+    "sysprotects",
+    "sysreferences",
+    "sysremotelogins",
+    "sysservers",
+    "systypes",
+    "sysusers",
+];
+
 /// Whether `written` is one of `names`, in any case.
 fn is_one_of(written: Option<&str>, names: &[&str]) -> bool {
     written.is_some_and(|written| names.iter().any(|name| name.eq_ignore_ascii_case(written)))
@@ -6272,9 +6705,11 @@ fn is_plain_word(name: &str) -> bool {
 /// Whether `written`, a part of a routine's qualifier as `dialect` compares
 /// one ([`normalize_routine_name`]), names `system`, written bare.
 fn names_qualifier(dialect: &dyn Dialect, written: &str, system: &str) -> bool {
-    normalize_routine_name_in(dialect, &[system, "_"])
-        .first()
-        .is_some_and(|folded| folded == written)
+    // Folding changes the case of a name written bare, and nothing else.
+    written.eq_ignore_ascii_case(system)
+        && normalize_routine_name_in(dialect, &[system, "_"])
+            .first()
+            .is_some_and(|folded| folded == written)
 }
 
 /// A select item's alias `name` as the thread's folding compares it, where
@@ -6312,6 +6747,13 @@ pub fn normalize_name_as_dialect(dialect_name: &str, name: &str, kind: NameKind)
 #[derive(Debug, Clone, Copy)]
 pub struct PostgresDialect;
 
+/// Whether PL/pgSQL's type `name` is a row's: `record`, or the row type of a
+/// table or a cursor.
+fn plpgsql_row_type(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    name == "record" || name.ends_with("%rowtype")
+}
+
 impl Dialect for PostgresDialect {
     // jsonb - text → jsonb.
     fn minus_gives_a_plain_value(&self) -> bool {
@@ -6328,6 +6770,9 @@ impl Dialect for PostgresDialect {
     ) -> bool {
         is_one_of(schema, &["pg_catalog", "information_schema", "pg_toast"])
             || starts_with_one_of(name, &["pg_"])
+    }
+    fn schema_of_system_relation(&self, name: &str) -> Option<&'static str> {
+        is_one_of(Some(name), POSTGRESQL_SYSTEM_RELATIONS).then_some("pg_catalog")
     }
 
     // PL/pgSQL has no `DECLARE` statement: it opens a block, a subblock too.
@@ -6415,6 +6860,96 @@ impl Dialect for PostgresDialect {
     fn quoted_type_reads_bare(&self, name: &str) -> bool {
         is_plain_word(name) && !name.contains(|c: char| c.is_ascii_uppercase()) && name != "char"
     }
+    // SELECT, "SELECT List": "If the item's expression is a simple column
+    // reference then the chosen name is the same as that column's name. In
+    // more complex cases a function or type name may be used". Read on
+    // PostgreSQL 16: `x.c::regclass` is `c`, `format(…)` is `format`.
+    fn names_an_item_by_what_it_holds(&self) -> bool {
+        true
+    }
+    // "Record variables": `name RECORD`; "Row Types": `name table%ROWTYPE`.
+    fn type_holds_a_row(&self, name: &str) -> bool {
+        plpgsql_row_type(name)
+    }
+    // "Object Identifier Types": "the output functions will use double quotes if
+    // needed to make the output be a valid SQL identifier". An operator's name
+    // is no identifier.
+    fn quoted_name_types(&self) -> &'static [&'static str] {
+        &[
+            "regclass",
+            "regcollation",
+            "regconfig",
+            "regdatabase",
+            "regdictionary",
+            "regnamespace",
+            "regproc",
+            "regprocedure",
+            "regrole",
+            "regtype",
+        ]
+    }
+    // "System Catalog Information Functions": each reconstructs a command or a
+    // part of one. Read on PostgreSQL 16 of objects whose names and strings
+    // hold quotes: each was written quoted.
+    fn written_clause(&self, name: &str, arguments: usize) -> Option<WrittenClause> {
+        let written = match (name.to_ascii_lowercase().as_str(), arguments) {
+            ("format_type" | "pg_get_serial_sequence", 2) => WrittenClause::Name,
+            ("pg_get_function_identity_arguments" | "pg_get_function_result", 1) => {
+                WrittenClause::Name
+            }
+            ("pg_get_function_arguments", 1) => WrittenClause::Name,
+            ("pg_get_expr", 2 | 3) | ("pg_get_indexdef", 3) => WrittenClause::Expression,
+            ("pg_get_constraintdef", 1 | 2) => WrittenClause::Constraint,
+            ("pg_get_viewdef", 1 | 2) => WrittenClause::Query,
+            ("pg_get_indexdef", 1) => WrittenClause::Index,
+            ("pg_get_triggerdef", 1 | 2) => WrittenClause::Trigger,
+            ("pg_get_functiondef", 1) => WrittenClause::Function,
+            ("pg_get_partkeydef", 1) => WrittenClause::PartitionKey,
+            (_, _) => return None,
+        };
+        Some(written)
+    }
+    fn plain_value_functions(&self) -> &'static [&'static str] {
+        &[
+            "AGE",
+            "ARRAY_LENGTH",
+            "CARDINALITY",
+            "CLOCK_TIMESTAMP",
+            "CURRVAL",
+            "DATE_TRUNC",
+            "GEN_RANDOM_UUID",
+            "HASHTEXT",
+            "LASTVAL",
+            "MAKE_DATE",
+            "MAKE_TIMESTAMP",
+            "MD5",
+            "NEXTVAL",
+            "PG_BACKEND_PID",
+            "STATEMENT_TIMESTAMP",
+            "STRPOS",
+            "TO_DATE",
+            "TO_NUMBER",
+            "TO_TIMESTAMP",
+            "TRANSACTION_TIMESTAMP",
+            "TXID_CURRENT",
+        ]
+    }
+    // "Packaging Related Objects into an Extension": `@extschema@` and
+    // `@extschema:name@` are "replaced by the actual target schema's name
+    // (double-quoted if necessary) before the script is executed", `@extowner@`
+    // by "the (suitably quoted) name of the user".
+    fn substituted_name(&self, text: &str) -> Option<usize> {
+        let word = text.strip_prefix('@')?;
+        let end = word.find('@')?;
+        let word = &word[..end];
+        let named = word.strip_prefix("extschema:").is_some_and(|extension| {
+            !extension.is_empty()
+                && extension
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        });
+        (named || word == "extschema" || word == "extowner").then_some(end + 2)
+    }
     fn numeric_types(&self) -> &'static [&'static str] {
         &[
             "smallint",
@@ -6431,6 +6966,18 @@ impl Dialect for PostgresDialect {
             "float",
             "double precision",
             "float8",
+            "smallserial",
+            "serial2",
+            "serial",
+            "serial4",
+            "bigserial",
+            "serial8",
+            // "Object Identifier Types": "implemented as an unsigned
+            // four-byte integer"; "tid" and the aliases are not numbers.
+            "oid",
+            "xid",
+            "xid8",
+            "cid",
         ]
     }
     fn routine_synonyms(&self) -> &'static [RoutineSynonyms] {
@@ -6667,6 +7214,10 @@ impl Dialect for PostgresDialect {
         // This differs from Snowflake which folds to UPPERCASE
         // The lexer/parser must handle case folding appropriately
         false
+    }
+
+    fn extra_identifier_chars(&self) -> &'static [char] {
+        &['$'] // "Identifiers and Key Words"
     }
 
     // ========================================================================
@@ -6982,6 +7533,32 @@ impl Dialect for MySqlDialect {
     }
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         MYSQL_TYPE_SYNONYMS
+    }
+    fn plain_value_functions(&self) -> &'static [&'static str] {
+        &[
+            "CONNECTION_ID",
+            "CRC32",
+            "CURDATE",
+            "CURTIME",
+            "DATE_ADD",
+            "DATE_SUB",
+            "FROM_DAYS",
+            "INSTR",
+            "LAST_INSERT_ID",
+            "LOCATE",
+            "MD5",
+            "ROW_COUNT",
+            "SHA1",
+            "SHA2",
+            "TO_DAYS",
+            "UNIX_TIMESTAMP",
+            "UTC_DATE",
+            "UTC_TIMESTAMP",
+            "UUID",
+        ]
+    }
+    fn doubled_name_quotes(&self) -> &'static [(char, char)] {
+        &[('`', '`')]
     }
     fn numeric_types(&self) -> &'static [&'static str] {
         &[
@@ -7308,6 +7885,10 @@ impl Dialect for MySqlDialect {
         false
     }
 
+    fn extra_identifier_chars(&self) -> &'static [char] {
+        &['$'] // "Schema Object Names"
+    }
+
     // ========================================================================
     // String Literal Rules
     // ========================================================================
@@ -7615,6 +8196,30 @@ impl Dialect for BigQueryDialect {
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         BIGQUERY_TYPE_SYNONYMS
     }
+    fn plain_value_functions(&self) -> &'static [&'static str] {
+        &[
+            "CURRENT_DATETIME",
+            "DATE_ADD",
+            "DATE_DIFF",
+            "DATE_SUB",
+            "DATE_TRUNC",
+            "DATETIME_TRUNC",
+            "GENERATE_UUID",
+            "PARSE_DATE",
+            "PARSE_DATETIME",
+            "PARSE_TIMESTAMP",
+            "TIMESTAMP_ADD",
+            "TIMESTAMP_DIFF",
+            "TIMESTAMP_SUB",
+            "TIMESTAMP_TRUNC",
+            "UNIX_MICROS",
+            "UNIX_MILLIS",
+            "UNIX_SECONDS",
+        ]
+    }
+    fn doubled_name_quotes(&self) -> &'static [(char, char)] {
+        &[] // a backslash escapes in one
+    }
     fn numeric_types(&self) -> &'static [&'static str] {
         &[
             "int64",
@@ -7646,6 +8251,12 @@ impl Dialect for BigQueryDialect {
     }
     fn builtin_routines(&self) -> &'static [SystemRoutine] {
         BIGQUERY_BUILTIN_ROUTINES
+    }
+    /// "EXTERNAL_QUERY('connection_id', '''external_database_query'''[,
+    /// 'options'])", the query "formatted in the dialect of the external
+    /// database".
+    fn foreign_query_argument(&self, name: &str) -> Option<usize> {
+        name.eq_ignore_ascii_case("EXTERNAL_QUERY").then_some(1)
     }
     fn user_functions_write(&self) -> bool {
         false // a UDF or table function runs no DML
@@ -7743,6 +8354,21 @@ impl Dialect for BigQueryDialect {
 
     fn format_function_builds_sql(&self) -> bool {
         true // FORMAT("… %s/%t …", args) is printf-style and used in EXECUTE IMMEDIATE
+    }
+    // "Supported format specifiers": `d`, `i`, `o`, `x`, `X` take an INT64, `f`,
+    // `F`, `e`, `E`, `g`, `G` a number; `T` "produces a string that's a valid
+    // GoogleSQL constant".
+    fn format_writes(&self, conversion: u8) -> FormatWrites {
+        match conversion {
+            b'T' => FormatWrites::QuotedLiteral,
+            b'd' | b'i' | b'o' | b'x' | b'X' | b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
+                FormatWrites::Number
+            }
+            _ => FormatWrites::Text,
+        }
+    }
+    fn format_flags(&self) -> &'static [u8] {
+        b" '"
     }
 
     // ========================================================================
@@ -8133,6 +8759,31 @@ impl Dialect for DatabricksDialect {
     }
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         DATABRICKS_TYPE_SYNONYMS
+    }
+    fn plain_value_functions(&self) -> &'static [&'static str] {
+        &[
+            "DATE_ADD",
+            "DATE_SUB",
+            "DATE_TRUNC",
+            "DAYOFMONTH",
+            "DAYOFWEEK",
+            "DAYOFYEAR",
+            "LAST_DAY",
+            "MD5",
+            "MONOTONICALLY_INCREASING_ID",
+            "SHA1",
+            "SHA2",
+            "TO_DATE",
+            "TO_NUMBER",
+            "TO_TIMESTAMP",
+            "TRY_TO_NUMBER",
+            "TRY_TO_TIMESTAMP",
+            "UNIX_TIMESTAMP",
+            "UUID",
+        ]
+    }
+    fn doubled_name_quotes(&self) -> &'static [(char, char)] {
+        &[('`', '`')]
     }
     fn numeric_types(&self) -> &'static [&'static str] {
         &[
@@ -8805,6 +9456,54 @@ const MSSQL_SYSTEM_ROUTINES: &[SystemRoutine] = &[
             Some(ArgumentUse::Value),
         )],
     },
+    // Azure SQL Database ("sp_execute_remote"): the database the data source
+    // names runs the statement.
+    SystemRoutine {
+        name: "sp_execute_remote",
+        forms: &[procedure(
+            &[
+                reads("data_source_name", ArgumentUse::Server),
+                reads("stmt", ArgumentUse::RunsSqlRemotely),
+                value("params"),
+            ],
+            Some(ArgumentUse::Value),
+        )],
+    },
+    // Not in the reference: the parameters are those of `sys.all_parameters`
+    // on SQL Server 2022, where each command ran.
+    SystemRoutine {
+        name: "sp_sqlexec",
+        forms: &[procedure(&[reads("p1", ArgumentUse::RunsSql)], None)],
+    },
+    SystemRoutine {
+        name: "sp_MSforeachdb",
+        forms: &[procedure(
+            &[
+                reads("command1", ArgumentUse::RunsSql),
+                value("replacechar"),
+                reads("command2", ArgumentUse::RunsSql),
+                reads("command3", ArgumentUse::RunsSql),
+                reads("precommand", ArgumentUse::RunsSql),
+                reads("postcommand", ArgumentUse::RunsSql),
+            ],
+            None,
+        )],
+    },
+    SystemRoutine {
+        name: "sp_MSforeachtable",
+        forms: &[procedure(
+            &[
+                reads("command1", ArgumentUse::RunsSql),
+                value("replacechar"),
+                reads("command2", ArgumentUse::RunsSql),
+                reads("command3", ArgumentUse::RunsSql),
+                reads("whereand", ArgumentUse::WritesIntoSql),
+                reads("precommand", ArgumentUse::RunsSql),
+                reads("postcommand", ArgumentUse::RunsSql),
+            ],
+            None,
+        )],
+    },
     // Database Mail: `@query` runs in a session of its own, in the database
     // `@execute_query_database` names; `@file_attachments` names server
     // files it attaches ("sp_send_dbmail").
@@ -9168,7 +9867,56 @@ const POSTGRES_BUILTIN_ROUTINES: &[SystemRoutine] = &[
             1,
         )],
     },
+    // The aws_s3 extension of Amazon RDS and Aurora ("Exporting data from an
+    // RDS for PostgreSQL DB instance to Amazon S3").
+    SystemRoutine {
+        name: "aws_s3.query_export_to_s3",
+        forms: &[
+            taking(
+                &[
+                    reads("query", ArgumentUse::RunsSql),
+                    value("s3_info"),
+                    value("options"),
+                    value("kms_key"),
+                ],
+                2,
+            ),
+            taking(
+                &[
+                    reads("query", ArgumentUse::RunsSql),
+                    name("bucket"),
+                    name("file_path"),
+                    name("region"),
+                    value("options"),
+                    value("kms_key"),
+                ],
+                3,
+            ),
+        ],
+    },
+    // pglogical's README: "Execute locally and then send the specified command
+    // to the replication queue".
+    SystemRoutine {
+        name: "pglogical.replicate_ddl_command",
+        forms: &[taking(
+            &[
+                reads("command", ArgumentUse::RunsSql),
+                value("replication_sets"),
+            ],
+            1,
+        )],
+    },
 ];
+
+/// Citus's: SQL the cluster's own nodes run, each in a session of its own.
+const NODE_COMMAND: SystemParameter = reads("command", ArgumentUse::RunsSqlInOwnSession);
+/// tablefunc's source SQL.
+const SOURCE_SQL: SystemParameter = reads("source_sql", ArgumentUse::RunsSql);
+/// tablefunc's `connectby`: each name as given, in the query it builds.
+const RELATION: SystemParameter = reads("relname", ArgumentUse::WritesIntoSql);
+const KEY_FIELD: SystemParameter = reads("keyid_fld", ArgumentUse::WritesIntoSql);
+const PARENT_FIELD: SystemParameter = reads("parent_keyid_fld", ArgumentUse::WritesIntoSql);
+const ORDER_FIELD: SystemParameter = reads("orderby_fld", ArgumentUse::WritesIntoSql);
 
 /// The functions of PostgreSQL and of its dblink extension that the engine
 /// reads, with what each does with each argument (PostgreSQL documentation,
@@ -9277,6 +10025,137 @@ const POSTGRES_SYSTEM_ROUTINES: &[SystemRoutine] = &[
     SystemRoutine {
         name: "dblink_build_sql_update",
         forms: &[procedure(&[], Some(ArgumentUse::Value))],
+    },
+    // tablefunc ("crosstab(text)", "crosstabN(text)", "crosstab(text, text)",
+    // "connectby").
+    SystemRoutine {
+        name: "crosstab",
+        forms: &[
+            exactly(&[SOURCE_SQL]),
+            exactly(&[SOURCE_SQL, reads("category_sql", ArgumentUse::RunsSql)]),
+        ],
+    },
+    SystemRoutine {
+        name: "crosstab2",
+        forms: &[exactly(&[SOURCE_SQL])],
+    },
+    SystemRoutine {
+        name: "crosstab3",
+        forms: &[exactly(&[SOURCE_SQL])],
+    },
+    SystemRoutine {
+        name: "crosstab4",
+        forms: &[exactly(&[SOURCE_SQL])],
+    },
+    SystemRoutine {
+        name: "connectby",
+        forms: &[
+            taking(
+                &[
+                    RELATION,
+                    KEY_FIELD,
+                    PARENT_FIELD,
+                    value("start_with"),
+                    value("max_depth"),
+                    value("branch_delim"),
+                ],
+                5,
+            ),
+            taking(
+                &[
+                    RELATION,
+                    KEY_FIELD,
+                    PARENT_FIELD,
+                    ORDER_FIELD,
+                    value("start_with"),
+                    value("max_depth"),
+                    value("branch_delim"),
+                ],
+                6,
+            ),
+        ],
+    },
+    // xml2 ("xpath_table"): "It is inserted into the query".
+    SystemRoutine {
+        name: "xpath_table",
+        forms: &[exactly(&[
+            reads("key", ArgumentUse::WritesIntoSql),
+            reads("document", ArgumentUse::WritesIntoSql),
+            reads("relation", ArgumentUse::WritesIntoSql),
+            value("xpaths"),
+            reads("criteria", ArgumentUse::WritesIntoSql),
+        ])],
+    },
+    // Citus ("Citus Utility Functions").
+    SystemRoutine {
+        name: "run_command_on_workers",
+        forms: &[taking(&[NODE_COMMAND, flag("parallel")], 1)],
+    },
+    SystemRoutine {
+        name: "run_command_on_coordinator",
+        forms: &[taking(
+            &[NODE_COMMAND, flag("give_warning_for_connection_errors")],
+            1,
+        )],
+    },
+    SystemRoutine {
+        name: "run_command_on_all_nodes",
+        forms: &[taking(
+            &[
+                NODE_COMMAND,
+                flag("parallel"),
+                flag("give_warning_for_connection_errors"),
+            ],
+            1,
+        )],
+    },
+    SystemRoutine {
+        name: "run_command_on_shards",
+        forms: &[taking(
+            &[name("table_name"), NODE_COMMAND, flag("parallel")],
+            2,
+        )],
+    },
+    SystemRoutine {
+        name: "run_command_on_placements",
+        forms: &[taking(
+            &[name("table_name"), NODE_COMMAND, flag("parallel")],
+            2,
+        )],
+    },
+    SystemRoutine {
+        name: "run_command_on_colocated_placements",
+        forms: &[taking(
+            &[
+                name("table_name1"),
+                name("table_name2"),
+                NODE_COMMAND,
+                flag("parallel"),
+            ],
+            3,
+        )],
+    },
+    SystemRoutine {
+        name: "master_run_on_worker",
+        forms: &[exactly(&[
+            value("worker_name"),
+            value("port"),
+            NODE_COMMAND,
+            flag("parallel"),
+        ])],
+    },
+    // pg_background's README: SQL a worker process runs in a transaction of
+    // its own.
+    SystemRoutine {
+        name: "pg_background_launch",
+        forms: &[taking(
+            &[
+                reads("sql", ArgumentUse::RunsSqlInOwnSession),
+                value("queue_size"),
+                value("label"),
+            ],
+            1,
+        )],
     },
     SystemRoutine {
         name: "query_to_xml",
@@ -10618,6 +11497,14 @@ impl Dialect for MsSqlDialect {
         is_one_of(schema, &["sys", "INFORMATION_SCHEMA"])
             || is_one_of(database, &["master", "msdb", "model", "tempdb"])
     }
+    fn schema_of_system_relation(&self, name: &str) -> Option<&'static str> {
+        is_one_of(Some(name), MSSQL_COMPATIBILITY_VIEWS).then_some("sys")
+    }
+    // Checked on SQL Server 2022: `dbo.sysprocesses` is `sys.sysprocesses`, a
+    // write to it refused as one to a system catalog.
+    fn default_schema_holds_system_names(&self, schema: &str) -> bool {
+        schema.eq_ignore_ascii_case("dbo")
+    }
     // `VECTOR(1536, float16)`: the type of its elements after their number.
     fn type_modifiers_take_names(&self) -> bool {
         true
@@ -10687,6 +11574,9 @@ impl Dialect for MsSqlDialect {
     fn row_version_types(&self) -> &'static [&'static str] {
         &["timestamp", "rowversion"]
     }
+    fn doubled_name_quotes(&self) -> &'static [(char, char)] {
+        &[('[', ']'), ('"', '"')]
+    }
     fn numeric_types(&self) -> &'static [&'static str] {
         &[
             "bit",
@@ -10708,6 +11598,33 @@ impl Dialect for MsSqlDialect {
     fn conversion_cuts_text_of_no_length(&self) -> bool {
         true // CAST and CONVERT: 30 where no length is written
     }
+    /// `COALESCE`, `IIF`, `GREATEST` and `REPLACE` have the type of highest
+    /// precedence among theirs (SQL Server 2022).
+    fn first_argument_typed_functions(&self) -> &'static [&'static str] {
+        &["ISNULL", "LAG", "LEAD", "NULLIF"]
+    }
+    fn like_reads_character_classes(&self) -> bool {
+        true
+    }
+    fn binary_types(&self) -> &'static [&'static str] {
+        &["binary", "varbinary", "image", "rowversion"]
+    }
+    /// Converted to one, U+02BC is `'` and U+FF3D is `]` (SQL Server 2022,
+    /// code page 1252).
+    fn code_page_types(&self) -> &'static [&'static str] {
+        &["char", "varchar", "text"]
+    }
+    fn unicode_types(&self) -> &'static [&'static str] {
+        &["nchar", "nvarchar", "ntext", "sysname", "xml"]
+    }
+    fn binary_value_functions(&self) -> &'static [&'static str] {
+        &["HASHBYTES"]
+    }
+    // "CAST and CONVERT", binary styles: 1 and 2 convert each binary character
+    // into two hexadecimal characters, 1 with `0x` before them.
+    fn binary_digit_styles(&self) -> &'static [&'static str] {
+        &["1", "2"]
+    }
     fn plain_value_functions(&self) -> &'static [&'static str] {
         &[
             "BINARY_CHECKSUM",
@@ -10717,8 +11634,10 @@ impl Dialect for MsSqlDialect {
             "COUNT_BIG",
             "DATALENGTH",
             "DATABASEPROPERTY",
+            "DATABASEPROPERTYEX",
             "DATEDIFF_BIG",
             "DATEFROMPARTS",
+            "DATENAME",
             "DATETIME2FROMPARTS",
             "DATETIMEFROMPARTS",
             "DB_ID",
@@ -10740,6 +11659,7 @@ impl Dialect for MsSqlDialect {
             "SCHEMA_ID",
             "SCOPE_IDENTITY",
             "SQUARE",
+            "STR",
             "SYSDATETIME",
             "SYSDATETIMEOFFSET",
             "SYSUTCDATETIME",
@@ -10748,6 +11668,47 @@ impl Dialect for MsSqlDialect {
             "USER_ID",
             "XACT_STATE",
         ]
+    }
+    // SERVERPROPERTY: those the server's build and set-up fix, not a path nor
+    // a name someone gives.
+    fn plain_properties(&self) -> Option<(&'static str, &'static [&'static str])> {
+        const FIXED: &[&str] = &[
+            "BuildClrVersion",
+            "Collation",
+            "CollationID",
+            "ComparisonStyle",
+            "Edition",
+            "EditionID",
+            "EngineEdition",
+            "HadrManagerStatus",
+            "IsAdvancedAnalyticsInstalled",
+            "IsBigDataCluster",
+            "IsClustered",
+            "IsExternalAuthenticationOnly",
+            "IsFullTextInstalled",
+            "IsHadrEnabled",
+            "IsIntegratedSecurityOnly",
+            "IsLocalDB",
+            "IsPolyBaseInstalled",
+            "IsSingleUser",
+            "IsXTPSupported",
+            "LCID",
+            "ProcessID",
+            "ProductBuild",
+            "ProductBuildType",
+            "ProductLevel",
+            "ProductMajorVersion",
+            "ProductMinorVersion",
+            "ProductUpdateLevel",
+            "ProductVersion",
+            "ResourceLastUpdateDateTime",
+            "ResourceVersion",
+            "SqlCharSet",
+            "SqlCharSetName",
+            "SqlSortOrder",
+            "SqlSortOrderName",
+        ];
+        Some(("SERVERPROPERTY", FIXED))
     }
     fn plain_system_variables(&self) -> &'static [&'static str] {
         &[
@@ -10923,6 +11884,9 @@ impl Dialect for MsSqlDialect {
         true
     }
     fn supports_procedure_numbers(&self) -> bool {
+        true
+    }
+    fn procedure_body_may_be_empty(&self) -> bool {
         true
     }
     fn uses_block_scoped_control_flow(&self) -> bool {
@@ -11433,6 +12397,9 @@ impl Dialect for RedshiftDialect {
                 ],
             )
     }
+    fn schema_of_system_relation(&self, name: &str) -> Option<&'static str> {
+        is_one_of(Some(name), REDSHIFT_SYSTEM_RELATIONS).then_some("pg_catalog")
+    }
 
     // PL/pgSQL has no `DECLARE` statement: it opens a block, a subblock too.
     fn status_variables(&self) -> &'static [&'static str] {
@@ -11483,6 +12450,31 @@ impl Dialect for RedshiftDialect {
     // quotes) is different from char(1)" (Lexical Structure, Character Types).
     fn quoted_type_reads_bare(&self, name: &str) -> bool {
         is_plain_word(name) && !name.contains(|c: char| c.is_ascii_uppercase()) && name != "char"
+    }
+    fn quoted_name_types(&self) -> &'static [&'static str] {
+        &["regclass", "regproc", "regprocedure", "regtype"]
+    }
+    // "Record variables": `name RECORD`; "Row Types": `name table%ROWTYPE`.
+    fn type_holds_a_row(&self, name: &str) -> bool {
+        plpgsql_row_type(name)
+    }
+    fn plain_value_functions(&self) -> &'static [&'static str] {
+        &[
+            "DATE_TRUNC",
+            "MD5",
+            "PG_BACKEND_PID",
+            "PG_LAST_QUERY_ID",
+            "SHA1",
+            "SHA2",
+            "STRPOS",
+            "TO_DATE",
+            "TO_NUMBER",
+            "TO_TIMESTAMP",
+        ]
+    }
+    // "SYSDATE function": it takes no parentheses.
+    fn plain_system_variables(&self) -> &'static [&'static str] {
+        &["SYSDATE"]
     }
     fn numeric_types(&self) -> &'static [&'static str] {
         &[

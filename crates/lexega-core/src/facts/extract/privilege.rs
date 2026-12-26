@@ -594,6 +594,10 @@ pub(crate) fn table_variant(kind: &AstObjectKind) -> Option<CreateTableKind> {
         (AstObjectKind::IcebergTable, CreateTableKind::Iceberg),
         (AstObjectKind::HybridTable, CreateTableKind::Hybrid),
         (AstObjectKind::EventTable, CreateTableKind::Event),
+        (
+            AstObjectKind::InteractiveTable,
+            CreateTableKind::Interactive,
+        ),
     ]
     .into_iter()
     .find_map(|(named, variant)| (named == *kind).then_some(variant))

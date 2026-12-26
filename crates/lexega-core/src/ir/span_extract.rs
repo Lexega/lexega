@@ -513,7 +513,8 @@ pub fn apply_session_defaults_to_table_ref(table: &mut TableRef, session: &Sessi
 
 /// The `db` and `schema` parts of `table` with the session defaults for
 /// the parts it omits, by the rule of
-/// [`apply_session_defaults_to_table_ref`].
+/// [`apply_session_defaults_to_table_ref`]; the schema of a relation of the
+/// system's own is its own ([`TableRef::system_schema`]).
 #[doc(hidden)]
 pub fn session_default_parts<'a>(
     table: &'a TableRef,
@@ -521,7 +522,7 @@ pub fn session_default_parts<'a>(
 ) -> (Option<&'a str>, Option<&'a str>) {
     let db = table.db.as_deref().or(session.db.as_deref());
     let schema = match (&table.db, &table.schema) {
-        (None, None) => session.schema.as_deref(),
+        (None, None) => table.system_schema(session).or(session.schema.as_deref()),
         (Some(_), None) | (None, Some(_)) | (Some(_), Some(_)) => table.schema.as_deref(),
     };
     (db, schema)
@@ -531,10 +532,12 @@ pub fn session_default_parts<'a>(
 mod session_default_tests {
     use super::{apply_session_defaults_to_table_ref, session_default_parts};
     use crate::context::node_metadata::TableRef;
+    use crate::ir::normalize::set_normalization_dialect;
     use crate::ir::SessionContext;
 
     #[test]
     fn a_default_fills_only_the_part_the_reference_omits() {
+        let _snowflake = set_normalization_dialect("snowflake");
         let session = SessionContext {
             db: Some("d".to_string()),
             schema: Some("s".to_string()),

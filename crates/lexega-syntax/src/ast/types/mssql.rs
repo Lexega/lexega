@@ -899,6 +899,8 @@ pub struct AstMssqlSetOption {
     /// on the option identifier and assigns the typed variant; all
     /// downstream layers consult this enum directly.
     pub option_kind: AstMssqlSetOptionKind,
+    /// The table of `SET IDENTITY_INSERT <table> ON|OFF`.
+    pub table: Option<crate::ast::AstObjectRef>,
     /// The options a comma list names after the first, each set to the
     /// same value: `XACT_ABORT` in `SET NOCOUNT, XACT_ABORT ON`.
     pub further_kinds: Vec<AstMssqlSetOptionKind>,

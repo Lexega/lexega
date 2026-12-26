@@ -253,9 +253,11 @@ fn consume_truncate_options(p: &mut Parser<'_>) -> crate::error::ParseResult<()>
 fn drop_object_at(p: &Parser<'_>, i: usize) -> Option<(bool, AstObjectKind, usize)> {
     let temporary = p.word_at(i, "TEMPORARY") || p.word_at(i, "TEMP");
     let at = i + usize::from(temporary);
+    let server_named_role =
+        p.words_end(at, &["SERVER", "ROLE"]).is_some() && p.drops_foreign_server_named_role(at);
     p.class_name_end(at)
         .map(|end| (AstObjectKind::ClassInstance, end))
-        .or_else(|| p.object_kind_at(at))
+        .or_else(|| p.object_kind_at(at).filter(|_| !server_named_role))
         .or_else(|| {
             p.is_word_at(at).then(|| {
                 let word = p.tokens[at].lexeme(p.source).to_ascii_uppercase();
@@ -741,6 +743,7 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
                 .get(p.idx + 1)
                 .map(|t| t.lexeme(p.source).eq_ignore_ascii_case("ROLE"))
                 .unwrap_or(false)
+            && !p.drops_foreign_server_named_role(p.idx)
         {
             // DROP SERVER ROLE | DROP APPLICATION ROLE (T-SQL) — principal
             // substrate. (Token stream is significant-only, so idx+1 is
@@ -1149,10 +1152,10 @@ pub(crate) fn try_parse_show_stmt_with_parser(
     if let Some(tok) = p.peek_non_trivia() {
         if matches!(tok.kind, TokenKind::Keyword(crate::lexer::Keyword::Like)) {
             like_span = Some(tok.span);
-            let _ = p.advance();
-            if let Some(pat) = p.advance() {
-                like_pattern_span = Some(pat.span);
-                span.end = pat.span.end;
+            p.advance().expect_invariant("SHOW: LIKE peeked above");
+            if let Some(pattern) = take_show_pattern(p) {
+                like_pattern_span = Some(pattern);
+                span.end = pattern.end;
             }
         }
     }
@@ -1214,10 +1217,10 @@ pub(crate) fn try_parse_show_stmt_with_parser(
         let is_string = |t: &Token| t.kind.is_string_literal();
         if matches!(tok.kind, TokenKind::Keyword(crate::lexer::Keyword::Like)) {
             like_span = Some(tok.span);
-            let _ = p.advance();
-            if let Some(pat) = p.advance() {
-                like_pattern_span = Some(pat.span);
-                span.end = pat.span.end;
+            p.advance().expect_invariant("SHOW: LIKE peeked above");
+            if let Some(pattern) = take_show_pattern(p) {
+                like_pattern_span = Some(pattern);
+                span.end = pattern.end;
             }
         } else if (in_span.is_some() || bare_pattern) && is_string(tok) {
             let _ = p.advance();
@@ -2508,7 +2511,7 @@ pub(crate) fn try_parse_update_dml(p: &mut Parser<'_>) -> crate::error::ParseRes
 pub(crate) fn try_parse_delete_stmt_with_parser(
     p: &mut Parser<'_>,
 ) -> crate::error::ParseResult<AstStmt> {
-    use crate::error::{ParseError, ParseResultExt};
+    use crate::error::{ExpectInvariant, ParseError, ParseResultExt};
 
     let kw = p
         .advance()
@@ -2569,33 +2572,36 @@ pub(crate) fn try_parse_delete_stmt_with_parser(
 
     // FROM, which a lone target may stand without where the dialect allows
     // it (BigQuery, T-SQL, Redshift: `DELETE [FROM] t [alias] WHERE …`):
-    // that target is the table, read again as FROM's is.
-    let from_tok = p.peek().ok_or_else(|| {
-        ParseError::new(
-            p.current_span(),
-            crate::error::ParseErrorKind::InvalidSyntax {
-                message: "DELETE statement requires FROM clause to specify target table"
-                    .to_string(),
-            },
-        )
-    })?;
-    let from_keyword_span = if matches!(
-        from_tok.kind,
-        TokenKind::Keyword(crate::lexer::Keyword::From)
-    ) {
-        p.advance(); // consume FROM
-        Some(from_tok.span)
-    } else if targets.len() == 1 && p.dialect.delete_from_optional() {
-        p.idx = targets_at;
-        p.recovery_errors.truncate(targets_errors);
-        targets.clear();
-        None
-    } else {
-        return Err(ParseError::unexpected_token(
-            from_tok.span,
-            vec!["FROM".to_string()],
-            Parser::token_description(from_tok, p.source),
-        ));
+    // that target is the table, read again as FROM's is. The target may be
+    // the last text there is (`DELETE t` before a `GO`).
+    let after_targets = p.peek();
+    let from_keyword_span = match after_targets {
+        Some(tok) if matches!(tok.kind, TokenKind::Keyword(crate::lexer::Keyword::From)) => {
+            p.advance().expect_invariant("FROM peeked above");
+            Some(tok.span)
+        }
+        Some(_) | None if targets.len() == 1 && p.dialect.delete_from_optional() => {
+            p.idx = targets_at;
+            p.recovery_errors.truncate(targets_errors);
+            targets.clear();
+            None
+        }
+        Some(tok) => {
+            return Err(ParseError::unexpected_token(
+                tok.span,
+                vec!["FROM".to_string()],
+                Parser::token_description(tok, p.source),
+            ));
+        }
+        None => {
+            return Err(ParseError::new(
+                p.current_span(),
+                crate::error::ParseErrorKind::InvalidSyntax {
+                    message: "DELETE statement requires FROM clause to specify target table"
+                        .to_string(),
+                },
+            ));
+        }
     };
     let mut from_span = from_keyword_span.unwrap_or(keyword_span);
 
@@ -4158,6 +4164,25 @@ const SHOW_SUBJECTS: &[(&[&str], AstObjectKind, &[&str])] = &[
         &["STATUS", "CODE"],
     ),
 ];
+
+/// Takes the pattern after `SHOW … LIKE`: one token (a string), or a
+/// variable (`LIKE :name`). `None` at the end of the text.
+fn take_show_pattern(p: &mut Parser<'_>) -> Option<Span> {
+    use crate::error::ExpectInvariant;
+    let first = p.advance()?;
+    let variable = p
+        .tokens
+        .get(p.idx)
+        .filter(|name| crate::parser::principal::is_bind_reference(first, name));
+    if variable.is_some() {
+        p.advance()
+            .expect_invariant("the variable's name checked above");
+    }
+    Some(Span {
+        start: first.span.start,
+        end: variable.unwrap_or(first).span.end,
+    })
+}
 
 /// The phrase of a `SHOW` at tokens `start..end` ([`ShowPhrase`]). Names
 /// are read by the shared name reader; the parser's position is kept.

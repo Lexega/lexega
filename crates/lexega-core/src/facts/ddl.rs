@@ -1154,6 +1154,9 @@ pub struct MssqlExecFacts {
     /// any database/schema qualifiers and quoting stripped: `EXEC
     /// master.dbo.xp_cmdshell` and `EXEC [xp_cmdshell]` both yield
     /// `xp_cmdshell`. `None` for the bare dynamic-SQL form `EXEC(@sql)`.
+    /// For `EXEC @proc`, the procedure the variable holds: one record for
+    /// each it may hold, and one with the variable's own name where it may
+    /// hold one that is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub procedure_name: Option<String>,
     /// Lowercased text of the argument span (everything after the
@@ -1720,6 +1723,10 @@ pub struct DynamicTableFacts {
     /// Column-level `UNSET MASKING POLICY` action present.
     #[serde(default, skip_serializing_if = "is_false")]
     pub masking_policy_removed: bool,
+    /// Each `CLUSTER BY` key of a `CREATE DYNAMIC TABLE` or an `ALTER
+    /// DYNAMIC TABLE`, as written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_by: Vec<super::identity::WrittenText>,
 }
 
 /// Snowflake CREATE / ALTER / DROP PIPE statement properties.
@@ -4893,9 +4900,9 @@ pub struct TableFacts {
     /// Redshift `BACKUP { YES | NO }` mode (CREATE TABLE only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupMode>,
-    /// The kind of table a Snowflake `CREATE { ICEBERG | HYBRID | EVENT }
-    /// TABLE` makes, or a `DESCRIBE { ICEBERG | HYBRID | EVENT } TABLE`
-    /// names. Absent for an ordinary table and every other statement.
+    /// The kind of table a Snowflake `CREATE { ICEBERG | HYBRID | EVENT |
+    /// INTERACTIVE } TABLE` makes, or a `DESCRIBE` of one names. Absent for
+    /// an ordinary table and every other statement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<CreateTableKind>,
     /// The `DATA_RETENTION_TIME_IN_DAYS = <n>` value set on the table by
@@ -5836,6 +5843,13 @@ pub enum TableAlterAction {
     /// `ALTER EXTERNAL TABLE … REFRESH ['<path>']`: the table's file list is
     /// read again from its stage.
     RefreshFiles,
+    /// `ALTER INTERACTIVE TABLE … REFRESH`: the table's query fills it again
+    /// now.
+    Refresh,
+    /// `ALTER INTERACTIVE TABLE … SUSPEND`: its query stops filling it.
+    SuspendRefresh,
+    /// `ALTER INTERACTIVE TABLE … RESUME`: its query fills it again.
+    ResumeRefresh,
     /// `ALTER EXTERNAL TABLE … ADD FILES ( '<path>' [, …] )`: files are added
     /// to the table.
     AddFiles,
@@ -5876,7 +5890,7 @@ pub enum CloneShape {
 }
 
 /// The kind of table a statement makes: Snowflake's `CREATE { ICEBERG |
-/// HYBRID | EVENT } TABLE`, T-SQL's `AS { FILETABLE | NODE | EDGE }`. Absent
+/// HYBRID | EVENT | INTERACTIVE } TABLE`, T-SQL's `AS { FILETABLE | NODE | EDGE }`. Absent
 /// for an ordinary table. Rules predicate via `ddl.table.variant.kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -5891,6 +5905,9 @@ pub enum CreateTableKind {
     /// `CREATE EVENT TABLE` — captures log and trace events emitted by
     /// procedures, functions, and sessions.
     Event,
+    /// `CREATE INTERACTIVE TABLE` — a table an interactive warehouse serves,
+    /// filled by its query.
+    Interactive,
     /// T-SQL `AS FILETABLE`: its rows are the files and directories of a
     /// Windows share.
     FileTable,
@@ -6571,6 +6588,23 @@ pub struct WarehouseFacts {
     /// `ALTER WAREHOUSE … UNSET TAG …` action present.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tag_unset: bool,
+    /// `CREATE INTERACTIVE WAREHOUSE`: a warehouse that serves interactive
+    /// tables.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub interactive: bool,
+    /// The interactive tables the warehouse is to serve: those of `TABLES
+    /// (…)` in a `CREATE INTERACTIVE WAREHOUSE`, or of `ALTER WAREHOUSE …
+    /// ADD TABLES (…)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables_added: Vec<TableRef>,
+    /// The tables of `ALTER WAREHOUSE … DROP TABLES (…)`: the warehouse no
+    /// longer serves them. The tables themselves stay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables_removed: Vec<TableRef>,
+    /// The warehouse a `CREATE WAREHOUSE`'s `FALLBACK_WAREHOUSE = <name>`
+    /// names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_warehouse: Option<IdentName>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

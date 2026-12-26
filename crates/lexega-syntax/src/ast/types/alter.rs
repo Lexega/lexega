@@ -72,6 +72,8 @@ pub enum AstAlteredTable {
     External,
     /// Snowflake `ALTER ICEBERG TABLE`.
     Iceberg,
+    /// Snowflake `ALTER INTERACTIVE TABLE`.
+    Interactive,
 }
 
 /// One ALTER TABLE action.
@@ -865,10 +867,22 @@ pub enum AstNamedTableAction {
     /// Snowflake external table `REFRESH ['<relative-path>']`: the table's
     /// metadata is read again from the files its stage holds.
     RefreshFiles,
+    /// Snowflake interactive table `REFRESH`: its query fills it again now.
+    Refresh,
+    /// Snowflake interactive table `SUSPEND`: its query fills it no more.
+    SuspendRefresh,
+    /// Snowflake interactive table `RESUME`.
+    ResumeRefresh,
     /// Snowflake external table `ADD FILES ( '<path>' [, …] )`.
     AddFiles,
     /// Snowflake external table `REMOVE FILES ( '<path>' [, …] )`.
     RemoveFiles,
+    /// Iceberg `{SET | DROP} IDENTIFIER FIELDS column, …`: which columns
+    /// identify a row; the columns stay.
+    IdentifierFields,
+    /// Iceberg `DROP {BRANCH | TAG} [IF EXISTS] name`: a name of a snapshot
+    /// of the table is dropped.
+    DropSnapshotName,
 }
 
 /// PG `ROW LEVEL SECURITY` toggle on `ALTER TABLE`.
@@ -1467,6 +1481,8 @@ pub enum AstAlterDynamicTableActionKind {
         cluster_span: Span,
         by_span: Span,
         exprs_span: Span,
+        /// Each key, as written.
+        keys: Vec<Span>,
     },
     /// DROP CLUSTERING KEY
     DropClusteringKey {

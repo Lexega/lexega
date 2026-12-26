@@ -35,17 +35,38 @@ pub enum BoundValue {
     },
 }
 
-/// What one statement reads: its variables' texts, and the values bound to
-/// the parameter markers no variable of the statement's scope shadows.
+/// What one statement reads of the script's variables and of the values the
+/// caller binds.
+#[doc(hidden)]
+pub trait ValuesHeld: std::fmt::Debug {
+    /// The one text `variable` is known to hold.
+    fn text(&self, variable: &ReadVariable) -> Option<String>;
+    /// The value bound to `marker`, where no variable of the statement's
+    /// scope shadows it.
+    fn bound(&self, marker: &IdentKey) -> Option<BoundValue>;
+}
+
+/// [`ValuesHeld`] known before the statement is lowered.
 #[derive(Debug, Default)]
-struct InForce {
-    texts: BTreeMap<ReadVariable, String>,
-    bound: BTreeMap<IdentKey, BoundValue>,
+#[doc(hidden)]
+pub struct KnownValues {
+    pub texts: BTreeMap<ReadVariable, String>,
+    pub bound: BTreeMap<IdentKey, BoundValue>,
+}
+
+impl ValuesHeld for KnownValues {
+    fn text(&self, variable: &ReadVariable) -> Option<String> {
+        self.texts.get(variable).cloned()
+    }
+
+    fn bound(&self, marker: &IdentKey) -> Option<BoundValue> {
+        self.bound.get(marker).cloned()
+    }
 }
 
 thread_local! {
     // The values of the statements the thread is lowering, outermost first.
-    static IN_FORCE: RefCell<Vec<InForce>> = const { RefCell::new(Vec::new()) };
+    static IN_FORCE: RefCell<Vec<Box<dyn ValuesHeld>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The values known at one statement, in force while it lives.
@@ -60,13 +81,10 @@ pub struct StatementValues {
 
 impl StatementValues {
     #[doc(hidden)]
-    pub fn enter(
-        texts: BTreeMap<ReadVariable, String>,
-        bound: BTreeMap<IdentKey, BoundValue>,
-    ) -> Self {
+    pub fn enter(values: impl ValuesHeld + 'static) -> Self {
         let depth = IN_FORCE.with(|open| {
             let mut open = open.borrow_mut();
-            open.push(InForce { texts, bound });
+            open.push(Box::new(values));
             open.len()
         });
         Self { depth }
@@ -92,7 +110,7 @@ pub(crate) fn value_in_force(session: bool, key: &IdentKey) -> Option<String> {
         .try_with(|open| {
             open.try_borrow()
                 .ok()
-                .and_then(|open| open.last()?.texts.get(&(session, key.clone())).cloned())
+                .and_then(|open| open.last()?.text(&(session, key.clone())))
         })
         .ok()
         .flatten()
@@ -107,7 +125,7 @@ pub(crate) fn bound_in_force(key: &IdentKey) -> Option<BoundValue> {
         .try_with(|open| {
             open.try_borrow()
                 .ok()
-                .and_then(|open| open.last()?.bound.get(key).cloned())
+                .and_then(|open| open.last()?.bound(key))
         })
         .ok()
         .flatten()

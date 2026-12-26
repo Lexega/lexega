@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.5.1
+
+### Fixed
+
+- `lexega` missed the statements after a SQL Server `SET ROWCOUNT 0` and similar options when there was no `;`.
+
 ## 3.5.0
 
 ### Added

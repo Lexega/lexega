@@ -902,7 +902,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             instance_of: None,
             action: DdlAction::Alter,
             object_kind: match s.table_kind {
-                crate::ast::AstAlteredTable::Table | crate::ast::AstAlteredTable::Streaming | crate::ast::AstAlteredTable::Iceberg => {
+                crate::ast::AstAlteredTable::Table | crate::ast::AstAlteredTable::Streaming | crate::ast::AstAlteredTable::Iceberg | crate::ast::AstAlteredTable::Interactive => {
                     ObjectKind::Table
                 }
                 crate::ast::AstAlteredTable::External => ObjectKind::ExternalTable,
@@ -6775,6 +6775,8 @@ fn collect_alter_table_schema_mutations(
                 | N::DropPeriod
                 | N::DropSystemVersioning
                 | N::DropPrivacyPolicy
+                | N::IdentifierFields
+                | N::DropSnapshotName
                 | N::AddPrimaryKey
                 | N::AddUnique
                 | N::AddCheck
@@ -6808,6 +6810,9 @@ fn collect_alter_table_schema_mutations(
                 | N::SetLocation
                 | N::RefreshSchedule
                 | N::RefreshFiles
+                | N::Refresh
+                | N::SuspendRefresh
+                | N::ResumeRefresh
                 | N::AddFiles
                 | N::RemoveFiles
                 | N::PredictiveOptimization => {}

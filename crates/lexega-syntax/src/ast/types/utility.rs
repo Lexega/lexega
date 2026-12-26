@@ -398,6 +398,10 @@ pub struct AstCreateType {
     /// The settings of a PostgreSQL base type (`CREATE TYPE t (INPUT =
     /// t_in, OUTPUT = t_out)`), in order; empty for every other form.
     pub properties: Vec<AstTableProperty>,
+    /// The labels of a PostgreSQL enum (`AS ENUM ('a', 'b')`), each a string
+    /// literal, in order; `None` for every other form, and where its list holds
+    /// anything else.
+    pub labels: Option<Vec<Span>>,
 }
 
 /// The `FROM <base type> [NULL | NOT NULL]` of a T-SQL alias type.
