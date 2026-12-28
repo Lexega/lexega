@@ -5,6 +5,8 @@
 //! and holder, those that may not run or may run again ([`UnsettledRange`]),
 //! the statements that run in place, and the guards on a table's absence.
 
+use std::collections::HashSet;
+
 use crate::flatten::flatten_statement_tree;
 use crate::{ast, dialect, facts, ir, lexer, IdentKey};
 
@@ -849,21 +851,24 @@ pub fn is_routine_body(role: ast::BodyRole) -> bool {
 pub fn statements_run_in_place<'a>(stmt: &'a ast::AstStmt, out: &mut Vec<&'a ast::AstStmt>) {
     let mut tree = Vec::new();
     flatten_statement_tree(stmt, None, &mut tree);
+    // The statements of a body only defined where it is written.
+    let defined: HashSet<*const ast::AstStmt> = tree
+        .iter()
+        .flat_map(|(holder, _)| {
+            holder
+                .bodies()
+                .into_iter()
+                .filter(|body| only_defined(holder, body.role))
+        })
+        .flat_map(|body| body.stmts)
+        .map(std::ptr::from_ref)
+        .collect();
     let mut in_place: Vec<bool> = Vec::with_capacity(tree.len());
     for (held, parent) in &tree {
-        let here = match parent.and_then(|parent| Some((tree.get(parent)?.0, parent))) {
-            None => parent.is_none(),
-            Some((holder, parent)) => {
-                let defined = holder.bodies().iter().any(|body| {
-                    only_defined(holder, body.role)
-                        && body
-                            .stmts
-                            .iter()
-                            .any(|body_stmt| std::ptr::eq(body_stmt, *held))
-                });
-                in_place.get(parent).copied().unwrap_or(false) && !defined
-            }
-        };
+        let here = parent.is_none_or(|parent| {
+            in_place.get(parent).copied().unwrap_or(false)
+                && !defined.contains(&std::ptr::from_ref(*held))
+        });
         in_place.push(here);
         if here {
             out.push(held);

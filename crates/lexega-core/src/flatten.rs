@@ -75,10 +75,13 @@ pub(crate) struct CtesAround<'a> {
 pub(crate) fn ctes_around<'a>(
     tree: &[(&'a ast::AstStmt, Option<usize>)],
 ) -> Vec<Option<CtesAround<'a>>> {
+    // Asked once of each statement: one may hold many.
+    let clauses: Vec<Option<&ast::AstWithClause>> =
+        tree.iter().map(|(stmt, _)| stmt.with_clause()).collect();
     let mut around: Vec<Option<CtesAround<'a>>> = Vec::with_capacity(tree.len());
     for &(stmt, holder) in tree {
         let read = holder.and_then(|holder| {
-            let clause = tree.get(holder)?.0.with_clause()?;
+            let clause = clauses.get(holder).copied().flatten()?;
             let at = clause.ctes.iter().position(|item| match item {
                 ast::CteItem::Cte(cte) => std::ptr::eq(cte.query.as_ref(), stmt),
                 ast::CteItem::JinjaBlock(_) => false,
