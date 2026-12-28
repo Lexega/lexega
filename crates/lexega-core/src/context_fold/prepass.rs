@@ -136,6 +136,61 @@ pub struct ScriptPrepass {
     pub text_starts: std::collections::BTreeMap<(u32, u32), TextStart>,
 }
 
+/// What one statement reads of the variables, as
+/// [`ScriptPrepass::values_at`] gives it, each variable looked up by its name
+/// where it is asked for.
+pub struct ValuesAt {
+    position: u32,
+    /// The statement's own scope.
+    own: VariableScope,
+    session_variables: ir::dynamic_sql::SessionVariables,
+    declared: std::sync::Arc<DeclaredScopes>,
+    keys: std::sync::Arc<StaticKeys>,
+    /// The one text a variable holds.
+    text: Box<dyn Fn(VarId) -> Option<String>>,
+    /// The strings bound to markers no variable takes the name of.
+    marked: std::collections::BTreeMap<ir::statement_values::ReadVariable, String>,
+    bound: std::collections::BTreeMap<IdentKey, ir::statement_values::BoundValue>,
+}
+
+impl std::fmt::Debug for ValuesAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValuesAt")
+            .field("position", &self.position)
+            .field("own", &self.own)
+            .field("bound", &self.bound)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ir::statement_values::ValuesHeld for ValuesAt {
+    fn text(&self, variable: &ir::statement_values::ReadVariable) -> Option<String> {
+        let (session, key) = variable;
+        let scope = match session {
+            true => VariableScope::Session,
+            false => self
+                .session_variables
+                .scope(key.as_str(), false, self.own, || {
+                    self.declared.scope_at(key, self.position)
+                }),
+        };
+        // A session variable is read by its own form alone.
+        let held = match *session == (scope == VariableScope::Session) {
+            true => self
+                .keys
+                .variables
+                .id(&(scope, key.clone()))
+                .and_then(|id| (self.text)(VarId(id))),
+            false => None,
+        };
+        held.or_else(|| self.marked.get(variable).cloned())
+    }
+
+    fn bound(&self, marker: &IdentKey) -> Option<ir::statement_values::BoundValue> {
+        self.bound.get(marker).cloned()
+    }
+}
+
 impl ScriptPrepass {
     /// Each call of a routine the script creates, `called` giving the
     /// routines the calls of the statement at each step run: the span of
@@ -237,6 +292,37 @@ impl ScriptPrepass {
         };
         let id = self.static_keys.variables.id(&(scope, key.clone()))?;
         Some(VarId(id))
+    }
+
+    /// [`Self::values_at`], each text looked up where it is asked for: `text`
+    /// and `set` answer for as long as the values live.
+    pub fn values_asked_at(
+        &self,
+        position: u32,
+        text: impl Fn(VarId) -> Option<String> + 'static,
+        set: impl Fn(VarId) -> bool,
+        bound: &std::collections::BTreeMap<IdentKey, ir::statement_values::BoundValue>,
+    ) -> ValuesAt {
+        let own = self.scope_at(position);
+        let is_set = |key: &IdentKey| {
+            let scope = self.scope_read_at(key, position, own);
+            self.static_keys
+                .variables
+                .id(&(scope, key.clone()))
+                .is_some_and(|id| set(VarId(id)))
+        };
+        let mut marked = std::collections::BTreeMap::new();
+        let bound = self.markers_at(bound, position, is_set, &mut marked);
+        ValuesAt {
+            position,
+            own,
+            session_variables: self.session_variables,
+            declared: std::sync::Arc::clone(&self.declared),
+            keys: std::sync::Arc::clone(&self.static_keys),
+            text: Box::new(text),
+            marked,
+            bound,
+        }
     }
 
     /// The values of `bound`, those the caller binds to markers, that the

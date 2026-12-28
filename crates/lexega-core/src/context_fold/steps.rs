@@ -35,12 +35,14 @@ pub struct TextSteps {
 
 /// The texts a script's statements run whose statements a reading along
 /// the paths reads ([`TextSteps`]), in order, each also found by the
-/// address of its text.
+/// address of its text and by what it is.
 #[derive(Debug, Clone, Default)]
 pub struct TextReadings {
     list: Vec<TextSteps>,
     /// The first of `list` each text's address finds.
     by_address: std::collections::HashMap<usize, usize>,
+    /// The places in `list`, by what each text is.
+    by_place: Vec<usize>,
 }
 
 impl TextReadings {
@@ -51,7 +53,25 @@ impl TextReadings {
                 .entry(text.body.text.as_ptr() as usize)
                 .or_insert(at);
         }
-        TextReadings { list, by_address }
+        let mut by_place: Vec<usize> = (0..list.len()).collect();
+        by_place.sort_by_key(|at| list.get(*at).map(|text| &text.place));
+        TextReadings {
+            list,
+            by_address,
+            by_place,
+        }
+    }
+
+    /// The first text that is `place`.
+    pub fn placed(&self, place: &TextPlace) -> Option<&TextSteps> {
+        let text = |at: &usize| self.list.get(*at);
+        let first = self
+            .by_place
+            .partition_point(|at| text(at).is_some_and(|text| text.place < *place));
+        self.by_place
+            .get(first)
+            .and_then(text)
+            .filter(|text| text.place == *place)
     }
 
     /// The statements of the text whose body's text is `text`: that very

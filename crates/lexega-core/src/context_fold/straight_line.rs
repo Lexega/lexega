@@ -81,7 +81,7 @@ struct LineState {
     /// where its statement starts.
     owners: im::OrdMap<u32, Arc<PathSession>>,
     /// Each variable set before, with what it holds.
-    variables: BTreeMap<VarId, Held>,
+    variables: im::OrdMap<VarId, Held>,
     /// The bodies the statements before put in force.
     hooks: Hooks,
     /// The child jobs running that may change the session.
@@ -453,16 +453,13 @@ impl<'p> Lines<'p> {
                 .key(id.0)
                 .is_some_and(|(scope, _)| *scope == VariableScope::Session)
         };
-        for (id, held) in state.variables.iter_mut() {
-            if changes.every_variable
-                || changes.variables.contains(id)
-                || (changes.session_variables && is_session(id))
-            {
-                *held = Held::NotKnown;
-            }
+        let mut changed: Vec<VarId> = changes.variables.iter().copied().collect();
+        if changes.every_variable || changes.session_variables {
+            let set = state.variables.keys();
+            changed.extend(set.filter(|id| changes.every_variable || is_session(id)));
         }
-        for id in &changes.variables {
-            state.variables.entry(*id).or_insert(Held::NotKnown);
+        for id in changed {
+            state.variables.insert(id, Held::NotKnown);
         }
         state.hooks = state.hooks.or(changes.hooks);
         for job in &changes.jobs {
@@ -1087,13 +1084,14 @@ impl facts::reasoning::ScriptFold for StraightLineFold {
     }
 
     fn enter_statement(&self, position: u32) -> StatementValues {
-        let (texts, bound) = values_in(
-            &self.prepass,
-            &self.bound,
-            self.state_at(position),
+        let variables = self.state_at(position).variables.clone();
+        let held = variables.clone();
+        StatementValues::enter(self.prepass.values_asked_at(
             position,
-        );
-        StatementValues::enter(KnownValues { texts, bound })
+            move |id| held.get(&id).and_then(Held::text),
+            |id| variables.contains_key(&id),
+            &self.bound,
+        ))
     }
 
     fn readings_of(&self, _span: Span) -> Vec<facts::reasoning::Reading> {
