@@ -553,6 +553,24 @@ pub enum LogicalChainOperator {
     And,
 }
 
+impl LogicalChainOperator {
+    /// The operator between two operands that means the same.
+    pub(crate) fn written_alone(self) -> BinaryOperator {
+        match self {
+            Self::Or => BinaryOperator::Or,
+            Self::And => BinaryOperator::And,
+        }
+    }
+}
+
+/// An operator written before its one operand ([`AstExpr::prefix_operation`]).
+#[derive(Debug, Clone, Copy)]
+pub struct AstPrefixOperation<'a> {
+    pub operator: BinaryOperator,
+    pub syntax_id: crate::syntax::SyntaxBinaryOpId,
+    pub operand: &'a AstExpr,
+}
+
 /// An operator between two operands of an [`AstExpr::OperatorChain`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AstChainOperator {
@@ -711,6 +729,122 @@ pub enum BinaryOperator {
     MemberOf,
     /// A cast to `BINARY`: the prefix `BINARY`, with an empty left operand
     BinaryCast,
+
+    // PostgreSQL's operators with no variant of their own
+    /// Delete at a JSON path: `#-`
+    JsonDeletePath,
+    /// An operator between two operands, by its name: `<<=`, `-|-`, one an
+    /// extension defines
+    Other(OperatorName),
+    /// An operator before its operand, by its name (`!!`, `||/`), with an
+    /// empty left operand
+    OtherPrefix(OperatorName),
+}
+
+/// The name of an operator, as written: up to 15 of the 17 characters
+/// PostgreSQL writes one in, each a digit of the number held.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OperatorName(u64);
+
+impl OperatorName {
+    const CHARACTERS: &'static str = "+-*/<>=~!@#%^&|`?";
+
+    /// The operator written as `text`; `None` for other text, and for a
+    /// longer one.
+    pub fn of(text: &str) -> Option<Self> {
+        let mut held = 0u64;
+        for c in text.chars().rev() {
+            let digit = Self::CHARACTERS.find(c)? as u64 + 1;
+            held = held.checked_mul(Self::BASE)?.checked_add(digit)?;
+        }
+        (held > 0).then_some(Self(held))
+    }
+
+    /// One more than the characters: no digit is 0.
+    const BASE: u64 = 18;
+}
+
+impl std::fmt::Display for OperatorName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut held = self.0;
+        while held > 0 {
+            let digit = (held % Self::BASE) as usize;
+            f.write_str(Self::CHARACTERS.get(digit - 1..digit).unwrap_or_default())?;
+            held /= Self::BASE;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for OperatorName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OperatorName({self})")
+    }
+}
+
+impl BinaryOperator {
+    /// Whether what it joins, or denies, are conditions.
+    pub(crate) fn takes_conditions(self) -> bool {
+        match self {
+            Self::Not | Self::And | Self::Or | Self::LogicalAnd | Self::LogicalOr | Self::Xor => {
+                true
+            }
+            Self::Plus
+            | Self::Minus
+            | Self::Multiply
+            | Self::Divide
+            | Self::Modulo
+            | Self::IntegerDivide
+            | Self::Equal
+            | Self::NotEqual
+            | Self::LessThan
+            | Self::LessThanOrEqual
+            | Self::GreaterThan
+            | Self::GreaterThanOrEqual
+            | Self::NullSafeEqual
+            | Self::Concat
+            | Self::Like
+            | Self::ILike
+            | Self::RLike
+            | Self::Distance
+            | Self::ArrayContains
+            | Self::ArrayContainedBy
+            | Self::ArrayOverlap
+            | Self::JsonField
+            | Self::JsonFieldText
+            | Self::JsonPath
+            | Self::JsonPathText
+            | Self::JsonContains
+            | Self::JsonExists
+            | Self::RegexMatch
+            | Self::RegexMatchI
+            | Self::RegexNotMatch
+            | Self::RegexNotMatchI
+            | Self::LeftShift
+            | Self::RightShift
+            | Self::BitwiseXor
+            | Self::BitwiseXorPg
+            | Self::BitwiseAnd
+            | Self::BitwiseOr
+            | Self::Exponent
+            | Self::BitwiseNot
+            | Self::Positive
+            | Self::Assign
+            | Self::QueryMatch
+            | Self::JsonExistsAny
+            | Self::JsonExistsAll
+            | Self::StartsWith
+            | Self::Overlaps
+            | Self::SquareRoot
+            | Self::AbsoluteValue
+            | Self::SoundsLike
+            | Self::MemberOf
+            | Self::BinaryCast
+            | Self::JsonDeletePath
+            | Self::Other(_)
+            | Self::OtherPrefix(_) => false,
+        }
+    }
 }
 
 /// What an `IS [NOT]` predicate tests ([`AstExpr::IsPredicate`]).
@@ -957,16 +1091,14 @@ pub enum AstExpr {
         right: Box<AstExpr>,
         span: Span,
     },
-    /// Flattened chain of OR or AND expressions.
-    /// Used to represent long chains like `a OR b OR c OR d ...` without deep nesting.
-    /// This prevents stack overflow when walking expressions with 100s of OR/AND conditions.
+    /// A run of three or more operands joined by `OR` (MySQL's `||` among
+    /// them), or by `AND` (`&&`), however long: a walk of it is no deeper
+    /// than one of a single condition. Two operands are a
+    /// [`AstExpr::BinaryOp`].
     ///
-    /// Invariants:
-    /// - `operands.len() >= 2` (otherwise would be a single expression)
-    /// - `operator_syntax_ids.len() == operands.len() - 1` (one operator between each pair)
+    /// `operator_syntax_ids` holds one operator between each pair.
     LogicalChain {
         node_id: crate::ast::NodeId,
-        /// The operator type (must be Or or And)
         operator: LogicalChainOperator,
         /// The operands in left-to-right order
         operands: Vec<Box<AstExpr>>,
@@ -1771,7 +1903,919 @@ pub enum JinjaBody {
     Unparsed(Span),
 }
 
+/// A `*` of a select list, which gives several columns ([`AstExpr::as_star`]).
+#[derive(Debug, Clone, Copy)]
+pub struct AstStar<'a> {
+    pub of: AstStarOf<'a>,
+    pub exclude: Option<&'a AstExclude>,
+    pub replace: Option<&'a AstReplace>,
+    pub rename: Option<&'a AstRename>,
+    pub span: Span,
+}
+
+/// Whose columns a `*` gives.
+#[derive(Debug, Clone, Copy)]
+pub enum AstStarOf<'a> {
+    /// `*`: those of every source.
+    Sources,
+    /// `t.*`: those of the source named.
+    Named(&'a AstObjectRef),
+    /// `(expr).*`: the fields of a value.
+    Value(&'a AstExpr),
+}
+
+/// What an expression names a part of, or writes in parentheses
+/// ([`AstExpr::accessed`]).
+#[derive(Debug, Clone, Copy)]
+pub struct AstAccess<'a> {
+    pub base: &'a AstExpr,
+    /// The field of `base` it names, as written; `None` for an element or a slice
+    /// of an array, and for `base` itself in parentheses.
+    pub field: Option<Span>,
+}
+
+/// An expression that is one literal or one name ([`AstExpr::written`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstWritten<'a> {
+    Literal(&'a AstLiteral),
+    /// A bare or qualified name: a column, or a variable the dialect writes
+    /// as one (`v`, `@v`).
+    Name(&'a AstColumnRef),
+    /// A variable or a parameter the dialect marks: `:v`, `$v`, `$1`, `?`.
+    Variable,
+}
+
 impl AstExpr {
+    /// The query this expression is, in parentheses or not.
+    pub fn query(&self) -> Option<&AstStmt> {
+        match self {
+            AstExpr::ScalarSubquery { subquery, .. } | AstExpr::SubqueryArg { subquery, .. } => {
+                Some(subquery)
+            }
+            AstExpr::Parenthesized { expr, .. } => expr.query(),
+            AstExpr::JinjaPlaceholder { .. }
+            | AstExpr::DbtRef { .. }
+            | AstExpr::DbtSource { .. }
+            | AstExpr::DbtVar { .. }
+            | AstExpr::DbtConfig { .. }
+            | AstExpr::DbtThis { .. }
+            | AstExpr::PositionRef { .. }
+            | AstExpr::InList { .. }
+            | AstExpr::InUnnest { .. }
+            | AstExpr::GraphMatch { .. }
+            | AstExpr::IdentifierName { .. }
+            | AstExpr::Case { .. }
+            | AstExpr::InSubquery { .. }
+            | AstExpr::BinaryOp { .. }
+            | AstExpr::LogicalChain { .. }
+            | AstExpr::OperatorChain { .. }
+            | AstExpr::ExistsSubquery { .. }
+            | AstExpr::Spread { .. }
+            | AstExpr::Array { .. }
+            | AstExpr::Object { .. }
+            | AstExpr::WindowFn { .. }
+            | AstExpr::WindowExpr { .. }
+            | AstExpr::TvfWithSchema { .. }
+            | AstExpr::QuantifiedSubquery { .. }
+            | AstExpr::QuantifiedArray { .. }
+            | AstExpr::QualifiedStar { .. }
+            | AstExpr::UnqualifiedStar { .. }
+            | AstExpr::Prior { .. }
+            | AstExpr::ConnectByRoot { .. }
+            | AstExpr::IsNull { .. }
+            | AstExpr::IsPredicate { .. }
+            | AstExpr::IsDistinctFrom { .. }
+            | AstExpr::Like { .. }
+            | AstExpr::SimilarTo { .. }
+            | AstExpr::Cast { .. }
+            | AstExpr::TryCast { .. }
+            | AstExpr::SafeCast { .. }
+            | AstExpr::TypeCast { .. }
+            | AstExpr::Extract { .. }
+            | AstExpr::Position { .. }
+            | AstExpr::MatchAgainst { .. }
+            | AstExpr::FullTextPredicate { .. }
+            | AstExpr::Trim { .. }
+            | AstExpr::Substring { .. }
+            | AstExpr::Collate { .. }
+            | AstExpr::Between { .. }
+            | AstExpr::FunctionCall { .. }
+            | AstExpr::RowConstructor { .. }
+            | AstExpr::ArraySubscript { .. }
+            | AstExpr::ArraySlice { .. }
+            | AstExpr::ObjectFieldColon { .. }
+            | AstExpr::ObjectFieldBracket { .. }
+            | AstExpr::ObjectFieldDot { .. }
+            | AstExpr::MethodCall { .. }
+            | AstExpr::NextValueFor { .. }
+            | AstExpr::StaticMethodCall { .. }
+            | AstExpr::QualifiedStarFromExpr { .. }
+            | AstExpr::JinjaConditional { .. }
+            | AstExpr::AtTimeZone { .. }
+            | AstExpr::TypedStringLiteral { .. }
+            | AstExpr::Error { .. }
+            | AstExpr::Literal { .. }
+            | AstExpr::Ident { .. }
+            | AstExpr::Placeholder { .. }
+            | AstExpr::ScriptingVarRef { .. }
+            | AstExpr::SessionVarRef { .. } => None,
+        }
+    }
+
+    /// The operation this expression is, where its operator is written before
+    /// its operand: `NOT a`, `-a`, `~a`. The parser gives such a
+    /// [`AstExpr::BinaryOp`] a literal of no text as its left operand; the
+    /// `AND b` a template adds to a condition has a placeholder there.
+    pub fn prefix_operation(&self) -> Option<AstPrefixOperation<'_>> {
+        let AstExpr::BinaryOp {
+            left,
+            operator,
+            syntax_id,
+            right,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let AstExpr::Literal { literal, .. } = left.as_ref() else {
+            return None;
+        };
+        let at = literal.span();
+        (at.start == at.end).then_some(AstPrefixOperation {
+            operator: *operator,
+            syntax_id: *syntax_id,
+            operand: right,
+        })
+    }
+
+    /// The integer of a position of the select list, an integer written
+    /// alone as a `GROUP BY` key; a `$1` is none.
+    pub fn select_position(&self) -> Option<Span> {
+        let AstExpr::PositionRef {
+            qualifier: None,
+            dollar_span,
+            index_span,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        (dollar_span.start == dollar_span.end).then_some(*index_span)
+    }
+
+    /// The elements of a parenthesised list `(a, b)`.
+    pub fn list_elements(&self) -> Option<&[AstExpr]> {
+        let AstExpr::RowConstructor { elements, .. } = self else {
+            return None;
+        };
+        Some(elements)
+    }
+
+    /// The name of the collation written over the whole expression, `a
+    /// COLLATE "C"`, parentheses around it left out.
+    pub fn collation(&self) -> Option<Span> {
+        match self {
+            AstExpr::Collate { collation, .. } => Some(*collation),
+            AstExpr::Parenthesized { expr, .. } => expr.collation(),
+            AstExpr::JinjaPlaceholder { .. }
+            | AstExpr::DbtRef { .. }
+            | AstExpr::DbtSource { .. }
+            | AstExpr::DbtVar { .. }
+            | AstExpr::DbtConfig { .. }
+            | AstExpr::DbtThis { .. }
+            | AstExpr::PositionRef { .. }
+            | AstExpr::InList { .. }
+            | AstExpr::InUnnest { .. }
+            | AstExpr::GraphMatch { .. }
+            | AstExpr::IdentifierName { .. }
+            | AstExpr::Case { .. }
+            | AstExpr::InSubquery { .. }
+            | AstExpr::BinaryOp { .. }
+            | AstExpr::LogicalChain { .. }
+            | AstExpr::OperatorChain { .. }
+            | AstExpr::ExistsSubquery { .. }
+            | AstExpr::Spread { .. }
+            | AstExpr::Array { .. }
+            | AstExpr::Object { .. }
+            | AstExpr::WindowFn { .. }
+            | AstExpr::WindowExpr { .. }
+            | AstExpr::TvfWithSchema { .. }
+            | AstExpr::QuantifiedSubquery { .. }
+            | AstExpr::QuantifiedArray { .. }
+            | AstExpr::QualifiedStar { .. }
+            | AstExpr::UnqualifiedStar { .. }
+            | AstExpr::Prior { .. }
+            | AstExpr::ConnectByRoot { .. }
+            | AstExpr::IsNull { .. }
+            | AstExpr::IsPredicate { .. }
+            | AstExpr::IsDistinctFrom { .. }
+            | AstExpr::Like { .. }
+            | AstExpr::SimilarTo { .. }
+            | AstExpr::Cast { .. }
+            | AstExpr::TryCast { .. }
+            | AstExpr::SafeCast { .. }
+            | AstExpr::TypeCast { .. }
+            | AstExpr::Extract { .. }
+            | AstExpr::Position { .. }
+            | AstExpr::MatchAgainst { .. }
+            | AstExpr::FullTextPredicate { .. }
+            | AstExpr::Trim { .. }
+            | AstExpr::Substring { .. }
+            | AstExpr::Between { .. }
+            | AstExpr::FunctionCall { .. }
+            | AstExpr::ScalarSubquery { .. }
+            | AstExpr::SubqueryArg { .. }
+            | AstExpr::RowConstructor { .. }
+            | AstExpr::ArraySubscript { .. }
+            | AstExpr::ArraySlice { .. }
+            | AstExpr::ObjectFieldColon { .. }
+            | AstExpr::ObjectFieldBracket { .. }
+            | AstExpr::ObjectFieldDot { .. }
+            | AstExpr::MethodCall { .. }
+            | AstExpr::NextValueFor { .. }
+            | AstExpr::StaticMethodCall { .. }
+            | AstExpr::QualifiedStarFromExpr { .. }
+            | AstExpr::JinjaConditional { .. }
+            | AstExpr::AtTimeZone { .. }
+            | AstExpr::TypedStringLiteral { .. }
+            | AstExpr::Error { .. }
+            | AstExpr::Literal { .. }
+            | AstExpr::Ident { .. }
+            | AstExpr::Placeholder { .. }
+            | AstExpr::ScriptingVarRef { .. }
+            | AstExpr::SessionVarRef { .. } => None,
+        }
+    }
+
+    /// Whether the parser did not read the expression.
+    pub fn is_unread(&self) -> bool {
+        match self {
+            AstExpr::Error { .. } => true,
+            AstExpr::Ident { .. }
+            | AstExpr::Literal { .. }
+            | AstExpr::Placeholder { .. }
+            | AstExpr::JinjaPlaceholder { .. }
+            | AstExpr::DbtRef { .. }
+            | AstExpr::DbtSource { .. }
+            | AstExpr::DbtVar { .. }
+            | AstExpr::DbtConfig { .. }
+            | AstExpr::DbtThis { .. }
+            | AstExpr::PositionRef { .. }
+            | AstExpr::InList { .. }
+            | AstExpr::InUnnest { .. }
+            | AstExpr::GraphMatch { .. }
+            | AstExpr::IdentifierName { .. }
+            | AstExpr::Case { .. }
+            | AstExpr::InSubquery { .. }
+            | AstExpr::BinaryOp { .. }
+            | AstExpr::LogicalChain { .. }
+            | AstExpr::OperatorChain { .. }
+            | AstExpr::ExistsSubquery { .. }
+            | AstExpr::Spread { .. }
+            | AstExpr::Array { .. }
+            | AstExpr::Object { .. }
+            | AstExpr::WindowFn { .. }
+            | AstExpr::WindowExpr { .. }
+            | AstExpr::TvfWithSchema { .. }
+            | AstExpr::QuantifiedSubquery { .. }
+            | AstExpr::QuantifiedArray { .. }
+            | AstExpr::ScriptingVarRef { .. }
+            | AstExpr::SessionVarRef { .. }
+            | AstExpr::QualifiedStar { .. }
+            | AstExpr::UnqualifiedStar { .. }
+            | AstExpr::Prior { .. }
+            | AstExpr::ConnectByRoot { .. }
+            | AstExpr::IsNull { .. }
+            | AstExpr::IsPredicate { .. }
+            | AstExpr::IsDistinctFrom { .. }
+            | AstExpr::Like { .. }
+            | AstExpr::SimilarTo { .. }
+            | AstExpr::Cast { .. }
+            | AstExpr::TryCast { .. }
+            | AstExpr::SafeCast { .. }
+            | AstExpr::TypeCast { .. }
+            | AstExpr::Extract { .. }
+            | AstExpr::Position { .. }
+            | AstExpr::MatchAgainst { .. }
+            | AstExpr::FullTextPredicate { .. }
+            | AstExpr::Trim { .. }
+            | AstExpr::Substring { .. }
+            | AstExpr::Collate { .. }
+            | AstExpr::Between { .. }
+            | AstExpr::FunctionCall { .. }
+            | AstExpr::ScalarSubquery { .. }
+            | AstExpr::SubqueryArg { .. }
+            | AstExpr::Parenthesized { .. }
+            | AstExpr::RowConstructor { .. }
+            | AstExpr::ArraySubscript { .. }
+            | AstExpr::ArraySlice { .. }
+            | AstExpr::ObjectFieldColon { .. }
+            | AstExpr::ObjectFieldBracket { .. }
+            | AstExpr::ObjectFieldDot { .. }
+            | AstExpr::MethodCall { .. }
+            | AstExpr::NextValueFor { .. }
+            | AstExpr::StaticMethodCall { .. }
+            | AstExpr::QualifiedStarFromExpr { .. }
+            | AstExpr::JinjaConditional { .. }
+            | AstExpr::AtTimeZone { .. }
+            | AstExpr::TypedStringLiteral { .. } => false,
+        }
+    }
+
+    /// The type's name and the string of a literal written with its type, `DATE
+    /// '2024-01-15'`.
+    pub fn typed_literal(&self) -> Option<(Span, Span)> {
+        let AstExpr::TypedStringLiteral {
+            type_name_span,
+            value_span,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some((*type_name_span, *value_span))
+    }
+
+    /// The literal or the name this expression is, parentheses around it left
+    /// out. `None` for any other.
+    pub fn written(&self) -> Option<AstWritten<'_>> {
+        match self {
+            AstExpr::Literal { literal, .. } => Some(AstWritten::Literal(literal)),
+            AstExpr::Ident { column_ref, .. } => Some(AstWritten::Name(column_ref)),
+            AstExpr::Placeholder { .. }
+            | AstExpr::ScriptingVarRef { .. }
+            | AstExpr::SessionVarRef { .. } => Some(AstWritten::Variable),
+            AstExpr::Parenthesized { expr, .. } => expr.written(),
+            AstExpr::JinjaPlaceholder { .. }
+            | AstExpr::DbtRef { .. }
+            | AstExpr::DbtSource { .. }
+            | AstExpr::DbtVar { .. }
+            | AstExpr::DbtConfig { .. }
+            | AstExpr::DbtThis { .. }
+            | AstExpr::PositionRef { .. }
+            | AstExpr::InList { .. }
+            | AstExpr::InUnnest { .. }
+            | AstExpr::GraphMatch { .. }
+            | AstExpr::IdentifierName { .. }
+            | AstExpr::Case { .. }
+            | AstExpr::InSubquery { .. }
+            | AstExpr::BinaryOp { .. }
+            | AstExpr::LogicalChain { .. }
+            | AstExpr::OperatorChain { .. }
+            | AstExpr::ExistsSubquery { .. }
+            | AstExpr::Spread { .. }
+            | AstExpr::Array { .. }
+            | AstExpr::Object { .. }
+            | AstExpr::WindowFn { .. }
+            | AstExpr::WindowExpr { .. }
+            | AstExpr::TvfWithSchema { .. }
+            | AstExpr::QuantifiedSubquery { .. }
+            | AstExpr::QuantifiedArray { .. }
+            | AstExpr::QualifiedStar { .. }
+            | AstExpr::UnqualifiedStar { .. }
+            | AstExpr::Prior { .. }
+            | AstExpr::ConnectByRoot { .. }
+            | AstExpr::IsNull { .. }
+            | AstExpr::IsPredicate { .. }
+            | AstExpr::IsDistinctFrom { .. }
+            | AstExpr::Like { .. }
+            | AstExpr::SimilarTo { .. }
+            | AstExpr::Cast { .. }
+            | AstExpr::TryCast { .. }
+            | AstExpr::SafeCast { .. }
+            | AstExpr::TypeCast { .. }
+            | AstExpr::Extract { .. }
+            | AstExpr::Position { .. }
+            | AstExpr::MatchAgainst { .. }
+            | AstExpr::FullTextPredicate { .. }
+            | AstExpr::Trim { .. }
+            | AstExpr::Substring { .. }
+            | AstExpr::Collate { .. }
+            | AstExpr::Between { .. }
+            | AstExpr::FunctionCall { .. }
+            | AstExpr::ScalarSubquery { .. }
+            | AstExpr::SubqueryArg { .. }
+            | AstExpr::RowConstructor { .. }
+            | AstExpr::ArraySubscript { .. }
+            | AstExpr::ArraySlice { .. }
+            | AstExpr::ObjectFieldColon { .. }
+            | AstExpr::ObjectFieldBracket { .. }
+            | AstExpr::ObjectFieldDot { .. }
+            | AstExpr::MethodCall { .. }
+            | AstExpr::NextValueFor { .. }
+            | AstExpr::StaticMethodCall { .. }
+            | AstExpr::QualifiedStarFromExpr { .. }
+            | AstExpr::JinjaConditional { .. }
+            | AstExpr::AtTimeZone { .. }
+            | AstExpr::TypedStringLiteral { .. }
+            | AstExpr::Error { .. } => None,
+        }
+    }
+
+    /// The names this condition holds only with a value in: `a` of `a IS NOT
+    /// NULL`, alone or beside others that an `AND` joins to it.
+    pub fn names_not_null(&self) -> Vec<&AstColumnRef> {
+        match self {
+            AstExpr::Parenthesized { expr, .. } => expr.names_not_null(),
+            AstExpr::IsNull { expr, not_span, .. } => match (not_span, expr.written()) {
+                (Some(_), Some(AstWritten::Name(name))) => vec![name],
+                (Some(_), Some(AstWritten::Literal(_) | AstWritten::Variable) | None)
+                | (None, _) => Vec::new(),
+            },
+            AstExpr::LogicalChain {
+                operator, operands, ..
+            } => match operator {
+                LogicalChainOperator::And => {
+                    let of_each = operands.iter().flat_map(|operand| operand.names_not_null());
+                    of_each.collect()
+                }
+                LogicalChainOperator::Or => Vec::new(),
+            },
+            AstExpr::BinaryOp {
+                left,
+                operator: BinaryOperator::And,
+                right,
+                ..
+            } => {
+                let mut names = left.names_not_null();
+                names.extend(right.names_not_null());
+                names
+            }
+            AstExpr::BinaryOp { .. }
+            | AstExpr::Ident { .. }
+            | AstExpr::Literal { .. }
+            | AstExpr::Placeholder { .. }
+            | AstExpr::JinjaPlaceholder { .. }
+            | AstExpr::DbtRef { .. }
+            | AstExpr::DbtSource { .. }
+            | AstExpr::DbtVar { .. }
+            | AstExpr::DbtConfig { .. }
+            | AstExpr::DbtThis { .. }
+            | AstExpr::PositionRef { .. }
+            | AstExpr::InList { .. }
+            | AstExpr::InUnnest { .. }
+            | AstExpr::GraphMatch { .. }
+            | AstExpr::IdentifierName { .. }
+            | AstExpr::Case { .. }
+            | AstExpr::InSubquery { .. }
+            | AstExpr::OperatorChain { .. }
+            | AstExpr::ExistsSubquery { .. }
+            | AstExpr::Spread { .. }
+            | AstExpr::Array { .. }
+            | AstExpr::Object { .. }
+            | AstExpr::WindowFn { .. }
+            | AstExpr::WindowExpr { .. }
+            | AstExpr::TvfWithSchema { .. }
+            | AstExpr::QuantifiedSubquery { .. }
+            | AstExpr::QuantifiedArray { .. }
+            | AstExpr::ScriptingVarRef { .. }
+            | AstExpr::SessionVarRef { .. }
+            | AstExpr::QualifiedStar { .. }
+            | AstExpr::UnqualifiedStar { .. }
+            | AstExpr::Prior { .. }
+            | AstExpr::ConnectByRoot { .. }
+            | AstExpr::IsPredicate { .. }
+            | AstExpr::IsDistinctFrom { .. }
+            | AstExpr::Like { .. }
+            | AstExpr::SimilarTo { .. }
+            | AstExpr::Cast { .. }
+            | AstExpr::TryCast { .. }
+            | AstExpr::SafeCast { .. }
+            | AstExpr::TypeCast { .. }
+            | AstExpr::Extract { .. }
+            | AstExpr::Position { .. }
+            | AstExpr::MatchAgainst { .. }
+            | AstExpr::FullTextPredicate { .. }
+            | AstExpr::Trim { .. }
+            | AstExpr::Substring { .. }
+            | AstExpr::Collate { .. }
+            | AstExpr::Between { .. }
+            | AstExpr::FunctionCall { .. }
+            | AstExpr::ScalarSubquery { .. }
+            | AstExpr::SubqueryArg { .. }
+            | AstExpr::RowConstructor { .. }
+            | AstExpr::MethodCall { .. }
+            | AstExpr::NextValueFor { .. }
+            | AstExpr::StaticMethodCall { .. }
+            | AstExpr::QualifiedStarFromExpr { .. }
+            | AstExpr::JinjaConditional { .. }
+            | AstExpr::AtTimeZone { .. }
+            | AstExpr::TypedStringLiteral { .. }
+            | AstExpr::Error { .. }
+            | AstExpr::ArraySubscript { .. }
+            | AstExpr::ArraySlice { .. }
+            | AstExpr::ObjectFieldColon { .. }
+            | AstExpr::ObjectFieldDot { .. }
+            | AstExpr::ObjectFieldBracket { .. } => Vec::new(),
+        }
+    }
+
+    /// The value this expression casts, however the cast is written.
+    pub fn cast_value(&self) -> Option<&AstExpr> {
+        match self {
+            AstExpr::Cast { expr, .. }
+            | AstExpr::TypeCast { expr, .. }
+            | AstExpr::TryCast { expr, .. }
+            | AstExpr::SafeCast { expr, .. } => Some(expr),
+            AstExpr::Ident { .. }
+            | AstExpr::Literal { .. }
+            | AstExpr::Placeholder { .. }
+            | AstExpr::JinjaPlaceholder { .. }
+            | AstExpr::DbtRef { .. }
+            | AstExpr::DbtSource { .. }
+            | AstExpr::DbtVar { .. }
+            | AstExpr::DbtConfig { .. }
+            | AstExpr::DbtThis { .. }
+            | AstExpr::PositionRef { .. }
+            | AstExpr::InList { .. }
+            | AstExpr::InUnnest { .. }
+            | AstExpr::GraphMatch { .. }
+            | AstExpr::IdentifierName { .. }
+            | AstExpr::Case { .. }
+            | AstExpr::InSubquery { .. }
+            | AstExpr::BinaryOp { .. }
+            | AstExpr::LogicalChain { .. }
+            | AstExpr::OperatorChain { .. }
+            | AstExpr::ExistsSubquery { .. }
+            | AstExpr::Spread { .. }
+            | AstExpr::Array { .. }
+            | AstExpr::Object { .. }
+            | AstExpr::WindowFn { .. }
+            | AstExpr::WindowExpr { .. }
+            | AstExpr::TvfWithSchema { .. }
+            | AstExpr::QuantifiedSubquery { .. }
+            | AstExpr::QuantifiedArray { .. }
+            | AstExpr::ScriptingVarRef { .. }
+            | AstExpr::SessionVarRef { .. }
+            | AstExpr::QualifiedStar { .. }
+            | AstExpr::UnqualifiedStar { .. }
+            | AstExpr::Prior { .. }
+            | AstExpr::ConnectByRoot { .. }
+            | AstExpr::IsNull { .. }
+            | AstExpr::IsPredicate { .. }
+            | AstExpr::IsDistinctFrom { .. }
+            | AstExpr::Like { .. }
+            | AstExpr::SimilarTo { .. }
+            | AstExpr::Extract { .. }
+            | AstExpr::Position { .. }
+            | AstExpr::MatchAgainst { .. }
+            | AstExpr::FullTextPredicate { .. }
+            | AstExpr::Trim { .. }
+            | AstExpr::Substring { .. }
+            | AstExpr::Collate { .. }
+            | AstExpr::Between { .. }
+            | AstExpr::FunctionCall { .. }
+            | AstExpr::ScalarSubquery { .. }
+            | AstExpr::SubqueryArg { .. }
+            | AstExpr::RowConstructor { .. }
+            | AstExpr::MethodCall { .. }
+            | AstExpr::NextValueFor { .. }
+            | AstExpr::StaticMethodCall { .. }
+            | AstExpr::QualifiedStarFromExpr { .. }
+            | AstExpr::JinjaConditional { .. }
+            | AstExpr::AtTimeZone { .. }
+            | AstExpr::TypedStringLiteral { .. }
+            | AstExpr::Error { .. }
+            | AstExpr::Parenthesized { .. }
+            | AstExpr::ArraySubscript { .. }
+            | AstExpr::ArraySlice { .. }
+            | AstExpr::ObjectFieldColon { .. }
+            | AstExpr::ObjectFieldDot { .. }
+            | AstExpr::ObjectFieldBracket { .. } => None,
+        }
+    }
+
+    /// Where the literal this expression is, or casts, is written: the string
+    /// of one written with its type (`TIMESTAMP '…'`). Parentheses are left
+    /// out.
+    pub fn literal_span(&self) -> Option<Span> {
+        if let Some((_, value)) = self.typed_literal() {
+            return Some(value);
+        }
+        if let Some(value) = self.cast_value() {
+            return value.literal_span();
+        }
+        match self.written()? {
+            AstWritten::Literal(literal) => Some(literal.span()),
+            AstWritten::Name(_) | AstWritten::Variable => None,
+        }
+    }
+
+    /// What this expression names a part of: an element or a slice of an array, a
+    /// field of an object; or writes in parentheses. `None` for any other.
+    pub fn accessed(&self) -> Option<AstAccess<'_>> {
+        let part = |base, field| Some(AstAccess { base, field });
+        match self {
+            AstExpr::Parenthesized { expr, .. } => part(expr, None),
+            AstExpr::ArraySubscript { base, .. } | AstExpr::ArraySlice { base, .. } => {
+                part(base, None)
+            }
+            AstExpr::ObjectFieldColon {
+                base, field_span, ..
+            }
+            | AstExpr::ObjectFieldDot {
+                base, field_span, ..
+            } => part(base, Some(*field_span)),
+            AstExpr::ObjectFieldBracket { base, field, .. } => part(base, Some(field.span())),
+            AstExpr::Ident { .. }
+            | AstExpr::Literal { .. }
+            | AstExpr::Placeholder { .. }
+            | AstExpr::JinjaPlaceholder { .. }
+            | AstExpr::DbtRef { .. }
+            | AstExpr::DbtSource { .. }
+            | AstExpr::DbtVar { .. }
+            | AstExpr::DbtConfig { .. }
+            | AstExpr::DbtThis { .. }
+            | AstExpr::PositionRef { .. }
+            | AstExpr::InList { .. }
+            | AstExpr::InUnnest { .. }
+            | AstExpr::GraphMatch { .. }
+            | AstExpr::IdentifierName { .. }
+            | AstExpr::Case { .. }
+            | AstExpr::InSubquery { .. }
+            | AstExpr::BinaryOp { .. }
+            | AstExpr::LogicalChain { .. }
+            | AstExpr::OperatorChain { .. }
+            | AstExpr::ExistsSubquery { .. }
+            | AstExpr::Spread { .. }
+            | AstExpr::Array { .. }
+            | AstExpr::Object { .. }
+            | AstExpr::WindowFn { .. }
+            | AstExpr::WindowExpr { .. }
+            | AstExpr::TvfWithSchema { .. }
+            | AstExpr::QuantifiedSubquery { .. }
+            | AstExpr::QuantifiedArray { .. }
+            | AstExpr::ScriptingVarRef { .. }
+            | AstExpr::SessionVarRef { .. }
+            | AstExpr::QualifiedStar { .. }
+            | AstExpr::UnqualifiedStar { .. }
+            | AstExpr::Prior { .. }
+            | AstExpr::ConnectByRoot { .. }
+            | AstExpr::IsNull { .. }
+            | AstExpr::IsPredicate { .. }
+            | AstExpr::IsDistinctFrom { .. }
+            | AstExpr::Like { .. }
+            | AstExpr::SimilarTo { .. }
+            | AstExpr::Cast { .. }
+            | AstExpr::TryCast { .. }
+            | AstExpr::SafeCast { .. }
+            | AstExpr::TypeCast { .. }
+            | AstExpr::Extract { .. }
+            | AstExpr::Position { .. }
+            | AstExpr::MatchAgainst { .. }
+            | AstExpr::FullTextPredicate { .. }
+            | AstExpr::Trim { .. }
+            | AstExpr::Substring { .. }
+            | AstExpr::Collate { .. }
+            | AstExpr::Between { .. }
+            | AstExpr::FunctionCall { .. }
+            | AstExpr::ScalarSubquery { .. }
+            | AstExpr::SubqueryArg { .. }
+            | AstExpr::RowConstructor { .. }
+            | AstExpr::MethodCall { .. }
+            | AstExpr::NextValueFor { .. }
+            | AstExpr::StaticMethodCall { .. }
+            | AstExpr::QualifiedStarFromExpr { .. }
+            | AstExpr::JinjaConditional { .. }
+            | AstExpr::AtTimeZone { .. }
+            | AstExpr::TypedStringLiteral { .. }
+            | AstExpr::Error { .. } => None,
+        }
+    }
+
+    /// The star this expression is; `None` for one that gives one column.
+    pub fn as_star(&self) -> Option<AstStar<'_>> {
+        if let AstExpr::UnqualifiedStar {
+            exclude,
+            replace,
+            rename,
+            span,
+            node_id: _,
+            star_span: _,
+        } = self
+        {
+            Some(AstStar {
+                of: AstStarOf::Sources,
+                exclude: exclude.as_deref(),
+                replace: replace.as_deref(),
+                rename: rename.as_deref(),
+                span: *span,
+            })
+        } else if let AstExpr::QualifiedStar {
+            qualifier,
+            exclude,
+            replace,
+            rename,
+            span,
+            node_id: _,
+            star_span: _,
+        } = self
+        {
+            Some(AstStar {
+                of: AstStarOf::Named(qualifier),
+                exclude: exclude.as_deref(),
+                replace: replace.as_deref(),
+                rename: rename.as_deref(),
+                span: *span,
+            })
+        } else if let AstExpr::QualifiedStarFromExpr {
+            base,
+            span,
+            node_id: _,
+            star_span: _,
+        } = self
+        {
+            Some(AstStar {
+                of: AstStarOf::Value(base),
+                exclude: None,
+                replace: None,
+                rename: None,
+                span: *span,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// The elements of the array it writes out, parentheses around it left out;
+    /// `None` for any other expression.
+    pub fn array_elements(&self) -> Option<&[AstExpr]> {
+        match self {
+            AstExpr::Array { elements, .. } => Some(elements),
+            AstExpr::Parenthesized { expr, .. } => expr.array_elements(),
+            AstExpr::Ident { .. }
+            | AstExpr::Literal { .. }
+            | AstExpr::Placeholder { .. }
+            | AstExpr::JinjaPlaceholder { .. }
+            | AstExpr::DbtRef { .. }
+            | AstExpr::DbtSource { .. }
+            | AstExpr::DbtVar { .. }
+            | AstExpr::DbtConfig { .. }
+            | AstExpr::DbtThis { .. }
+            | AstExpr::PositionRef { .. }
+            | AstExpr::InList { .. }
+            | AstExpr::InUnnest { .. }
+            | AstExpr::GraphMatch { .. }
+            | AstExpr::IdentifierName { .. }
+            | AstExpr::Case { .. }
+            | AstExpr::InSubquery { .. }
+            | AstExpr::BinaryOp { .. }
+            | AstExpr::LogicalChain { .. }
+            | AstExpr::OperatorChain { .. }
+            | AstExpr::ExistsSubquery { .. }
+            | AstExpr::Spread { .. }
+            | AstExpr::Object { .. }
+            | AstExpr::WindowFn { .. }
+            | AstExpr::WindowExpr { .. }
+            | AstExpr::TvfWithSchema { .. }
+            | AstExpr::QuantifiedSubquery { .. }
+            | AstExpr::QuantifiedArray { .. }
+            | AstExpr::ScriptingVarRef { .. }
+            | AstExpr::SessionVarRef { .. }
+            | AstExpr::QualifiedStar { .. }
+            | AstExpr::UnqualifiedStar { .. }
+            | AstExpr::Prior { .. }
+            | AstExpr::ConnectByRoot { .. }
+            | AstExpr::IsNull { .. }
+            | AstExpr::IsPredicate { .. }
+            | AstExpr::IsDistinctFrom { .. }
+            | AstExpr::Like { .. }
+            | AstExpr::SimilarTo { .. }
+            | AstExpr::Cast { .. }
+            | AstExpr::TryCast { .. }
+            | AstExpr::SafeCast { .. }
+            | AstExpr::TypeCast { .. }
+            | AstExpr::Extract { .. }
+            | AstExpr::Position { .. }
+            | AstExpr::MatchAgainst { .. }
+            | AstExpr::FullTextPredicate { .. }
+            | AstExpr::Trim { .. }
+            | AstExpr::Substring { .. }
+            | AstExpr::Collate { .. }
+            | AstExpr::Between { .. }
+            | AstExpr::FunctionCall { .. }
+            | AstExpr::ScalarSubquery { .. }
+            | AstExpr::SubqueryArg { .. }
+            | AstExpr::RowConstructor { .. }
+            | AstExpr::ArraySubscript { .. }
+            | AstExpr::ArraySlice { .. }
+            | AstExpr::ObjectFieldColon { .. }
+            | AstExpr::ObjectFieldBracket { .. }
+            | AstExpr::ObjectFieldDot { .. }
+            | AstExpr::MethodCall { .. }
+            | AstExpr::NextValueFor { .. }
+            | AstExpr::StaticMethodCall { .. }
+            | AstExpr::QualifiedStarFromExpr { .. }
+            | AstExpr::JinjaConditional { .. }
+            | AstExpr::AtTimeZone { .. }
+            | AstExpr::TypedStringLiteral { .. }
+            | AstExpr::Error { .. } => None,
+        }
+    }
+
+    /// The fields of this expression where it is a BigQuery or Databricks
+    /// struct, `STRUCT('a' AS b, 'c')`, its type written or not.
+    pub fn struct_elements<'e>(&'e self, source: &str) -> Option<Vec<&'e AstExpr>> {
+        let (name, args) = self.function_call()?;
+        let written = source.get(name.start as usize..name.end as usize)?;
+        let word = written.split('<').next().unwrap_or(written).trim();
+        if !word.eq_ignore_ascii_case("STRUCT") {
+            return None;
+        }
+        args.iter()
+            .map(|arg| match arg.as_ref() {
+                AstFunctionArg::Positional(element) => Some(element.as_ref()),
+                AstFunctionArg::AliasedArg { value, .. } => Some(value.as_ref()),
+                AstFunctionArg::Named { .. }
+                | AstFunctionArg::Lambda { .. }
+                | AstFunctionArg::BulkArg { .. }
+                | AstFunctionArg::Unparsed { .. }
+                | AstFunctionArg::Table { .. }
+                | AstFunctionArg::DataType { .. }
+                | AstFunctionArg::NonValue { .. }
+                | AstFunctionArg::Stage { .. }
+                | AstFunctionArg::Introduced { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The name and the arguments of the function call it is.
+    pub fn function_call(&self) -> Option<(Span, &[Box<AstFunctionArg>])> {
+        match self {
+            AstExpr::FunctionCall {
+                func_name, args, ..
+            } => Some((func_name.span, args)),
+            AstExpr::Ident { .. }
+            | AstExpr::Literal { .. }
+            | AstExpr::Placeholder { .. }
+            | AstExpr::JinjaPlaceholder { .. }
+            | AstExpr::DbtRef { .. }
+            | AstExpr::DbtSource { .. }
+            | AstExpr::DbtVar { .. }
+            | AstExpr::DbtConfig { .. }
+            | AstExpr::DbtThis { .. }
+            | AstExpr::PositionRef { .. }
+            | AstExpr::InList { .. }
+            | AstExpr::InUnnest { .. }
+            | AstExpr::GraphMatch { .. }
+            | AstExpr::IdentifierName { .. }
+            | AstExpr::Case { .. }
+            | AstExpr::InSubquery { .. }
+            | AstExpr::BinaryOp { .. }
+            | AstExpr::LogicalChain { .. }
+            | AstExpr::OperatorChain { .. }
+            | AstExpr::ExistsSubquery { .. }
+            | AstExpr::Spread { .. }
+            | AstExpr::Array { .. }
+            | AstExpr::Object { .. }
+            | AstExpr::WindowFn { .. }
+            | AstExpr::WindowExpr { .. }
+            | AstExpr::TvfWithSchema { .. }
+            | AstExpr::QuantifiedSubquery { .. }
+            | AstExpr::QuantifiedArray { .. }
+            | AstExpr::ScriptingVarRef { .. }
+            | AstExpr::SessionVarRef { .. }
+            | AstExpr::QualifiedStar { .. }
+            | AstExpr::UnqualifiedStar { .. }
+            | AstExpr::Prior { .. }
+            | AstExpr::ConnectByRoot { .. }
+            | AstExpr::IsNull { .. }
+            | AstExpr::IsPredicate { .. }
+            | AstExpr::IsDistinctFrom { .. }
+            | AstExpr::Like { .. }
+            | AstExpr::SimilarTo { .. }
+            | AstExpr::Cast { .. }
+            | AstExpr::TryCast { .. }
+            | AstExpr::SafeCast { .. }
+            | AstExpr::TypeCast { .. }
+            | AstExpr::Extract { .. }
+            | AstExpr::Position { .. }
+            | AstExpr::MatchAgainst { .. }
+            | AstExpr::FullTextPredicate { .. }
+            | AstExpr::Trim { .. }
+            | AstExpr::Substring { .. }
+            | AstExpr::Collate { .. }
+            | AstExpr::Between { .. }
+            | AstExpr::ScalarSubquery { .. }
+            | AstExpr::SubqueryArg { .. }
+            | AstExpr::Parenthesized { .. }
+            | AstExpr::RowConstructor { .. }
+            | AstExpr::ArraySubscript { .. }
+            | AstExpr::ArraySlice { .. }
+            | AstExpr::ObjectFieldColon { .. }
+            | AstExpr::ObjectFieldBracket { .. }
+            | AstExpr::ObjectFieldDot { .. }
+            | AstExpr::MethodCall { .. }
+            | AstExpr::NextValueFor { .. }
+            | AstExpr::StaticMethodCall { .. }
+            | AstExpr::QualifiedStarFromExpr { .. }
+            | AstExpr::JinjaConditional { .. }
+            | AstExpr::AtTimeZone { .. }
+            | AstExpr::TypedStringLiteral { .. }
+            | AstExpr::Error { .. } => None,
+        }
+    }
+
     /// The elements of this expression where it is a row: a parenthesised
     /// list, or a `ROW(…)` call (any case) with positional arguments only
     /// and no modifier. `source` is the text the expression was parsed from.
@@ -2052,6 +3096,22 @@ pub enum AstLiteral {
 }
 
 impl AstLiteral {
+    /// The string literals whose values, joined, are its value: one, or
+    /// several written one after another; none for one that is no string, or
+    /// that a template writes into.
+    pub fn strings(&self) -> &[Span] {
+        match self {
+            AstLiteral::String { span } => std::slice::from_ref(span),
+            AstLiteral::Adjacent { parts } => parts,
+            AstLiteral::StringWithJinja { .. }
+            | AstLiteral::Number { .. }
+            | AstLiteral::Money { .. }
+            | AstLiteral::Boolean { .. }
+            | AstLiteral::Null { .. }
+            | AstLiteral::Interval { .. } => &[],
+        }
+    }
+
     pub fn span(&self) -> Span {
         match self {
             AstLiteral::Number { span } => *span,
@@ -2249,6 +3309,27 @@ pub enum AstFunctionArg {
         keyword_span: Span,
         value: AstIntroducedValue,
     },
+}
+
+impl AstFunctionArg {
+    /// Whether the argument is a `*` alone.
+    pub fn is_star(&self) -> bool {
+        match self {
+            AstFunctionArg::Positional(value) => {
+                matches!(value.as_ref(), AstExpr::UnqualifiedStar { .. })
+            }
+            AstFunctionArg::Named { .. }
+            | AstFunctionArg::Lambda { .. }
+            | AstFunctionArg::AliasedArg { .. }
+            | AstFunctionArg::BulkArg { .. }
+            | AstFunctionArg::Unparsed { .. }
+            | AstFunctionArg::Table { .. }
+            | AstFunctionArg::DataType { .. }
+            | AstFunctionArg::NonValue { .. }
+            | AstFunctionArg::Stage { .. }
+            | AstFunctionArg::Introduced { .. } => false,
+        }
+    }
 }
 
 /// What is written before the data type of an argument given by name:

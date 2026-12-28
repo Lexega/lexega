@@ -20,13 +20,8 @@ use crate::lexer::Span;
 /// statement type, including source spans for every syntactic element.
 #[derive(Debug, Clone)]
 pub enum AstStmt {
-    Select(Box<AstSelect>),
-    SetSelect(AstSetSelect),
-    /// Standalone VALUES query (PostgreSQL)
-    /// VALUES (1, 'a'), (2, 'b') [ORDER BY ...] [LIMIT ...] [OFFSET ...]
-    ValuesQuery(Box<AstValuesQuery>),
-    /// Databricks / BigQuery pipe query: `FROM t |> WHERE … |> SELECT …`.
-    PipeQuery(Box<AstPipeQuery>),
+    /// A query of any kind.
+    Query(AstQuery),
     /// Opaque content that should be emitted verbatim (e.g., set operators in Jinja blocks)
     OpaqueContent {
         node_id: crate::ast::NodeId,
@@ -751,8 +746,8 @@ pub enum AstStmt {
         cursor_token: Option<crate::cst::TokenId>,
         /// TokenId for the FOR keyword
         for_token: Option<crate::cst::TokenId>,
-        /// Parsed SELECT statement or other query
-        query: Box<AstStmt>,
+        /// What it is declared over.
+        source: AstCursorSource,
         /// Span covering everything after "CURSOR FOR" (the query or RESULTSET reference)
         query_span: Span,
         /// The clause after the query that says what a positioned update
@@ -793,10 +788,11 @@ pub enum AstStmt {
         cursor_token: Option<crate::cst::TokenId>,
         /// TokenId for the FOR keyword
         for_token: Option<crate::cst::TokenId>,
+        /// What it is declared over; a query that does not parse is kept as
+        /// written.
+        source: Result<AstCursorSource, UnreadText>,
         /// Span covering everything after "CURSOR FOR" (the query or RESULTSET reference)
         query_span: Span,
-        /// Optional parsed SQL statement for the cursor query (best-effort)
-        parsed_query: Option<Box<AstStmt>>,
     },
     Return {
         node_id: crate::ast::NodeId,
@@ -1101,8 +1097,6 @@ pub enum AstStmt {
         using_rparen_span: Option<Span>,
         /// Optional INTO clause for capturing query results into variables
         into_vars: Vec<Span>,
-        /// Optional semicolon token ID when EXECUTE IMMEDIATE appears in scripting/Jinja context
-        semicolon_token: Option<crate::cst::TokenId>,
     },
     /// Snowflake `EXECUTE IMMEDIATE FROM <file_location> [USING (...)]
     /// [DRY_RUN = TRUE|FALSE]` — executes SQL loaded from a stage file
@@ -1369,6 +1363,430 @@ pub enum AstStmt {
     },
 }
 
+/// What a statement is about, where a reader asks for the statements of one
+/// kind.
+enum About<'a> {
+    Principal(crate::ast::types::AstPrincipalStatement<'a>),
+    Cursor(AstCursor<'a>),
+    /// Nothing the parser read: text kept as written.
+    Unread,
+    /// Something written in a script that is no statement of its own.
+    Piece(ScriptPiece),
+    /// `name := value`, or `name = value` where the dialect assigns so.
+    Assignment,
+    /// A step of a block that runs nothing: a `RETURN`, a loop left or gone
+    /// on with.
+    Step,
+    Query(&'a AstQuery),
+    Declares(AstDeclaration<'a>),
+    Routine(AstRoutineStatement<'a>),
+    Run(AstRun<'a>),
+    Write(AstWrite<'a>),
+    Control(AstControl<'a>),
+    Table(AstTableStatement<'a>),
+    TriggerSwitch(AstTriggerSwitch<'a>),
+    DerivedType(AstDerivedType),
+    View(AstViewStatement<'a>),
+    /// A query's rows written to files: `COPY INTO @stage FROM (…)`, Redshift
+    /// `UNLOAD`.
+    Unloads(&'a Result<AstUnloadSource, UnreadText>),
+    Schema(AstSchemaStatement<'a>),
+    Lists(AstListStatement<'a>),
+    Fetch(AstFetch<'a>),
+    Command(AstCommand<'a>),
+    Privilege(crate::ast::types::AstPrivilegeStatement<'a>),
+    Other,
+}
+
+/// What a statement of a block declares ([`AstStmt::declaration`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstDeclaration<'a> {
+    /// `DECLARE a INT, b TEXT DEFAULT 'x'`.
+    Variables(&'a [AstDeclaredVariable]),
+    /// `LET v := …`.
+    Let(&'a AstIdentifier),
+    /// T-SQL `DECLARE @t TABLE (…)`.
+    Table {
+        name: &'a AstIdentifier,
+        columns: &'a [AstCreateTableColumn],
+    },
+}
+
+/// What a statement runs that is written elsewhere, or as text
+/// ([`AstStmt::run`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstRun<'a> {
+    /// `EXECUTE IMMEDIATE <text>`, PL/pgSQL's `EXECUTE <text>`.
+    Text(AstTextRun<'a>),
+    /// T-SQL `EXEC`: of a procedure, or of text.
+    Exec(&'a AstMssqlExec),
+    /// `CALL p(…)`.
+    Call(AstRoutineCall<'a>),
+    /// `PREPARE name …`: kept under the name, for `EXECUTE name` to run.
+    Prepare(&'a AstPgPrepare),
+    /// `EXECUTE name` of what a `PREPARE` kept.
+    Prepared(&'a AstPgExecute),
+    /// psql's `\gexec`: each row of the query before it.
+    QueryRows(&'a AstPsqlGexec),
+    /// `EXECUTE IMMEDIATE FROM @stage/file`.
+    File(&'a AstExecuteImmediateFrom),
+}
+
+impl AstRun<'_> {
+    /// Whether it runs nothing yet: it keeps a text for another statement to
+    /// run.
+    pub fn is_kept(self) -> bool {
+        match self {
+            AstRun::Prepare(_) => true,
+            AstRun::Text(_)
+            | AstRun::Exec(_)
+            | AstRun::Call(_)
+            | AstRun::Prepared(_)
+            | AstRun::QueryRows(_)
+            | AstRun::File(_) => false,
+        }
+    }
+}
+
+/// SQL text a statement runs ([`AstRun::Text`]).
+#[derive(Debug, Clone, Copy)]
+pub struct AstTextRun<'a> {
+    pub text: &'a AstExpr,
+    /// The values `USING` binds to its markers, and that clause.
+    pub using: &'a [AstExecuteUsingArg],
+    pub using_span: Option<Span>,
+    /// The variables `INTO` gives its row to.
+    pub into: &'a [Span],
+}
+
+/// A `CALL` ([`AstRun::Call`]).
+#[derive(Debug, Clone, Copy)]
+pub struct AstRoutineCall<'a> {
+    pub name: Span,
+    /// The name's parts, where it is written with `IDENTIFIER(…)`.
+    pub identifier: Option<&'a AstIdentifierName>,
+    pub args: &'a Result<Vec<AstCallArg>, UnreadText>,
+    pub args_span: Option<Span>,
+    /// The variable its result is given to.
+    pub into: Option<&'a AstCallInto>,
+}
+
+/// A statement that writes rows into a table it names, or removes some
+/// ([`AstStmt::write`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstWrite<'a> {
+    Insert(&'a AstInsert),
+    /// MySQL `REPLACE INTO`.
+    Replace(&'a AstReplaceInto),
+    /// Snowflake `INSERT ALL | FIRST`.
+    MultiInsert(&'a AstMultiInsert),
+    Update(&'a AstUpdate),
+    Delete(&'a AstDelete),
+    Merge(&'a AstMerge),
+    /// MySQL `LOAD DATA`.
+    LoadData(&'a AstMysqlLoadData),
+}
+
+impl<'a> AstWrite<'a> {
+    /// The `WITH` that leads it.
+    pub fn with_clause(self) -> Option<&'a AstWithClause> {
+        match self {
+            AstWrite::Insert(insert) => insert.with_clause.as_ref(),
+            AstWrite::Update(update) => update.with_clause.as_ref(),
+            AstWrite::Delete(delete) => delete.with_clause.as_ref(),
+            AstWrite::Merge(merge) => merge.with_clause.as_ref(),
+            // A `WITH` in one is its query's.
+            AstWrite::Replace(_) | AstWrite::MultiInsert(_) | AstWrite::LoadData(_) => None,
+        }
+    }
+
+    /// The same write led by `with` in place of its own; `None` for one no
+    /// `WITH` leads.
+    pub fn led_by(self, with: AstWithClause) -> Option<AstStmt> {
+        let with_clause = Some(with);
+        match self {
+            AstWrite::Insert(insert) => Some(AstStmt::Insert(Box::new(AstInsert {
+                with_clause,
+                ..insert.clone()
+            }))),
+            AstWrite::Update(update) => Some(AstStmt::Update(Box::new(AstUpdate {
+                with_clause,
+                ..update.clone()
+            }))),
+            AstWrite::Delete(delete) => Some(AstStmt::Delete(Box::new(AstDelete {
+                with_clause,
+                ..delete.clone()
+            }))),
+            AstWrite::Merge(merge) => Some(AstStmt::Merge(Box::new(AstMerge {
+                with_clause,
+                ..merge.clone()
+            }))),
+            AstWrite::Replace(_) | AstWrite::MultiInsert(_) | AstWrite::LoadData(_) => None,
+        }
+    }
+
+    /// Its `RETURNING` clause.
+    pub fn returning(self) -> Option<&'a AstReturning> {
+        match self {
+            AstWrite::Insert(insert) => insert.returning.as_ref(),
+            AstWrite::Update(update) => update.returning.as_ref(),
+            AstWrite::Delete(delete) => delete.returning.as_ref(),
+            AstWrite::Merge(merge) => merge.returning.as_ref(),
+            // No dialect gives them one.
+            AstWrite::Replace(_) | AstWrite::MultiInsert(_) | AstWrite::LoadData(_) => None,
+        }
+    }
+}
+
+impl<'a> AstListStatement<'a> {
+    fn objects(self) -> Vec<AstListedObject<'a>> {
+        use AstListedObject::{Name, Object};
+        let names = |names: &[Span]| names.iter().copied().map(Name).collect();
+        match self {
+            AstListStatement::Drop(drop) => {
+                let targets = drop.targets.iter();
+                targets.map(|target| Object(&target.name)).collect()
+            }
+            AstListStatement::DropTrigger(drop) => names(&drop.trigger_names),
+            AstListStatement::DropIndex(drop) => names(&drop.index_names),
+            AstListStatement::DropSequence(drop) => names(&drop.sequence_names),
+            AstListStatement::DropType(drop) => names(&drop.type_names),
+            AstListStatement::DropDomain(drop) => names(&drop.domain_names),
+            AstListStatement::DropExtension(drop) => names(&drop.extension_names),
+            AstListStatement::Truncate(truncate) => {
+                let tables = truncate.tables.iter();
+                tables.map(|table| Object(&table.name)).collect()
+            }
+            AstListStatement::LockTable(lock) => lock.tables.iter().map(Object).collect(),
+            AstListStatement::Replication(change) => change.names.iter().map(Object).collect(),
+            AstListStatement::RenameTable(rename) => {
+                let pairs = rename.pairs.iter();
+                pairs.map(|pair| Name(pair.from_name_span)).collect()
+            }
+            AstListStatement::MysqlAdmin(admin) => match &admin.kind {
+                AstMysqlAdminKind::TableMaintenance { tables, .. }
+                | AstMysqlAdminKind::Flush { tables } => names(tables),
+                AstMysqlAdminKind::RenameUser { renames } => {
+                    renames.iter().map(|rename| Name(rename.from)).collect()
+                }
+                AstMysqlAdminKind::Kill { .. }
+                | AstMysqlAdminKind::AlterInstance
+                | AstMysqlAdminKind::Xa => Vec::new(),
+            },
+        }
+    }
+}
+
+/// A conditional or a loop ([`AstStmt::control`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstControl<'a> {
+    If(&'a AstIfStmt),
+    /// T-SQL `IF`.
+    MssqlIf(&'a AstMssqlIf),
+    Case(&'a AstCaseStmt),
+    While(&'a AstWhileStmt),
+    /// T-SQL `WHILE`.
+    MssqlWhile(&'a AstMssqlWhile),
+    Repeat(&'a AstRepeatStmt),
+    For(&'a AstForStmt),
+    ForEach(&'a AstForEachStmt),
+    Loop(&'a AstLoopStmt),
+}
+
+impl<'a> AstControl<'a> {
+    /// The expressions its own words write, each evaluated to say which of its
+    /// bodies runs, or how often.
+    pub fn header_exprs(self) -> Vec<&'a AstExpr> {
+        match self {
+            AstControl::If(branches) => {
+                let branches = branches.branches.iter();
+                branches.map(|branch| branch.condition.as_ref()).collect()
+            }
+            AstControl::MssqlIf(branches) => vec![&branches.condition],
+            AstControl::Case(case) => {
+                let branches = case.branches.iter();
+                let tested = branches.flat_map(|branch| {
+                    std::iter::once(branch.condition.as_ref()).chain(&branch.more_values)
+                });
+                case.operand.as_deref().into_iter().chain(tested).collect()
+            }
+            AstControl::While(looped) => vec![&looped.condition],
+            AstControl::MssqlWhile(looped) => vec![&looped.condition],
+            AstControl::Repeat(looped) => vec![&looped.until_condition],
+            AstControl::For(looped) => match &looped.iterates {
+                AstForIterable::Expr(over) => vec![over],
+                AstForIterable::Range {
+                    low, high, step, ..
+                } => {
+                    let bounds = [low.as_ref(), high.as_ref()].into_iter();
+                    bounds.chain(step.as_deref()).collect()
+                }
+                // A statement of its own.
+                AstForIterable::Query(_) => Vec::new(),
+            },
+            AstControl::ForEach(looped) => vec![&looped.array_expr],
+            AstControl::Loop(_) => Vec::new(),
+        }
+    }
+}
+
+/// A statement that makes a table or alters one ([`AstStmt::table_statement`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstTableStatement<'a> {
+    Create(&'a AstCreateTable),
+    External(&'a AstCreateExternalTable),
+    /// PostgreSQL `CREATE FOREIGN TABLE`.
+    Foreign(&'a AstCreateForeignTable),
+    /// BigQuery `CREATE SNAPSHOT TABLE`.
+    Snapshot(&'a AstBqCreateSnapshotTable),
+    /// `CACHE TABLE`.
+    Cache(&'a AstCacheTable),
+    Alter(&'a AstAlterTable),
+}
+
+/// A statement that turns triggers on or off ([`AstStmt::trigger_switch`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstTriggerSwitch<'a> {
+    /// T-SQL `ENABLE | DISABLE TRIGGER … ON …`.
+    Mssql(&'a AstMssqlTriggerState),
+    /// PostgreSQL `ALTER TABLE t ENABLE | DISABLE TRIGGER …`.
+    Postgres(&'a AstPgAlterTableTriggerState),
+}
+
+/// A statement that makes a view or alters one ([`AstStmt::view_statement`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstViewStatement<'a> {
+    Create(&'a AstCreateView),
+    Alter(&'a AstAlterView),
+    AlterMaterialized(&'a AstAlterMaterializedView),
+}
+
+/// A statement that makes a schema or alters one
+/// ([`AstStmt::schema_statement`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstSchemaStatement<'a> {
+    Create(&'a AstCreateSchema),
+    Alter(&'a AstAlterSchema),
+}
+
+impl AstSchemaStatement<'_> {
+    /// The name of the schema it makes, and the statements after it that are
+    /// its elements, where there are any.
+    pub fn elements(self) -> Option<(crate::lexer::Span, crate::lexer::Span)> {
+        match self {
+            AstSchemaStatement::Create(schema) => Some((schema.name_span, schema.elements?)),
+            AstSchemaStatement::Alter(_) => None,
+        }
+    }
+}
+
+/// A statement that may name several objects of one kind
+/// ([`AstStmt::listed_objects`]).
+#[derive(Debug, Clone, Copy)]
+enum AstListStatement<'a> {
+    Drop(&'a AstDrop),
+    DropTrigger(&'a AstDropTrigger),
+    DropIndex(&'a AstPgDropIndex),
+    DropSequence(&'a AstPgDropSequence),
+    DropType(&'a AstPgDropType),
+    DropDomain(&'a AstDropDomain),
+    DropExtension(&'a AstPgDropExtension),
+    Truncate(&'a AstTruncate),
+    LockTable(&'a AstPgLockTable),
+    /// `DROP PUBLICATION`, `DROP SUBSCRIPTION`.
+    Replication(&'a AstPgReplicationStmt),
+    RenameTable(&'a AstMysqlRenameTable),
+    MysqlAdmin(&'a AstMysqlAdmin),
+}
+
+/// An object a statement names in a list ([`AstStmt::listed_objects`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstListedObject<'a> {
+    Object(&'a AstObjectRef),
+    /// Its name as written.
+    Name(Span),
+}
+
+/// `FETCH c INTO a, b` ([`AstStmt::fetch`]).
+#[derive(Debug, Clone, Copy)]
+pub struct AstFetch<'a> {
+    pub cursor: Span,
+    /// The variables given the row, in order.
+    pub into: &'a [AstIdentifier],
+}
+
+/// A command that names files or cached data ([`AstStmt::command`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstCommand<'a> {
+    Databricks(&'a AstDbxCommand),
+    Refresh(&'a AstRefresh),
+}
+
+/// A type made from another: `CREATE TYPE n FROM int`, `CREATE DOMAIN n AS
+/// int` ([`AstStmt::derived_type`]).
+#[derive(Debug, Clone, Copy)]
+pub struct AstDerivedType {
+    pub name: Span,
+    /// The type its values are of, as written.
+    pub base: Span,
+}
+
+/// What a script holds beside its statements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptPiece {
+    /// Clauses of a statement a template writes the rest of.
+    Clauses,
+    /// A template's block or expression.
+    Template,
+    /// T-SQL's `GO`, which ends a batch.
+    BatchMark,
+}
+
+/// A cursor a statement declares or opens ([`AstStmt::cursor`]).
+#[derive(Debug, Clone, Copy)]
+pub struct AstCursor<'a> {
+    pub name: Span,
+    pub rows: AstCursorRows<'a>,
+    /// The statement opens it (`OPEN c`); else it declares it.
+    pub opens: bool,
+}
+
+/// Where a cursor's statement says its rows come from.
+#[derive(Debug, Clone, Copy)]
+pub enum AstCursorRows<'a> {
+    Query(&'a AstStmt),
+    /// The Snowflake `RESULTSET` named there.
+    ResultSet(Span),
+    /// It does not: `OPEN c`, of a cursor declared with its query.
+    Declared,
+    /// A query that does not parse.
+    Unread,
+}
+
+/// What a cursor is declared over.
+#[derive(Debug, Clone)]
+pub enum AstCursorSource {
+    Query(Box<AstStmt>),
+    /// The name of a Snowflake `RESULTSET`.
+    ResultSet(Span),
+}
+
+impl AstCursorSource {
+    pub(crate) fn span(&self) -> Span {
+        match self {
+            Self::Query(query) => query.span(),
+            Self::ResultSet(name) => *name,
+        }
+    }
+
+    fn rows(&self) -> AstCursorRows<'_> {
+        match self {
+            Self::Query(query) => AstCursorRows::Query(query),
+            Self::ResultSet(name) => AstCursorRows::ResultSet(*name),
+        }
+    }
+}
+
 /// Generates `span()`, `node_id()` and `unread()` accessors for an AST enum.
 ///
 /// Eliminates ~350 lines of boilerplate match arms by declaring the access
@@ -1388,7 +1806,7 @@ macro_rules! impl_ast_accessors {
         unread_struct_variants: [ $( $uv:ident ),* $(,)? ],
         inline_variants: [ $( $iv:ident ),* $(,)? ],
         unread_inline_variants: [ $( $uiv:ident { $( $uf:ident ),+ } ),* $(,)? ],
-        custom_span: { $( $cv:ident ($cb:ident) => $cexpr:expr ),* $(,)? } $(,)?
+        own_accessors: [ $( $ov:ident ),* $(,)? ] $(,)?
     ) => {
         impl $Enum {
             /// Returns the span covering this entire node.
@@ -1398,7 +1816,7 @@ macro_rules! impl_ast_accessors {
                     $( $Enum::$uv(s) => s.span, )*
                     $( $Enum::$iv { span, .. } => *span, )*
                     $( $Enum::$uiv { span, .. } => *span, )*
-                    $( $Enum::$cv($cb) => $cexpr, )*
+                    $( $Enum::$ov(s) => s.span(), )*
                 }
             }
 
@@ -1412,7 +1830,7 @@ macro_rules! impl_ast_accessors {
                     $( $Enum::$uv(s) => s.node_id, )*
                     $( $Enum::$iv { node_id, .. } => *node_id, )*
                     $( $Enum::$uiv { node_id, .. } => *node_id, )*
-                    $( $Enum::$cv(s) => s.node_id, )*
+                    $( $Enum::$ov(s) => s.node_id(), )*
                 }
             }
 
@@ -1429,7 +1847,7 @@ macro_rules! impl_ast_accessors {
                     $( $Enum::$uiv { $( $uf, )+ .. } => {
                         $( HoldsUnread::push_unread($uf, &mut out); )+
                     } )*
-                    $( $Enum::$cv(_) => {} )*
+                    $( $Enum::$ov(_) => {} )*
                 }
                 out
             }
@@ -1440,7 +1858,7 @@ macro_rules! impl_ast_accessors {
 impl_ast_accessors!(AstStmt,
     struct_variants: [
         // DML / queries
-        ReplaceInto, MultiInsert, Update, Delete, Merge, PipeQuery,
+        ReplaceInto, MultiInsert, Update, Delete,
         // DDL
 
         CreateIndex, CreateSynonym, CommentOn, Perform, Vacuum, AnalyzeStmt, Explain, PsqlGexec, MysqlDo, ExecuteTask, MysqlCreateLoadableFunction, MysqlAdmin,
@@ -1534,7 +1952,7 @@ impl_ast_accessors!(AstStmt,
         // Jinja
         JinjaConditionalStmt,
         // PostgreSQL
-        CreateType, AlterType, CreateExtension, CreateSequence, AlterSequence,
+        AlterType, CreateExtension, CreateSequence, AlterSequence,
         CreateTableFunction,
         CreatePgTrigger, AlterPgTrigger, DropTrigger, PgCreateEventTrigger, PgAlterEventTrigger,
         CreateDomain, AlterDomain, DropDomain,
@@ -1621,7 +2039,6 @@ impl_ast_accessors!(AstStmt,
         CreateUserMapping,
         AlterUserMapping,
         DropUserMapping,
-        CreateForeignTable,
         ImportForeignSchema,
         MssqlAlterExternalModel,
         MssqlDropExternalModel,
@@ -1632,13 +2049,13 @@ impl_ast_accessors!(AstStmt,
     ],
     // Their inner types hold unread text (`HoldsUnread`).
     unread_struct_variants: [
-        Insert, Grant, Revoke, AlterTable, AlterView, AlterMaterializedView, CreateTable, CreateView, CreateDynamicTable, CreateTask, AlterTask, CreateAlert, AlterAlert, CreateExternalTable,
+        Insert, Merge, Grant, Revoke, AlterTable, AlterView, AlterMaterializedView, CreateTable, CreateView, CreateDynamicTable, CreateForeignTable, CreateTask, AlterTask, CreateAlert, AlterAlert, CreateExternalTable,
         CreateStage, CreateNetworkPolicy, CreateSessionPolicy, CreateAuthenticationPolicy, CreateApiIntegration, CreatePasswordPolicy, CreateAggregationPolicy, CreateProjectionPolicy, AlterNetworkPolicy, AlterShare, AlterDatashare, AlterSecurityIntegration, AlterReplicationGroup, AlterFailoverGroup, AlterDynamicTable, AlterFunction, AlterProcedure, AlterStage, CreateWarehouse, AlterWarehouse, CreatePipe, AlterPipe, CreateTag, CreateExternalAccessIntegration, CreateDatabase, AlterDatabase, CreateSchema, AlterSchema,
         PgCreateRule,
         DbxCommand,
         Refresh,
         CreateFlow,
-        CreateFunction, CreateDataMetricFunction, CreateProcedure, DoBlock,
+        CreateFunction, CreateDataMetricFunction, CreateProcedure, DoBlock, CreateType,
         MssqlExec,
         PgExecute,
         StageFileCommand,
@@ -1650,7 +2067,7 @@ impl_ast_accessors!(AstStmt,
     inline_variants: [
         // Inline struct variants (destructured by field name)
         SetVariable, PipeChain, Assign,
-        Declare, DeclareCursor, Let, LetCursor,
+        Declare, DeclareCursor, Let,
         Return, Raise,
         Signal, Resignal, GetDiagnostics, DeclareCondition,
         Break, Continue, Null,
@@ -1670,45 +2087,10 @@ impl_ast_accessors!(AstStmt,
         CopyIntoTable { load },
         CopyIntoLocation { source },
         DeclareTable { columns, constraints, unread },
+        LetCursor { source },
     ],
-    custom_span: {
-        // A parenthesised query spans its parentheses (and a `WITH` before
-        // them), and a tail after its `)` through the tail.
-        Select(s) => s
-            .outer_tail
-            .as_ref()
-            .map_or(with_parens(s.span, s.paren_span), |tail| {
-                with_parens(tail.query_span, s.paren_span)
-            }),
-        ValuesQuery(s) => s
-            .outer_tail
-            .as_ref()
-            .map_or(with_parens(s.span, s.paren_span), |tail| {
-                with_parens(tail.query_span, s.paren_span)
-            }),
-        // SetSelect computes span from its first and last queries, extended to
-        // cover any trailing ORDER BY / LIMIT / OFFSET / FETCH on the whole
-        // set operation.
-        SetSelect(s) => {
-            if let Some(tail) = &s.outer_tail {
-                return with_parens(tail.query_span, s.paren_span);
-            }
-            let mut end = s.last().span().end;
-            if let Some(ob) = &s.order_by {
-                end = end.max(ob.span.end);
-            }
-            if let Some(l) = &s.limit {
-                end = end.max(l.span().end);
-            }
-            if let Some(o) = &s.offset {
-                end = end.max(o.span().end);
-            }
-            for sp in [s.limit_keyword_span, s.fetch_clause_span, s.offset_keyword_span].into_iter().flatten() {
-                end = end.max(sp.end);
-            }
-            with_parens(Span { start: s.first.span().start, end }, s.paren_span)
-        }
-    },
+    // Enums that answer for their own variants.
+    own_accessors: [Query],
 );
 
 /// `span` widened to the parentheses around its query, where its parser
@@ -1822,6 +2204,39 @@ pub enum BodyHolder {
     InsertExec,
 }
 
+impl BodyHolder {
+    /// Whether the statement keeps the body for a run of its own, as it does
+    /// a routine's, a trigger's or a task's; a block's or a loop's runs where
+    /// the statement does.
+    pub fn runs_apart(self) -> bool {
+        match self {
+            BodyHolder::Procedure { .. }
+            | BodyHolder::Function { .. }
+            | BodyHolder::Trigger { .. }
+            | BodyHolder::Event { .. }
+            | BodyHolder::Task { .. }
+            | BodyHolder::Pipe { .. }
+            | BodyHolder::Rule { .. }
+            | BodyHolder::Flow
+            | BodyHolder::AlteredTask
+            | BodyHolder::Alert => true,
+            BodyHolder::Block
+            | BodyHolder::Handler
+            | BodyHolder::If
+            | BodyHolder::Case
+            | BodyHolder::While
+            | BodyHolder::For
+            | BodyHolder::Loop
+            | BodyHolder::Repeat
+            | BodyHolder::TryCatch
+            | BodyHolder::PipeChain
+            | BodyHolder::DoBlock
+            | BodyHolder::StatementQuery
+            | BodyHolder::InsertExec => false,
+        }
+    }
+}
+
 /// A procedure, function or MySQL event a statement defines.
 #[derive(Debug, Clone, Copy)]
 pub struct DefinedRoutine {
@@ -1843,7 +2258,7 @@ pub enum DefinedRoutineKind {
 }
 
 /// Code a statement writes as a string ([`AstStmt::code_string`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct CodeString<'a> {
     /// The text that holds the string: the string itself, or it between the
     /// parentheses around it.
@@ -1852,10 +2267,10 @@ pub struct CodeString<'a> {
 }
 
 /// What the code of a [`CodeString`] is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum StringCode<'a> {
-    /// A procedure's or function's body, in this language.
-    Routine(&'a AstRoutineLanguage),
+    /// A procedure's or function's body.
+    Routine(RoutineCode<'a>),
     /// A `DO` block, in the language named there; in the dialect's
     /// procedural SQL where none is.
     Block { language: Option<Span> },
@@ -1863,7 +2278,1222 @@ pub enum StringCode<'a> {
     Query,
 }
 
+/// The code of a routine, and what its header says of it.
+#[derive(Debug, Clone, Copy)]
+pub struct RoutineCode<'a> {
+    pub language: &'a AstRoutineLanguage,
+    pub params: &'a [AstProcedureParam],
+    pub body: &'a AstRoutineBody,
+    /// Snowflake `HANDLER = '<handler>'`: the function, or the class and
+    /// method, of the body that runs.
+    pub handler: Option<Span>,
+}
+
 impl AstStmt {
+    /// The statement as one that creates, changes or drops a user, a role or
+    /// a login.
+    pub fn principal(&self) -> Option<crate::ast::types::AstPrincipalStatement<'_>> {
+        match self.about() {
+            About::Principal(it) => Some(it),
+            About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// The cursor the statement declares or opens.
+    pub fn cursor(&self) -> Option<AstCursor<'_>> {
+        match self.about() {
+            About::Cursor(it) => Some(it),
+            About::Principal(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// The query it is, in any form: `SELECT`, `VALUES`, a set operation, a
+    /// pipe query. `None` for a write its `WITH` leads.
+    pub fn as_query(&self) -> Option<&AstQuery> {
+        match self.about() {
+            About::Query(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// What it declares for the statements after it. A cursor is
+    /// [`Self::cursor`]; the variable of a `FOR` loop is the loop's.
+    pub fn declaration(&self) -> Option<AstDeclaration<'_>> {
+        match self.about() {
+            About::Declares(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// The routine it defines: a procedure, a function, or a trigger with a
+    /// body of its own.
+    pub fn routine(&self) -> Option<AstRoutineStatement<'_>> {
+        match self.about() {
+            About::Routine(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// What it runs that is written elsewhere, or as text.
+    pub fn run(&self) -> Option<AstRun<'_>> {
+        match self.about() {
+            About::Run(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// The write it is.
+    pub fn write(&self) -> Option<AstWrite<'_>> {
+        match self.about() {
+            About::Write(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// The conditional or the loop it is.
+    pub fn control(&self) -> Option<AstControl<'_>> {
+        match self.about() {
+            About::Control(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// The table it makes or alters, with what it writes of it. A `SELECT …
+    /// INTO` is a query ([`Self::into_new_table`]).
+    pub fn table_statement(&self) -> Option<AstTableStatement<'_>> {
+        match self.about() {
+            About::Table(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// The triggers it turns on or off, where that is all it does; an `ALTER
+    /// TABLE` may do so beside other changes.
+    pub fn trigger_switch(&self) -> Option<AstTriggerSwitch<'_>> {
+        match self.about() {
+            About::TriggerSwitch(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// The type it makes from another.
+    pub fn derived_type(&self) -> Option<AstDerivedType> {
+        match self.about() {
+            About::DerivedType(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// What it is, where it is no statement of its own.
+    pub(crate) fn script_piece(&self) -> Option<ScriptPiece> {
+        match self.about() {
+            About::Piece(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// Whether the parser did not read the statement and kept its text as
+    /// written.
+    pub fn is_unread(&self) -> bool {
+        match self.about() {
+            About::Unread => true,
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => false,
+        }
+    }
+
+    /// Whether it is a small step of a block, which a compact layout leaves on
+    /// the line of the one before: a declaration, an assignment, a `RETURN`, a
+    /// `BREAK` or `CONTINUE`.
+    pub(crate) fn is_a_small_step(&self) -> bool {
+        match self.about() {
+            About::Assignment | About::Step | About::Declares(_) => true,
+            About::Cursor(cursor) => !cursor.opens,
+            About::Principal(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Query(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => false,
+        }
+    }
+
+    /// Whether the statement's own words say what it is. A name, `=` and a
+    /// value do not: any two words with a `=` between them read so.
+    pub(crate) fn is_told_by_its_words(&self) -> bool {
+        match self.about() {
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => true,
+            About::Unread | About::Assignment => false,
+            About::Piece(piece) => match piece {
+                ScriptPiece::BatchMark => true,
+                ScriptPiece::Clauses | ScriptPiece::Template => false,
+            },
+        }
+    }
+
+    /// The `ALTER TABLE` it is.
+    pub fn altered_table(&self) -> Option<&AstAlterTable> {
+        match self.table_statement()? {
+            AstTableStatement::Alter(alter) => Some(alter),
+            AstTableStatement::Create(_)
+            | AstTableStatement::External(_)
+            | AstTableStatement::Foreign(_)
+            | AstTableStatement::Snapshot(_)
+            | AstTableStatement::Cache(_) => None,
+        }
+    }
+
+    /// The view it makes or alters.
+    pub fn view_statement(&self) -> Option<AstViewStatement<'_>> {
+        match self.about() {
+            About::View(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// What it writes to files, where it is an unload: `COPY INTO @stage FROM
+    /// …`, Redshift `UNLOAD`.
+    pub fn unloads(&self) -> Option<&Result<AstUnloadSource, UnreadText>> {
+        match self.about() {
+            About::Unloads(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// The schema it makes or alters.
+    pub fn schema_statement(&self) -> Option<AstSchemaStatement<'_>> {
+        match self.about() {
+            About::Schema(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// The objects it names in a list (`DROP TABLE a, b`, `LOCK TABLE a, b`,
+    /// MySQL `OPTIMIZE TABLE a, b`; of a rename, those renamed), in order: one
+    /// where it names one.
+    pub fn listed_objects(&self) -> Vec<AstListedObject<'_>> {
+        match self.about() {
+            About::Lists(list) => list.objects(),
+            About::Principal(statement) => statement.names(),
+            About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => Vec::new(),
+        }
+    }
+
+    /// The `EXEC` whose rows a T-SQL `INSERT … EXEC` inserts.
+    pub fn insert_exec(&self) -> Option<&AstStmt> {
+        match self.write()? {
+            AstWrite::Insert(insert) => insert.execute.as_deref(),
+            AstWrite::Replace(_)
+            | AstWrite::MultiInsert(_)
+            | AstWrite::Update(_)
+            | AstWrite::Delete(_)
+            | AstWrite::Merge(_)
+            | AstWrite::LoadData(_) => None,
+        }
+    }
+
+    /// The `FOR` loop it is.
+    pub fn for_loop(&self) -> Option<&AstForStmt> {
+        match self.control()? {
+            AstControl::For(looped) => Some(looped),
+            AstControl::If(_)
+            | AstControl::MssqlIf(_)
+            | AstControl::Case(_)
+            | AstControl::While(_)
+            | AstControl::MssqlWhile(_)
+            | AstControl::Repeat(_)
+            | AstControl::ForEach(_)
+            | AstControl::Loop(_) => None,
+        }
+    }
+
+    /// The `FOREACH` loop it is.
+    pub fn foreach_loop(&self) -> Option<&AstForEachStmt> {
+        match self.control()? {
+            AstControl::ForEach(looped) => Some(looped),
+            AstControl::If(_)
+            | AstControl::MssqlIf(_)
+            | AstControl::Case(_)
+            | AstControl::While(_)
+            | AstControl::MssqlWhile(_)
+            | AstControl::Repeat(_)
+            | AstControl::For(_)
+            | AstControl::Loop(_) => None,
+        }
+    }
+
+    /// The variables it declares for the body of the loop it is.
+    pub fn loop_variables(&self) -> Vec<Span> {
+        match self.control() {
+            Some(AstControl::For(looped)) => {
+                let first = looped.loop_var_span.iter();
+                first.chain(&looped.more_targets).copied().collect()
+            }
+            // `FOREACH` assigns variables declared before it.
+            Some(
+                AstControl::ForEach(_)
+                | AstControl::If(_)
+                | AstControl::MssqlIf(_)
+                | AstControl::Case(_)
+                | AstControl::While(_)
+                | AstControl::MssqlWhile(_)
+                | AstControl::Repeat(_)
+                | AstControl::Loop(_),
+            )
+            | None => Vec::new(),
+        }
+    }
+
+    /// The `FETCH` it is.
+    pub fn fetch(&self) -> Option<AstFetch<'_>> {
+        match self.about() {
+            About::Fetch(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Command(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// The command it is, where it may name files or cached data.
+    pub fn command(&self) -> Option<AstCommand<'_>> {
+        match self.about() {
+            About::Command(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Privilege(_)
+            | About::Other => None,
+        }
+    }
+
+    /// The statement as one that grants, takes back or refuses a privilege,
+    /// or gives an object another owner.
+    pub fn privilege(&self) -> Option<crate::ast::types::AstPrivilegeStatement<'_>> {
+        match self.about() {
+            About::Privilege(it) => Some(it),
+            About::Principal(_)
+            | About::Cursor(_)
+            | About::Unread
+            | About::Piece(_)
+            | About::Assignment
+            | About::Step
+            | About::Query(_)
+            | About::Declares(_)
+            | About::Routine(_)
+            | About::Run(_)
+            | About::Write(_)
+            | About::Control(_)
+            | About::Table(_)
+            | About::TriggerSwitch(_)
+            | About::DerivedType(_)
+            | About::View(_)
+            | About::Unloads(_)
+            | About::Schema(_)
+            | About::Lists(_)
+            | About::Fetch(_)
+            | About::Command(_)
+            | About::Other => None,
+        }
+    }
+
+    fn about(&self) -> About<'_> {
+        use crate::ast::types::AstPrincipalStatement as Principal;
+        use crate::ast::types::AstPrivilegeStatement as Privilege;
+        match self {
+            AstStmt::CreatePrincipal(create) => About::Principal(Principal::Create(create)),
+            AstStmt::AlterPrincipal(alter) => About::Principal(Principal::Alter(alter)),
+            AstStmt::DropPrincipal(drop) => About::Principal(Principal::Drop(drop)),
+            AstStmt::DeclareCursor {
+                cursor_name,
+                source,
+                ..
+            } => About::Cursor(AstCursor {
+                name: cursor_name.span,
+                rows: source.rows(),
+                opens: false,
+            }),
+            AstStmt::LetCursor {
+                cursor_name,
+                source,
+                ..
+            } => About::Cursor(AstCursor {
+                name: cursor_name.span,
+                rows: source
+                    .as_ref()
+                    .map_or(AstCursorRows::Unread, AstCursorSource::rows),
+                opens: false,
+            }),
+            AstStmt::OpenCursor {
+                cursor_name_span,
+                query,
+                ..
+            } => About::Cursor(AstCursor {
+                name: *cursor_name_span,
+                rows: match query {
+                    Some(query) => AstCursorRows::Query(query),
+                    None => AstCursorRows::Declared,
+                },
+                opens: true,
+            }),
+            AstStmt::OpaqueContent { .. } | AstStmt::Error { .. } => About::Unread,
+            AstStmt::ClauseFragment { .. } => About::Piece(ScriptPiece::Clauses),
+            AstStmt::JinjaPlaceholder { .. } | AstStmt::JinjaConditionalStmt(..) => {
+                About::Piece(ScriptPiece::Template)
+            }
+            AstStmt::GoBatchSeparator { .. } => About::Piece(ScriptPiece::BatchMark),
+            AstStmt::Assign { .. } => About::Assignment,
+            AstStmt::Return { .. } | AstStmt::Break { .. } | AstStmt::Continue { .. } => {
+                About::Step
+            }
+            AstStmt::Query(query) => About::Query(query),
+            AstStmt::Declare { variables, .. } => {
+                About::Declares(AstDeclaration::Variables(variables))
+            }
+            AstStmt::Let { name, .. } => About::Declares(AstDeclaration::Let(name)),
+            AstStmt::DeclareTable { name, columns, .. } => {
+                About::Declares(AstDeclaration::Table { name, columns })
+            }
+            AstStmt::CreateProcedure(create) => {
+                About::Routine(AstRoutineStatement::procedure(create))
+            }
+            AstStmt::CreateFunction(create) => {
+                About::Routine(AstRoutineStatement::function(create))
+            }
+            AstStmt::CreateTableFunction(create) => {
+                About::Routine(AstRoutineStatement::table_function(create))
+            }
+            AstStmt::CreateDataMetricFunction(create) => {
+                About::Routine(AstRoutineStatement::metric_function(create))
+            }
+            AstStmt::CreateExternalFunction(create) => {
+                About::Routine(AstRoutineStatement::external_function(create))
+            }
+            AstStmt::MysqlCreateLoadableFunction(create) => {
+                About::Routine(AstRoutineStatement::loadable_function(create))
+            }
+            AstStmt::CreateMssqlTrigger(create) => {
+                About::Routine(AstRoutineStatement::mssql_trigger(create))
+            }
+            AstStmt::CreateMysqlTrigger(create) => {
+                About::Routine(AstRoutineStatement::mysql_trigger(create))
+            }
+            AstStmt::ExecuteImmediate {
+                sql_expr,
+                using_args,
+                using_span,
+                into_vars,
+                ..
+            } => About::Run(AstRun::Text(AstTextRun {
+                text: sql_expr,
+                using: using_args,
+                using_span: *using_span,
+                into: into_vars,
+            })),
+            AstStmt::MssqlExec(exec) => About::Run(AstRun::Exec(exec)),
+            AstStmt::Call {
+                procedure_name_span,
+                procedure_name,
+                args,
+                args_span,
+                into,
+                ..
+            } => About::Run(AstRun::Call(AstRoutineCall {
+                name: *procedure_name_span,
+                identifier: procedure_name.as_deref(),
+                args,
+                args_span: *args_span,
+                into: into.as_ref(),
+            })),
+            AstStmt::PgPrepare(prepare) => About::Run(AstRun::Prepare(prepare)),
+            AstStmt::PgExecute(execute) => About::Run(AstRun::Prepared(execute)),
+            AstStmt::PsqlGexec(gexec) => About::Run(AstRun::QueryRows(gexec)),
+            AstStmt::ExecuteImmediateFrom(run) => About::Run(AstRun::File(run)),
+            AstStmt::Insert(write) => About::Write(AstWrite::Insert(write)),
+            AstStmt::ReplaceInto(write) => About::Write(AstWrite::Replace(write)),
+            AstStmt::MultiInsert(write) => About::Write(AstWrite::MultiInsert(write)),
+            AstStmt::Update(write) => About::Write(AstWrite::Update(write)),
+            AstStmt::Delete(write) => About::Write(AstWrite::Delete(write)),
+            AstStmt::Merge(write) => About::Write(AstWrite::Merge(write)),
+            AstStmt::MysqlLoadData(write) => About::Write(AstWrite::LoadData(write)),
+            AstStmt::If(branches) => About::Control(AstControl::If(branches)),
+            AstStmt::MssqlIf(branches) => About::Control(AstControl::MssqlIf(branches)),
+            AstStmt::CaseStmt(branches) => About::Control(AstControl::Case(branches)),
+            AstStmt::While(looped) => About::Control(AstControl::While(looped)),
+            AstStmt::MssqlWhile(looped) => About::Control(AstControl::MssqlWhile(looped)),
+            AstStmt::Repeat(looped) => About::Control(AstControl::Repeat(looped)),
+            AstStmt::For(looped) => About::Control(AstControl::For(looped)),
+            AstStmt::ForEach(looped) => About::Control(AstControl::ForEach(looped)),
+            AstStmt::Loop(looped) => About::Control(AstControl::Loop(looped)),
+            AstStmt::CreateTable(table) => About::Table(AstTableStatement::Create(table)),
+            AstStmt::CreateExternalTable(table) => About::Table(AstTableStatement::External(table)),
+            AstStmt::CreateForeignTable(table) => About::Table(AstTableStatement::Foreign(table)),
+            AstStmt::BqCreateSnapshotTable(table) => {
+                About::Table(AstTableStatement::Snapshot(table))
+            }
+            AstStmt::CacheTable(table) => About::Table(AstTableStatement::Cache(table)),
+            AstStmt::AlterTable(alter) => About::Table(AstTableStatement::Alter(alter)),
+            AstStmt::CreateView(view) => About::View(AstViewStatement::Create(view)),
+            AstStmt::AlterView(view) => About::View(AstViewStatement::Alter(view)),
+            AstStmt::AlterMaterializedView(view) => {
+                About::View(AstViewStatement::AlterMaterialized(view))
+            }
+            AstStmt::CopyIntoLocation { source, .. } | AstStmt::Unload { source, .. } => {
+                About::Unloads(source)
+            }
+            AstStmt::CreateSchema(schema) => About::Schema(AstSchemaStatement::Create(schema)),
+            AstStmt::AlterSchema(schema) => About::Schema(AstSchemaStatement::Alter(schema)),
+            AstStmt::Drop(drop) => About::Lists(AstListStatement::Drop(drop)),
+            AstStmt::DropTrigger(drop) => About::Lists(AstListStatement::DropTrigger(drop)),
+            AstStmt::PgDropIndex(drop) => About::Lists(AstListStatement::DropIndex(drop)),
+            AstStmt::PgDropSequence(drop) => About::Lists(AstListStatement::DropSequence(drop)),
+            AstStmt::PgDropType(drop) => About::Lists(AstListStatement::DropType(drop)),
+            AstStmt::DropDomain(drop) => About::Lists(AstListStatement::DropDomain(drop)),
+            AstStmt::PgDropExtension(drop) => About::Lists(AstListStatement::DropExtension(drop)),
+            AstStmt::Truncate(truncate) => About::Lists(AstListStatement::Truncate(truncate)),
+            AstStmt::PgLockTable(lock) => About::Lists(AstListStatement::LockTable(lock)),
+            AstStmt::PgPublication(change) | AstStmt::PgSubscription(change) => {
+                About::Lists(AstListStatement::Replication(change))
+            }
+            AstStmt::MysqlRenameTable(rename) => {
+                About::Lists(AstListStatement::RenameTable(rename))
+            }
+            AstStmt::MysqlAdmin(admin) => About::Lists(AstListStatement::MysqlAdmin(admin)),
+            AstStmt::FetchCursor {
+                cursor_name_span,
+                into_targets,
+                ..
+            } => About::Fetch(AstFetch {
+                cursor: *cursor_name_span,
+                into: into_targets,
+            }),
+            AstStmt::DbxCommand(command) => About::Command(AstCommand::Databricks(command)),
+            AstStmt::Refresh(refresh) => About::Command(AstCommand::Refresh(refresh)),
+            AstStmt::MssqlTriggerState(switch) => {
+                About::TriggerSwitch(AstTriggerSwitch::Mssql(switch))
+            }
+            AstStmt::PgAlterTableTriggerState(switch) => {
+                About::TriggerSwitch(AstTriggerSwitch::Postgres(switch))
+            }
+            AstStmt::CreateDomain(domain) => About::DerivedType(AstDerivedType {
+                name: domain.domain_name,
+                base: domain.data_type_span,
+            }),
+            // A type of its own fields or labels is named after none.
+            AstStmt::CreateType(created) => match &created.alias {
+                Some(alias) => About::DerivedType(AstDerivedType {
+                    name: created.type_name,
+                    base: alias.base_type_span,
+                }),
+                None => About::Other,
+            },
+            AstStmt::SqlcmdCommand { .. }
+            | AstStmt::Reconfigure { .. }
+            | AstStmt::MssqlServerCommand { .. }
+            | AstStmt::MssqlExecuteAs(..)
+            | AstStmt::MssqlRevert { .. }
+            | AstStmt::MssqlAuditDdl(..)
+            | AstStmt::MssqlEventDdl(..)
+            | AstStmt::MssqlSecurityObjectDdl(..)
+            | AstStmt::MssqlTryCatch(..)
+            | AstStmt::MssqlPrint(..)
+            | AstStmt::MssqlThrow(..)
+            | AstStmt::MssqlRaiserror(..)
+            | AstStmt::MssqlSetOption(..)
+            | AstStmt::MysqlSet(..)
+            | AstStmt::MysqlUnlockTables(..)
+            | AstStmt::MssqlWaitfor(..)
+            | AstStmt::MssqlReceive(..)
+            | AstStmt::MssqlGoto(..)
+            | AstStmt::MssqlLabel(..)
+            | AstStmt::Savepoint(..)
+            | AstStmt::MssqlBulkInsert(..)
+            | AstStmt::MssqlCreateExternalModel(..)
+            | AstStmt::MssqlCreateExternalDataSource(..)
+            | AstStmt::MssqlAlterExternalDataSource(..)
+            | AstStmt::CreateForeignServer(..)
+            | AstStmt::AlterForeignServer(..)
+            | AstStmt::MssqlAlterServerConfiguration(..)
+            | AstStmt::CreateUserMapping(..)
+            | AstStmt::AlterUserMapping(..)
+            | AstStmt::DropUserMapping(..)
+            | AstStmt::ImportForeignSchema(..)
+            | AstStmt::MssqlAlterExternalModel(..)
+            | AstStmt::MssqlDropExternalModel(..)
+            | AstStmt::MssqlCreateVectorIndex(..)
+            | AstStmt::CreateDynamicTable(..)
+            | AstStmt::CreateTask(..)
+            | AstStmt::CreateStage(..)
+            | AstStmt::CreateRowAccessPolicy(..)
+            | AstStmt::CreateMaskingPolicy(..)
+            | AstStmt::CreateNetworkPolicy(..)
+            | AstStmt::CreateSessionPolicy(..)
+            | AstStmt::CreateAuthenticationPolicy(..)
+            | AstStmt::CreateApiIntegration(..)
+            | AstStmt::CreateNotificationIntegration(..)
+            | AstStmt::CreatePasswordPolicy(..)
+            | AstStmt::CreateAggregationPolicy(..)
+            | AstStmt::CreateProjectionPolicy(..)
+            | AstStmt::CreateStorageIntegration(..)
+            | AstStmt::AlterRowAccessPolicy(..)
+            | AstStmt::AlterMaskingPolicy(..)
+            | AstStmt::AlterNetworkPolicy(..)
+            | AstStmt::AlterSessionPolicy(..)
+            | AstStmt::AlterSession(..)
+            | AstStmt::AlterAuthenticationPolicy(..)
+            | AstStmt::AlterUser(..)
+            | AstStmt::AlterAccount(..)
+            | AstStmt::AlterApiIntegration(..)
+            | AstStmt::AlterNotificationIntegration(..)
+            | AstStmt::CreateShare(..)
+            | AstStmt::AlterShare(..)
+            | AstStmt::CreateDatashare(..)
+            | AstStmt::AlterDatashare(..)
+            | AstStmt::CreateSecurityIntegration(..)
+            | AstStmt::AlterSecurityIntegration(..)
+            | AstStmt::CreateCatalogIntegration(..)
+            | AstStmt::AlterCatalogIntegration(..)
+            | AstStmt::CreateMcpServer(..)
+            | AstStmt::CreateExternalMcpServer(..)
+            | AstStmt::AlterReplicationGroup(..)
+            | AstStmt::AlterFailoverGroup(..)
+            | AstStmt::AlterPasswordPolicy(..)
+            | AstStmt::AlterAggregationPolicy(..)
+            | AstStmt::AlterProjectionPolicy(..)
+            | AstStmt::AlterStorageIntegration(..)
+            | AstStmt::AlterDynamicTable(..)
+            | AstStmt::AlterFunction(..)
+            | AstStmt::AlterProcedure(..)
+            | AstStmt::AlterStage(..)
+            | AstStmt::AlterTask(..)
+            | AstStmt::Show(..)
+            | AstStmt::Describe(..)
+            | AstStmt::Use(..)
+            | AstStmt::DropRowAccessPolicy(..)
+            | AstStmt::DropAllRowAccessPolicies(..)
+            | AstStmt::DropMaskingPolicy(..)
+            | AstStmt::DropNetworkPolicy(..)
+            | AstStmt::DropSessionPolicy(..)
+            | AstStmt::DropAuthenticationPolicy(..)
+            | AstStmt::DropApiIntegration(..)
+            | AstStmt::DropNotificationIntegration(..)
+            | AstStmt::DropPasswordPolicy(..)
+            | AstStmt::DropAggregationPolicy(..)
+            | AstStmt::DropProjectionPolicy(..)
+            | AstStmt::DropStorageIntegration(..)
+            | AstStmt::DropTask(..)
+            | AstStmt::CreateWarehouse(..)
+            | AstStmt::AlterWarehouse(..)
+            | AstStmt::DropWarehouse(..)
+            | AstStmt::CreatePipe(..)
+            | AstStmt::AlterPipe(..)
+            | AstStmt::DropPipe(..)
+            | AstStmt::CreateTag(..)
+            | AstStmt::AlterTag(..)
+            | AstStmt::UndropTag(..)
+            | AstStmt::CreateFileFormat(..)
+            | AstStmt::AlterFileFormat(..)
+            | AstStmt::CreateSecret(..)
+            | AstStmt::AlterSecret(..)
+            | AstStmt::CreateNetworkRule(..)
+            | AstStmt::AlterNetworkRule(..)
+            | AstStmt::CreateResourceMonitor(..)
+            | AstStmt::AlterResourceMonitor(..)
+            | AstStmt::CreateComputePool(..)
+            | AstStmt::AlterComputePool(..)
+            | AstStmt::CreateGitRepository(..)
+            | AstStmt::AlterGitRepository(..)
+            | AstStmt::CreateImageRepository(..)
+            | AstStmt::AlterImageRepository(..)
+            | AstStmt::CreateStreamlit(..)
+            | AstStmt::AlterStreamlit(..)
+            | AstStmt::CreateService(..)
+            | AstStmt::AlterService(..)
+            | AstStmt::CreateNotebook(..)
+            | AstStmt::CreateSnapshot(..)
+            | AstStmt::CreateClassInstance(..)
+            | AstStmt::AlterSnapshot(..)
+            | AstStmt::CreateContact(..)
+            | AstStmt::AlterContact(..)
+            | AstStmt::AlterNotebook(..)
+            | AstStmt::CreateSemanticView(..)
+            | AstStmt::AlterSemanticView(..)
+            | AstStmt::CreateCortexSearchService(..)
+            | AstStmt::AlterCortexSearchService(..)
+            | AstStmt::CreateApplication(..)
+            | AstStmt::AlterApplication(..)
+            | AstStmt::CreateApplicationPackage(..)
+            | AstStmt::AlterApplicationPackage(..)
+            | AstStmt::CreateListing(..)
+            | AstStmt::AlterListing(..)
+            | AstStmt::CreateManagedAccount(..)
+            | AstStmt::CreateAccount(..)
+            | AstStmt::StageFileCommand(..)
+            | AstStmt::CreateAlert(..)
+            | AstStmt::AlterAlert(..)
+            | AstStmt::CreateJoinPolicy(..)
+            | AstStmt::AlterJoinPolicy(..)
+            | AstStmt::DropJoinPolicy(..)
+            | AstStmt::CreateReplicationFailoverGroup(..)
+            | AstStmt::CreateExternalAccessIntegration(..)
+            | AstStmt::AlterExternalAccessIntegration(..)
+            | AstStmt::DropExternalAccessIntegration(..)
+            | AstStmt::CreateStream(..)
+            | AstStmt::AlterStream(..)
+            | AstStmt::DropStream(..)
+            | AstStmt::CreateDatabase(..)
+            | AstStmt::AlterDatabase(..)
+            | AstStmt::DropDatabase(..)
+            | AstStmt::UndropDatabase(..)
+            | AstStmt::DropSchema(..)
+            | AstStmt::UndropSchema(..)
+            | AstStmt::UndropTable(..)
+            | AstStmt::UndropType(..)
+            | AstStmt::Explain(..)
+            | AstStmt::MysqlDo(..)
+            | AstStmt::ExecuteTask(..)
+            | AstStmt::CreateIndex(..)
+            | AstStmt::CreateSynonym(..)
+            | AstStmt::CommentOn(..)
+            | AstStmt::DoBlock(..)
+            | AstStmt::Perform(..)
+            | AstStmt::Vacuum(..)
+            | AstStmt::AnalyzeStmt(..)
+            | AstStmt::AlterType(..)
+            | AstStmt::CreateExtension(..)
+            | AstStmt::CreateSequence(..)
+            | AstStmt::AlterSequence(..)
+            | AstStmt::CreatePgTrigger(..)
+            | AstStmt::AlterPgTrigger(..)
+            | AstStmt::PgCreateEventTrigger(..)
+            | AstStmt::PgAlterEventTrigger(..)
+            | AstStmt::AlterDomain(..)
+            | AstStmt::CreatePgPolicy(..)
+            | AstStmt::AlterPgPolicy(..)
+            | AstStmt::DropPgPolicy(..)
+            | AstStmt::AlterIndex(..)
+            | AstStmt::Reindex(..)
+            | AstStmt::PgDeallocate(..)
+            | AstStmt::PgCopy(..)
+            | AstStmt::PgListen(..)
+            | AstStmt::PgNotify(..)
+            | AstStmt::PgUnlisten(..)
+            | AstStmt::PgCreateRule(..)
+            | AstStmt::MssqlCreateRule(..)
+            | AstStmt::PgCreateAggregate(..)
+            | AstStmt::PgCreateOperator(..)
+            | AstStmt::PgAlterSystem(..)
+            | AstStmt::PgAlterTablespace(..)
+            | AstStmt::PgDropOwned(..)
+            | AstStmt::PgReassignOwned(..)
+            | AstStmt::PgDiscard(..)
+            | AstStmt::PgCluster(..)
+            | AstStmt::PgAlterExtension(..)
+            | AstStmt::PgAlterRule(..)
+            | AstStmt::PgDropRule(..)
+            | AstStmt::PgSet(..)
+            | AstStmt::PgCreateTablespace(..)
+            | AstStmt::PgDropTablespace(..)
+            | AstStmt::BqExportData(..)
+            | AstStmt::BqLoadData(..)
+            | AstStmt::CreateEvent(..)
+            | AstStmt::AlterEvent(..)
+            | AstStmt::BqAssert(..)
+            | AstStmt::BqDropSnapshotTable(..)
+            | AstStmt::BqCreateSearchIndex(..)
+            | AstStmt::BqDropSearchIndex(..)
+            | AstStmt::BqCreateVectorIndex(..)
+            | AstStmt::BqDropVectorIndex(..)
+            | AstStmt::BqAlterVectorIndex(..)
+            | AstStmt::BqCreateModel(..)
+            | AstStmt::BqAlterModel(..)
+            | AstStmt::BqExportModel(..)
+            | AstStmt::BqDropModel(..)
+            | AstStmt::Optimize(..)
+            | AstStmt::DescribeHistory(..)
+            | AstStmt::Restore(..)
+            | AstStmt::MssqlBackup(..)
+            | AstStmt::MssqlRestore(..)
+            | AstStmt::MssqlDbcc(..)
+            | AstStmt::UpdateStatistics(..)
+            | AstStmt::CreateStatistics(..)
+            | AstStmt::AlterStatistics(..)
+            | AstStmt::DropStatistics(..)
+            | AstStmt::MssqlKeyManagement(..)
+            | AstStmt::MssqlSecurityPolicy(..)
+            | AstStmt::MssqlKeyBackup(..)
+            | AstStmt::MssqlAssembly(..)
+            | AstStmt::MssqlAddSignature(..)
+            | AstStmt::MssqlSetuser(..)
+            | AstStmt::MssqlAlterServiceMasterKey(..)
+            | AstStmt::PgAlterDefaultPrivileges(..)
+            | AstStmt::UncacheTable(..)
+            | AstStmt::RepairTable(..)
+            | AstStmt::CreateCatalog(..)
+            | AstStmt::AlterCatalog(..)
+            | AstStmt::DropCatalog(..)
+            | AstStmt::CreateVolume(..)
+            | AstStmt::AlterVolume(..)
+            | AstStmt::DropVolume(..)
+            | AstStmt::CreateExternalLocation(..)
+            | AstStmt::AlterExternalLocation(..)
+            | AstStmt::DropExternalLocation(..)
+            | AstStmt::CreateStorageCredential(..)
+            | AstStmt::AlterStorageCredential(..)
+            | AstStmt::DropStorageCredential(..)
+            | AstStmt::CreateConnection(..)
+            | AstStmt::AlterConnection(..)
+            | AstStmt::DropConnection(..)
+            | AstStmt::CreateFlow(..)
+            | AstStmt::CreateExternalSchema(..)
+            | AstStmt::SetVariable { .. }
+            | AstStmt::PipeChain { .. }
+            | AstStmt::Block(..)
+            | AstStmt::Raise { .. }
+            | AstStmt::Signal { .. }
+            | AstStmt::Resignal { .. }
+            | AstStmt::GetDiagnostics { .. }
+            | AstStmt::DeclareCondition { .. }
+            | AstStmt::DeclareHandler(..)
+            | AstStmt::Async { .. }
+            | AstStmt::Await { .. }
+            | AstStmt::Cancel { .. }
+            | AstStmt::Null { .. }
+            | AstStmt::CloseCursor { .. }
+            | AstStmt::BeginTransaction { .. }
+            | AstStmt::Commit { .. }
+            | AstStmt::Rollback { .. }
+            | AstStmt::CopyIntoTable { .. }
+            | AstStmt::RedshiftCopy { .. } => About::Other,
+            AstStmt::Grant(it) => About::Privilege(Privilege::Grant(it)),
+            AstStmt::Revoke(it) => About::Privilege(Privilege::Revoke(it)),
+            AstStmt::Deny(it) => About::Privilege(Privilege::Deny(it)),
+            AstStmt::AlterAuthorization(it) => About::Privilege(Privilege::AlterAuthorization(it)),
+        }
+    }
+
     /// The code this statement writes as a string and runs, or defines a
     /// routine with: `DO '…'`, `CREATE FUNCTION f() … AS '…'`, Redshift's
     /// `UNLOAD ('…')`. A `DO` block's is given between dollar quotes too.
@@ -1888,20 +3518,10 @@ impl AstStmt {
     /// The name of the `RESULTSET` a cursor is declared over, in place of a
     /// query: `c CURSOR FOR rs`, `LET c CURSOR FOR rs`.
     pub fn cursor_result_set(&self) -> Option<Span> {
-        if let AstStmt::DeclareCursor { query, .. } = self {
-            if let AstStmt::Null { span, .. } = query.as_ref() {
-                return Some(*span);
-            }
+        match self.cursor()?.rows {
+            AstCursorRows::ResultSet(name) => Some(name),
+            AstCursorRows::Query(_) | AstCursorRows::Declared | AstCursorRows::Unread => None,
         }
-        if let AstStmt::LetCursor {
-            parsed_query: None,
-            query_span,
-            ..
-        } = self
-        {
-            return Some(*query_span);
-        }
-        None
     }
 
     /// The statement whose bodies this statement's are, where it holds any
@@ -1910,11 +3530,18 @@ impl AstStmt {
         self.bodies_held().holder
     }
 
-    /// [`Self::body_holder`], [`Self::bodies`] and [`Self::code_string`].
+    /// The `WITH` a query or a write starts with.
+    pub fn with_clause(&self) -> Option<&AstWithClause> {
+        self.bodies_held().with
+    }
+
+    /// [`Self::body_holder`], [`Self::bodies`], [`Self::code_string`] and
+    /// [`Self::with_clause`].
     fn bodies_held(&self) -> BodiesHeld<'_> {
         let mut found: Vec<(BodyRole, &[AstStmt])> = Vec::new();
         let mut defined = None;
         let mut code = None;
+        let mut with = None;
         let mut push = |role: BodyRole, stmts| found.push((role, stmts));
         // Each arm that gives bodies says what holds them.
         let holder = match self {
@@ -1997,7 +3624,7 @@ impl AstStmt {
                     p.code.body().and_then(|body| body.stmt.as_deref()),
                 );
                 push(BodyRole::Routine, p.code.statements());
-                code = routine_code(p.code.body(), &p.language);
+                code = routine_code(p.code.body(), &p.language, &p.params, p.code.handler());
                 defined = Some(DefinedRoutine {
                     kind: DefinedRoutineKind::Procedure,
                     name_span: p.name_span,
@@ -2010,9 +3637,15 @@ impl AstStmt {
             AstStmt::CreateFunction(f) => {
                 push_routine(&mut push, f.body().and_then(|body| body.stmt.as_deref()));
                 push(BodyRole::Routine, f.statements());
-                code = f
-                    .routine()
-                    .and_then(|routine| routine_code(routine.code.body(), &routine.language));
+                code = f.routine().and_then(|routine| {
+                    let code = &routine.code;
+                    routine_code(
+                        code.body(),
+                        &routine.language,
+                        &routine.params,
+                        code.handler(),
+                    )
+                });
                 defined = Some(DefinedRoutine {
                     kind: DefinedRoutineKind::Function,
                     name_span: f.name_span,
@@ -2036,7 +3669,7 @@ impl AstStmt {
             }
             AstStmt::CreateDataMetricFunction(f) => {
                 push_routine(&mut push, f.body.as_ref().and_then(|b| b.stmt.as_deref()));
-                code = routine_code(f.body.as_ref(), &AstRoutineLanguage::Sql);
+                code = routine_code(f.body.as_ref(), &AstRoutineLanguage::Sql, &f.params, None);
                 defined = Some(DefinedRoutine {
                     kind: DefinedRoutineKind::Function,
                     name_span: f.name_span,
@@ -2229,6 +3862,7 @@ impl AstStmt {
                 if let Some(exec) = i.execute.as_deref() {
                     push(BodyRole::InsertExec, std::slice::from_ref(exec));
                 }
+                with = i.with_clause.as_ref();
                 Some(BodyHolder::InsertExec)
             }
             // Its query is a statement held beside it, no body.
@@ -2239,16 +3873,25 @@ impl AstStmt {
                 });
                 None
             }
-            AstStmt::Select(_)
-            | AstStmt::Perform(_)
-            | AstStmt::SetSelect(_)
-            | AstStmt::PipeQuery(_)
-            | AstStmt::ValuesQuery(_)
+            AstStmt::Query(query) => {
+                with = query.with_clause();
+                None
+            }
+            AstStmt::Update(update) => {
+                with = update.with_clause.as_ref();
+                None
+            }
+            AstStmt::Delete(delete) => {
+                with = delete.with_clause.as_ref();
+                None
+            }
+            AstStmt::Merge(merge) => {
+                with = merge.with_clause.as_ref();
+                None
+            }
+            AstStmt::Perform(_)
             | AstStmt::ReplaceInto(_)
             | AstStmt::MultiInsert(_)
-            | AstStmt::Update(_)
-            | AstStmt::Delete(_)
-            | AstStmt::Merge(_)
             | AstStmt::PsqlGexec(_)
             | AstStmt::MysqlDo(_)
             | AstStmt::ExecuteTask(_)
@@ -2591,6 +4234,7 @@ impl AstStmt {
             holder,
             bodies,
             code,
+            with,
         }
     }
 }
@@ -2600,12 +4244,15 @@ struct BodiesHeld<'a> {
     holder: Option<BodyHolder>,
     bodies: Vec<StatementBody<'a>>,
     code: Option<CodeString<'a>>,
+    with: Option<&'a AstWithClause>,
 }
 
 /// The code of a routine's `body` in `language`, where a string may hold it.
 fn routine_code<'a>(
-    body: Option<&AstRoutineBody>,
+    body: Option<&'a AstRoutineBody>,
     language: &'a AstRoutineLanguage,
+    params: &'a [AstProcedureParam],
+    handler: Option<Span>,
 ) -> Option<CodeString<'a>> {
     let body = body?;
     let at = match language {
@@ -2615,7 +4262,12 @@ fn routine_code<'a>(
     };
     Some(CodeString {
         at: at?,
-        code: StringCode::Routine(language),
+        code: StringCode::Routine(RoutineCode {
+            language,
+            params,
+            body,
+            handler,
+        }),
     })
 }
 

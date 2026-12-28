@@ -123,7 +123,7 @@ macro_rules! debug_template {
     };
 }
 
-pub use ast::{AstExpr, AstScript, AstSelect, AstStmt};
+pub use ast::{AstExpr, AstQuery, AstScript, AstSelect, AstStmt};
 pub use catalog::{
     builtin_provider_names as builtin_catalog_provider_names,
     default_provider as default_catalog_provider, enrich_policy_dependencies,

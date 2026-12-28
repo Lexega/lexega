@@ -34,7 +34,7 @@ use crate::parser::core::{
     ends_statement, split_last_part, NamePosition, Parser, StatementContext,
 };
 use crate::parser::principal::{
-    is_bind_reference, is_placeholder_token, is_skippable, next_non_trivia_idx, LiteralSpelling,
+    is_bind_reference, is_placeholder_token, is_skippable, next_non_trivia_idx,
 };
 
 /// How `COMMENT ON` writes an object after its kind.
@@ -1071,7 +1071,7 @@ impl<'a> Parser<'a> {
             return Some(end);
         }
         if let Some(literal) = self.literal_at(i) {
-            let string = literal.spelling != LiteralSpelling::Number && self.literal_ends(&literal);
+            let string = literal.spelling.is_a_text() && self.literal_ends(&literal);
             return string.then_some(literal.past);
         }
         let first = self.tokens.get(i)?;
@@ -1950,6 +1950,7 @@ impl<'a> Parser<'a> {
         let mut body_l_paren: Option<crate::cst::TokenId> = None;
         let mut body_r_paren: Option<crate::cst::TokenId> = None;
         let mut body_inner_span: Option<Span> = None;
+        let mut elements = None;
         let mut labels: Option<Vec<Span>> = None;
         let mut data_type_span: Option<Span> = None;
         let mut trailing_span: Option<Span> = None;
@@ -2048,6 +2049,11 @@ impl<'a> Parser<'a> {
                             .ok_or_eof(self.current_span(), vec!["data type".to_string()])?;
                         let dt_start = dt_tok.span.start;
                         end = dt_tok.span.end;
+                        if matches!(dt_tok.kind, TokenKind::Keyword(Keyword::Table)) {
+                            elements = self
+                                .table_elements_at(self.idx)
+                                .map(|(_, elements)| elements);
+                        }
 
                         // If followed by parenthesized content (e.g., NUMBER(3,0) or OBJECT(field TYPE, ...))
                         if let Some(paren_tok) = self.peek_non_trivia() {
@@ -2189,6 +2195,7 @@ impl<'a> Parser<'a> {
             type_name,
             body_inner_span,
             alias,
+            elements,
             properties,
             labels,
         })))

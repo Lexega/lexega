@@ -34,6 +34,7 @@ use super::plan::{RelPlan, WindowCall};
 use crate::facts::expr::CastKind;
 use crate::facts::literal::{DataType, IntervalValue};
 use crate::lexer::Span;
+use std::borrow::Cow;
 
 /// Identifies a query scope for correlation.
 ///
@@ -383,8 +384,6 @@ pub enum OpaqueScalarReason {
     GroupByPosition,
     /// `*` or `t.*` where a value goes.
     StarInScalarPosition,
-    /// The condition of a multi-table `INSERT`'s `WHEN` branch.
-    MultiInsertWhen,
     /// `ANY` / `ALL` after an operator that compares nothing.
     QuantifierWithoutComparison,
     /// A stand-in for an expression a reader does not carry.
@@ -411,7 +410,6 @@ impl OpaqueScalarReason {
             OpaqueScalarReason::UnparsedArgument => Cow::Borrowed("unparsed_argument"),
             OpaqueScalarReason::GroupByPosition => Cow::Borrowed("group_by_position_unresolved"),
             OpaqueScalarReason::StarInScalarPosition => Cow::Borrowed("star_in_scalar_position"),
-            OpaqueScalarReason::MultiInsertWhen => Cow::Borrowed("multi_insert_when_predicate"),
             OpaqueScalarReason::QuantifierWithoutComparison => {
                 Cow::Borrowed("ANY/ALL after no comparison operator")
             }
@@ -434,7 +432,6 @@ impl OpaqueScalarReason {
             },
             OpaqueScalarReason::GroupByPosition
             | OpaqueScalarReason::StarInScalarPosition
-            | OpaqueScalarReason::MultiInsertWhen
             | OpaqueScalarReason::QuantifierWithoutComparison
             | OpaqueScalarReason::NotCarried
             | OpaqueScalarReason::GraphPath
@@ -530,15 +527,63 @@ pub enum UnaryOpKind {
     AbsoluteValue,
     Is(IsPredicate),
     IsNot(IsPredicate),
+    /// A prefix operator with no variant of its own, by its name (`!!`,
+    /// `||/`): what it does is not known.
+    Other(crate::ast::OperatorName),
+}
+
+/// When the value an operator gives is NULL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullResult {
+    /// Never, whatever its operands are.
+    Never,
+    /// Only where an operand is, or where the operation has no value for
+    /// operands that are not (a zero divisor, an absent key).
+    WithAnOperand,
+    /// Not known.
+    NotKnown,
 }
 
 impl UnaryOpKind {
+    /// Whether the operator gives a value that is not NULL of a NULL.
+    pub fn absorbs_null(self) -> bool {
+        self.null_result() == NullResult::Never
+    }
+
+    pub fn null_result(self) -> NullResult {
+        match self {
+            Self::IsNull | Self::IsNotNull => NullResult::Never,
+            Self::Is(predicate) | Self::IsNot(predicate) => match predicate {
+                IsPredicate::True | IsPredicate::False => NullResult::Never,
+                IsPredicate::JsonValue
+                | IsPredicate::JsonArray
+                | IsPredicate::JsonObject
+                | IsPredicate::JsonScalar
+                | IsPredicate::NfcNormalized
+                | IsPredicate::NfdNormalized
+                | IsPredicate::NfkcNormalized
+                | IsPredicate::NfkdNormalized => NullResult::WithAnOperand,
+            },
+            Self::Not
+            | Self::Neg
+            | Self::Plus
+            | Self::AtLocal
+            | Self::Collate
+            | Self::Prior
+            | Self::Spread
+            | Self::BitwiseNot
+            | Self::SquareRoot
+            | Self::AbsoluteValue => NullResult::WithAnOperand,
+            Self::Other(_) => NullResult::NotKnown,
+        }
+    }
+
     /// Surface-level SQL spelling — round-trip for
     /// [`crate::context::node_metadata::PredicateFact::operator`]
     /// string output and for [`crate::ir::pretty`] display.
     /// Closed-enum exhaustive; adding a variant fails compilation here.
-    pub fn as_sql_str(self) -> &'static str {
-        match self {
+    pub fn as_sql_str(self) -> Cow<'static, str> {
+        let text = match self {
             Self::Not => "NOT",
             Self::Neg => "-",
             Self::Plus => "+",
@@ -553,7 +598,9 @@ impl UnaryOpKind {
             Self::AbsoluteValue => "@",
             Self::Is(predicate) => predicate.as_is_sql_str(),
             Self::IsNot(predicate) => predicate.as_is_not_sql_str(),
-        }
+            Self::Other(name) => return name.to_string().into(),
+        };
+        text.into()
     }
 }
 
@@ -610,7 +657,7 @@ impl IsPredicate {
 
 impl std::fmt::Display for UnaryOpKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_sql_str())
+        f.write_str(&self.as_sql_str())
     }
 }
 
@@ -630,6 +677,20 @@ impl LogicalOp {
         match self {
             Self::And => "AND",
             Self::Or => "OR",
+        }
+    }
+
+    /// The truth the connective gives two operands, `None` being NULL: `AND`
+    /// is false and `OR` true where either is, whatever the other.
+    pub fn of(self, left: Option<bool>, right: Option<bool>) -> Option<bool> {
+        let deciding = match self {
+            Self::And => false,
+            Self::Or => true,
+        };
+        if left == Some(deciding) || right == Some(deciding) {
+            Some(deciding)
+        } else {
+            left.and(right)
         }
     }
 
@@ -690,6 +751,18 @@ impl ComparisonOp {
             Self::LtEq => Self::Gt,
             Self::Gt => Self::LtEq,
             Self::GtEq => Self::Lt,
+        }
+    }
+
+    /// The comparison `b op a` is, for `a op b`.
+    pub fn swapped(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::NotEq => Self::NotEq,
+            Self::Lt => Self::Gt,
+            Self::LtEq => Self::GtEq,
+            Self::Gt => Self::Lt,
+            Self::GtEq => Self::LtEq,
         }
     }
 }
@@ -776,32 +849,68 @@ pub enum BinOpKind {
     SoundsLike,
     // MySQL `a MEMBER OF (b)`: the value is an element of the JSON array
     MemberOf,
+    // PostgreSQL `#-`: the document without what is at the path
+    JsonDeletePath,
+    // An operator with no variant of its own, by its name (PostgreSQL's
+    // `<<=`, `-|-`, one an extension defines): what it does is not known
+    Other(crate::ast::OperatorName),
+}
+
+/// What a [`BinOpKind`] does with its operands in a condition. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorReading {
+    /// It joins two conditions.
+    Connective(LogicalOp),
+    /// True where exactly one of two conditions is.
+    Xor,
+    /// It compares two values: NULL where either is.
+    Comparison(ComparisonOp),
+    /// It compares two values, NULL equal to NULL: never NULL.
+    NullSafe { equal: bool },
+    /// A test of another kind, NULL where an operand is.
+    StrictTest,
+    /// A test that may hold with a NULL operand.
+    OtherTest,
+    /// It computes a value that is no condition.
+    Value,
 }
 
 impl BinOpKind {
-    /// The [`LogicalOp`] this operator is, where it is a connective:
-    /// `AND` and `&&` are `And`; `OR` and MySQL's `||` are `Or`. The
-    /// inverse of [`LogicalOp::as_bin_op`].
-    pub fn as_logical_op(self) -> Option<LogicalOp> {
+    /// Whether the operands may change places in every reading: `a = b` is
+    /// `b = a`. `+` is none: T-SQL reads it as string concatenation too.
+    pub fn takes_either_order(self) -> bool {
         match self {
-            Self::And => Some(LogicalOp::And),
-            Self::Or | Self::LogicalOr => Some(LogicalOp::Or),
+            Self::Cmp(op) => match op {
+                ComparisonOp::Eq | ComparisonOp::NotEq => true,
+                ComparisonOp::Lt | ComparisonOp::LtEq | ComparisonOp::Gt | ComparisonOp::GtEq => {
+                    false
+                }
+            },
+            Self::Mul
+            | Self::IsDistinctFrom
+            | Self::IsNotDistinctFrom
+            | Self::And
+            | Self::Or
+            | Self::LogicalOr
+            | Self::Xor
+            | Self::BitAnd
+            | Self::BitOr
+            | Self::BitXor
+            | Self::BitXorPg
+            | Self::Distance
+            | Self::ArrayOverlap
+            | Self::Overlaps
+            | Self::SoundsLike
+            | Self::QueryMatch => true,
             Self::Add
             | Self::Sub
-            | Self::Mul
             | Self::Div
             | Self::Mod
             | Self::IntDiv
-            | Self::Cmp(_)
-            | Self::IsDistinctFrom
-            | Self::IsNotDistinctFrom
-            | Self::Xor
             | Self::Concat
             | Self::AtTimeZone
-            | Self::Distance
             | Self::ArrayContains
             | Self::ArrayContainedBy
-            | Self::ArrayOverlap
             | Self::JsonField
             | Self::JsonFieldText
             | Self::JsonPath
@@ -814,26 +923,108 @@ impl BinOpKind {
             | Self::RegexNotMatchI
             | Self::Shl
             | Self::Shr
+            | Self::Exponent
+            | Self::JsonExistsAny
+            | Self::JsonExistsAll
+            | Self::StartsWith
+            | Self::MemberOf
+            | Self::JsonDeletePath
+            | Self::Other(_) => false,
+        }
+    }
+
+    /// What the operator does with its operands in a condition.
+    pub fn reading(self) -> OperatorReading {
+        match self {
+            Self::And => OperatorReading::Connective(LogicalOp::And),
+            Self::Or | Self::LogicalOr => OperatorReading::Connective(LogicalOp::Or),
+            Self::Xor => OperatorReading::Xor,
+            Self::Cmp(op) => OperatorReading::Comparison(op),
+            Self::IsNotDistinctFrom => OperatorReading::NullSafe { equal: true },
+            Self::IsDistinctFrom => OperatorReading::NullSafe { equal: false },
+            Self::RegexMatch
+            | Self::RegexMatchI
+            | Self::RegexNotMatch
+            | Self::RegexNotMatchI
+            | Self::StartsWith
+            | Self::SoundsLike
+            | Self::ArrayContains
+            | Self::ArrayContainedBy
+            | Self::ArrayOverlap
+            | Self::JsonContains
+            | Self::JsonExists
+            | Self::JsonExistsAny
+            | Self::JsonExistsAll
+            | Self::QueryMatch
+            | Self::MemberOf => OperatorReading::StrictTest,
+            // A period with one NULL end can overlap another; what an
+            // operator known by its name alone does is not known.
+            Self::Overlaps | Self::Other(_) => OperatorReading::OtherTest,
+            Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::Div
+            | Self::Mod
+            | Self::IntDiv
+            | Self::Concat
+            | Self::AtTimeZone
+            | Self::Distance
+            | Self::JsonField
+            | Self::JsonFieldText
+            | Self::JsonPath
+            | Self::JsonPathText
+            | Self::Shl
+            | Self::Shr
             | Self::BitXor
             | Self::BitXorPg
             | Self::BitAnd
             | Self::BitOr
             | Self::Exponent
-            | Self::QueryMatch
-            | Self::JsonExistsAny
-            | Self::JsonExistsAll
-            | Self::StartsWith
-            | Self::Overlaps
-            | Self::SoundsLike
-            | Self::MemberOf => None,
+            | Self::JsonDeletePath => OperatorReading::Value,
+        }
+    }
+
+    /// Whether the operator gives a value that is not NULL of every NULL
+    /// operand.
+    pub fn absorbs_null(self) -> bool {
+        self.null_result() == NullResult::Never
+    }
+
+    pub fn null_result(self) -> NullResult {
+        if let Self::Other(_) = self {
+            return NullResult::NotKnown;
+        }
+        match self.reading() {
+            OperatorReading::NullSafe { .. } => NullResult::Never,
+            OperatorReading::Connective(_)
+            | OperatorReading::Xor
+            | OperatorReading::Comparison(_)
+            | OperatorReading::StrictTest
+            | OperatorReading::OtherTest
+            | OperatorReading::Value => NullResult::WithAnOperand,
+        }
+    }
+
+    /// The [`LogicalOp`] this operator is, where it is a connective:
+    /// `AND` and `&&` are `And`; `OR` and MySQL's `||` are `Or`. The
+    /// inverse of [`LogicalOp::as_bin_op`].
+    pub fn as_logical_op(self) -> Option<LogicalOp> {
+        match self.reading() {
+            OperatorReading::Connective(op) => Some(op),
+            OperatorReading::Xor
+            | OperatorReading::Comparison(_)
+            | OperatorReading::NullSafe { .. }
+            | OperatorReading::StrictTest
+            | OperatorReading::OtherTest
+            | OperatorReading::Value => None,
         }
     }
 
     /// Surface-level SQL spelling. Closed-enum exhaustive; used for the
     /// [`crate::context::node_metadata::PredicateFact::operator`]
     /// round-trip and for [`crate::ir::pretty`] display.
-    pub fn as_sql_str(self) -> &'static str {
-        match self {
+    pub fn as_sql_str(self) -> Cow<'static, str> {
+        let text = match self {
             Self::Add => "+",
             Self::Sub => "-",
             Self::Mul => "*",
@@ -877,13 +1068,16 @@ impl BinOpKind {
             Self::Overlaps => "OVERLAPS",
             Self::SoundsLike => "SOUNDS LIKE",
             Self::MemberOf => "MEMBER OF",
-        }
+            Self::JsonDeletePath => "#-",
+            Self::Other(name) => return name.to_string().into(),
+        };
+        text.into()
     }
 }
 
 impl std::fmt::Display for BinOpKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_sql_str())
+        f.write_str(&self.as_sql_str())
     }
 }
 
@@ -1006,7 +1200,7 @@ impl FieldPath {
                 FieldStep::Field(name) => {
                     FieldPathSegment::Field(crate::context::node_metadata::IdentKey::new_as(
                         name,
-                        crate::dialect::NameKind::Column,
+                        crate::dialect::NameKind::Element,
                     ))
                 }
                 FieldStep::Index(i) => FieldPathSegment::Index(*i),
@@ -1074,9 +1268,16 @@ impl FieldPath {
     /// Useful for analyses that want to widen to whole-base when
     /// the path is not concrete.
     pub fn has_dynamic(&self) -> bool {
-        self.0
-            .iter()
-            .any(|s| matches!(s, FieldPathSegment::Dynamic))
+        self.0.iter().any(|segment| match segment {
+            FieldPathSegment::Dynamic => true,
+            FieldPathSegment::Field(_) | FieldPathSegment::Index(_) => false,
+        })
+    }
+
+    /// Whether the two paths name one field: none does that holds a dynamic
+    /// index, whose element is not known.
+    pub fn same_field(&self, other: &Self) -> bool {
+        !self.has_dynamic() && self == other
     }
 
     /// Append `suffix`'s segments after `self`'s. Used by lineage
@@ -1158,6 +1359,104 @@ pub enum Lit {
 }
 
 impl Lit {
+    /// The value an atom carries of the literal: a string or a typed literal
+    /// with its quotes, a number and an interval as written, `true` or
+    /// `false`. `None` for `NULL` and `DEFAULT`, and for a bind parameter or
+    /// a variable, whose value the statement does not show.
+    pub fn atom_value(&self) -> Option<String> {
+        match self {
+            Lit::Null | Lit::Default => None,
+            Lit::Bool(b) => Some(b.to_string()),
+            Lit::Integer(s) | Lit::Float(s) | Lit::Str(s) | Lit::Interval { written: s, .. } => {
+                Some(s.clone())
+            }
+            Lit::Bytes { value, .. } | Lit::Typed { value, .. } => Some(value.clone()),
+            Lit::Variant(_) | Lit::Variable { .. } => None,
+        }
+    }
+
+    /// Whether the statement shows the value: not a variable's or a parameter's,
+    /// nor a column's default.
+    pub fn is_shown(&self) -> bool {
+        match self {
+            Lit::Variable { .. } | Lit::Variant(_) | Lit::Default => false,
+            Lit::Null
+            | Lit::Bool(_)
+            | Lit::Integer(_)
+            | Lit::Float(_)
+            | Lit::Str(_)
+            | Lit::Interval { .. }
+            | Lit::Bytes { .. }
+            | Lit::Typed { .. } => true,
+        }
+    }
+
+    /// Whether the literal is a value other than NULL, a variable or a
+    /// parameter taken to be set.
+    pub(crate) fn holds_a_value(&self) -> bool {
+        match self {
+            Lit::Null | Lit::Default => false,
+            Lit::Bool(_)
+            | Lit::Integer(_)
+            | Lit::Float(_)
+            | Lit::Str(_)
+            | Lit::Interval { .. }
+            | Lit::Bytes { .. }
+            | Lit::Typed { .. }
+            | Lit::Variant(_)
+            | Lit::Variable { .. } => true,
+        }
+    }
+
+    /// The text of a string literal.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Lit::Str(text) => Some(text),
+            Lit::Null
+            | Lit::Default
+            | Lit::Bool(_)
+            | Lit::Integer(_)
+            | Lit::Float(_)
+            | Lit::Interval { .. }
+            | Lit::Bytes { .. }
+            | Lit::Typed { .. }
+            | Lit::Variant(_)
+            | Lit::Variable { .. } => None,
+        }
+    }
+
+    /// The whole number this is, as a count of rows is written.
+    pub fn count(&self) -> Option<u64> {
+        match self {
+            Lit::Integer(written) | Lit::Float(written) => written.parse().ok(),
+            Lit::Null
+            | Lit::Default
+            | Lit::Bool(_)
+            | Lit::Str(_)
+            | Lit::Interval { .. }
+            | Lit::Bytes { .. }
+            | Lit::Typed { .. }
+            | Lit::Variant(_)
+            | Lit::Variable { .. } => None,
+        }
+    }
+
+    /// Whether this is a number.
+    pub fn is_number(&self) -> bool {
+        match self {
+            Lit::Integer(_) | Lit::Float(_) => true,
+            Lit::Null
+            | Lit::Default
+            | Lit::Bool(_)
+            | Lit::Str(_)
+            | Lit::Interval { .. }
+            | Lit::Bytes { .. }
+            | Lit::Typed { .. }
+            | Lit::Variant(_)
+            | Lit::Variable { .. } => false,
+        }
+    }
+
     /// The column a variable's value is, where the script's reading knows of
     /// one: the variable is read as that column is.
     pub fn held_column(&self) -> Option<ColumnId> {
@@ -1216,23 +1515,327 @@ impl std::hash::Hash for VariableColumn {
     fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
 }
 
+/// The stored value an expression reads: a column of this query or of one
+/// around it, or a field below one.
+#[derive(Debug, Clone)]
+pub struct ColumnRead<'e> {
+    pub column: ColumnId,
+    /// The field below the column, no dynamic index in it; empty for the
+    /// whole column.
+    pub path: FieldPath,
+    /// The cast written on the column or field (`a::INT`, `v:a::INT`):
+    /// another value than it.
+    pub cast: Option<&'e SqlType>,
+    /// Whether the column is an enclosing query's.
+    pub outer: bool,
+    pub span: Span,
+}
+
+impl ColumnRead<'_> {
+    /// The column, where the read is of all of it as stored.
+    pub fn whole(&self) -> Option<ColumnId> {
+        (self.path.is_empty() && self.cast.is_none()).then_some(self.column)
+    }
+
+    /// Whether both read one value of the row.
+    pub fn same_value(&self, other: &ColumnRead<'_>) -> bool {
+        self.column == other.column && self.path.same_field(&other.path) && self.cast == other.cast
+    }
+}
+
+/// A call taken apart ([`ScalarExpr::into_call`]).
+pub(crate) struct FunctionCall {
+    pub(crate) func: super::plan::ResolvedFunc,
+    pub(crate) args: Vec<ScalarExpr>,
+    pub(crate) named_args: Vec<(crate::context::node_metadata::IdentKey, ScalarExpr)>,
+    pub(crate) distinct: bool,
+}
+
 impl ScalarExpr {
+    /// The literal, variable or parameter the expression is.
+    pub fn literal(&self) -> Option<&Lit> {
+        match self {
+            ScalarExpr::Lit { value, .. } => Some(value),
+            ScalarExpr::Column { .. }
+            | ScalarExpr::OuterRef { .. }
+            | ScalarExpr::PatternVarRef { .. }
+            | ScalarExpr::BinOp { .. }
+            | ScalarExpr::LogicalChain { .. }
+            | ScalarExpr::OperatorChain { .. }
+            | ScalarExpr::UnaryOp { .. }
+            | ScalarExpr::FuncCall { .. }
+            | ScalarExpr::Row { .. }
+            | ScalarExpr::Case { .. }
+            | ScalarExpr::Cast { .. }
+            | ScalarExpr::InList { .. }
+            | ScalarExpr::Between { .. }
+            | ScalarExpr::Like { .. }
+            | ScalarExpr::Exists { .. }
+            | ScalarExpr::ScalarSubquery { .. }
+            | ScalarExpr::QuantifiedCmp { .. }
+            | ScalarExpr::RowCmp { .. }
+            | ScalarExpr::WindowFn { .. }
+            | ScalarExpr::FieldAccess { .. }
+            | ScalarExpr::Lambda { .. }
+            | ScalarExpr::Opaque { .. } => None,
+        }
+    }
+
+    /// The column of this query the expression is, alone.
+    pub fn own_column(&self) -> Option<ColumnId> {
+        match self {
+            ScalarExpr::Column { column, .. } => Some(*column),
+            ScalarExpr::OuterRef { .. }
+            | ScalarExpr::PatternVarRef { .. }
+            | ScalarExpr::Lit { .. }
+            | ScalarExpr::BinOp { .. }
+            | ScalarExpr::LogicalChain { .. }
+            | ScalarExpr::OperatorChain { .. }
+            | ScalarExpr::UnaryOp { .. }
+            | ScalarExpr::FuncCall { .. }
+            | ScalarExpr::Row { .. }
+            | ScalarExpr::Case { .. }
+            | ScalarExpr::Cast { .. }
+            | ScalarExpr::InList { .. }
+            | ScalarExpr::Between { .. }
+            | ScalarExpr::Like { .. }
+            | ScalarExpr::Exists { .. }
+            | ScalarExpr::ScalarSubquery { .. }
+            | ScalarExpr::QuantifiedCmp { .. }
+            | ScalarExpr::RowCmp { .. }
+            | ScalarExpr::WindowFn { .. }
+            | ScalarExpr::FieldAccess { .. }
+            | ScalarExpr::Lambda { .. }
+            | ScalarExpr::Opaque { .. } => None,
+        }
+    }
+
+    /// [`Self::own_column`], to be named otherwise.
+    pub(crate) fn own_column_mut(&mut self) -> Option<&mut ColumnId> {
+        match self {
+            ScalarExpr::Column { column, .. } => Some(column),
+            ScalarExpr::OuterRef { .. }
+            | ScalarExpr::PatternVarRef { .. }
+            | ScalarExpr::Lit { .. }
+            | ScalarExpr::BinOp { .. }
+            | ScalarExpr::LogicalChain { .. }
+            | ScalarExpr::OperatorChain { .. }
+            | ScalarExpr::UnaryOp { .. }
+            | ScalarExpr::FuncCall { .. }
+            | ScalarExpr::Row { .. }
+            | ScalarExpr::Case { .. }
+            | ScalarExpr::Cast { .. }
+            | ScalarExpr::InList { .. }
+            | ScalarExpr::Between { .. }
+            | ScalarExpr::Like { .. }
+            | ScalarExpr::Exists { .. }
+            | ScalarExpr::ScalarSubquery { .. }
+            | ScalarExpr::QuantifiedCmp { .. }
+            | ScalarExpr::RowCmp { .. }
+            | ScalarExpr::WindowFn { .. }
+            | ScalarExpr::FieldAccess { .. }
+            | ScalarExpr::Lambda { .. }
+            | ScalarExpr::Opaque { .. } => None,
+        }
+    }
+
+    /// The column the expression itself is a read of: of this query, of one
+    /// around it, or of a pattern's symbol.
+    pub fn named_column(&self) -> Option<ColumnId> {
+        match self {
+            ScalarExpr::Column { column, .. }
+            | ScalarExpr::OuterRef { column, .. }
+            | ScalarExpr::PatternVarRef { column, .. } => Some(*column),
+            ScalarExpr::Lit { .. }
+            | ScalarExpr::BinOp { .. }
+            | ScalarExpr::LogicalChain { .. }
+            | ScalarExpr::OperatorChain { .. }
+            | ScalarExpr::UnaryOp { .. }
+            | ScalarExpr::FuncCall { .. }
+            | ScalarExpr::Row { .. }
+            | ScalarExpr::Case { .. }
+            | ScalarExpr::Cast { .. }
+            | ScalarExpr::InList { .. }
+            | ScalarExpr::Between { .. }
+            | ScalarExpr::Like { .. }
+            | ScalarExpr::Exists { .. }
+            | ScalarExpr::ScalarSubquery { .. }
+            | ScalarExpr::QuantifiedCmp { .. }
+            | ScalarExpr::RowCmp { .. }
+            | ScalarExpr::WindowFn { .. }
+            | ScalarExpr::FieldAccess { .. }
+            | ScalarExpr::Lambda { .. }
+            | ScalarExpr::Opaque { .. } => None,
+        }
+    }
+
+    /// The column of this query the expression is the value of in another
+    /// form, so NULL wherever it is: the column, cast, a field below it, with
+    /// a sign or a collation.
+    pub fn null_with(&self) -> Option<ColumnId> {
+        match self {
+            ScalarExpr::Column { column, .. } => Some(*column),
+            ScalarExpr::Cast { expr, .. } | ScalarExpr::FieldAccess { base: expr, .. } => {
+                expr.null_with()
+            }
+            ScalarExpr::UnaryOp { op, arg, .. } => match op {
+                UnaryOpKind::Neg
+                | UnaryOpKind::Plus
+                | UnaryOpKind::Not
+                | UnaryOpKind::AtLocal
+                | UnaryOpKind::Collate
+                | UnaryOpKind::BitwiseNot
+                | UnaryOpKind::SquareRoot
+                | UnaryOpKind::AbsoluteValue => arg.null_with(),
+                UnaryOpKind::IsNull
+                | UnaryOpKind::IsNotNull
+                | UnaryOpKind::Is(_)
+                | UnaryOpKind::IsNot(_)
+                // Another row's value; several values.
+                | UnaryOpKind::Prior
+                | UnaryOpKind::Spread
+                // Not known.
+                | UnaryOpKind::Other(_) => None,
+            },
+            ScalarExpr::OuterRef { .. }
+            | ScalarExpr::PatternVarRef { .. }
+            | ScalarExpr::Lit { .. }
+            | ScalarExpr::BinOp { .. }
+            | ScalarExpr::LogicalChain { .. }
+            | ScalarExpr::OperatorChain { .. }
+            | ScalarExpr::FuncCall { .. }
+            | ScalarExpr::Row { .. }
+            | ScalarExpr::Case { .. }
+            | ScalarExpr::InList { .. }
+            | ScalarExpr::Between { .. }
+            | ScalarExpr::Like { .. }
+            | ScalarExpr::Exists { .. }
+            | ScalarExpr::ScalarSubquery { .. }
+            | ScalarExpr::QuantifiedCmp { .. }
+            | ScalarExpr::RowCmp { .. }
+            | ScalarExpr::WindowFn { .. }
+            | ScalarExpr::Lambda { .. }
+            | ScalarExpr::Opaque { .. } => None,
+        }
+    }
+
+    /// The stored value the expression reads. `None` for any other
+    /// expression, for a field under a dynamic index, which names no one
+    /// field, and for a column of a pattern's symbol, whose row the symbol
+    /// chooses.
+    pub fn column_read(&self) -> Option<ColumnRead<'_>> {
+        match self {
+            ScalarExpr::Column { column, span } => Some(ColumnRead {
+                column: *column,
+                path: FieldPath::empty(),
+                cast: None,
+                outer: false,
+                span: *span,
+            }),
+            ScalarExpr::OuterRef { column, span, .. } => Some(ColumnRead {
+                column: *column,
+                path: FieldPath::empty(),
+                cast: None,
+                outer: true,
+                span: *span,
+            }),
+            ScalarExpr::FieldAccess {
+                base,
+                path,
+                cast,
+                span: _,
+            } => {
+                let read = base.column_read().filter(|read| read.cast.is_none())?;
+                let path = read.path.extend(&FieldPath::from_field_steps(path));
+                (!path.has_dynamic()).then_some(ColumnRead {
+                    path,
+                    cast: cast.as_ref(),
+                    ..read
+                })
+            }
+            // A cast that is NULL where the value does not convert tells the
+            // rows it converts in from the others.
+            ScalarExpr::Cast { kind, .. } if kind.null_on_failure() => None,
+            ScalarExpr::Cast {
+                expr,
+                target_type,
+                kind: _,
+                span: _,
+            } => {
+                let read = expr.column_read().filter(|read| read.cast.is_none())?;
+                Some(ColumnRead {
+                    cast: Some(target_type),
+                    ..read
+                })
+            }
+            ScalarExpr::PatternVarRef { .. }
+            | ScalarExpr::Lit { .. }
+            | ScalarExpr::BinOp { .. }
+            | ScalarExpr::LogicalChain { .. }
+            | ScalarExpr::OperatorChain { .. }
+            | ScalarExpr::UnaryOp { .. }
+            | ScalarExpr::FuncCall { .. }
+            | ScalarExpr::Row { .. }
+            | ScalarExpr::Case { .. }
+            | ScalarExpr::InList { .. }
+            | ScalarExpr::Between { .. }
+            | ScalarExpr::Like { .. }
+            | ScalarExpr::Exists { .. }
+            | ScalarExpr::ScalarSubquery { .. }
+            | ScalarExpr::QuantifiedCmp { .. }
+            | ScalarExpr::RowCmp { .. }
+            | ScalarExpr::WindowFn { .. }
+            | ScalarExpr::Lambda { .. }
+            | ScalarExpr::Opaque { .. } => None,
+        }
+    }
+
     /// Whether the expression is a value the script does not show, which may
     /// be drawn from a column it does not name: a parameter or variable whose
     /// value is not known, a parameter marker, text not read.
     pub fn is_a_value_not_shown(&self) -> bool {
-        matches!(
-            self,
-            ScalarExpr::Opaque { .. }
-                | ScalarExpr::Lit {
-                    value: Lit::Variant(_)
-                        | Lit::Variable {
-                            column: VariableColumn::NotKnown,
-                            ..
-                        },
-                    ..
-                }
-        )
+        match self {
+            ScalarExpr::Opaque { .. } => true,
+            ScalarExpr::Lit { value, .. } => match value {
+                Lit::Variant(_) => true,
+                Lit::Variable { column, .. } => match column {
+                    VariableColumn::NotKnown => true,
+                    VariableColumn::Held(_) | VariableColumn::Engine | VariableColumn::RowsRead => {
+                        false
+                    }
+                },
+                Lit::Null
+                | Lit::Default
+                | Lit::Bool(_)
+                | Lit::Integer(_)
+                | Lit::Float(_)
+                | Lit::Str(_)
+                | Lit::Interval { .. }
+                | Lit::Bytes { .. }
+                | Lit::Typed { .. } => false,
+            },
+            ScalarExpr::Column { .. }
+            | ScalarExpr::OuterRef { .. }
+            | ScalarExpr::PatternVarRef { .. }
+            | ScalarExpr::BinOp { .. }
+            | ScalarExpr::LogicalChain { .. }
+            | ScalarExpr::OperatorChain { .. }
+            | ScalarExpr::UnaryOp { .. }
+            | ScalarExpr::FuncCall { .. }
+            | ScalarExpr::Row { .. }
+            | ScalarExpr::Case { .. }
+            | ScalarExpr::Cast { .. }
+            | ScalarExpr::InList { .. }
+            | ScalarExpr::Between { .. }
+            | ScalarExpr::Like { .. }
+            | ScalarExpr::Exists { .. }
+            | ScalarExpr::ScalarSubquery { .. }
+            | ScalarExpr::QuantifiedCmp { .. }
+            | ScalarExpr::RowCmp { .. }
+            | ScalarExpr::WindowFn { .. }
+            | ScalarExpr::FieldAccess { .. }
+            | ScalarExpr::Lambda { .. } => false,
+        }
     }
 
     /// Source span.
@@ -1261,6 +1864,100 @@ impl ScalarExpr {
             | ScalarExpr::Lambda { span, .. }
             | ScalarExpr::PatternVarRef { span, .. }
             | ScalarExpr::Opaque { span, .. } => *span,
+        }
+    }
+
+    /// `NOT` over this, where it is a predicate that holds its own negation:
+    /// `NOT (x IN (…))` is `x NOT IN (…)`, and NULL where that is. The
+    /// expression itself for any other, and for a `LIKE ANY` or `LIKE ALL`,
+    /// whose `NOT` is of each comparison.
+    // The expression goes back to the caller whole where it is another.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn negated(mut self) -> Result<ScalarExpr, ScalarExpr> {
+        match &mut self {
+            ScalarExpr::InList { negated, .. }
+            | ScalarExpr::Between { negated, .. }
+            | ScalarExpr::Exists { negated, .. }
+            | ScalarExpr::QuantifiedCmp { negated, .. }
+            | ScalarExpr::Like {
+                negated,
+                quantifier: None,
+                ..
+            }
+            | ScalarExpr::RowCmp {
+                negated,
+                quantifier: Some(_),
+                ..
+            } => *negated = !*negated,
+            ScalarExpr::Like {
+                quantifier: Some(_),
+                ..
+            }
+            | ScalarExpr::RowCmp {
+                quantifier: None, ..
+            }
+            | ScalarExpr::Column { .. }
+            | ScalarExpr::OuterRef { .. }
+            | ScalarExpr::PatternVarRef { .. }
+            | ScalarExpr::Lit { .. }
+            | ScalarExpr::BinOp { .. }
+            | ScalarExpr::LogicalChain { .. }
+            | ScalarExpr::OperatorChain { .. }
+            | ScalarExpr::UnaryOp { .. }
+            | ScalarExpr::FuncCall { .. }
+            | ScalarExpr::Row { .. }
+            | ScalarExpr::Case { .. }
+            | ScalarExpr::Cast { .. }
+            | ScalarExpr::ScalarSubquery { .. }
+            | ScalarExpr::WindowFn { .. }
+            | ScalarExpr::FieldAccess { .. }
+            | ScalarExpr::Lambda { .. }
+            | ScalarExpr::Opaque { .. } => return Err(self),
+        }
+        Ok(self)
+    }
+
+    /// The function this calls, with its positional and its named arguments;
+    /// the expression itself where it is no call.
+    // The expression goes back to the caller whole where it is another.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn into_call(self) -> Result<FunctionCall, ScalarExpr> {
+        match self {
+            ScalarExpr::FuncCall {
+                func,
+                args,
+                named_args,
+                distinct,
+                non_values: _,
+                span: _,
+            } => Ok(FunctionCall {
+                func,
+                args,
+                named_args,
+                distinct,
+            }),
+            other @ (ScalarExpr::Row { .. }
+            | ScalarExpr::Column { .. }
+            | ScalarExpr::OuterRef { .. }
+            | ScalarExpr::Lit { .. }
+            | ScalarExpr::BinOp { .. }
+            | ScalarExpr::LogicalChain { .. }
+            | ScalarExpr::OperatorChain { .. }
+            | ScalarExpr::UnaryOp { .. }
+            | ScalarExpr::Case { .. }
+            | ScalarExpr::Cast { .. }
+            | ScalarExpr::InList { .. }
+            | ScalarExpr::Between { .. }
+            | ScalarExpr::Like { .. }
+            | ScalarExpr::Exists { .. }
+            | ScalarExpr::ScalarSubquery { .. }
+            | ScalarExpr::QuantifiedCmp { .. }
+            | ScalarExpr::RowCmp { .. }
+            | ScalarExpr::WindowFn { .. }
+            | ScalarExpr::FieldAccess { .. }
+            | ScalarExpr::Lambda { .. }
+            | ScalarExpr::PatternVarRef { .. }
+            | ScalarExpr::Opaque { .. }) => Err(other),
         }
     }
 

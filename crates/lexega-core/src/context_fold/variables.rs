@@ -4,6 +4,7 @@
 //! The variables of a script and the names it declares: their scopes and
 //! keys.
 
+use crate::span_order::SpanOrder;
 use crate::{analyzer, ast, facts, ir, lexer, IdentKey};
 
 /// The function the top-level statement `stmt` defines: where the statement
@@ -14,17 +15,22 @@ pub(super) fn declared_function(
     stmt: &ast::AstStmt,
     sql: &str,
 ) -> Option<(u32, String, ast::AstFunctionReturns)> {
-    let (name_span, returns) = if let ast::AstStmt::CreateFunction(s) = stmt {
-        (
-            s.name_span,
-            s.routine()
-                .and_then(|routine| routine.returns)
-                .map_or(ast::AstFunctionReturns::Scalar, |clause| clause.kind),
-        )
-    } else if let ast::AstStmt::CreateTableFunction(s) = stmt {
-        (s.name_span, ast::AstFunctionReturns::Table)
-    } else {
-        return None;
+    let routine = stmt.routine()?;
+    let name_span = routine.name;
+    let returns = match routine.form {
+        ast::AstRoutineForm::Function(function) => function
+            .routine()
+            .and_then(|routine| routine.returns)
+            .map_or(ast::AstFunctionReturns::Scalar, |clause| clause.kind),
+        ast::AstRoutineForm::TableFunction(_) => ast::AstFunctionReturns::Table,
+        // Of an external function the parser reads no `RETURNS`: Snowflake
+        // allows it a table too. A library's gives one value.
+        ast::AstRoutineForm::LoadableFunction(_) => ast::AstFunctionReturns::Scalar,
+        ast::AstRoutineForm::ExternalFunction(_)
+        | ast::AstRoutineForm::Procedure(_)
+        | ast::AstRoutineForm::MetricFunction(_)
+        | ast::AstRoutineForm::MssqlTrigger(_)
+        | ast::AstRoutineForm::MysqlTrigger(_) => return None,
     };
     let name = sql.get(name_span.start as usize..name_span.end as usize)?;
     Some((stmt.span().start, name.trim().to_string(), returns))
@@ -36,11 +42,8 @@ pub(super) fn declared_function(
 /// after it to the end of `stmt`.
 fn declared_in(stmt: &ast::AstStmt, sql: &str, out: &mut DeclaredScopes) {
     let span = stmt.span();
-    let function = matches!(
-        stmt,
-        ast::AstStmt::CreateFunction(_) | ast::AstStmt::CreateTableFunction(_)
-    );
-    for name in routine_parameters(stmt).iter().filter_map(|p| p.name_span) {
+    let (parameters, function) = routine_parameters(stmt);
+    for name in parameters.iter().filter_map(|p| p.name_span) {
         out.add(
             sql,
             name,
@@ -52,16 +55,14 @@ fn declared_in(stmt: &ast::AstStmt, sql: &str, out: &mut DeclaredScopes) {
             },
         );
     }
-    if let ast::AstStmt::For(f) = stmt {
-        for &name in f.loop_var_span.iter().chain(&f.more_targets) {
-            out.add(
-                sql,
-                name,
-                span.start,
-                span,
-                variable_in(VariableScope::Block(span.start)),
-            );
-        }
+    for name in stmt.loop_variables() {
+        out.add(
+            sql,
+            name,
+            span.start,
+            span,
+            variable_in(VariableScope::Block(span.start)),
+        );
     }
     for held in stmt.bodies().iter().flat_map(|body| body.stmts) {
         let declaration = held.span();
@@ -118,32 +119,50 @@ pub(super) fn declared_names(script: &ast::AstScript, sql: &str) -> DeclaredScop
             declared_in(inner, sql, &mut out);
         }
     }
+    let names = std::sync::Arc::make_mut(&mut out.0);
+    let blocks = names.block_ends.iter();
+    names.blocks = SpanOrder::of(
+        blocks
+            .map(|(start, end)| lexer::token::Span {
+                start: *start,
+                end: *end,
+            })
+            .enumerate(),
+    );
     out
 }
 
-/// The parameters a routine `stmt` declares for its body: a procedure's, a
-/// function's, a table function's.
-fn routine_parameters(stmt: &ast::AstStmt) -> &[ast::AstProcedureParam] {
-    if let ast::AstStmt::CreateProcedure(p) = stmt {
-        &p.params
-    } else if let ast::AstStmt::CreateFunction(f) = stmt {
-        f.params()
-    } else if let ast::AstStmt::CreateTableFunction(f) = stmt {
-        &f.params
-    } else {
-        &[]
+/// The parameters a routine `stmt` declares for its body, and whether the
+/// routine is a function.
+fn routine_parameters(stmt: &ast::AstStmt) -> (&[ast::AstProcedureParam], bool) {
+    let Some(routine) = stmt.routine() else {
+        return (&[], false);
+    };
+    match routine.form {
+        ast::AstRoutineForm::Procedure(_) => (routine.params, false),
+        ast::AstRoutineForm::Function(_) | ast::AstRoutineForm::TableFunction(_) => {
+            (routine.params, true)
+        }
+        // A metric function's are tables, whose names its body reads as
+        // relations; the others write none the parser reads.
+        ast::AstRoutineForm::MetricFunction(_)
+        | ast::AstRoutineForm::ExternalFunction(_)
+        | ast::AstRoutineForm::LoadableFunction(_)
+        | ast::AstRoutineForm::MssqlTrigger(_)
+        | ast::AstRoutineForm::MysqlTrigger(_) => (&[], false),
     }
 }
 
 /// Where `stmt` writes each name it declares as a variable: each a `DECLARE`
 /// declares, a `LET`'s.
 fn declared_variables(stmt: &ast::AstStmt) -> Vec<lexer::token::Span> {
-    if let ast::AstStmt::Declare { variables, .. } = stmt {
-        variables.iter().map(|v| v.name.span).collect()
-    } else if let ast::AstStmt::Let { name, .. } = stmt {
-        vec![name.span]
-    } else {
-        Vec::new()
+    match stmt.declaration() {
+        Some(ast::AstDeclaration::Variables(variables)) => {
+            variables.iter().map(|v| v.name.span).collect()
+        }
+        Some(ast::AstDeclaration::Let(name)) => vec![name.span],
+        // A table variable is read as a table.
+        Some(ast::AstDeclaration::Table { .. }) | None => Vec::new(),
     }
 }
 
@@ -269,7 +288,9 @@ pub struct DeclaredScopes(std::sync::Arc<DeclaredIn>);
 struct DeclaredIn {
     by_name: std::collections::BTreeMap<IdentKey, Vec<Declared>>,
     /// The end of each [`VariableScope::Block`], by its start.
-    block_ends: std::collections::HashMap<u32, u32>,
+    block_ends: std::collections::BTreeMap<u32, u32>,
+    /// `block_ends`, looked up by position.
+    blocks: SpanOrder,
 }
 
 /// The names declared around the statement that starts at `at`.
@@ -328,14 +349,12 @@ impl DeclaredScopes {
             .map(|declared| declared.as_name.scope)
     }
 
-    /// Whether a statement at `at` may read a variable of `scope`: not where
-    /// `scope` is a block that ends before it or starts after it.
-    pub(super) fn may_reach(&self, scope: &VariableScope, at: u32) -> bool {
-        let VariableScope::Block(start) = scope else {
-            return true;
-        };
-        let end = self.0.block_ends.get(start);
-        end.is_none_or(|end| (*start..*end).contains(&at))
+    /// Each block around `at` that declares a variable.
+    pub(super) fn blocks_around(&self, at: u32) -> impl Iterator<Item = VariableScope> + '_ {
+        self.0
+            .blocks
+            .around(at)
+            .map(|(block, _)| VariableScope::Block(block.start))
     }
 
     /// The names declared around the statement that starts at `at`, whose own

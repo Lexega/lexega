@@ -345,6 +345,23 @@ pub enum AstAbacSecurableKind {
     Skill,
 }
 
+impl AstAbacSecurableKind {
+    /// Whether a name follows its keyword: a workspace has one metastore.
+    pub(crate) fn is_named(&self) -> bool {
+        match self {
+            Self::Metastore => false,
+            Self::Catalog
+            | Self::Schema
+            | Self::Table
+            | Self::ModelService
+            | Self::ModelProviderService
+            | Self::McpService
+            | Self::AgentService
+            | Self::Skill => true,
+        }
+    }
+}
+
 /// What a Databricks policy does.
 #[derive(Debug, Clone)]
 pub enum AstAbacPolicyKind {
@@ -577,6 +594,8 @@ pub struct AstBqCreateSnapshotTable {
     pub span: Span,
     /// Span covering 'CREATE SNAPSHOT TABLE' keywords
     pub keyword_span: Span,
+    /// `IF NOT EXISTS`, where written.
+    pub if_not_exists_span: Option<Span>,
     /// Span covering the snapshot table name (target)
     pub snapshot_name_span: Span,
     /// The snapshot table's name. Where the tokens are not one name, a

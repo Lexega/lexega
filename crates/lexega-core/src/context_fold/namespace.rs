@@ -506,15 +506,9 @@ pub fn namespace_set(
             }
         },
         ast::AstStmt::PgSet(pg_set) => pg_set_namespace(pg_set, sql),
-        ast::AstStmt::Select(select) => match selected_set_config(select, sql) {
-            Some((config, scope)) => NamespaceSet {
-                scope,
-                ..config_namespace(config)
-            },
-            None => called_set_configs(stmt, sql),
-        },
+        ast::AstStmt::Query(query) => query_namespace(query, sql),
         // `PERFORM` runs its query.
-        ast::AstStmt::Perform(perform) => namespace_set(&perform.query, sql, dialect, place),
+        ast::AstStmt::Perform(perform) => query_namespace(&perform.query, sql),
         ast::AstStmt::MssqlExecuteAs(execute_as) => NamespaceSet {
             context: match execute_as.no_revert || execute_as.trailing_span.is_some() {
                 true => ContextStep::Keeps,
@@ -538,10 +532,7 @@ pub fn namespace_set(
             | ast::AstDiscardTarget::Sequences
             | ast::AstDiscardTarget::Temporary => NamespaceSet::default(),
         },
-        ast::AstStmt::SetSelect(_)
-        | ast::AstStmt::ValuesQuery(_)
-        | ast::AstStmt::PipeQuery(_)
-        | ast::AstStmt::OpaqueContent { .. }
+        ast::AstStmt::OpaqueContent { .. }
         | ast::AstStmt::GoBatchSeparator { .. }
         | ast::AstStmt::SqlcmdCommand { .. }
         | ast::AstStmt::Reconfigure { .. }
@@ -1182,16 +1173,34 @@ fn selected_set_config(select: &ast::AstSelect, sql: &str) -> Option<(ConfigSet,
     set_config_call(expr, sql)
 }
 
+/// What the `set_config` calls of `query` set.
+fn query_namespace(query: &ast::AstQuery, sql: &str) -> NamespaceSet {
+    let once = match query {
+        ast::AstQuery::Select(select) => selected_set_config(select, sql),
+        ast::AstQuery::Set(_) | ast::AstQuery::Values(_) | ast::AstQuery::Pipe(_) => None,
+    };
+    match once {
+        Some((config, scope)) => NamespaceSet {
+            scope,
+            ..config_namespace(config)
+        },
+        None => called_set_configs(query, sql),
+    }
+}
+
 /// What each `set_config` call `stmt` makes sets, where it is not the one
 /// column of a select that runs it once ([`selected_set_config`]): such a
 /// call may run once, never or more than once, so the path it sets is not
 /// known.
-fn called_set_configs(stmt: &ast::AstStmt, sql: &str) -> NamespaceSet {
+fn called_set_configs<'s>(
+    stmt: impl Into<ir::dynamic_sql::StatementRef<'s>>,
+    sql: &str,
+) -> NamespaceSet {
     let mut sites = ir::dynamic_sql::ExprSites::default();
     ir::dynamic_sql::statement_sites(stmt, false, &mut sites);
     let mut set = NamespaceSet::default();
     for found in sites.calls {
-        let Some((config, scope)) = set_config_call(found.call, sql) else {
+        let Some((config, scope)) = set_config_call(found.call.expr, sql) else {
             continue;
         };
         let config = match config {
@@ -1413,24 +1422,37 @@ pub(super) fn own_namespace(
 }
 
 /// The namespace the body of the trigger `stmt` creates runs in, where
-/// `meaning` puts a module's query in the module's own schema: a trigger is in
-/// that of the table it is on.
+/// `meaning` gives a routine's body one of its own: a trigger is in the schema,
+/// and the database, of the table it is on.
 pub(super) fn trigger_namespace(
     stmt: &ast::AstStmt,
     sql: &str,
     meaning: dialect::RoutineBodyNamespace,
 ) -> Option<(RoutineNamespace, OwnNamespaceBy)> {
-    let schema_from = OwnSchema::of(meaning);
-    let (ast::AstStmt::CreateMssqlTrigger(trigger), OwnSchema::OwnThen(_)) = (stmt, schema_from)
-    else {
-        return None;
+    let table = match stmt.routine()?.form {
+        // A database's or the server's is in no schema.
+        ast::AstRoutineForm::MssqlTrigger(trigger) => match trigger.ddl_scope {
+            None => trigger.target_span,
+            Some(_) => return None,
+        },
+        ast::AstRoutineForm::MysqlTrigger(trigger) => trigger.target_table_span,
+        ast::AstRoutineForm::Procedure(_)
+        | ast::AstRoutineForm::Function(_)
+        | ast::AstRoutineForm::TableFunction(_)
+        | ast::AstRoutineForm::MetricFunction(_)
+        | ast::AstRoutineForm::ExternalFunction(_)
+        | ast::AstRoutineForm::LoadableFunction(_) => return None,
     };
-    // A database's or the server's is in no schema.
-    if trigger.ddl_scope.is_some() {
-        return None;
+    match meaning {
+        dialect::RoutineBodyNamespace::RoutineSchemaThen(_)
+        | dialect::RoutineBodyNamespace::RoutineDatabase => {
+            let own = written_namespace(table, stmt, sql, OwnSchema::of(meaning))?;
+            Some((own, OwnNamespaceBy::Dialect))
+        }
+        dialect::RoutineBodyNamespace::OwnersRightsProcedure
+        | dialect::RoutineBodyNamespace::CreationSession
+        | dialect::RoutineBodyNamespace::NotStated => None,
     }
-    let own = written_namespace(trigger.target_span, stmt, sql, schema_from)?;
-    Some((own, OwnNamespaceBy::Dialect))
 }
 
 /// Whether the names `stmt` writes are of what it runs, makes, alters or
@@ -1438,9 +1460,9 @@ pub(super) fn trigger_namespace(
 pub(super) fn names_no_query(stmt: &ast::AstStmt) -> bool {
     use ir::lower_dispatch::StatementRoute;
     match ir::lower_dispatch::route(stmt) {
+        // A call's arguments are values; the name it calls is none of a query.
         StatementRoute::Ddl => {
-            matches!(stmt, ast::AstStmt::MssqlExec(_))
-                || facts::secrets::script_values(stmt).is_empty()
+            stmt.run().is_some() || facts::secrets::script_values(stmt).is_empty()
         }
         StatementRoute::Relational
         | StatementRoute::Session

@@ -34,7 +34,7 @@ use super::ddl_plan::CreateDisposition;
 use std::rc::Rc;
 
 use crate::ast;
-use crate::ast::types::AstStmt;
+use crate::ast::types::{AstQuery, AstStmt};
 use crate::context::node_metadata::IdentKey;
 use crate::facts::identity::ObjectKind;
 use crate::ir::normalize::NameKind;
@@ -74,18 +74,16 @@ pub fn lower_ddl_stmt(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan>
 /// database, and with it the relations it holds.
 #[doc(hidden)]
 pub fn changes_a_namespace(plan: &DdlPlan) -> bool {
-    if !namespace_kind(plan.object_kind) {
+    if namespace_kind(plan.object_kind).is_none() {
         return false;
     }
     match plan.action {
         DdlAction::Drop => true,
         DdlAction::Create => plan.options.disposition.or_replace(),
-        DdlAction::Alter | DdlAction::Rename => plan.schema_mutations.iter().any(|mutation| {
-            matches!(
-                mutation,
-                DdlSchemaMutation::RenameTo { .. } | DdlSchemaMutation::SwapWith { .. }
-            )
-        }),
+        DdlAction::Alter | DdlAction::Rename => plan
+            .schema_mutations
+            .iter()
+            .any(DdlSchemaMutation::gives_another_name),
         DdlAction::BulkLoad
         | DdlAction::Export
         | DdlAction::Truncate
@@ -105,11 +103,22 @@ pub fn changes_a_namespace(plan: &DdlPlan) -> bool {
     }
 }
 
+/// An object relations are held in ([`namespace_kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NamespaceKind {
+    Schema,
+    Database,
+    /// Databricks' `CREATE CATALOG`.
+    Catalog,
+}
+
 /// Whether an object of `kind` holds relations by name: a schema, or a
 /// database or a catalog, which holds schemas.
-pub(crate) fn namespace_kind(kind: ObjectKind) -> bool {
+pub(crate) fn namespace_kind(kind: ObjectKind) -> Option<NamespaceKind> {
     match kind {
-        ObjectKind::Schema | ObjectKind::Database | ObjectKind::Catalog => true,
+        ObjectKind::Schema => Some(NamespaceKind::Schema),
+        ObjectKind::Database => Some(NamespaceKind::Database),
+        ObjectKind::Catalog => Some(NamespaceKind::Catalog),
         ObjectKind::Table
         | ObjectKind::View
         | ObjectKind::MaterializedView
@@ -218,7 +227,7 @@ pub(crate) fn namespace_kind(kind: ObjectKind) -> bool {
         | ObjectKind::Streamlit
         | ObjectKind::SemanticView
         | ObjectKind::Integration
-        | ObjectKind::Generic => false,
+        | ObjectKind::Generic => None,
     }
 }
 
@@ -258,12 +267,12 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
     let source = inputs.source;
     match stmt {
         // ---- Query-bearing — lower via lower_query, not here. ----
-        AstStmt::Select(_)
+        AstStmt::Query(AstQuery::Select(_))
         | AstStmt::Perform(_)
         | AstStmt::MssqlReceive(_)
-        | AstStmt::SetSelect(_)
-        | AstStmt::ValuesQuery(_)
-        | AstStmt::PipeQuery(_)
+        | AstStmt::Query(AstQuery::Set(_))
+        | AstStmt::Query(AstQuery::Values(_))
+        | AstStmt::Query(AstQuery::Pipe(_))
         | AstStmt::Insert(_)
         // A load is the insert of what it reads.
         | AstStmt::CopyIntoTable { .. }
@@ -298,11 +307,12 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 target_from_name(&s.name, source),
                 DdlOptions {
                     disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
-                    temporary: matches!(
-                        s.persistence,
-                        Some(crate::ast::AstTablePersistence::Temporary | crate::ast::AstTablePersistence::Volatile)
-                    ),
-                    transient: s.persistence == Some(crate::ast::AstTablePersistence::Transient),
+                    temporary: s
+                        .persistence
+                        .is_some_and(crate::ast::AstTablePersistence::is_temporary),
+                    transient: s
+                        .persistence
+                        .is_some_and(crate::ast::AstTablePersistence::is_transient),
                     copy_grants: s.copy_grants_span.is_some(),
                     copy_tags: s.copy_tags_span.is_some() || s.copies.contains(&crate::ast::AstCopiedMetadata::Tags),
                     copy_comments: s.copies.contains(&crate::ast::AstCopiedMetadata::Comments),
@@ -345,10 +355,16 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 s.span,
             )
         }),
-        AstStmt::CreateDynamicTable(s) => Some(simple(
+        AstStmt::CreateDynamicTable(s) => Some(plan(
             DdlAction::Create,
             ObjectKind::DynamicTable,
             target_from_name(&s.name, source),
+            DdlOptions {
+                disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
+                transient: s.transient_span.is_some(),
+                copy_grants: s.copy_grants_span.is_some(),
+                ..DdlOptions::default()
+            },
             s.node_id,
             s.span,
         )),
@@ -569,7 +585,10 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 target: target_from(s.table_name_span, source),
                 body: Vec::new(),
                 options: DdlOptions {
-                    disposition: CreateDisposition::of(s.or_clause, false),
+                    disposition: CreateDisposition::of(
+                        s.or_clause,
+                        s.if_not_exists_span.is_some(),
+                    ),
                     copy_grants: s.copy_grants_span.is_some(),
                     ..DdlOptions::default()
                 },
@@ -1010,7 +1029,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         }),
         AstStmt::AlterDynamicTable(s) => Some(DdlPlan {
             renamed_to: None,
-            schema_mutations: alter_dynamic_table_schema_mutations(&s.action.kind),
+            schema_mutations: alter_dynamic_table_schema_mutations(&s.action.kind, source),
             ..simple(
                 DdlAction::Alter,
                 ObjectKind::DynamicTable,
@@ -1113,6 +1132,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                     .and_then(|name| target_from_name(name, source)),
                 DdlOptions {
                     if_exists: s.if_exists_span.is_some(),
+                    temporary: s.temporary,
                     cascade,
                     restrict,
                     ..DdlOptions::default()
@@ -1259,8 +1279,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             target_from(s.name_span, source),
             DdlOptions {
                 if_exists: s.if_exists_span.is_some(),
-                cascade: s.cascade == Some(crate::ast::AstCascadeMode::Cascade),
-                restrict: s.cascade == Some(crate::ast::AstCascadeMode::Restrict),
+                cascade: written_mode(s.cascade).cascade,
+                restrict: written_mode(s.cascade).restrict,
                 ..DdlOptions::default()
             },
             s.node_id,
@@ -1272,8 +1292,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             target_from(s.name_span, source),
             DdlOptions {
                 if_exists: s.if_exists_span.is_some(),
-                cascade: s.cascade == Some(crate::ast::AstCascadeMode::Cascade),
-                restrict: s.cascade == Some(crate::ast::AstCascadeMode::Restrict),
+                cascade: written_mode(s.cascade).cascade,
+                restrict: written_mode(s.cascade).restrict,
                 ..DdlOptions::default()
             },
             s.node_id,
@@ -1876,8 +1896,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 objects.first().and_then(|object| object.statistics.clone()),
                 DdlOptions {
                     if_exists: s.if_exists,
-                    cascade: s.cascade == Some(crate::ast::AstCascadeMode::Cascade),
-                    restrict: s.cascade == Some(crate::ast::AstCascadeMode::Restrict),
+                    cascade: written_mode(s.cascade).cascade,
+                    restrict: written_mode(s.cascade).restrict,
                     ..DdlOptions::default()
                 },
                 s.node_id,
@@ -2047,11 +2067,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             Some(p)
         }
         AstStmt::DropTrigger(s) => {
-            let (cascade, restrict) = match s.cascade_mode {
-                Some(crate::ast::AstCascadeMode::Cascade) => (true, false),
-                Some(crate::ast::AstCascadeMode::Restrict) => (false, true),
-                None => (false, false),
-            };
+            let WrittenMode { cascade, restrict } = written_mode(s.cascade_mode);
             let mut p = plan(
                 DdlAction::Drop,
                 ObjectKind::Trigger,
@@ -2661,7 +2677,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             ObjectKind::Table,
             s.target_table_span.and_then(|sp| target_from(sp, source)),
             DdlOptions {
-                replaces_duplicates: s.replace_span.is_some(),
+                duplicates: s.duplicates,
                 ..DdlOptions::default()
             },
             s.node_id,
@@ -2759,10 +2775,14 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         }
         // Published as the table a later statement reads: each part as
         // written, so a quoted part keeps its case.
-        AstStmt::BqCreateSnapshotTable(s) => Some(simple(
+        AstStmt::BqCreateSnapshotTable(s) => Some(plan(
             DdlAction::Create,
             ObjectKind::Generic,
             target_from_name(&s.name, source),
+            DdlOptions {
+                disposition: CreateDisposition::of(None, s.if_not_exists_span.is_some()),
+                ..DdlOptions::default()
+            },
             s.node_id,
             s.span,
         )),
@@ -3240,10 +3260,14 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             s.node_id,
             s.span,
         )),
-        AstStmt::CreateForeignTable(s) => Some(simple(
+        AstStmt::CreateForeignTable(s) => Some(plan(
             DdlAction::Create,
             ObjectKind::Generic,
             target_from_name(&s.name, source),
+            DdlOptions {
+                disposition: CreateDisposition::of(None, s.if_not_exists),
+                ..DdlOptions::default()
+            },
             s.node_id,
             s.span,
         )),
@@ -3909,16 +3933,17 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         // A table maintenance statement's target is the first table it
         // names; the facts list every one.
         AstStmt::MysqlAdmin(admin) => {
+            use crate::ast::AstMysqlAdminKind as Admin;
             let (object_kind, target) = match &admin.kind {
-                crate::ast::AstMysqlAdminKind::TableMaintenance { tables, .. } => (
+                Admin::TableMaintenance { tables, .. } => (
                     ObjectKind::Table,
                     tables.first().and_then(|table| target_from(*table, source)),
                 ),
-                crate::ast::AstMysqlAdminKind::Flush { .. }
-                | crate::ast::AstMysqlAdminKind::Kill { .. }
-                | crate::ast::AstMysqlAdminKind::AlterInstance
-                | crate::ast::AstMysqlAdminKind::Xa
-                | crate::ast::AstMysqlAdminKind::RenameUser { .. } => (ObjectKind::Generic, None),
+                Admin::Flush { .. }
+                | Admin::Kill { .. }
+                | Admin::AlterInstance
+                | Admin::Xa
+                | Admin::RenameUser { .. } => (ObjectKind::Generic, None),
             };
             Some(simple(
                 DdlAction::ControlFlow,
@@ -4526,9 +4551,44 @@ fn pg_trigger_definition(
     }))
 }
 
-/// The column a view's `RENAME [COLUMN] a TO b` renames; names not read for
-/// a rename of the view, a new definition (its columns may be other names)
-/// and an action kept as written; no mutation for any other action of an
+/// The relation renamed to the name at `new_name`; names not read where that is
+/// no name.
+fn renamed_relation(new_name: Span, source: &str) -> DdlSchemaMutation {
+    match target_from(new_name, source) {
+        Some(new_target) => DdlSchemaMutation::RenameTo {
+            new_target,
+            source: None,
+        },
+        None => DdlSchemaMutation::NamesUnread,
+    }
+}
+
+/// What a column's `SET TAG t = 'v', …` or `UNSET TAG t, …` does to it: a tag
+/// written with a value is set, one without is unset.
+fn column_tags_changed(
+    column: Span,
+    tags: &[crate::ast::AstTagRef],
+    source: &str,
+) -> Vec<DdlSchemaMutation> {
+    let Some(column_name) = source_slice(source, column).map(str::to_string) else {
+        return vec![DdlSchemaMutation::ColumnsUnread];
+    };
+    let (set, unset): (Vec<_>, Vec<_>) = tags.iter().cloned().partition(|tag| tag.value.is_some());
+    let set = (!set.is_empty()).then(|| DdlSchemaMutation::SetColumnTags {
+        column_name: column_name.clone(),
+        tags: written_tags(&set, source),
+    });
+    let unset = (!unset.is_empty()).then(|| DdlSchemaMutation::UnsetColumnTags {
+        column_name,
+        tags: written_tags(&unset, source),
+    });
+    set.into_iter().chain(unset).collect()
+}
+
+/// The view's rename, the column its `RENAME [COLUMN] a TO b` renames, the tags
+/// an `ALTER COLUMN` sets or unsets; names not read for a new definition (its
+/// columns may be other names) and an action kept as written, columns not
+/// read for a column added or dropped; no mutation for any other action of an
 /// `ALTER VIEW`.
 fn alter_view_schema_mutations(
     action: &crate::ast::AstAlterViewActionKind,
@@ -4541,8 +4601,15 @@ fn alter_view_schema_mutations(
             new_name_span,
             ..
         } => renamed_column(*old_name_span, *new_name_span, source),
-        K::RenameTo { .. } | K::Definition(_) | K::OpaqueRemainder { .. } => {
-            vec![DdlSchemaMutation::NamesUnread]
+        K::RenameTo { new_name_span, .. } => vec![renamed_relation(*new_name_span, source)],
+        K::Definition(_) | K::OpaqueRemainder { .. } => vec![DdlSchemaMutation::NamesUnread],
+        K::AlterColumn {
+            column: Some(column),
+            tags,
+            ..
+        } => column_tags_changed(*column, tags, source),
+        K::AlterColumn { column: None, .. } | K::AddColumn { .. } => {
+            vec![DdlSchemaMutation::ColumnsUnread]
         }
         K::SetOptions { .. }
         | K::SetTblProperties { .. }
@@ -4562,8 +4629,6 @@ fn alter_view_schema_mutations(
         | K::UnsetAggregationPolicy { .. }
         | K::SetJoinPolicy { .. }
         | K::UnsetJoinPolicy { .. }
-        | K::AlterColumn { .. }
-        | K::AddColumn { .. }
         | K::DataMetricFunction { .. }
         | K::OwnerTo { .. } => Vec::new(),
     }
@@ -4652,17 +4717,32 @@ fn alter_database_schema_mutations(
     }
 }
 
-/// What an `ALTER DYNAMIC TABLE` does to the names of its values: names
-/// not read where it renames or swaps the table, or where its action is
-/// kept as written; no mutation for any other.
+/// [`alter_view_schema_mutations`] for `ALTER DYNAMIC TABLE`, which may also
+/// swap two tables.
 fn alter_dynamic_table_schema_mutations(
     action: &crate::ast::AstAlterDynamicTableActionKind,
+    source: &str,
 ) -> Vec<DdlSchemaMutation> {
     use crate::ast::AstAlterDynamicTableActionKind as K;
     match action {
-        K::RenameTo { .. } | K::SwapWith { .. } | K::Unknown { .. } => {
-            vec![DdlSchemaMutation::NamesUnread]
+        K::RenameTo { new_name_span, .. } => vec![renamed_relation(*new_name_span, source)],
+        K::SwapWith {
+            other_table_span, ..
+        } => vec![match target_from(*other_table_span, source) {
+            Some(other) => DdlSchemaMutation::SwapWith { other },
+            None => DdlSchemaMutation::NamesUnread,
+        }],
+        K::Unknown { .. } => vec![DdlSchemaMutation::NamesUnread],
+        K::SetColumnTag {
+            column_name_span,
+            tags,
+            ..
         }
+        | K::UnsetColumnTag {
+            column_name_span,
+            tags,
+            ..
+        } => column_tags_changed(*column_name_span, tags, source),
         K::Suspend { .. }
         | K::Resume { .. }
         | K::Refresh { .. }
@@ -4687,8 +4767,6 @@ fn alter_dynamic_table_schema_mutations(
         | K::UnsetColumnProjectionPolicy { .. }
         | K::SetTag { .. }
         | K::UnsetTag { .. }
-        | K::SetColumnTag { .. }
-        | K::UnsetColumnTag { .. }
         | K::AddSearchOptimization { .. }
         | K::DropSearchOptimization { .. }
         | K::SuspendSearchOptimization { .. }
@@ -4708,7 +4786,8 @@ fn alter_materialized_view_schema_mutations(
             new_name_span,
             ..
         } => renamed_column(*old_name_span, *new_name_span, source),
-        K::RenameTo { .. } | K::OpaqueRemainder { .. } => vec![DdlSchemaMutation::NamesUnread],
+        K::RenameTo { new_name_span, .. } => vec![renamed_relation(*new_name_span, source)],
+        K::OpaqueRemainder { .. } => vec![DdlSchemaMutation::NamesUnread],
         K::SetOptions { .. }
         | K::SetTblProperties { .. }
         | K::UnsetTblProperties { .. }
@@ -5106,6 +5185,22 @@ fn with_body(
     }
 }
 
+/// The word a drop is written with for what depends on the object.
+struct WrittenMode {
+    cascade: bool,
+    restrict: bool,
+}
+
+fn written_mode(mode: Option<crate::ast::AstCascadeMode>) -> WrittenMode {
+    use crate::ast::AstCascadeMode as M;
+    let (cascade, restrict) = match mode {
+        Some(M::Cascade) => (true, false),
+        Some(M::Restrict) => (false, true),
+        None => (false, false),
+    };
+    WrittenMode { cascade, restrict }
+}
+
 /// AST → IR-internal closed-enum projection for
 /// [`crate::ast::AlterDomainAction`]. Exhaustive `match`; new AST
 /// variants break the build until classified here. The
@@ -5126,10 +5221,10 @@ fn project_ast_alter_domain_action(
         A::DropConstraint {
             cascade_restrict, ..
         } => I::DropConstraint {
-            cascade: matches!(
-                cascade_restrict,
-                Some(crate::ast::PgCascadeRestrict::Cascade)
-            ),
+            cascade: match cascade_restrict {
+                Some(crate::ast::PgCascadeRestrict::Cascade) => true,
+                Some(crate::ast::PgCascadeRestrict::Restrict) | None => false,
+            },
         },
         A::RenameConstraint { .. } => I::RenameConstraint,
         A::ValidateConstraint { .. } => I::ValidateConstraint,
@@ -5538,7 +5633,7 @@ fn lower_alter_principal(s: &crate::ast::types::AstAlterPrincipal, source: &str)
         },
         node_id: s.node_id,
         span: s.span,
-        renamed_to: None,
+        renamed_to: s.renamed_to.and_then(|name| target_from(name, source)),
         instance_of: None,
         schema_mutations: Vec::new(),
         mssql_set_option: None,
@@ -5859,10 +5954,13 @@ fn collect_ast_expr_subqueries<'a>(
             language,
             ..
         } => {
-            if let crate::ast::AstFullTextColumns::Listed(listed) = columns {
-                for column in listed {
-                    collect_ast_expr_subqueries(column, out);
+            match columns {
+                crate::ast::AstFullTextColumns::Listed(listed) => {
+                    for column in listed {
+                        collect_ast_expr_subqueries(column, out);
+                    }
                 }
+                crate::ast::AstFullTextColumns::All(_) => {}
             }
             collect_ast_expr_subqueries(search, out);
             if let Some(language) = language {
@@ -6299,19 +6397,18 @@ fn extract_bq_options_from_spans(
     detail
 }
 
-/// Extract the structural filter clauses (WHERE / HAVING / QUALIFY)
-/// of the outermost SELECT inside a query-bearing BigQuery body
-/// (`EXPORT DATA AS …` / `CREATE MODEL AS …`). Returns `None` for
-/// set-ops, VALUES queries, or any non-SELECT body — an accepted
-/// gap; widen additively by promoting `IrBqQueryBody` to a
-/// leg-indexed shape when set-op rules need it.
+/// The `WHERE`, `HAVING` and `QUALIFY` of the one `SELECT` that `stmt`, the
+/// query of an `EXPORT DATA` or a `CREATE MODEL`, is. `None` for a query with
+/// no such clauses of its own: the branches of a set operation and the steps
+/// of a pipe query filter each for itself. Whether every row passes a filter
+/// is a fact of the query, whatever its form.
 fn outermost_select_body(
     stmt: &AstStmt,
     source: &str,
 ) -> Option<crate::ir::ddl_plan::IrBqQueryBody> {
-    let select = match stmt {
-        AstStmt::Select(s) => s,
-        _ => return None,
+    let select = match stmt.as_query()? {
+        AstQuery::Select(select) => select,
+        AstQuery::Set(_) | AstQuery::Pipe(_) | AstQuery::Values(_) => return None,
     };
     let to_clause = |c: &Option<Box<crate::ast::ConditionClause>>| {
         c.as_ref().and_then(|cc| {
@@ -6774,6 +6871,7 @@ fn collect_alter_table_schema_mutations(
                 | N::DropPartition
                 | N::DropPeriod
                 | N::DropSystemVersioning
+                | N::AddPrivacyPolicy
                 | N::DropPrivacyPolicy
                 | N::IdentifierFields
                 | N::DropSnapshotName
@@ -6828,9 +6926,40 @@ fn collect_alter_table_schema_mutations(
     out
 }
 
+/// The columns `constraint` keeps from holding NULL, each where it names it;
+/// `own` is the name of the column it is written on, which it is of where it
+/// names none. A `CHECK` refuses a NULL in what it holds only with a value in.
+pub fn columns_kept_not_null(
+    constraint: &crate::ast::AstConstraintDetails,
+    own: Option<Span>,
+) -> Vec<Span> {
+    use crate::ast::AstConstraintKind as K;
+    let enforced = constraint.state.is_enforced();
+    match &constraint.kind {
+        K::PrimaryKey { columns, .. } => match columns.as_slice() {
+            [] => own.into_iter().collect(),
+            listed => listed.to_vec(),
+        },
+        K::NotNull { column } if enforced => column.or(own).into_iter().collect(),
+        K::Check { condition } if enforced => condition
+            .iter()
+            .flat_map(|condition| condition.names_not_null())
+            .map(|name| name.name.span)
+            .collect(),
+        K::Check { .. }
+        | K::NotNull { .. }
+        | K::Unique { .. }
+        | K::ForeignKey { .. }
+        | K::Exclude { .. }
+        | K::Default { .. }
+        | K::Connection { .. }
+        | K::Expect { .. } => Vec::new(),
+    }
+}
+
 /// The type of `column` and whether it may be NULL, as its definition says:
-/// a column declared neither `NOT NULL` nor a primary key may be, a `SERIAL`
-/// one may not. What an
+/// a column that neither `NOT NULL` nor a constraint of its own
+/// ([`columns_kept_not_null`]) keeps from it may be, a `SERIAL` one may not. What an
 /// identity, a computed column, a column the system fills or one of a type
 /// not known to be the dialect's own (a domain, an alias type) may hold is
 /// not said by the definition alone.
@@ -6845,10 +6974,19 @@ pub fn declared_column(
             .map(|text| crate::facts::extract::classify_catalog_data_type(text.trim())),
         (None, None) => None,
     };
-    let keyed = column
+    let named = |span: Span| {
+        let name = crate::ir::utils::slice_span(source, span)?;
+        Some(crate::IdentKey::new_as(
+            name,
+            crate::dialect::NameKind::Column,
+        ))
+    };
+    let own = column.name_span.and_then(named);
+    let kept = column
         .constraints
         .iter()
-        .any(|own| matches!(own.kind, crate::ast::AstConstraintKind::PrimaryKey { .. }));
+        .flat_map(|constraint| columns_kept_not_null(constraint, column.name_span))
+        .any(|kept| own.is_some() && named(kept) == own);
     let serial = data_type
         .as_ref()
         .is_some_and(|read| crate::facts::extract::serial_kind_of(&read.raw).is_some());
@@ -6856,7 +6994,7 @@ pub fn declared_column(
         || column.virtual_expr_span.is_some()
         || column.generated_period.is_some()
         || column.unread.is_some();
-    let nullable = match (column.not_null || keyed || serial, &data_type) {
+    let nullable = match (column.not_null || kept || serial, &data_type) {
         (true, _) => Some(false),
         (false, Some(read)) => {
             let dialect = crate::ir::normalize::dialect_in_force();

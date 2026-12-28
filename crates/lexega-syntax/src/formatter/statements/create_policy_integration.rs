@@ -3,7 +3,6 @@
 
 //! Formatter for CREATE policy/integration statements.
 
-use crate::ast::AstOrWord;
 use crate::ast::{
     AstCreateAggregationPolicy, AstCreateApiIntegration, AstCreateAuthenticationPolicy,
     AstCreateExternalAccessIntegration, AstCreateStorageIntegration,
@@ -353,21 +352,7 @@ pub fn format_create_external_access_integration(
         .and_then(|id| printer.get_create_external_access_integration(id));
     if let Some(s) = syntax {
         printer.push_keyword_token_id(s.create_keyword);
-        if let Some(or_kw) = s.or_keyword {
-            printer.space();
-            printer.push_keyword_token_id(or_kw);
-            if let Some(replace_kw) = s.replace_keyword {
-                printer.space();
-                printer.push_keyword_token_id(replace_kw);
-            }
-        }
-        if let Some(or_alter) = stmt
-            .or_clause
-            .filter(|clause| clause.word == AstOrWord::Alter)
-        {
-            printer.space();
-            printer.push_keywords_span(or_alter.span);
-        }
+        printer.push_or_clause(stmt.or_clause);
         printer.space();
         printer.push_token_id(s.external_token);
         printer.space();

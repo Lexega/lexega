@@ -454,7 +454,10 @@ impl<'src> LowerCtx<'src> {
         let mut right_columns: Vec<Option<StarCandidate>> =
             right_columns.into_iter().map(Some).collect();
         for column in left_columns {
-            if common.iter().any(|(name, _, _, _)| *name == column.name) {
+            let Some(name) = column.name else {
+                continue;
+            };
+            if common.iter().any(|(held, _, _, _)| *held == name) {
                 continue;
             }
             let other = right_columns
@@ -462,11 +465,11 @@ impl<'src> LowerCtx<'src> {
                 .find(|other| {
                     other
                         .as_ref()
-                        .is_some_and(|other| other.name == column.name)
+                        .is_some_and(|other| other.name.as_ref() == Some(&name))
                 })
                 .and_then(Option::take);
             if let Some(other) = other {
-                common.push((column.name, column.column, other.column, column.placed));
+                common.push((name, column.column, other.column, column.placed));
             }
         }
         // A name both sides list is written nowhere, so not quoted.
@@ -608,13 +611,13 @@ impl<'src> LowerCtx<'src> {
         let lists_every_column = |source: &crate::ast::NodeId| {
             let mut own = columns
                 .iter()
-                .filter(|column| matches!(column.place, StarPlace::Of(of) if of == *source))
+                .filter(|column| column.place.source() == Some(*source))
                 .peekable();
             own.peek().is_some() && own.all(|column| column.source == Some(*source))
         };
         let every_column_listed = sources.iter().all(lists_every_column)
             && columns.iter().all(|column| match column.place {
-                StarPlace::Of(_) | StarPlace::Merged { .. } => true,
+                StarPlace::Of(_) | StarPlace::Merged { .. } => column.name.is_some(),
                 StarPlace::Unrecorded => false,
             });
         if !every_column_listed {

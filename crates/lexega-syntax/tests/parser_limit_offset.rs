@@ -3,7 +3,7 @@
 
 // LIMIT and OFFSET clause tests
 // Based on https://docs.snowflake.com/en/sql-reference/constructs/limit
-use lexega_syntax::ast::AstStmt;
+use lexega_syntax::ast::{AstQuery, AstStmt};
 use lexega_syntax::parse_sql;
 
 #[test]
@@ -13,7 +13,7 @@ fn test_limit_basic() {
     assert!(script.is_ok(), "failed to parse LIMIT");
 
     if let Ok(script) = script {
-        if let AstStmt::Select(select) = &script.stmts[0] {
+        if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
             assert!(select.limit.is_some(), "should have LIMIT");
         }
     }
@@ -26,7 +26,7 @@ fn test_limit_with_offset() {
     assert!(script.is_ok(), "failed to parse LIMIT with OFFSET");
 
     if let Ok(script) = script {
-        if let AstStmt::Select(select) = &script.stmts[0] {
+        if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
             assert!(select.limit.is_some(), "should have LIMIT");
             assert!(select.offset.is_some(), "should have OFFSET");
         }

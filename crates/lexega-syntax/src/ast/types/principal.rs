@@ -39,6 +39,8 @@ pub struct AstCreatePrincipal {
     /// this is the inner user literal; the host literal rides in
     /// `options.mysql_host`.
     pub name_span: Span,
+    /// The others of the list (MySQL `CREATE USER a, b`, `CREATE ROLE r, s`).
+    pub more_names: Vec<Span>,
     /// `IF NOT EXISTS` clause present (Snowflake / MySQL).
     pub if_not_exists: bool,
     /// The `OR <word>` clause, where written.
@@ -60,13 +62,39 @@ pub struct AstAlterPrincipal {
     /// Which kind of principal this statement targets.
     pub principal_kind: PrincipalKind,
     pub name_span: Span,
+    /// The others of the list (MySQL `ALTER USER a, b`).
+    pub more_names: Vec<Span>,
     pub if_exists: bool,
     /// T-SQL `SERVER ROLE` (vs database `ROLE`). Only meaningful for
     /// `principal_kind == Role`.
     pub server_scope: bool,
     /// T-SQL `ADD MEMBER <p>` / `DROP MEMBER <p>` membership clause.
     pub membership: Option<AstPrincipalMembership>,
+    /// The new name: `RENAME TO <name>`, T-SQL `WITH NAME = <name>`.
+    pub renamed_to: Option<Span>,
     pub options: CreatePrincipalOptions,
+}
+
+/// A statement that creates, changes or drops a user, a role or a login
+/// ([`crate::ast::AstStmt::principal`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstPrincipalStatement<'a> {
+    Create(&'a AstCreatePrincipal),
+    Alter(&'a AstAlterPrincipal),
+    Drop(&'a AstDropPrincipal),
+}
+
+impl<'a> AstPrincipalStatement<'a> {
+    /// The principals it is about, each by its name as written.
+    pub(super) fn names(self) -> Vec<crate::ast::AstListedObject<'a>> {
+        let (first, others) = match self {
+            AstPrincipalStatement::Create(create) => (Some(create.name_span), &create.more_names),
+            AstPrincipalStatement::Alter(alter) => (Some(alter.name_span), &alter.more_names),
+            AstPrincipalStatement::Drop(drop) => (None, &drop.names),
+        };
+        let names = first.into_iter().chain(others.iter().copied());
+        names.map(crate::ast::AstListedObject::Name).collect()
+    }
 }
 
 /// T-SQL `ALTER [SERVER] ROLE … { ADD | DROP } MEMBER <principal>`.
@@ -104,8 +132,7 @@ pub struct AstDropPrincipal {
     /// `principal_kind == Role`.
     pub server_scope: bool,
     pub if_exists: bool,
-    /// Comma-separated principal name spans. PG / Snowflake permit a
-    /// list; MSSQL / MySQL accept exactly one.
+    /// Comma-separated principal name spans.
     pub names: Vec<Span>,
 }
 

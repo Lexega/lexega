@@ -323,6 +323,53 @@ pub enum BinaryOp {
     Other(IdentName),
 }
 
+impl BinaryOp {
+    /// Whether the operator writes its operands one after another (`||`).
+    pub(crate) fn joins_text(&self) -> bool {
+        match self {
+            Self::Concat => true,
+            Self::Eq
+            | Self::Neq
+            | Self::Lt
+            | Self::Lte
+            | Self::Gt
+            | Self::Gte
+            | Self::IsDistinctFrom
+            | Self::IsNotDistinctFrom
+            | Self::Like
+            | Self::ILike
+            | Self::NotLike
+            | Self::NotILike
+            | Self::Similar
+            | Self::NotSimilar
+            | Self::In
+            | Self::NotIn
+            | Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::Div
+            | Self::Mod
+            | Self::Pow
+            | Self::And
+            | Self::Or
+            | Self::BitAnd
+            | Self::BitOr
+            | Self::BitXor
+            | Self::ShiftLeft
+            | Self::ShiftRight
+            | Self::JsonGet
+            | Self::JsonGetText
+            | Self::ArrayContains
+            | Self::ArrayOverlap
+            | Self::MatchesRegex
+            | Self::NotMatchesRegex
+            | Self::MatchesRegexInsensitive
+            | Self::NotMatchesRegexInsensitive
+            | Self::Other(_) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -507,6 +554,8 @@ pub struct NestedQuery(pub u32);
 pub struct NestedQueries {
     before: u32,
     queries: Vec<super::query::QueryFacts>,
+    /// Which of `queries` read nothing and give one row of one column.
+    one_value: Vec<bool>,
 }
 
 impl NestedQueries {
@@ -515,13 +564,28 @@ impl NestedQueries {
         Self {
             before: before as u32,
             queries: Vec::new(),
+            one_value: Vec::new(),
         }
     }
 
-    pub(crate) fn hold(&mut self, query: super::query::QueryFacts) -> NestedQuery {
+    /// `one_value`: whether the query reads nothing and gives one row of one
+    /// column.
+    pub(crate) fn hold(&mut self, query: super::query::QueryFacts, one_value: bool) -> NestedQuery {
         let place = NestedQuery(self.before + self.queries.len() as u32);
         self.queries.push(query);
+        self.one_value.push(one_value);
         place
+    }
+
+    /// The value of the query at `place` where it reads nothing: `(SELECT x)`
+    /// is `x`.
+    pub(crate) fn one_value_of(&self, place: NestedQuery) -> Option<&Expr> {
+        let at = usize::try_from(place.0.checked_sub(self.before)?).ok()?;
+        if !*self.one_value.get(at)? {
+            return None;
+        }
+        let scope = self.queries.get(at)?.scopes.first()?;
+        scope.projections.first().map(|projection| &projection.expr)
     }
 
     /// The queries this reading found.

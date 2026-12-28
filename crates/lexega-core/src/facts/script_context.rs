@@ -190,6 +190,22 @@ pub enum EnclosingKind {
     ControlFlow { flow_kind: ControlFlowKind },
 }
 
+impl EnclosingKind {
+    /// Whether the body is a procedure's, a function's or a trigger's.
+    pub(crate) fn is_a_routines(&self) -> bool {
+        match self {
+            Self::Procedure { .. } | Self::Function { .. } | Self::Trigger { .. } => true,
+            Self::Event { .. }
+            | Self::Task { .. }
+            | Self::Pipe { .. }
+            | Self::Rule { .. }
+            | Self::Block
+            | Self::Handler
+            | Self::ControlFlow { .. } => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -202,6 +218,16 @@ pub enum ControlFlowKind {
     Loop,
     Repeat,
     TryCatch,
+}
+
+impl ControlFlowKind {
+    /// Whether what it holds can run more than once.
+    pub fn is_loop(self) -> bool {
+        match self {
+            Self::While | Self::For | Self::Loop | Self::Repeat => true,
+            Self::If | Self::Case | Self::TryCatch => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

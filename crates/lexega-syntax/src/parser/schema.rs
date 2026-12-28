@@ -12,6 +12,7 @@ use crate::ast::{
     AstCreateSchema, AstCreateSchemaVariant, AstDropSchema, AstStmt, AstTagRef, AstUndropSchema,
     AstUnknownClause, UnknownKind,
 };
+use crate::dialect::SchemaElements;
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
 use crate::parser::core::{NamePosition, Parser};
@@ -368,22 +369,6 @@ impl<'a> Parser<'a> {
             start: create_span.start,
             end: span_end,
         };
-        // Where the dialect needs no terminator, a schema element written
-        // next is a statement of its own.
-        let elements_follow = self.clauses_bound(self.idx) == self.idx
-            && self
-                .any_words_end(
-                    self.idx,
-                    &[
-                        &["CREATE", "TABLE"],
-                        &["CREATE", "VIEW"],
-                        &["GRANT"],
-                        &["REVOKE"],
-                        &["DENY"],
-                    ],
-                )
-                .is_some();
-
         Ok(AstStmt::CreateSchema(Box::new(AstCreateSchema {
             node_id: self.id_gen.next(),
             span,
@@ -405,9 +390,45 @@ impl<'a> Parser<'a> {
             tag_span,
             tags,
             authorization,
-            elements_follow,
+            elements: None,
             extras,
         })))
+    }
+
+    /// Whether an element of a `CREATE SCHEMA` starts at token `i`, where
+    /// one may ([`crate::dialect::Dialect::schema_elements`]).
+    fn schema_element_starts(&self, i: usize) -> bool {
+        match self.dialect.schema_elements() {
+            SchemaElements::None => false,
+            SchemaElements::StartingWith(words) => self.any_words_end(i, words).is_some(),
+            SchemaElements::UpToTerminator => self.leads_statement(i),
+        }
+    }
+
+    /// Notes `read`, a statement read from token `from` that is about to
+    /// follow `stmts`, on the `CREATE SCHEMA` at `open` among them where it is
+    /// an element of it. `open` is the schema statement whose elements may go
+    /// on at `from`, no terminator having ended it; returns the one whose
+    /// elements may go on after `read`.
+    pub(crate) fn note_schema_element(
+        &self,
+        stmts: &mut [AstStmt],
+        open: Option<usize>,
+        from: usize,
+        read: &AstStmt,
+    ) -> Option<usize> {
+        if let AstStmt::CreateSchema(_) = read {
+            return Some(stmts.len());
+        }
+        let at = open.filter(|_| self.schema_element_starts(from))?;
+        if let Some(AstStmt::CreateSchema(schema)) = stmts.get_mut(at) {
+            let read = read.span();
+            schema.elements = Some(Span {
+                start: schema.elements.map_or(read.start, |noted| noted.start),
+                end: read.end,
+            });
+        }
+        Some(at)
     }
 
     /// The owner `AUTHORIZATION owner` names at token `i`, where the
@@ -1481,15 +1502,14 @@ impl<'a> Parser<'a> {
                             end: value_tok.span.end,
                         });
                     }
-                    // `AUTHORIZATION owner`: the schema's owner. Where the
-                    // dialect needs no terminator, the schema elements after
-                    // it are statements of their own; elsewhere they run to
-                    // the statement's end, unread.
+                    // `AUTHORIZATION owner`: the schema's owner. A schema
+                    // element after it is a statement of its own; what else
+                    // stands there is kept unread.
                     "AUTHORIZATION" => {
                         let introducer = self.advance().expect_invariant(
                             "AUTHORIZATION: consumed after Identifier match in outer if",
                         );
-                        match self.principal_span_at(self.idx) {
+                        match self.owner_span_at(self.idx) {
                             Some((next, owner)) => {
                                 self.idx = next;
                                 *authorization = Some(owner);
@@ -1504,10 +1524,15 @@ impl<'a> Parser<'a> {
                             }),
                         }
                         if self.idx < self.clauses_bound(self.idx) {
-                            if let Some(elements) = self.consume_statement_rest() {
+                            let element = (self.idx..self.statement_end(self.idx))
+                                .find(|at| self.schema_element_starts(*at));
+                            let rest = self.record_unparsed_secrets_of(|p| {
+                                p.consume_statement_rest_before(element.unwrap_or(usize::MAX))
+                            });
+                            if let Some(rest) = rest {
                                 extras.push(AstUnknownClause {
                                     introducer: None,
-                                    text: crate::ast::UnreadText { span: elements },
+                                    text: crate::ast::UnreadText { span: rest },
                                     kind: UnknownKind::Clause,
                                     node_id: self.id_gen.next(),
                                 });

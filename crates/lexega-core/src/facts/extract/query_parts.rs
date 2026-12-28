@@ -24,6 +24,7 @@ use crate::facts::query::{
     ScopeFacts, ScopeKind, SetOpKind as PublicSetOpKind, TableAccessKind, TableEvent,
 };
 use crate::ir::column::{BindingTable, ColumnId, ColumnKey, ColumnName};
+use crate::ir::correlation::collect_reads;
 use crate::ir::fingerprint::Fingerprint;
 use crate::ir::normalize::NameKind;
 use crate::ir::plan::{
@@ -344,11 +345,15 @@ pub(super) fn project_merge_branch(
             ..
         } => {
             let columns = match (from, target_columns.is_empty()) {
-                (MergeInsertFrom::Values | MergeInsertFrom::Defaults, false) => {
-                    MergeBranchColumns::Listed
+                (
+                    MergeInsertFrom::Values
+                    | MergeInsertFrom::Defaults
+                    | MergeInsertFrom::SourceRow,
+                    false,
+                ) => MergeBranchColumns::Listed,
+                (MergeInsertFrom::Values | MergeInsertFrom::SourceRow, true) => {
+                    MergeBranchColumns::AllByPosition
                 }
-                (MergeInsertFrom::Values | MergeInsertFrom::SourceRow, true)
-                | (MergeInsertFrom::SourceRow, false) => MergeBranchColumns::AllByPosition,
                 (MergeInsertFrom::Defaults, true) => MergeBranchColumns::AllDefaults,
             };
             (
@@ -423,7 +428,7 @@ pub(super) fn compare_data_types(
     a: &Option<crate::facts::literal::DataType>,
     b: &Option<crate::facts::literal::DataType>,
 ) -> crate::facts::query::TypeCompatibility {
-    use crate::facts::literal::DataTypeKind;
+    use crate::facts::literal::{DataType, DataTypeKind};
     use crate::facts::query::TypeCompatibility;
     let (Some(a), Some(b)) = (a.as_ref(), b.as_ref()) else {
         return TypeCompatibility::Unknown;
@@ -435,58 +440,70 @@ pub(super) fn compare_data_types(
     if matches!(a.kind, DataTypeKind::Other(_)) || matches!(b.kind, DataTypeKind::Other(_)) {
         return TypeCompatibility::Unknown;
     }
-    let numeric = |k: &DataTypeKind| {
-        matches!(
-            k,
-            DataTypeKind::TinyInt
-                | DataTypeKind::SmallInt
-                | DataTypeKind::Integer
-                | DataTypeKind::BigInt
-                | DataTypeKind::Real
-                | DataTypeKind::Double
-                | DataTypeKind::Numeric
-                | DataTypeKind::Decimal
-        )
-    };
-    let stringy = |k: &DataTypeKind| {
-        matches!(
-            k,
-            DataTypeKind::Char
-                | DataTypeKind::Varchar
-                | DataTypeKind::Text
-                | DataTypeKind::NChar
-                | DataTypeKind::NVarchar
-                | DataTypeKind::Clob
-        )
-    };
-    let temporal = |k: &DataTypeKind| {
-        matches!(
-            k,
-            DataTypeKind::Date
-                | DataTypeKind::Time
-                | DataTypeKind::Timestamp
-                | DataTypeKind::TimestampTz
-                | DataTypeKind::TimestampLtz
-                | DataTypeKind::TimestampNtz
-        )
-    };
-    let binary = |k: &DataTypeKind| {
-        matches!(
-            k,
-            DataTypeKind::Binary
-                | DataTypeKind::Varbinary
-                | DataTypeKind::Blob
-                | DataTypeKind::Bytes
-        )
-    };
-    if (numeric(&a.kind) && numeric(&b.kind))
-        || (binary(&a.kind) && binary(&b.kind))
-        || (stringy(&a.kind) && stringy(&b.kind))
-        || (temporal(&a.kind) && temporal(&b.kind))
-    {
-        TypeCompatibility::ImplicitCast
-    } else {
-        TypeCompatibility::Mismatch
+    // One type under two names (MySQL's `BOOLEAN` is `TINYINT(1)`).
+    let dialect = crate::ir::normalize::dialect_in_force();
+    let key = |of: &DataType| crate::routines::type_name_key(&of.raw, dialect.as_ref());
+    if key(a) == key(b) {
+        return TypeCompatibility::Compatible;
+    }
+    match (TypeFamily::of(&a.kind), TypeFamily::of(&b.kind)) {
+        (Some(a), Some(b)) if a == b => TypeCompatibility::ImplicitCast,
+        (Some(_), Some(_)) | (None, _) | (_, None) => TypeCompatibility::Mismatch,
+    }
+}
+
+/// Types whose values compare with each other's, converted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeFamily {
+    Number,
+    Text,
+    Time,
+    Binary,
+    Network,
+}
+
+impl TypeFamily {
+    /// The family of `kind`; `None` for a type whose values compare with none of
+    /// another.
+    fn of(kind: &crate::facts::literal::DataTypeKind) -> Option<Self> {
+        use crate::facts::literal::DataTypeKind as K;
+        match kind {
+            K::TinyInt
+            | K::SmallInt
+            | K::Integer
+            | K::BigInt
+            | K::Real
+            | K::Double
+            | K::Numeric
+            | K::Decimal => Some(TypeFamily::Number),
+            K::Char | K::Varchar | K::Text | K::NChar | K::NVarchar | K::Clob => {
+                Some(TypeFamily::Text)
+            }
+            K::Date
+            | K::Time
+            | K::Timestamp
+            | K::TimestampTz
+            | K::TimestampLtz
+            | K::TimestampNtz => Some(TypeFamily::Time),
+            K::Binary | K::Varbinary | K::Blob | K::Bytes => Some(TypeFamily::Binary),
+            K::Inet | K::Cidr => Some(TypeFamily::Network),
+            K::Boolean
+            | K::Interval
+            | K::Array
+            | K::Map
+            | K::Object
+            | K::Struct
+            | K::Variant
+            | K::Json
+            | K::Jsonb
+            | K::Uuid
+            | K::Geography
+            | K::Geometry
+            | K::Vector
+            | K::Xml
+            | K::MacAddr
+            | K::Other(_) => None,
+        }
     }
 }
 
@@ -908,20 +925,7 @@ pub(crate) fn data_type_of(
     };
     // A character or binary type's one number is its length.
     let sized = |mut read: DataType, first: Option<u32>, second: Option<u32>| {
-        let sized_by_length = matches!(
-            read.kind,
-            DataTypeKind::Char
-                | DataTypeKind::Varchar
-                | DataTypeKind::Text
-                | DataTypeKind::NChar
-                | DataTypeKind::NVarchar
-                | DataTypeKind::Clob
-                | DataTypeKind::Binary
-                | DataTypeKind::Varbinary
-                | DataTypeKind::Blob
-                | DataTypeKind::Bytes
-        );
-        match (sized_by_length, second) {
+        match (read.kind.sized_by_length(), second) {
             (true, None) => read.length = first,
             (true, Some(_)) | (false, _) => {
                 read.precision = first;
@@ -1456,10 +1460,18 @@ pub(crate) fn project_column_references(
         let Some(binding) = bindings.get(cid) else {
             continue;
         };
-        let (ColumnOrigin::Computed { expr_span, .. } | ColumnOrigin::Merged { expr_span, .. }) =
-            &binding.origin
-        else {
-            continue;
+        let expr_span = match &binding.origin {
+            ColumnOrigin::Computed { expr_span, .. } | ColumnOrigin::Merged { expr_span, .. } => {
+                expr_span
+            }
+            // A table's column has a reference where it is read, and the
+            // others are no column the list writes.
+            ColumnOrigin::Table { .. }
+            | ColumnOrigin::SetOp { .. }
+            | ColumnOrigin::OuterRef { .. }
+            | ColumnOrigin::RecursiveRef { .. }
+            | ColumnOrigin::Unattributed { .. }
+            | ColumnOrigin::Variable { .. } => continue,
         };
         if !referenced.insert((target.clone(), name)) {
             continue;
@@ -1832,27 +1844,6 @@ pub(super) fn join_right_source(
         true => PublicJoinSource::CorrelatedTableFunction,
         false => PublicJoinSource::TableFunction,
     }
-}
-
-/// Add each column `expr` reads to `into`, with each column its subqueries
-/// read of an enclosing query.
-pub(super) fn collect_reads(expr: &ScalarExpr, into: &mut std::collections::HashSet<ColumnId>) {
-    struct Reads<'s>(&'s mut std::collections::HashSet<ColumnId>);
-    impl<'a> crate::ir::visitor::ScalarExprVisitor<'a> for Reads<'_> {
-        fn visit_scalar_expr(&mut self, expr: &'a ScalarExpr) {
-            if let ScalarExpr::Column { column, .. }
-            | ScalarExpr::OuterRef { column, .. }
-            | ScalarExpr::PatternVarRef { column, .. } = expr
-            {
-                self.0.insert(*column);
-            }
-            crate::ir::visitor::walk_scalar_expr_standalone(self, expr);
-        }
-        fn visit_scalar_subquery(&mut self, _plan: &'a RelPlan, correlates_with: &'a [ColumnId]) {
-            self.0.extend(correlates_with.iter().copied());
-        }
-    }
-    crate::ir::visitor::ScalarExprVisitor::visit_scalar_expr(&mut Reads(into), expr);
 }
 
 /// Add to `reads`, the columns a clause reads, what each of `computed`
@@ -2332,7 +2323,9 @@ pub(super) fn project_bin_op_kind(op: crate::ir::scalar::BinOpKind) -> BinaryOp 
         | BinOpKind::StartsWith
         | BinOpKind::Overlaps
         | BinOpKind::SoundsLike
-        | BinOpKind::MemberOf => BinaryOp::Other(PublicIdentName::plain_as(
+        | BinOpKind::MemberOf
+        | BinOpKind::JsonDeletePath
+        | BinOpKind::Other(_) => BinaryOp::Other(PublicIdentName::plain_as(
             op.as_sql_str(),
             crate::dialect::NameKind::Column,
         )),
@@ -2361,6 +2354,7 @@ pub(super) fn project_unary_op_kind(op: crate::ir::scalar::UnaryOpKind) -> Optio
         | UnaryOpKind::BitwiseNot
         | UnaryOpKind::SquareRoot
         | UnaryOpKind::AbsoluteValue
+        | UnaryOpKind::Other(_)
         | UnaryOpKind::Is(
             IsPredicate::JsonValue
             | IsPredicate::JsonArray
@@ -2934,7 +2928,6 @@ pub(super) fn classify_ir_opaque_reason(
         OpaqueScalarReason::ParseError
         | OpaqueScalarReason::UnparsedArgument
         | OpaqueScalarReason::StarInScalarPosition
-        | OpaqueScalarReason::MultiInsertWhen
         | OpaqueScalarReason::QuantifierWithoutComparison
         | OpaqueScalarReason::NotCarried
         | OpaqueScalarReason::Lowering(LowerErrorKind::InvalidInput(_))
@@ -3081,16 +3074,29 @@ pub(super) fn classify_projection_expr(
         ScalarExpr::Column { column, .. } if synthesized.window_outputs.contains(column) => {
             ProjectionKind::Window
         }
-        ScalarExpr::Column { .. } | ScalarExpr::OuterRef { .. } => ProjectionKind::Column,
+        ScalarExpr::Column { .. }
+        | ScalarExpr::OuterRef { .. }
+        | ScalarExpr::PatternVarRef { .. } => ProjectionKind::Column,
         ScalarExpr::WindowFn { .. } => ProjectionKind::Window,
-        ScalarExpr::FuncCall { .. } => {
-            // Without a catalog query we cannot reliably classify a
-            // FuncCall as aggregate vs. scalar; default to Expression
-            // and let downstream rules use the funcCall.is_aggregate
-            // flag (deferred to catalog wiring) for finer matching.
-            ProjectionKind::Expression
-        }
-        _ => ProjectionKind::Expression,
+        ScalarExpr::Lit { .. }
+        | ScalarExpr::BinOp { .. }
+        | ScalarExpr::LogicalChain { .. }
+        | ScalarExpr::OperatorChain { .. }
+        | ScalarExpr::UnaryOp { .. }
+        | ScalarExpr::FuncCall { .. }
+        | ScalarExpr::Row { .. }
+        | ScalarExpr::Case { .. }
+        | ScalarExpr::Cast { .. }
+        | ScalarExpr::InList { .. }
+        | ScalarExpr::Between { .. }
+        | ScalarExpr::Like { .. }
+        | ScalarExpr::Exists { .. }
+        | ScalarExpr::ScalarSubquery { .. }
+        | ScalarExpr::QuantifiedCmp { .. }
+        | ScalarExpr::RowCmp { .. }
+        | ScalarExpr::FieldAccess { .. }
+        | ScalarExpr::Lambda { .. }
+        | ScalarExpr::Opaque { .. } => ProjectionKind::Expression,
     }
 }
 
@@ -3184,146 +3190,54 @@ pub(super) fn window_function_for(
     }
 }
 
-/// Heuristic: does an `ON` predicate contain a column-vs-literal
-/// comparison (a "filter predicate" rather than a "table tie")?
-pub(super) fn predicate_filters_join(expr: &ScalarExpr) -> bool {
-    match expr {
-        ScalarExpr::BinOp {
-            op, left, right, ..
-        } => {
-            let op_upper = op.as_sql_str();
-            // AND-chains: descend; OR is not.
-            if op_upper == "AND" {
-                return predicate_filters_join(left) || predicate_filters_join(right);
-            }
-            // Comparison set: =, <>, <, <=, >, >=.
-            let is_cmp = matches!(op_upper, "=" | "<>" | "<" | "<=" | ">" | ">=");
-            if !is_cmp {
-                return false;
-            }
-            let is_col = |e: &ScalarExpr| matches!(e, ScalarExpr::Column { .. });
-            let is_lit = |e: &ScalarExpr| matches!(e, ScalarExpr::Lit { .. });
-            (is_col(left) && is_lit(right)) || (is_lit(left) && is_col(right))
-        }
-        _ => false,
-    }
-}
-
 // ── T-SQL table hints — public projection ──
 
-/// Fold the IR `RelPlan` tree, collecting every T-SQL table hint
-/// (`RelPlan::Scan.modifier.table_hints` and the `target_hints` of
-/// `Insert`, `Update`, `Delete` and `Merge`)
-/// into a flat list of public [`crate::facts::query::TableHintFact`].
-///
-/// Single projection point at the facts boundary. The IR-internal
-/// [`crate::ir::plan::ScanTableHintKind`] (22 variants) collapses to the
-/// curated public [`crate::facts::query::MssqlTableHintKind`] (6 arms) here.
-/// Every MySQL index hint on a table `plan` reads, at any depth.
+/// Every MySQL index hint `plan` gives, at any depth.
 pub(super) fn project_index_hints(plan: &RelPlan) -> Vec<crate::facts::query::IndexHintFact> {
     use crate::facts::query::{IndexHintFact, IndexHintKind, IndexHintScope};
-    use crate::ir::visitor::{walk_rel_plan, RelPlanVisitor};
-    struct Collector {
-        hits: Vec<IndexHintFact>,
-    }
-    impl<'a> RelPlanVisitor<'a> for Collector {
-        fn visit_rel_plan(&mut self, plan: &'a RelPlan) {
-            if let RelPlan::Scan {
-                table, modifier, ..
-            } = plan
-            {
-                for hint in &modifier.index_hints {
-                    self.hits.push(IndexHintFact {
-                        kind: match hint.kind {
-                            crate::ir::plan::IndexHintKind::Use => IndexHintKind::Use,
-                            crate::ir::plan::IndexHintKind::Force => IndexHintKind::Force,
-                            crate::ir::plan::IndexHintKind::Ignore => IndexHintKind::Ignore,
-                        },
-                        scope: hint.scope.map(|scope| match scope {
-                            crate::ir::plan::IndexHintScope::Join => IndexHintScope::Join,
-                            crate::ir::plan::IndexHintScope::OrderBy => IndexHintScope::OrderBy,
-                            crate::ir::plan::IndexHintScope::GroupBy => IndexHintScope::GroupBy,
-                        }),
-                        indexes: hint
-                            .indexes
-                            .iter()
-                            .map(|(raw, at)| {
-                                PublicIdentName::written_as(
-                                    raw.as_str(),
-                                    *at,
-                                    crate::dialect::NameKind::Object,
-                                )
-                            })
-                            .collect(),
-                        table: project_metadata_table_ref(
-                            table,
-                            Some(table.span.unwrap_or(hint.span)),
-                        ),
-                        source_span: hint.span,
-                    });
-                }
+    let mut hits = Vec::new();
+    for hinted in plan.hinted_tables() {
+        hits.extend(hinted.index_hints.iter().map(|hint| {
+            IndexHintFact {
+                kind: match hint.kind {
+                    crate::ir::plan::IndexHintKind::Use => IndexHintKind::Use,
+                    crate::ir::plan::IndexHintKind::Force => IndexHintKind::Force,
+                    crate::ir::plan::IndexHintKind::Ignore => IndexHintKind::Ignore,
+                },
+                scope: hint.scope.map(|scope| match scope {
+                    crate::ir::plan::IndexHintScope::Join => IndexHintScope::Join,
+                    crate::ir::plan::IndexHintScope::OrderBy => IndexHintScope::OrderBy,
+                    crate::ir::plan::IndexHintScope::GroupBy => IndexHintScope::GroupBy,
+                }),
+                indexes: hint
+                    .indexes
+                    .iter()
+                    .map(|(raw, at)| {
+                        PublicIdentName::written_as(
+                            raw.as_str(),
+                            *at,
+                            crate::dialect::NameKind::Object,
+                        )
+                    })
+                    .collect(),
+                table: project_metadata_table_ref(
+                    hinted.table,
+                    Some(hinted.table.span.unwrap_or(hint.span)),
+                ),
+                source_span: hint.span,
             }
-            walk_rel_plan(self, plan);
-        }
+        }));
     }
-    let mut collector = Collector { hits: Vec::new() };
-    collector.visit_rel_plan(plan);
-    collector.hits
+    hits
 }
 
+/// Every T-SQL table hint `plan` gives, at any depth: on a table it reads
+/// or writes.
 pub(super) fn project_table_hints(
     plan: &RelPlan,
     source: &str,
 ) -> Vec<crate::facts::query::TableHintFact> {
     use crate::ir::plan::{ScanTableHint, ScanTableHintKind};
-    use crate::ir::visitor::{walk_rel_plan, RelPlanVisitor};
-
-    struct Collector<'a> {
-        hits: Vec<crate::facts::query::TableHintFact>,
-        source: &'a str,
-    }
-
-    impl<'a> RelPlanVisitor<'a> for Collector<'a> {
-        fn visit_rel_plan(&mut self, plan: &'a RelPlan) {
-            // Selective on Scan / Insert. Recursion to children is
-            // delegated to `walk_rel_plan` which handles every closed
-            // RelPlan variant.
-            if let RelPlan::Scan {
-                table, modifier, ..
-            } = plan
-            {
-                for hint in &modifier.table_hints {
-                    self.hits.push(make_hint_fact(table, hint, self.source));
-                }
-            }
-            if let RelPlan::Insert {
-                target,
-                target_hints,
-                ..
-            }
-            | RelPlan::Update {
-                target,
-                target_hints,
-                ..
-            }
-            | RelPlan::Delete {
-                target,
-                target_hints,
-                ..
-            }
-            | RelPlan::Merge {
-                target,
-                target_hints,
-                ..
-            } = plan
-            {
-                for hint in target_hints {
-                    self.hits.push(make_hint_fact(target, hint, self.source));
-                }
-            }
-            walk_rel_plan(self, plan);
-        }
-    }
 
     fn make_hint_fact(
         table: &crate::context::node_metadata::TableRef,
@@ -3422,10 +3336,10 @@ pub(super) fn project_table_hints(
         }
     }
 
-    let mut collector = Collector {
-        hits: Vec::new(),
-        source,
-    };
-    collector.visit_rel_plan(plan);
-    collector.hits
+    let mut hits = Vec::new();
+    for hinted in plan.hinted_tables() {
+        let own = hinted.table_hints.iter();
+        hits.extend(own.map(|hint| make_hint_fact(hinted.table, hint, source)));
+    }
+    hits
 }

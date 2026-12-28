@@ -113,6 +113,24 @@ pub fn type_key(written: &str, dialect: &dyn dialect::Dialect) -> String {
     written_type_key(written, dialect, Modifiers::Kept)
 }
 
+/// The numbers a [`type_key`] gives its type, `max` past any: 38 and 0 of
+/// `number(38,0)`. `None` for a type given none, or not numbers.
+pub(crate) fn type_key_numbers(key: &str) -> Option<Vec<u64>> {
+    let given = key.split_once('(')?.1.strip_suffix(')')?;
+    given
+        .split(',')
+        .map(|one| match one {
+            "max" => Some(u64::MAX),
+            number => number.parse().ok(),
+        })
+        .collect()
+}
+
+/// [`type_key`] without the length, precision or scale written after its name.
+pub(crate) fn type_name_key(written: &str, dialect: &dyn dialect::Dialect) -> String {
+    written_type_key(written, dialect, Modifiers::Dropped)
+}
+
 /// Whether a type's key keeps the modifiers written in parentheses after
 /// its name ([`written_type_key`]).
 #[derive(Clone, Copy)]
@@ -350,6 +368,9 @@ pub struct ParameterPlace<'k> {
 pub enum BoundArgument<A> {
     /// This one.
     At(A),
+    /// This one and each after it written to no name, gathered into the
+    /// parameter's value.
+    From(A),
     /// None: the parameter binds its `DEFAULT`, where it has one.
     Unbound,
     /// Not known: whether a parameter takes a place is not stated.
@@ -364,11 +385,48 @@ impl BoundArgument<usize> {
         match self {
             BoundArgument::At(at) => vec![at],
             BoundArgument::Unbound => Vec::new(),
-            BoundArgument::NotKnown => (0..names.len())
-                .filter(|at| names.get(*at).is_some_and(Option::is_none))
-                .collect(),
+            BoundArgument::From(first) => unnamed_from(first, names),
+            BoundArgument::NotKnown => unnamed_from(0, names),
         }
     }
+}
+
+/// Whether a call must give `param` an argument: it takes a value in and has no
+/// `DEFAULT`.
+pub fn needs_argument(param: &ast::AstProcedureParam) -> bool {
+    match param.mode {
+        ast::ProcedureParamMode::In | ast::ProcedureParamMode::InOut => {
+            param.default_expr.is_none()
+        }
+        ast::ProcedureParamMode::Out | ast::ProcedureParamMode::Variadic => false,
+    }
+}
+
+/// Whether a call can run the routine of `parameters`, `needed` those it must
+/// give an argument ([`needs_argument`]) and `names` the parameter each of its
+/// arguments is written to by name: each argument may be bound to a parameter
+/// ([`bound_argument`]), and one to each parameter that needs it.
+pub fn takes_call(
+    parameters: &[ParameterPlace<'_>],
+    needed: impl IntoIterator<Item = bool>,
+    names: &[Option<&IdentKey>],
+) -> bool {
+    let bound: Vec<Vec<usize>> = (0..parameters.len())
+        .map(|position| bound_argument(parameters, position, names).candidates(names))
+        .collect();
+    let given = |argument: usize| bound.iter().any(|taken| taken.contains(&argument));
+    (0..names.len()).all(given)
+        && bound
+            .iter()
+            .zip(needed)
+            .all(|(taken, needed)| !needed || !taken.is_empty())
+}
+
+/// The places from `first` on whose argument is written to no name.
+fn unnamed_from(first: usize, names: &[Option<&IdentKey>]) -> Vec<usize> {
+    (first..names.len())
+        .filter(|at| names.get(*at).is_some_and(Option::is_none))
+        .collect()
 }
 
 /// The argument, by its place among a call's, that the call binds to the
@@ -390,21 +448,24 @@ pub fn bound_argument(
     if let Some(at) = named {
         return BoundArgument::At(at);
     }
-    match parameter.place {
-        dialect::ArgumentPlace::Taken => {}
+    let bound = match parameter.place {
+        dialect::ArgumentPlace::Taken => BoundArgument::At,
+        dialect::ArgumentPlace::Rest => BoundArgument::From,
         dialect::ArgumentPlace::NotTaken => return BoundArgument::Unbound,
         dialect::ArgumentPlace::NotStated => return BoundArgument::NotKnown,
-    }
+    };
     let mut place = 0usize;
     for earlier in parameters.get(..position).unwrap_or_default() {
         match earlier.place {
             dialect::ArgumentPlace::Taken => place += 1,
+            // It leaves none to a later one.
+            dialect::ArgumentPlace::Rest => return BoundArgument::Unbound,
             dialect::ArgumentPlace::NotTaken => {}
             dialect::ArgumentPlace::NotStated => return BoundArgument::NotKnown,
         }
     }
     match names.get(place) {
-        Some(None) => BoundArgument::At(place),
+        Some(None) => bound(place),
         Some(Some(_)) | None => BoundArgument::Unbound,
     }
 }

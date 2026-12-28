@@ -107,15 +107,12 @@ fn write_markdown_entries(
             .iter()
             .take(listed)
             .filter_map(|ev| {
-                let analyzer::RiskEvidence::RuleMatch { rule_id, .. } = ev else {
-                    return None;
-                };
                 let mut p = Vec::new();
                 if let Some(line) = super::output::source_line(ev) {
                     p.push(format!("Line {}", line));
                 }
-                if !rule_id.is_empty() {
-                    p.push(format!("`{}`", rule_id));
+                if !ev.rule_id.is_empty() {
+                    p.push(format!("`{}`", ev.rule_id));
                 }
                 let place = (!p.is_empty()).then(|| p.join(": "))?;
                 Some(match note(ev) {
@@ -2222,64 +2219,7 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
         println!("========================");
 
         // Confidence first - this is the most important indicator for trust
-        let confidence_display = match (
-            &report.summary.render_completeness,
-            &report.summary.analysis_confidence,
-        ) {
-            (analyzer::RenderCompleteness::NotRendered, _) => {
-                "LOW (template could not be rendered; analysis ran on template text)".to_string()
-            }
-            (analyzer::RenderCompleteness::Full, analyzer::ConfidenceLevel::High) => {
-                "HIGH (full render, no placeholders)".to_string()
-            }
-            (analyzer::RenderCompleteness::Partial, analyzer::ConfidenceLevel::High) => {
-                // Partial but high confidence means low-impact only
-                if let Some(ref ph) = report.summary.placeholders {
-                    if ph.high_impact == 0 {
-                        format!(
-                            "HIGH (partial render, {} low-impact placeholders only)",
-                            ph.low_impact
-                        )
-                    } else {
-                        format!("MEDIUM ({} high-impact placeholders)", ph.high_impact)
-                    }
-                } else {
-                    "HIGH (partial render, low-impact only)".to_string()
-                }
-            }
-            (analyzer::RenderCompleteness::Partial, analyzer::ConfidenceLevel::Medium) => {
-                if let Some(ref ph) = report.summary.placeholders {
-                    format!(
-                        "MEDIUM ({} high-impact, {} low-impact placeholders)",
-                        ph.high_impact, ph.low_impact
-                    )
-                } else {
-                    "MEDIUM (some placeholders in analysis zones)".to_string()
-                }
-            }
-            (analyzer::RenderCompleteness::Partial, analyzer::ConfidenceLevel::Low) => {
-                if let Some(ref ph) = report.summary.placeholders {
-                    format!(
-                        "LOW ({} high-impact placeholders in critical zones)",
-                        ph.high_impact
-                    )
-                } else {
-                    "LOW (placeholders in critical zones)".to_string()
-                }
-            }
-            (_, conf) => format!("{:?}", conf).to_uppercase(),
-        };
-        // A template branch not rendered is why, where there is one.
-        let confidence_display =
-            match NotReadTally::of(&report).count(analyzer::NotReadKind::TemplateBranch) {
-                0 => confidence_display,
-                branches => format!(
-                    "{} ({branches} template {} not rendered)",
-                    format!("{:?}", report.summary.analysis_confidence).to_uppercase(),
-                    if branches == 1 { "branch" } else { "branches" }
-                ),
-            };
-        println!("Confidence: {}", confidence_display);
+        println!("Confidence: {}", super::output::Confidence::of(&report));
         if let Some(note) = &depth_note {
             println!("Note: {}", note);
         }
@@ -2803,20 +2743,9 @@ fn place_in_origin(
     for entry in report.findings.iter_mut().chain(report.context.iter_mut()) {
         let lexega_core::analyzer::RuleMatch::Analysis(finding) = entry;
         for evidence in &mut finding.evidence {
-            let lexega_core::analyzer::RiskEvidence::RuleMatch {
-                line_number,
-                column_number,
-                location,
-                source_file,
-                position,
-                ..
-            } = evidence
-            else {
-                continue;
-            };
             // The file the fragment's SQL is written in.
-            *source_file = Some(fragment.origin_file.display().to_string());
-            let Some(position) = position else {
+            evidence.source_file = Some(fragment.origin_file.display().to_string());
+            let Some(position) = &mut evidence.position else {
                 continue;
             };
             let Some(offset) = lines.offset_at(&fragment.sql, position.line, position.column)
@@ -2824,9 +2753,9 @@ fn place_in_origin(
                 continue;
             };
             *position = fragment.place(offset);
-            *line_number = Some(position.line);
-            *column_number = Some(position.column);
-            *location = Some(format!(
+            evidence.line_number = Some(position.line);
+            evidence.column_number = Some(position.column);
+            evidence.location = Some(format!(
                 "{}:{}:{}",
                 fragment.origin_file.display(),
                 position.line,
@@ -3104,11 +3033,7 @@ fn rule_lines(finding: &analyzer::RuleMatch) -> Vec<(String, usize)> {
     let evidence = analysis
         .evidence
         .iter()
-        .filter_map(|evidence| match evidence {
-            analyzer::RiskEvidence::RuleMatch { line_number, .. } => *line_number,
-            analyzer::RiskEvidence::TableReference { .. }
-            | analyzer::RiskEvidence::PredicateInfo { .. } => None,
-        });
+        .filter_map(|evidence| evidence.line_number);
     analysis
         .statement_line_number
         .into_iter()

@@ -177,6 +177,23 @@ pub enum RunOrigin {
     BoundArgument,
 }
 
+/// Where a literal a run is given whole is read ([`RunOrigin::literal_at`]).
+enum LiteralAt {
+    /// Where it runs, which is where it is written.
+    Run,
+    /// At the call that binds it: the parameter holds it where it runs.
+    Call,
+}
+
+impl RunOrigin {
+    fn literal_at(self) -> LiteralAt {
+        match self {
+            RunOrigin::Statement | RunOrigin::SystemRoutine => LiteralAt::Run,
+            RunOrigin::BoundArgument => LiteralAt::Call,
+        }
+    }
+}
+
 /// A text built from pieces the reasoning holds, to read
 /// ([`ScriptReasoning::read_relay`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -223,28 +240,17 @@ pub fn remap_body_finding(
         found.statement_line_number = Some(to_script(line, 1).0);
     }
     for evidence in &mut found.evidence {
-        if let analyzer::RiskEvidence::RuleMatch {
-            line_number,
-            column_number,
-            rendered_line_number,
-            rendered_column_number,
-            location,
-            position,
-            ..
-        } = evidence
-        {
-            let (line, column) = to_script(
-                rendered_line_number.unwrap_or(1),
-                rendered_column_number.unwrap_or(1),
-            );
-            *rendered_line_number = Some(line);
-            *rendered_column_number = Some(column);
-            // The body's own place is no place in the file.
-            *line_number = None;
-            *column_number = None;
-            *location = None;
-            *position = None;
-        }
+        let (line, column) = to_script(
+            evidence.rendered_line_number.unwrap_or(1),
+            evidence.rendered_column_number.unwrap_or(1),
+        );
+        evidence.rendered_line_number = Some(line);
+        evidence.rendered_column_number = Some(column);
+        // The body's own place is no place in the file.
+        evidence.line_number = None;
+        evidence.column_number = None;
+        evidence.location = None;
+        evidence.position = None;
     }
     if found.parent_context.is_none() {
         found.parent_context = Some("dynamic SQL body".to_string());
@@ -647,8 +653,8 @@ pub fn analyze_run_bodies(
     // The literal each run writes whole where it runs it. A parameter
     // holds the text of a bound argument where it runs.
     for (runner, run) in &runs {
-        if let ([TextPiece::Literal(literal)], RunOrigin::Statement | RunOrigin::SystemRoutine) =
-            (run.pieces.as_slice(), run.origin)
+        if let ([TextPiece::Literal(literal)], LiteralAt::Run) =
+            (run.pieces.as_slice(), run.origin.literal_at())
         {
             let readings = readings_at(fold, *runner);
             report(*runner, run.origin, *literal, &readings, true, &mut outcome);
@@ -667,9 +673,7 @@ pub fn analyze_run_bodies(
         let pieces = run.pieces.as_slice();
         // A lone literal a statement or a routine of the dialect runs is
         // read above; a parameter holds a bound argument's.
-        if let ([TextPiece::Literal(_)], RunOrigin::Statement | RunOrigin::SystemRoutine) =
-            (pieces, run.origin)
-        {
+        if let ([TextPiece::Literal(_)], LiteralAt::Run) = (pieces, run.origin.literal_at()) {
             continue;
         }
         match run.body_text {
@@ -760,7 +764,8 @@ pub fn analyze_run_bodies(
         let readings = readings_at(fold, run.owner);
         // A literal bound to a parameter the routine runs is analysed at
         // the call: it is written there.
-        if let (RunOrigin::BoundArgument, [TextPiece::Literal(literal)]) = (run.origin, run.pieces)
+        if let ([TextPiece::Literal(literal)], LiteralAt::Call) =
+            (run.pieces, run.origin.literal_at())
         {
             report(
                 run.owner,

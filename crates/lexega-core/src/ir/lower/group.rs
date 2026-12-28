@@ -5,12 +5,13 @@
 
 use super::*;
 use crate::ast::{
-    AstColumnRef, AstExpr, AstGroupBy, AstGroupByVariant, AstGroupElement, AstGroupElementKind,
-    AstGroupItem, AstLiteral,
+    AstColumnRef, AstExpr, AstGroupBy, AstGroupByQuantifierKind, AstGroupByVariant,
+    AstGroupElement, AstGroupElementKind, AstGroupItem, AstLiteral, AstWritten,
 };
 use crate::context::node_metadata::IdentKey;
 use crate::error::ExpectInvariant;
 use crate::ir::column::{ColumnId, ColumnName};
+use crate::ir::dynamic_sql::unparenthesized;
 use crate::ir::invalid_input::InvalidInputKind;
 use crate::ir::plan::{GroupKey, GroupingSpec, ProjectExpr, ProjectItem};
 use crate::ir::scalar::ScalarExpr;
@@ -168,9 +169,10 @@ impl<'src> LowerCtx<'src> {
             }
             AstGroupByVariant::Elements(elements) => {
                 // `GROUP BY DISTINCT`: each grouping set once.
-                let distinct = gb.quantifier.is_some_and(|quantifier| {
-                    quantifier.kind == crate::ast::AstGroupByQuantifierKind::Distinct
-                });
+                let distinct = match gb.quantifier.map(|quantifier| quantifier.kind) {
+                    Some(AstGroupByQuantifierKind::Distinct) => true,
+                    Some(AstGroupByQuantifierKind::All) | None => false,
+                };
                 self.lower_group_elements(elements, repeated, distinct)
             }
             AstGroupByVariant::JinjaPlaceholder(span) => Err(LowerError::opaque(
@@ -187,7 +189,28 @@ impl<'src> LowerCtx<'src> {
     ) -> Result<Vec<GroupItem>, LowerError> {
         let mut out = Vec::with_capacity(items.len());
         for item in items {
-            out.push(self.lower_group_item(&item.expr, repeated)?);
+            out.extend(self.lower_group_element(&item.expr, repeated)?);
+        }
+        Ok(out)
+    }
+
+    /// What one element of a key list names: a key, or each element of a list
+    /// `(a, b)` whose parentheses the grammar drops.
+    fn lower_group_element(
+        &mut self,
+        element: &AstExpr,
+        repeated: &mut RepeatedKeys<'_>,
+    ) -> Result<Vec<GroupItem>, LowerError> {
+        let listed = match crate::ir::normalize::dialect_in_force().drops_key_parentheses() {
+            true => unparenthesized(element).list_elements(),
+            false => None,
+        };
+        let Some(listed) = listed else {
+            return Ok(vec![self.lower_group_item(element, repeated)?]);
+        };
+        let mut out = Vec::with_capacity(listed.len());
+        for element in listed {
+            out.extend(self.lower_group_element(element, repeated)?);
         }
         Ok(out)
     }
@@ -200,25 +223,49 @@ impl<'src> LowerCtx<'src> {
         repeated: &mut RepeatedKeys<'_>,
         columns: &mut KeyColumns,
     ) -> Result<Vec<KeySlot>, LowerError> {
-        let mut slots = Vec::with_capacity(items.len());
+        Ok(self.lower_key_elements(items, repeated, columns)?.concat())
+    }
+
+    /// As [`Self::lower_key_slots`], by element of the list.
+    fn lower_key_elements(
+        &mut self,
+        items: &[AstGroupItem],
+        repeated: &mut RepeatedKeys<'_>,
+        columns: &mut KeyColumns,
+    ) -> Result<Vec<Vec<KeySlot>>, LowerError> {
+        let mut elements = Vec::with_capacity(items.len());
         for item in items {
-            slots.extend(columns.add(self.lower_group_item(&item.expr, repeated)?));
+            let named = self.lower_group_element(&item.expr, repeated)?;
+            elements.push(
+                named
+                    .into_iter()
+                    .filter_map(|key| columns.add(key))
+                    .collect(),
+            );
         }
-        Ok(slots)
+        Ok(elements)
     }
 
     /// A lone `ROLLUP` or `CUBE` over `items`. A list that names one
-    /// select item twice, or an alias of an item beside the item, is
-    /// written out as its sets: the key is held once.
+    /// select item twice, an alias of an item beside the item, or an element
+    /// of several keys, is written out as its sets: each key is held once.
     pub(super) fn lower_rollup_or_cube(
         &mut self,
         items: &[AstGroupItem],
         repeated: &mut RepeatedKeys<'_>,
         lattice: Lattice,
     ) -> Result<GroupingSpec, LowerError> {
-        let named = self.lower_group_items(items, repeated)?;
-        if named.iter().all(|item| matches!(item, GroupItem::Key(_))) {
-            let keys = named.into_iter().filter_map(GroupItem::into_key).collect();
+        let mut named = Vec::with_capacity(items.len());
+        for item in items {
+            named.push(self.lower_group_element(&item.expr, repeated)?);
+        }
+        let one_key = |element: &Vec<GroupItem>| match element.as_slice() {
+            [only] => only.is_key(),
+            [] | [_, _, ..] => false,
+        };
+        if named.iter().all(one_key) {
+            let keys = named.into_iter().flatten();
+            let keys = keys.filter_map(GroupItem::into_key).collect();
             return Ok(match lattice {
                 Lattice::Rollup => GroupingSpec::Rollup(keys),
                 Lattice::Cube => GroupingSpec::Cube(keys),
@@ -227,7 +274,12 @@ impl<'src> LowerCtx<'src> {
         let mut columns = KeyColumns::default();
         let slots = named
             .into_iter()
-            .filter_map(|item| columns.add(item))
+            .map(|element| {
+                element
+                    .into_iter()
+                    .filter_map(|key| columns.add(key))
+                    .collect()
+            })
             .collect();
         let element = match lattice {
             Lattice::Rollup => ElementSets::Rollup(slots),
@@ -245,7 +297,10 @@ impl<'src> LowerCtx<'src> {
     ) -> Result<GroupItem, LowerError> {
         // Ordinal GROUP BY (`GROUP BY 1`) resolves
         // against the projection.
-        if let Some((position, span)) = self.resolve_group_by_ordinal(key, &repeated.ordinals)? {
+        let written = written_key(key);
+        if let Some((position, span)) =
+            self.resolve_group_by_ordinal(&written, &repeated.ordinals)?
+        {
             if let Some(named) = self.repeat_select_item(repeated, position, span)? {
                 self.statement_facts.positions.push(span);
                 return Ok(named);
@@ -256,17 +311,21 @@ impl<'src> LowerCtx<'src> {
         // match a table column. This differs per dialect in
         // ambiguous cases; we follow the "projection-alias first,
         // then input-column" rule (PostgreSQL / MySQL / Snowflake).
-        if let AstExpr::Ident { column_ref, .. } = key {
-            if let Some(position) = self.resolve_group_by_alias(column_ref, repeated) {
-                let named = self.repeat_select_item(repeated, position, key.span())?;
-                if let Some(named) = named {
-                    return Ok(named);
+        let aliases = match written {
+            WrittenKey::Name(name) => {
+                if let Some(position) = self.resolve_group_by_alias(name, repeated) {
+                    let named = self.repeat_select_item(repeated, position, key.span())?;
+                    if let Some(named) = named {
+                        return Ok(named);
+                    }
                 }
+                // A bare name that is no alias here is the column that
+                // shadows the alias, as it is in `WHERE`: the aliases are
+                // passed for that.
+                Some(repeated.aliases)
             }
-        }
-        // A bare name that is no alias here is the column that shadows
-        // the alias, as it is in `WHERE`: the aliases are passed for that.
-        let aliases = matches!(key, AstExpr::Ident { .. }).then_some(repeated.aliases);
+            WrittenKey::Position(_) | WrittenKey::Other => None,
+        };
         let mut expr = self.lower_expr_no_aggs(key, aliases)?;
         // Re-use the underlying column id when the key is a bare
         // column reference; otherwise materialize a fresh output
@@ -334,10 +393,10 @@ impl<'src> LowerCtx<'src> {
                     ElementSets::Sets(vec![set])
                 }
                 AstGroupElementKind::Rollup { items, .. } => {
-                    ElementSets::Rollup(self.lower_key_slots(items, repeated, &mut columns)?)
+                    ElementSets::Rollup(self.lower_key_elements(items, repeated, &mut columns)?)
                 }
                 AstGroupElementKind::Cube { items, .. } => {
-                    ElementSets::Cube(self.lower_key_slots(items, repeated, &mut columns)?)
+                    ElementSets::Cube(self.lower_key_elements(items, repeated, &mut columns)?)
                 }
                 AstGroupElementKind::GroupingSets { sets, .. } => {
                     let mut lowered = Vec::with_capacity(sets.len());
@@ -370,7 +429,7 @@ impl<'src> LowerCtx<'src> {
     /// to; `Err` when it is non-integer.
     pub(super) fn resolve_group_by_ordinal(
         &self,
-        expr: &AstExpr,
+        key: &WrittenKey<'_>,
         ordinals: &Ordinals,
     ) -> Result<Option<(usize, Span)>, LowerError> {
         // A position past the end of the list, or at or past a star
@@ -378,7 +437,7 @@ impl<'src> LowerCtx<'src> {
         // keeps its plan: the caller lowers the position as a scalar,
         // which gives the key an opaque expression.
         Ok(self
-            .group_by_ordinal(expr)?
+            .group_by_ordinal(key)?
             .and_then(|(idx, span)| ordinals.item_at(idx).map(|item| (item, span))))
     }
 
@@ -392,14 +451,11 @@ impl<'src> LowerCtx<'src> {
         key: &AstExpr,
         items: &RepeatedKeys<'_>,
     ) -> Option<ScalarExpr> {
-        let AstExpr::Literal {
-            literal: AstLiteral::Number { span },
-            ..
-        } = key
-        else {
-            return None;
+        let span = match written_key(key) {
+            WrittenKey::Position(span) => span,
+            WrittenKey::Name(_) | WrittenKey::Other => return None,
         };
-        let raw = slice_span(self.source, *span)?;
+        let raw = slice_span(self.source, span)?;
         if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
@@ -413,39 +469,22 @@ impl<'src> LowerCtx<'src> {
         } else {
             item.output
         };
-        Some(ScalarExpr::Column {
-            column,
-            span: *span,
-        })
+        Some(ScalarExpr::Column { column, span })
     }
 
     /// The position, counted from 1, a grouping key written as an integer
-    /// alone names, and the key's span. The parser gives such a key as an
-    /// `AstExpr::PositionRef` with an empty `dollar_span`
-    /// (`Parser::parse_group_key`); a `$n`, bare or qualified, is a column
+    /// alone names, and the key's span; a `$n`, bare or qualified, is a column
     /// of a FROM item by position and no ordinal. `Ok(None)` for any other
     /// key; `Err` when the integer is not one from 1.
     pub(super) fn group_by_ordinal(
         &self,
-        expr: &AstExpr,
+        key: &WrittenKey<'_>,
     ) -> Result<Option<(usize, Span)>, LowerError> {
-        let AstExpr::PositionRef {
-            dollar_span,
-            index_span,
-            qualifier: None,
-            ..
-        } = expr
-        else {
-            return Ok(None);
+        let full_span = match key {
+            WrittenKey::Position(span) => *span,
+            WrittenKey::Name(_) | WrittenKey::Other => return Ok(None),
         };
-        if dollar_span.start < dollar_span.end {
-            return Ok(None);
-        }
-        let raw = slice_span(self.source, *index_span).unwrap_or("");
-        let full_span = Span {
-            start: dollar_span.start,
-            end: index_span.end,
-        };
+        let raw = slice_span(self.source, full_span).unwrap_or("");
         // Floating-point "ordinals" (`GROUP BY 1.5`) are nonsense;
         // surface as a typed error rather than Ok(None).
         if raw.contains('.') || raw.contains('e') || raw.contains('E') {
@@ -675,5 +714,23 @@ impl<'src> LowerCtx<'src> {
                 GroupItem::Key(key)
             }
         }))
+    }
+}
+
+/// What `key`, a key of `GROUP BY` or `ORDER BY`, is written as. A name in
+/// parentheses is one alone; a number is where the grammar drops them.
+pub(super) fn written_key(key: &AstExpr) -> WrittenKey<'_> {
+    let inner = unparenthesized(key);
+    if let Some(position) = inner.select_position() {
+        return WrittenKey::Position(position);
+    }
+    let alone = std::ptr::eq(inner, key)
+        || crate::ir::normalize::dialect_in_force().drops_key_parentheses();
+    match inner.written() {
+        Some(AstWritten::Name(name)) => WrittenKey::Name(name),
+        Some(AstWritten::Literal(AstLiteral::Number { span })) if alone => {
+            WrittenKey::Position(*span)
+        }
+        Some(AstWritten::Literal(_) | AstWritten::Variable) | None => WrittenKey::Other,
     }
 }

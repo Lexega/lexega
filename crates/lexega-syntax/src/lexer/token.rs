@@ -408,6 +408,86 @@ pub enum Operator {
     BangLt,
     /// Not greater than: !> (T-SQL)
     BangGt,
+    /// Delete at a JSON path: #- (PostgreSQL)
+    HashMinus,
+    /// Any other run of operator characters where such a run is one operator
+    /// (PostgreSQL): `<<=`, `-|-`, `<#>`, one an extension defines
+    Other,
+}
+
+impl Operator {
+    /// Whether it is on the level PostgreSQL gives every operator that is no
+    /// arithmetic or comparison one ("Operator Precedence"): above `LIKE` and
+    /// comparison, below addition.
+    pub(crate) fn on_postgres_common_level(self) -> bool {
+        match self {
+            Self::PipePipe
+            | Self::RightArrow
+            | Self::MinusGt
+            | Self::MinusGtGt
+            | Self::HashGt
+            | Self::HashGtGt
+            | Self::HashMinus
+            | Self::AtGt
+            | Self::LtAt
+            | Self::AmpAmp
+            | Self::At
+            | Self::AtAt
+            | Self::AtQuestion
+            | Self::QuestionQuestion
+            | Self::QuestionBar
+            | Self::QuestionAmp
+            | Self::CaretAt
+            | Self::BarSlash
+            | Self::Tilde
+            | Self::RegexMatch
+            | Self::RegexMatchI
+            | Self::RegexNotMatch
+            | Self::RegexNotMatchI
+            | Self::LtMinusGt
+            | Self::LtLt
+            | Self::GtGt
+            | Self::Amp
+            | Self::Bar
+            | Self::Hash
+            | Self::Other => true,
+            // Arithmetic, comparison, and what is written where no operand
+            // follows as one of an expression's.
+            Self::Plus
+            | Self::Minus
+            | Self::Star
+            | Self::StarStar
+            | Self::Slash
+            | Self::Percent
+            | Self::Caret
+            | Self::Power
+            | Self::Eq
+            | Self::EqEq
+            | Self::NotEq
+            | Self::AngleNotEq
+            | Self::Lt
+            | Self::Le
+            | Self::Gt
+            | Self::Ge
+            | Self::LtEqGt
+            | Self::BangLt
+            | Self::BangGt
+            | Self::Bang
+            | Self::AmpAmpAnd
+            | Self::ColonEq
+            | Self::EqGt
+            | Self::ColonColon
+            | Self::Pipe
+            | Self::PipeGt
+            | Self::PipeEq
+            | Self::AmpEq
+            // `LIKE` in symbols, read as `LIKE` is.
+            | Self::TildeTilde
+            | Self::TildeTildeStar
+            | Self::BangTildeTilde
+            | Self::BangTildeTildeStar => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -580,7 +660,92 @@ pub enum TokenKind {
     Unknown,
 }
 
+/// What a token is in an expression ([`TokenKind::part`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpressionPart {
+    /// The end of a value: a literal, a quoted name, a `)`.
+    Value,
+    /// A `?`: a value, or PostgreSQL's operator.
+    Placeholder,
+    /// A word: a name, or a keyword.
+    Word,
+    Operator,
+    /// The `.` of a qualified name: an operator's in `OPERATOR(s.?|)`.
+    Dot,
+    /// Nothing of a value's end or an operator.
+    Neither,
+}
+
 impl TokenKind {
+    pub(crate) fn part(&self) -> ExpressionPart {
+        match self {
+            TokenKind::Literal(_) | TokenKind::JinjaExprClose => ExpressionPart::Value,
+            TokenKind::Punctuation(punctuation) => match punctuation {
+                Punctuation::RParen | Punctuation::RBracket => ExpressionPart::Value,
+                Punctuation::LParen
+                | Punctuation::LBracket
+                | Punctuation::LCurly
+                | Punctuation::RCurly
+                | Punctuation::Comma
+                | Punctuation::Semi
+                | Punctuation::Colon => ExpressionPart::Neither,
+                Punctuation::Dot => ExpressionPart::Dot,
+            },
+            TokenKind::Identifier {
+                word_operator: None,
+                kind,
+            } => match kind {
+                IdentifierKind::Unquoted => ExpressionPart::Word,
+                IdentifierKind::Quoted | IdentifierKind::AtVariable | IdentifierKind::TempTable => {
+                    ExpressionPart::Value
+                }
+                IdentifierKind::DollarQuoteDelimiter => ExpressionPart::Neither,
+            },
+            TokenKind::Keyword(_) => ExpressionPart::Word,
+            TokenKind::Placeholder => ExpressionPart::Placeholder,
+            TokenKind::Operator(_) => ExpressionPart::Operator,
+            TokenKind::Identifier {
+                word_operator: Some(_),
+                ..
+            }
+            | TokenKind::LineComment
+            | TokenKind::BlockComment
+            | TokenKind::JinjaComment
+            | TokenKind::JinjaExprOpen
+            | TokenKind::JinjaStmtOpen
+            | TokenKind::JinjaStmtClose
+            | TokenKind::JinjaPipe
+            | TokenKind::JinjaTilde
+            | TokenKind::JinjaDoubleStar
+            | TokenKind::JinjaDoubleSlash
+            | TokenKind::JinjaDoubleEq
+            | TokenKind::JinjaAnd
+            | TokenKind::JinjaOr
+            | TokenKind::JinjaNot
+            | TokenKind::JinjaIn
+            | TokenKind::JinjaIs
+            | TokenKind::JinjaTrue
+            | TokenKind::JinjaFalse
+            | TokenKind::JinjaNull
+            | TokenKind::JinjaIf
+            | TokenKind::JinjaElif
+            | TokenKind::JinjaElse
+            | TokenKind::JinjaEndIf
+            | TokenKind::JinjaFor
+            | TokenKind::JinjaEndFor
+            | TokenKind::JinjaSet
+            | TokenKind::JinjaEndSet
+            | TokenKind::JinjaDocs
+            | TokenKind::JinjaEndDocs
+            | TokenKind::JinjaFilter
+            | TokenKind::JinjaEndFilter
+            | TokenKind::JinjaCall
+            | TokenKind::JinjaEndCall
+            | TokenKind::Eof
+            | TokenKind::Unknown => ExpressionPart::Neither,
+        }
+    }
+
     /// The kind of literal the token is; `None` for a token that is no
     /// literal.
     pub fn literal_kind(&self) -> Option<&LiteralKind> {

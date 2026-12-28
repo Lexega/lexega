@@ -3,6 +3,37 @@
 The rule corpus is versioned in lockstep with the Lexega engine. Entries
 describe rules added, removed or renamed, and changes in what a rule matches.
 
+## 3.6.0
+
+**Added.** Five new rules, 1,045 in total. They need a license key.
+
+*Medium*
+- `DIFF-POLICY-BODY-CHG`: a change edits the body of a masking policy or a row access policy.
+
+*Info*
+- `DIFF-STMT-CHG`: a change edits a statement that isn't a query, such as a task's schedule, and no other `DIFF-*` rule reports it.
+- `DIFF-CLAUSE-CHG`: a change edits a clause that no other `DIFF-*` rule checks, such as `AT`, `CONNECT BY` or `RETURNING`.
+- `DIFF-ORDERBY-ADD` and `DIFF-ORDERBY-RMV`: a change adds or removes a column in `ORDER BY`.
+
+**Rules that fire on more statements**
+- `DML-WRITE-UNBOUNDED` (critical): `WHERE NOT (@a IS NULL)`, `WHERE @a IS DISTINCT FROM 1`, `WHERE 1 = '1'`, `WHERE id IN (id, 3)` and `WHERE 1 = ANY (ARRAY[1, 2])`.
+- `MASK-ALLOW-ALL` (critical): `COALESCE(val, '***')`, `CASE WHEN val IS NULL THEN 'x' ELSE val END` and `TO_VARCHAR(val)`.
+- `Q-FLOW-COL-DROP` (high), with a license key: a nested query that reads the dropped column of the query around it.
+- `SNW-EXPORT-CLASSIFIED` (high): columns of dynamic tables and external tables that your files create.
+- `Q-NULL-NEQ` (low): `NOT n = 1`.
+- `DIFF-STMT-KIND-CHG` (info): a `DENY` or a `GRANT` that becomes a `REVOKE`, and external tables, sequences and logins.
+- With a catalog, the rules on what a grant reaches also check `GRANT reader TO analysts` in PostgreSQL and MySQL.
+
+**Rules that fire on fewer statements**
+- `DML-WRITE-UNBOUNDED` (critical): a `MERGE` that only inserts rows.
+- `Q-PRED-CONTRA` (high): `v:Status = 1 AND v:status = 2`. Snowflake treats those as two elements.
+- `Q-NULL-NEQ` (low): `NOT (n <> 1)`.
+- `Q-SCAN-NOFILT` (low): a join with any filter on one table, such as `AND p.active`.
+
+**New facts**
+- `projections[].implied_name`, `on_columns[].matches_nulls`, `ddl.mysql_load_data.duplicate_rows`, `policy.variant.default_result` and `privilege.role_grant_impacts`.
+- `ddl.targets` lists every object of a statement such as `DROP ROLE a, b`. It used to list only the first.
+
 ## 3.5.1
 
 No rule was added, removed or renamed.

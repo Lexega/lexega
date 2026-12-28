@@ -15,8 +15,8 @@ use super::cmd_analyze::{AnalyzeOption, ANALYZE_OPTIONS};
 use super::cmd_review::REVIEW_OPTIONS;
 use super::extension::Extension;
 use super::options::{
-    fail, refuse, split_at_end_of_options, Arg, Declaration, Grammar, Missing, OptionTable, Parser,
-    HELP,
+    fail, refuse, split_at_end_of_options, Arg, Arity, Declaration, Grammar, Missing, OptionTable,
+    Parser, HELP,
 };
 use crate::option_table;
 use std::env;
@@ -211,17 +211,25 @@ fn strip_review_only_options(options: Vec<String>) -> (Vec<String>, Vec<&'static
         .map(|declaration| declaration.long)
         .collect();
     let mut kept = Vec::with_capacity(options.len());
-    let mut options = options.into_iter();
+    let mut options = options.into_iter().peekable();
     while let Some(option) = options.next() {
         match review_only
             .iter()
             .find(|declaration| declaration.spells(&option))
         {
-            Some(declaration) => {
-                if !declaration.value.is_flag() {
+            Some(declaration) => match declaration.value.arity() {
+                Arity::Flag => {}
+                Arity::Always => {
                     options.next();
                 }
-            }
+                // The next argument is its value only where it is one of them.
+                Arity::Optional => {
+                    let values = declaration.value.values();
+                    options.next_if(|word| {
+                        values.is_some_and(|values| values.name_of(word).is_some())
+                    });
+                }
+            },
             None => kept.push(option),
         }
     }

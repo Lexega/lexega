@@ -24,7 +24,7 @@ pub use coverage::{
 pub use evidence_utils::{LineIndex, TextPosition};
 pub use gl_sast::{to_gl_sast, GlSastReport};
 pub(crate) use metrics::CatalogSubject;
-pub use metrics::{MetricsCollector, StatementSubject, SubjectObject};
+pub use metrics::{MetricsCollector, StatementSubject, SubjectObject, Undertaking};
 pub use placeholder_classifier::{
     classify_placeholder, classify_placeholders, compute_placeholder_stats, PlaceholderStats,
 };
@@ -519,17 +519,22 @@ pub enum ImpactZone {
 impl ImpactZone {
     /// Whether this zone is high-impact (affects semantics significantly)
     pub fn is_high_impact(&self) -> bool {
-        matches!(
-            self,
+        match self {
             ImpactZone::Where
-                | ImpactZone::Join
-                | ImpactZone::From
-                | ImpactZone::Having
-                | ImpactZone::Qualify
-                | ImpactZone::DmlTarget
-                | ImpactZone::DdlObject
-                | ImpactZone::Unknown // Unknown treated as high-impact for safety
-        )
+            | ImpactZone::Join
+            | ImpactZone::From
+            | ImpactZone::Having
+            | ImpactZone::Qualify
+            | ImpactZone::DmlTarget
+            | ImpactZone::DdlObject => true,
+            // Not known: taken for the worst.
+            ImpactZone::Unknown => true,
+            ImpactZone::Select
+            | ImpactZone::GroupBy
+            | ImpactZone::OrderBy
+            | ImpactZone::Limit
+            | ImpactZone::Other => false,
+        }
     }
 }
 
@@ -1165,6 +1170,19 @@ pub enum UnreadExtent {
     RunOnly,
 }
 
+impl UnreadExtent {
+    /// The extent of a statement of which `other` was not read either: its own
+    /// text not read outweighs its runs alone.
+    fn with(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::OwnText, Self::OwnText | Self::RunOnly) | (Self::RunOnly, Self::OwnText) => {
+                Self::OwnText
+            }
+            (Self::RunOnly, Self::RunOnly) => Self::RunOnly,
+        }
+    }
+}
+
 /// What the statements of a text leave the session's database and schema
 /// as after its last statement, each part as the last statement to set it
 /// names it.
@@ -1359,10 +1377,8 @@ impl AnalysisReport {
             let Some(RuleMatch::Analysis(finding)) = entry else {
                 continue;
             };
-            if let Some(RiskEvidence::RuleMatch { policy_action, .. }) =
-                finding.evidence.get_mut(at)
-            {
-                *policy_action = Some(action.clone());
+            if let Some(place) = finding.evidence.get_mut(at) {
+                place.policy_action = Some(action.clone());
             }
         }
     }
@@ -1387,31 +1403,22 @@ impl AnalysisReport {
         for entry in self.findings.iter_mut().chain(self.context.iter_mut()) {
             let RuleMatch::Analysis(finding) = entry;
             for evidence in &mut finding.evidence {
-                match evidence {
-                    RiskEvidence::RuleMatch {
-                        subject,
-                        within,
-                        identity,
-                        ..
-                    } => {
-                        let Some(statement) = subject.and_then(|at| subjects.get(at)) else {
-                            continue;
-                        };
-                        *within = within_of(subjects, &holders, statement);
-                        let Some(text) = statement_text(statement.span) else {
-                            continue;
-                        };
-                        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-                        sha2::Digest::update(
-                            &mut hasher,
-                            within.as_ref().map_or("", |object| object.name.as_str()),
-                        );
-                        sha2::Digest::update(&mut hasher, [0u8]);
-                        sha2::Digest::update(&mut hasher, text.as_bytes());
-                        *identity = Some(format!("{:x}", sha2::Digest::finalize(hasher)));
-                    }
-                    RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => {}
-                }
+                let Some(statement) = evidence.statement_subject(subjects) else {
+                    continue;
+                };
+                evidence.within = within_of(subjects, &holders, statement);
+                let Some(text) = statement_text(statement.span) else {
+                    continue;
+                };
+                let within = evidence.within.as_ref();
+                let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+                sha2::Digest::update(
+                    &mut hasher,
+                    within.map_or("", |object| object.name.as_str()),
+                );
+                sha2::Digest::update(&mut hasher, [0u8]);
+                sha2::Digest::update(&mut hasher, text.as_bytes());
+                evidence.identity = Some(format!("{:x}", sha2::Digest::finalize(hasher)));
             }
         }
     }
@@ -1536,14 +1543,9 @@ impl AnalysisReport {
         // Invariant 4: Validate evidence in each finding
         for (idx, finding) in self.findings.iter().enumerate() {
             for (ev_idx, evidence) in finding.evidence().iter().enumerate() {
-                if let RiskEvidence::RuleMatch {
-                    line_number: Some(line),
-                    statement_preview,
-                    ..
-                } = evidence
-                {
+                if let Some(line) = evidence.line_number {
                     // Line numbers should be >= 1 (1-indexed)
-                    if *line == 0 {
+                    if line == 0 {
                         errors.push(format!(
                             "Finding #{} evidence #{}: Invalid line number 0",
                             idx, ev_idx
@@ -1551,7 +1553,7 @@ impl AnalysisReport {
                     }
 
                     // Statement preview should not be empty if present
-                    if let Some(preview) = statement_preview {
+                    if let Some(preview) = &evidence.statement_preview {
                         if preview.trim().is_empty() {
                             errors.push(format!(
                                 "Finding #{} evidence #{}: Empty statement preview",
@@ -1669,16 +1671,22 @@ fn merge_findings(group: &[&AnalysisFinding]) -> Option<AnalysisFinding> {
     let mut seen_evidence: std::collections::HashSet<EvidenceKey<'_>> =
         std::collections::HashSet::new();
     let mut seen_tables: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    // Where the merged messages differ, each place keeps its own: the
-    // merged finding's message is one place's.
-    let messages_differ = group.iter().any(|finding| finding.message != first.message);
+    // Where the messages differ, each place keeps its own: the merged
+    // finding's message is one place's. A finding merged before, of the SQL
+    // text a statement runs, has places with messages of their own.
+    let messages_differ = group.iter().any(|finding| {
+        let own = finding.evidence.iter().filter_map(|ev| ev.message.as_ref());
+        std::iter::once(&finding.message)
+            .chain(own)
+            .any(|message| *message != first.message)
+    });
     for finding in group {
         for ev in &finding.evidence {
             if seen_evidence.insert(EvidenceKey(ev)) {
                 let mut ev = ev.clone();
-                if let RiskEvidence::RuleMatch { message, .. } = &mut ev {
-                    *message = messages_differ.then(|| finding.message.clone());
-                }
+                let own = ev.message.take();
+                ev.message =
+                    messages_differ.then(|| own.unwrap_or_else(|| finding.message.clone()));
                 all_evidence.push(ev);
             }
         }
@@ -1705,9 +1713,163 @@ fn merge_findings(group: &[&AnalysisFinding]) -> Option<AnalysisFinding> {
 }
 
 /// A finding as raised, as two analyses of a source compare it: its rule,
-/// the statements it was raised on, its message (in folded form, where a
-/// rule's template rendered it), and the text it flags.
-type RaisedFinding = (String, Vec<StatementKey>, String, Vec<StatementKey>);
+/// the statements it was raised on, what those do ([`Deeds`]), its message
+/// (in folded form, where a rule's template rendered it), and the text it
+/// flags.
+type RaisedFinding = (
+    String,
+    Vec<StatementKey>,
+    Vec<StatementKey>,
+    String,
+    Vec<StatementKey>,
+);
+
+/// What each statement of a report does, and to what, as two analyses of a
+/// source compare it: the objects it and the SQL text it runs change, in the
+/// database and schema they are of, and for an act
+/// ([`Undertaking::Act`]) its words. The same text does another thing where
+/// a `USE` before it is another, and an edited `DROP` drops something else.
+struct Deeds<'r> {
+    subjects: &'r [StatementSubject],
+    dialect: Option<crate::dialect::DialectRef>,
+    read: std::collections::HashMap<usize, StatementKey>,
+}
+
+impl<'r> Deeds<'r> {
+    fn of(subjects: &'r [StatementSubject], dialect: Option<&str>) -> Self {
+        Self {
+            subjects,
+            dialect: dialect.and_then(crate::dialect::dialect_from_name),
+            read: std::collections::HashMap::new(),
+        }
+    }
+
+    /// What the statement `finding`'s evidence is on does.
+    fn behind(&mut self, finding: &AnalysisFinding) -> Vec<StatementKey> {
+        let mut at: Vec<usize> = finding
+            .evidence
+            .iter()
+            .filter_map(RiskEvidence::subject_index)
+            .collect();
+        at.sort_unstable();
+        at.dedup();
+        at.into_iter()
+            .filter_map(|index| {
+                if let Some(read) = self.read.get(&index) {
+                    return Some(*read);
+                }
+                let subject = self.subjects.get(index)?;
+                let text = finding.statements.iter().flatten().next();
+                let words = text.and_then(|text| text.elsewhere(subject.span));
+                let deed = self.deed(subject, words);
+                self.read.insert(index, deed);
+                Some(deed)
+            })
+            .collect()
+    }
+
+    /// What `subject`, whose text is `text`, does.
+    fn deed(&self, subject: &StatementSubject, text: Option<&str>) -> StatementKey {
+        fn changed<'s>(subject: &'s StatementSubject, into: &mut Vec<&'s SubjectObject>) {
+            into.extend(&subject.objects);
+            subject.runs.iter().for_each(|run| changed(run, into));
+        }
+        let mut objects = Vec::new();
+        changed(subject, &mut objects);
+        let mut parts: Vec<String> = objects
+            .into_iter()
+            .map(|object| format!("{:?} {}", object.kind, object.name))
+            .collect();
+        parts.sort_unstable();
+        parts.dedup();
+        match (subject.undertaking, text) {
+            (Undertaking::Act, Some(text)) => parts.extend(self.words(text)),
+            (Undertaking::Act, None) | (Undertaking::Work, _) => {}
+        }
+        StatementKey::of_parts(parts.iter().map(String::as_str))
+    }
+
+    /// The words of `text` ([`word_of`]).
+    fn words(&self, text: &str) -> Vec<String> {
+        let dialect = self
+            .dialect
+            .clone()
+            .unwrap_or_else(crate::dialect::snowflake);
+        crate::ir::normalize::tokenize_in_force(text, dialect.as_ref())
+            .tokens
+            .iter()
+            .filter_map(|token| word_of(token, text, dialect.name()))
+            .collect()
+    }
+}
+
+/// Words a statement says the same without: `OWNER TO u` and `SET OWNER TO
+/// u`, `DROP a` and `DROP COLUMN a`, `TRUNCATE t` and `TRUNCATE TABLE t`.
+const OPTIONAL_WORDS: [&str; 5] = ["set", "column", "table", "as", "into"];
+
+/// `token` of `text` as a word of its statement: a name as the dialect
+/// called `dialect` folds it, a keyword in lower case, any other token as
+/// written; `None` for what says nothing: a comment, the `;` after it, one
+/// of `OPTIONAL_WORDS`.
+pub fn word_of(token: &crate::lexer::token::Token, text: &str, dialect: &str) -> Option<String> {
+    use crate::lexer::token::{Punctuation, TokenKind};
+    let written = token.lexeme(text);
+    if OPTIONAL_WORDS
+        .iter()
+        .any(|word| written.eq_ignore_ascii_case(word))
+    {
+        return None;
+    }
+    match &token.kind {
+        TokenKind::Identifier { .. } => Some(crate::dialect::normalize_name_as_dialect(
+            dialect,
+            written,
+            crate::dialect::NameKind::Column,
+        )),
+        TokenKind::Keyword(_) => Some(written.to_ascii_lowercase()),
+        TokenKind::LineComment
+        | TokenKind::BlockComment
+        | TokenKind::JinjaComment
+        | TokenKind::Eof
+        | TokenKind::Punctuation(Punctuation::Semi) => None,
+        TokenKind::Literal(_)
+        | TokenKind::Operator(_)
+        | TokenKind::Punctuation(_)
+        | TokenKind::JinjaExprOpen
+        | TokenKind::JinjaExprClose
+        | TokenKind::JinjaStmtOpen
+        | TokenKind::JinjaStmtClose
+        | TokenKind::JinjaPipe
+        | TokenKind::JinjaTilde
+        | TokenKind::JinjaDoubleStar
+        | TokenKind::JinjaDoubleSlash
+        | TokenKind::JinjaDoubleEq
+        | TokenKind::JinjaAnd
+        | TokenKind::JinjaOr
+        | TokenKind::JinjaNot
+        | TokenKind::JinjaIn
+        | TokenKind::JinjaIs
+        | TokenKind::JinjaTrue
+        | TokenKind::JinjaFalse
+        | TokenKind::JinjaNull
+        | TokenKind::JinjaIf
+        | TokenKind::JinjaElif
+        | TokenKind::JinjaElse
+        | TokenKind::JinjaEndIf
+        | TokenKind::JinjaFor
+        | TokenKind::JinjaEndFor
+        | TokenKind::JinjaSet
+        | TokenKind::JinjaEndSet
+        | TokenKind::JinjaDocs
+        | TokenKind::JinjaEndDocs
+        | TokenKind::JinjaFilter
+        | TokenKind::JinjaEndFilter
+        | TokenKind::JinjaCall
+        | TokenKind::JinjaEndCall
+        | TokenKind::Placeholder
+        | TokenKind::Unknown => Some(written.to_string()),
+    }
+}
 
 /// Each statement of a change's head paired with the statement of its base
 /// it is an edit of, by their keys: a comparison of the two sides pairs
@@ -1820,10 +1982,12 @@ impl StatementPairs {
 
 /// What identifies `finding`, as raised, across two analyses, its
 /// statements' keys made by `keys`, each mapped by `pairs` where it is
-/// paired; `None` where the analysis did not record its statements.
+/// paired, and what they do read from `deeds`, its report's; `None` where
+/// the analysis did not record its statements.
 fn raised(
     finding: &AnalysisFinding,
     keys: &mut StatementKeys,
+    deeds: &mut Deeds<'_>,
     pairs: &StatementPairs,
 ) -> Option<RaisedFinding> {
     let written = finding
@@ -1850,6 +2014,7 @@ fn raised(
     Some((
         finding.matched_rule.clone(),
         statements,
+        deeds.behind(finding),
         message.to_string(),
         flagged,
     ))
@@ -1881,9 +2046,10 @@ impl AnalysisReport {
     /// Leave out each finding and context entry `base`, the analysis of the
     /// same source at a commit range's base, raises too: the same rule,
     /// raised on statements of the same text, or on the base's statement a
-    /// head statement is an edit of (`pairs`), with the same message,
-    /// flagging text the same but for whitespace, each place once (two
-    /// places at the head and one at the base leave one).
+    /// head statement is an edit of (`pairs`), that do the same to the same
+    /// objects (`Deeds`), with the same message, flagging text the same but
+    /// for whitespace, each place once (two places at the head and one at the
+    /// base leave one).
     /// An entry merged of places keeps those `base` does not raise, merged
     /// again as the analysis merges them. A finding of the change is kept,
     /// and so is one whose statements the analysis did not record. Gives
@@ -1902,11 +2068,8 @@ impl AnalysisReport {
             std::collections::HashMap::new();
         for statement in &base.unread_statements {
             if let Some(key) = keys.key(&statement.at) {
-                // Its own text not read outweighs its runs alone.
                 let kept = base_unread.entry(key).or_insert(statement.extent);
-                if statement.extent == UnreadExtent::OwnText {
-                    *kept = UnreadExtent::OwnText;
-                }
+                *kept = kept.with(statement.extent);
             }
         }
         for entry in self.findings.iter().chain(&self.context).filter(compared) {
@@ -1932,17 +2095,19 @@ impl AnalysisReport {
         }
         let mut at_base: std::collections::HashMap<RaisedFinding, usize> =
             std::collections::HashMap::new();
+        let mut base_deeds = Deeds::of(&base.subjects, base.dialect.as_deref());
         for entry in base.findings.iter().chain(&base.context).filter(compared) {
             let RuleMatch::Analysis(entry) = entry;
             let unpaired = StatementPairs::default();
             for found in raised_findings(entry)
                 .into_iter()
-                .filter_map(|finding| raised(finding, &mut keys, &unpaired))
+                .filter_map(|finding| raised(finding, &mut keys, &mut base_deeds, &unpaired))
             {
                 *at_base.entry(found).or_default() += 1;
             }
         }
         let mut left_out = AlreadyAtBase::default();
+        let mut deeds = Deeds::of(&self.subjects, self.dialect.as_deref());
         let mut leave_out = |entries: Vec<RuleMatch>, counted: &mut usize| -> Vec<RuleMatch> {
             let mut kept = Vec::with_capacity(entries.len());
             for entry in entries {
@@ -1956,7 +2121,7 @@ impl AnalysisReport {
                     .iter()
                     .copied()
                     .filter(|place| {
-                        let Some(found) = raised(place, &mut keys, pairs) else {
+                        let Some(found) = raised(place, &mut keys, &mut deeds, pairs) else {
                             return true;
                         };
                         match at_base.get_mut(&found) {
@@ -2127,26 +2292,21 @@ impl AnalysisSummary {
     /// (add_finding, merge, deduplicate).
     pub fn recalculate_from_findings(&mut self, findings: &[RuleMatch]) {
         self.total_reported_findings = findings.len();
-        self.critical_count = findings
-            .iter()
-            .filter(|f| matches!(f.risk_level(), RiskLevel::Critical))
-            .count();
-        self.high_count = findings
-            .iter()
-            .filter(|f| matches!(f.risk_level(), RiskLevel::High))
-            .count();
-        self.medium_count = findings
-            .iter()
-            .filter(|f| matches!(f.risk_level(), RiskLevel::Medium))
-            .count();
-        self.low_count = findings
-            .iter()
-            .filter(|f| matches!(f.risk_level(), RiskLevel::Low))
-            .count();
-        self.info_count = findings
-            .iter()
-            .filter(|f| matches!(f.risk_level(), RiskLevel::Info))
-            .count();
+        self.critical_count = 0;
+        self.high_count = 0;
+        self.medium_count = 0;
+        self.low_count = 0;
+        self.info_count = 0;
+        for finding in findings {
+            let count = match finding.risk_level() {
+                RiskLevel::Critical => &mut self.critical_count,
+                RiskLevel::High => &mut self.high_count,
+                RiskLevel::Medium => &mut self.medium_count,
+                RiskLevel::Low => &mut self.low_count,
+                RiskLevel::Info => &mut self.info_count,
+            };
+            *count += 1;
+        }
     }
 }
 
@@ -2199,28 +2359,16 @@ impl RuleMatch {
         }
     }
 
-    /// How many places a report lists the entry at: one per rule-match
-    /// evidence, and one for an entry with none.
     /// Whether a policy blocks it at one of its places
     /// ([`AnalysisReport::set_place_actions`]).
     pub fn policy_blocks(&self) -> bool {
-        self.evidence().iter().any(|evidence| match evidence {
-            RiskEvidence::RuleMatch { policy_action, .. } => {
-                matches!(policy_action, Some(PlaceAction::Blocked))
-            }
-            RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => false,
-        })
+        self.evidence().iter().any(RiskEvidence::is_blocked)
     }
 
+    /// How many places a report lists the entry at: one per evidence, and
+    /// one for an entry with none.
     pub fn place_count(&self) -> usize {
-        self.evidence()
-            .iter()
-            .filter(|evidence| match evidence {
-                RiskEvidence::RuleMatch { .. } => true,
-                RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => false,
-            })
-            .count()
-            .max(1)
+        self.evidence().len().max(1)
     }
 
     /// Get the finding type as a string (for diff output)
@@ -2252,9 +2400,7 @@ impl RuleMatch {
             RuleMatch::Analysis(f) => {
                 // For Analysis findings, source_file is stored in evidence
                 for ev in &mut f.evidence {
-                    if let RiskEvidence::RuleMatch { source_file, .. } = ev {
-                        *source_file = Some(path.clone());
-                    }
+                    ev.source_file = Some(path.clone());
                 }
             }
         }
@@ -2403,6 +2549,11 @@ impl StatementAt {
         self.text.get(self.start as usize..self.end as usize)
     }
 
+    /// The part at `span` of the text the statement is in.
+    fn elsewhere(&self, span: crate::lexer::token::Span) -> Option<&str> {
+        self.text.get(span.start as usize..span.end as usize)
+    }
+
     /// Which statement of which text it is, for the run of one comparison.
     fn place(&self) -> (usize, u32, u32) {
         (
@@ -2437,13 +2588,15 @@ impl StatementKeys {
 impl StatementKey {
     /// The key of the statement whose text is `text`.
     pub fn of(text: &str) -> Self {
+        Self::of_parts(text.split_whitespace())
+    }
+
+    fn of_parts<'p>(parts: impl Iterator<Item = &'p str>) -> Self {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        for (index, word) in text.split_whitespace().enumerate() {
-            if index > 0 {
-                hasher.update(b" ");
-            }
-            hasher.update(word.as_bytes());
+        for part in parts {
+            hasher.update(part.as_bytes());
+            hasher.update(b"\0");
         }
         Self(hasher.finalize().into())
     }
@@ -2520,98 +2673,88 @@ pub enum FindingOrigin {
     Body,
 }
 
-/// Supporting evidence for findings
+/// A place of a finding: where the rule raised it, and on what. A report
+/// writes it with `"type": "RuleMatch"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum RiskEvidence {
-    TableReference {
-        table: String,
-        operation: String,
-    },
-    PredicateInfo {
-        has_where: bool,
-        has_limit: bool,
-    },
-    /// Finding that triggered a custom rule (shows which extraction warning matched)
-    RuleMatch {
-        /// Type of finding (table_touched, column_ref, governance)
-        #[serde(alias = "signal_type")]
-        finding_type: String,
-        /// Resolution status for column_ref findings: "base_table" (traced), "cte", "derived_table", "unknown" (unresolved)
-        /// For non-column findings, this is None
-        #[serde(skip_serializing_if = "Option::is_none")]
-        resolution_status: Option<String>,
-        /// The id of the rule that raised the finding
-        #[serde(alias = "signal_value")]
-        rule_id: String,
-        /// Line (1-based) in the file the user wrote: the template of a
-        /// rendered model, the file SQL is embedded in; the line `location`
-        /// names
-        #[serde(skip_serializing_if = "Option::is_none")]
-        line_number: Option<usize>,
-        /// Column within `line_number`'s line (1-based), in characters
-        #[serde(skip_serializing_if = "Option::is_none")]
-        column_number: Option<usize>,
-        /// Line (1-based) in the analyzed text: the rendered SQL of a
-        /// template. Not written.
-        #[serde(skip)]
-        rendered_line_number: Option<usize>,
-        /// Column within `rendered_line_number`'s line (1-based), in
-        /// characters. Not written.
-        #[serde(skip)]
-        rendered_column_number: Option<usize>,
-        /// Line in template SQL (pre-Jinja) or call site for generated content
-        #[serde(skip_serializing_if = "Option::is_none")]
-        template_line_number: Option<usize>,
-        /// True if line was generated by macro/expression
-        #[serde(skip_serializing_if = "Option::is_none")]
-        is_generated: Option<bool>,
-        /// Name of macro that generated this content
-        #[serde(skip_serializing_if = "Option::is_none")]
-        macro_name: Option<String>,
-        /// First ~80 chars of statement
-        #[serde(skip_serializing_if = "Option::is_none")]
-        statement_preview: Option<String>,
-        /// Source file path (for multi-file reports)
-        #[serde(skip_serializing_if = "Option::is_none")]
-        source_file: Option<String>,
-        /// Clickable location in path:line:column format, in the file the
-        /// user wrote (the template of a rendered model, the file SQL is
-        /// embedded in), the column in characters
-        #[serde(skip_serializing_if = "Option::is_none")]
-        location: Option<String>,
-        /// Where `location` points, with its column in each unit a report
-        /// gives. Not written: JSON reads `location`.
-        #[serde(skip)]
-        position: Option<TextPosition>,
-        /// The statement the finding is about: its place in the report's
-        /// `subjects`. Not written.
-        #[serde(skip)]
-        subject: Option<usize>,
-        /// Snowflake role active when this evidence was generated (for per-statement role tracking)
-        #[serde(skip_serializing_if = "Option::is_none")]
-        assumed_role: Option<String>,
-        /// The finding's own message at this place, where a report merged
-        /// findings of one rule whose messages differ (each names its own
-        /// table or value); absent where every merged finding has the
-        /// message the finding gives.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        message: Option<String>,
-        /// What the run's policy did at this place, where a policy decided
-        /// it. Not written: the decision record says it.
-        #[serde(skip)]
-        policy_action: Option<PlaceAction>,
-        /// The routine whose body holds the place's statement, where one
-        /// does.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        within: Option<WithinObject>,
-        /// The place's identity beside its rule and file: a digest of
-        /// `within` and the statement's whole text as the report quotes it
-        /// (masked, comments left out, whitespace collapsed). A
-        /// fingerprint reads it with the rule and the file.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        identity: Option<String>,
-    },
+#[serde(tag = "type", rename = "RuleMatch")]
+pub struct RiskEvidence {
+    /// Type of finding (table_touched, column_ref, governance)
+    #[serde(alias = "signal_type")]
+    pub finding_type: String,
+    /// Resolution status for column_ref findings: "base_table" (traced), "cte", "derived_table", "unknown" (unresolved)
+    /// For non-column findings, this is None
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution_status: Option<String>,
+    /// The id of the rule that raised the finding
+    #[serde(alias = "signal_value")]
+    pub rule_id: String,
+    /// Line (1-based) in the file the user wrote: the template of a
+    /// rendered model, the file SQL is embedded in; the line `location`
+    /// names
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_number: Option<usize>,
+    /// Column within `line_number`'s line (1-based), in characters
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column_number: Option<usize>,
+    /// Line (1-based) in the analyzed text: the rendered SQL of a
+    /// template. Not written.
+    #[serde(skip)]
+    pub rendered_line_number: Option<usize>,
+    /// Column within `rendered_line_number`'s line (1-based), in
+    /// characters. Not written.
+    #[serde(skip)]
+    pub rendered_column_number: Option<usize>,
+    /// Line in template SQL (pre-Jinja) or call site for generated content
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template_line_number: Option<usize>,
+    /// True if line was generated by macro/expression
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_generated: Option<bool>,
+    /// Name of macro that generated this content
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macro_name: Option<String>,
+    /// First ~80 chars of statement
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statement_preview: Option<String>,
+    /// Source file path (for multi-file reports)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    /// Clickable location in path:line:column format, in the file the
+    /// user wrote (the template of a rendered model, the file SQL is
+    /// embedded in), the column in characters
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Where `location` points, with its column in each unit a report
+    /// gives. Not written: JSON reads `location`.
+    #[serde(skip)]
+    pub position: Option<TextPosition>,
+    /// The statement the finding is about: its place in the report's
+    /// `subjects`. Not written.
+    #[serde(skip)]
+    pub subject: Option<usize>,
+    /// Snowflake role active when this evidence was generated (for per-statement role tracking)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assumed_role: Option<String>,
+    /// The finding's own message at this place, where a report merged
+    /// findings of one rule whose messages differ (each names its own
+    /// table or value); absent where every merged finding has the
+    /// message the finding gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// What the run's policy did at this place, where a policy decided
+    /// it. Not written: the decision record says it.
+    #[serde(skip)]
+    pub policy_action: Option<PlaceAction>,
+    /// The routine whose body holds the place's statement, where one
+    /// does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<WithinObject>,
+    /// The place's identity beside its rule and file: a digest of
+    /// `within` and the statement's whole text as the report quotes it
+    /// (masked, comments left out, whitespace collapsed). A
+    /// fingerprint reads it with the rule and the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
 }
 
 /// The routine whose body holds `statement`, one of `subjects`, where it is
@@ -2670,94 +2813,66 @@ struct EvidenceKey<'e>(&'e RiskEvidence);
 
 impl PartialEq for EvidenceKey<'_> {
     fn eq(&self, other: &Self) -> bool {
-        match (self.0, other.0) {
-            (
-                RiskEvidence::TableReference {
-                    table: table_a,
-                    operation: operation_a,
-                },
-                RiskEvidence::TableReference {
-                    table: table_b,
-                    operation: operation_b,
-                },
-            ) => table_a == table_b && operation_a == operation_b,
-            (
-                RiskEvidence::PredicateInfo {
-                    has_where: where_a,
-                    has_limit: limit_a,
-                },
-                RiskEvidence::PredicateInfo {
-                    has_where: where_b,
-                    has_limit: limit_b,
-                },
-            ) => where_a == where_b && limit_a == limit_b,
-            (
-                RiskEvidence::RuleMatch {
-                    finding_type: finding_type_a,
-                    resolution_status: resolution_status_a,
-                    rule_id: rule_id_a,
-                    line_number: line_number_a,
-                    column_number: column_number_a,
-                    rendered_line_number: rendered_line_number_a,
-                    rendered_column_number: rendered_column_number_a,
-                    template_line_number: template_line_number_a,
-                    is_generated: is_generated_a,
-                    macro_name: macro_name_a,
-                    statement_preview: statement_preview_a,
-                    source_file: source_file_a,
-                    location: location_a,
-                    position: position_a,
-                    assumed_role: assumed_role_a,
-                    subject: _,
-                    message: _,
-                    policy_action: _,
-                    within: within_a,
-                    identity: _,
-                },
-                RiskEvidence::RuleMatch {
-                    finding_type: finding_type_b,
-                    resolution_status: resolution_status_b,
-                    rule_id: rule_id_b,
-                    line_number: line_number_b,
-                    column_number: column_number_b,
-                    rendered_line_number: rendered_line_number_b,
-                    rendered_column_number: rendered_column_number_b,
-                    template_line_number: template_line_number_b,
-                    is_generated: is_generated_b,
-                    macro_name: macro_name_b,
-                    statement_preview: statement_preview_b,
-                    source_file: source_file_b,
-                    location: location_b,
-                    position: position_b,
-                    assumed_role: assumed_role_b,
-                    subject: _,
-                    message: _,
-                    policy_action: _,
-                    within: within_b,
-                    identity: _,
-                },
-            ) => {
-                finding_type_a == finding_type_b
-                    && resolution_status_a == resolution_status_b
-                    && rule_id_a == rule_id_b
-                    && line_number_a == line_number_b
-                    && column_number_a == column_number_b
-                    && rendered_line_number_a == rendered_line_number_b
-                    && rendered_column_number_a == rendered_column_number_b
-                    && template_line_number_a == template_line_number_b
-                    && is_generated_a == is_generated_b
-                    && macro_name_a == macro_name_b
-                    && statement_preview_a == statement_preview_b
-                    && source_file_a == source_file_b
-                    && location_a == location_b
-                    && position_a == position_b
-                    && assumed_role_a == assumed_role_b
-                    && within_a == within_b
-            }
-            (RiskEvidence::TableReference { .. }, _)
-            | (RiskEvidence::PredicateInfo { .. }, _)
-            | (RiskEvidence::RuleMatch { .. }, _) => false,
-        }
+        let RiskEvidence {
+            finding_type: finding_type_a,
+            resolution_status: resolution_status_a,
+            rule_id: rule_id_a,
+            line_number: line_number_a,
+            column_number: column_number_a,
+            rendered_line_number: rendered_line_number_a,
+            rendered_column_number: rendered_column_number_a,
+            template_line_number: template_line_number_a,
+            is_generated: is_generated_a,
+            macro_name: macro_name_a,
+            statement_preview: statement_preview_a,
+            source_file: source_file_a,
+            location: location_a,
+            position: position_a,
+            assumed_role: assumed_role_a,
+            subject: _,
+            message: _,
+            policy_action: _,
+            within: within_a,
+            identity: _,
+        } = self.0;
+        let RiskEvidence {
+            finding_type: finding_type_b,
+            resolution_status: resolution_status_b,
+            rule_id: rule_id_b,
+            line_number: line_number_b,
+            column_number: column_number_b,
+            rendered_line_number: rendered_line_number_b,
+            rendered_column_number: rendered_column_number_b,
+            template_line_number: template_line_number_b,
+            is_generated: is_generated_b,
+            macro_name: macro_name_b,
+            statement_preview: statement_preview_b,
+            source_file: source_file_b,
+            location: location_b,
+            position: position_b,
+            assumed_role: assumed_role_b,
+            subject: _,
+            message: _,
+            policy_action: _,
+            within: within_b,
+            identity: _,
+        } = other.0;
+        finding_type_a == finding_type_b
+            && resolution_status_a == resolution_status_b
+            && rule_id_a == rule_id_b
+            && line_number_a == line_number_b
+            && column_number_a == column_number_b
+            && rendered_line_number_a == rendered_line_number_b
+            && rendered_column_number_a == rendered_column_number_b
+            && template_line_number_a == template_line_number_b
+            && is_generated_a == is_generated_b
+            && macro_name_a == macro_name_b
+            && statement_preview_a == statement_preview_b
+            && source_file_a == source_file_b
+            && location_a == location_b
+            && position_a == position_b
+            && assumed_role_a == assumed_role_b
+            && within_a == within_b
     }
 }
 
@@ -2765,79 +2880,56 @@ impl Eq for EvidenceKey<'_> {}
 
 impl std::hash::Hash for EvidenceKey<'_> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self.0).hash(state);
-        match self.0 {
-            RiskEvidence::TableReference { table, operation } => {
-                table.hash(state);
-                operation.hash(state);
-            }
-            RiskEvidence::PredicateInfo {
-                has_where,
-                has_limit,
-            } => {
-                has_where.hash(state);
-                has_limit.hash(state);
-            }
-            RiskEvidence::RuleMatch {
-                rule_id: finding_value,
-                line_number,
-                column_number,
-                rendered_line_number,
-                rendered_column_number,
-                source_file,
-                ..
-            } => {
-                finding_value.hash(state);
-                line_number.hash(state);
-                column_number.hash(state);
-                rendered_line_number.hash(state);
-                rendered_column_number.hash(state);
-                source_file.hash(state);
-            }
-        }
+        let place = self.0;
+        place.rule_id.hash(state);
+        place.line_number.hash(state);
+        place.column_number.hash(state);
+        place.rendered_line_number.hash(state);
+        place.rendered_column_number.hash(state);
+        place.source_file.hash(state);
     }
 }
 
 impl RiskEvidence {
     /// Get the assumed role for this evidence item (for per-evidence role-based exception matching)
     pub fn assumed_role(&self) -> Option<&str> {
-        match self {
-            RiskEvidence::RuleMatch { assumed_role, .. } => assumed_role.as_deref(),
-            _ => None,
-        }
+        self.assumed_role.as_deref()
     }
 
     /// Get the source file for this evidence item (for per-evidence path-based exception matching)
     pub fn source_file(&self) -> Option<&str> {
-        match self {
-            RiskEvidence::RuleMatch { source_file, .. } => source_file.as_deref(),
-            _ => None,
+        self.source_file.as_deref()
+    }
+
+    /// Whether the run's policy blocks at the place.
+    pub fn is_blocked(&self) -> bool {
+        match self.policy_action {
+            Some(PlaceAction::Blocked) => true,
+            Some(PlaceAction::Warned | PlaceAction::Allowed | PlaceAction::Excepted { .. })
+            | None => false,
         }
     }
 
     /// The line (1-based) this evidence is placed at, where it is placed.
     pub fn line_number(&self) -> Option<usize> {
-        match self {
-            RiskEvidence::RuleMatch { line_number, .. } => *line_number,
-            RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => None,
-        }
+        self.line_number
+    }
+
+    /// The line and column (1-based) of the place in the text analyzed,
+    /// where it has both.
+    pub fn analyzed_at(&self) -> Option<(usize, usize)> {
+        self.rendered_line_number.zip(self.rendered_column_number)
     }
 
     /// The place's identity beside its rule and file, where analysis gave
     /// it one.
     pub fn identity(&self) -> Option<&str> {
-        match self {
-            RiskEvidence::RuleMatch { identity, .. } => identity.as_deref(),
-            RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => None,
-        }
+        self.identity.as_deref()
     }
 
     /// The column (1-based) of the place, where the evidence names one.
     pub fn column_number(&self) -> Option<usize> {
-        match self {
-            RiskEvidence::RuleMatch { column_number, .. } => *column_number,
-            RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => None,
-        }
+        self.column_number
     }
 
     /// The statement this evidence is on, as `subjects` (the report's)
@@ -2846,28 +2938,19 @@ impl RiskEvidence {
         &self,
         subjects: &'s [StatementSubject],
     ) -> Option<&'s StatementSubject> {
-        match self {
-            RiskEvidence::RuleMatch { subject, .. } => subjects.get((*subject)?),
-            RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => None,
-        }
+        subjects.get(self.subject?)
     }
 
     /// The place in the report's `subjects` of the statement the evidence
     /// is on.
     pub fn subject_index(&self) -> Option<usize> {
-        match self {
-            RiskEvidence::RuleMatch { subject, .. } => *subject,
-            RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => None,
-        }
+        self.subject
     }
 
     /// Name the statement the evidence is on, by its place in the report's
     /// `subjects`.
     pub fn set_subject(&mut self, at: Option<usize>) {
-        match self {
-            RiskEvidence::RuleMatch { subject, .. } => *subject = at,
-            RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => {}
-        }
+        self.subject = at;
     }
 }
 

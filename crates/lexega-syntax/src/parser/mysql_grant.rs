@@ -98,7 +98,6 @@ pub(crate) fn parse_grant_mysql(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         },
         keyword_span,
         shape,
-        semicolon_token: None,
     })))
 }
 
@@ -221,7 +220,6 @@ pub(crate) fn parse_revoke_mysql(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         option_for: None,
         shape,
         cascade_mode: None,
-        semicolon_token: None,
     })))
 }
 

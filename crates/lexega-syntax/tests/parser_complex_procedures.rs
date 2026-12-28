@@ -3,7 +3,7 @@
 
 // Complex stored procedure tests based on Snowflake documentation patterns
 use lexega_syntax::ast::{
-    AstFunctionCode, AstFunctionDefinition, AstProcedureCode, AstResourceKind, AstStmt,
+    AstFunctionCode, AstFunctionDefinition, AstProcedureCode, AstQuery, AstResourceKind, AstStmt,
 };
 use lexega_syntax::parse_sql;
 
@@ -952,7 +952,10 @@ fn parse_routines_whose_code_a_stage_holds() {
             .collect::<Vec<_>>(),
         ["'@~/a.jar'", "'@~/b.jar'"]
     );
-    assert!(matches!(script.stmts[2], AstStmt::Select(_)));
+    assert!(matches!(
+        script.stmts[2],
+        AstStmt::Query(AstQuery::Select(_))
+    ));
 }
 
 // A routine with an inline body keeps its handler and the packages and

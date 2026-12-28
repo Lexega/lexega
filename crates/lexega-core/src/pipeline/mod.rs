@@ -31,7 +31,7 @@ use crate::secrets::{bound_secret_values, command_password_places, secrets_held_
 use crate::statement_coverage::{
     coverage_class, unparsed_spans, unread_sqlcmd_lines, CoverageClass,
 };
-use crate::statement_runs::is_routine_body;
+use crate::statement_runs::{is_routine_body, only_defined};
 use crate::{
     adopt_dialect, analyzer, ast, dialect, error, facts, ir, lexer, rules, template, IdentKey,
 };
@@ -392,13 +392,14 @@ pub fn analyze_with_run_bodies(
         .filter(|body| is_routine_body(body.role))
         .flat_map(|body| body.stmts.iter().map(ast::AstStmt::span))
         .collect();
-    // The routine bodies the script defines and does not run: every one
-    // but a `DO` block's, which runs where it stands.
+    // The routine bodies the script defines and does not run.
     let defined_regions: Vec<lexer::token::Span> = body_flat
         .iter()
-        .filter(|s| !matches!(s, ast::AstStmt::DoBlock(_)))
-        .flat_map(|s| s.bodies())
-        .filter(|body| is_routine_body(body.role))
+        .flat_map(|s| {
+            s.bodies()
+                .into_iter()
+                .filter(|body| only_defined(s, body.role))
+        })
         .flat_map(|body| body.stmts.iter().map(ast::AstStmt::span))
         .collect();
 
@@ -684,26 +685,6 @@ pub fn analyze_with_run_bodies(
         let class = coverage_class(s);
         // A block header that did not parse is counted as skipped below.
         let headers = unparsed_spans(s);
-        // Why each expression of the statement the analysis did not read
-        // was not: the parser could not read it, or it names an object
-        // with a value not known there.
-        let unread_expressions: Vec<analyzer::IncompleteCause> =
-            match class == CoverageClass::Analyzed {
-                true => {
-                    let mut spans = Vec::new();
-                    // A name written with `IDENTIFIER(…)` is read under the
-                    // values in force at the statement.
-                    let values = || script_fold.enter_statement(s.span().start);
-                    ir::dynamic_sql::statement_unread_expressions(s, src, &values, &mut spans);
-                    spans
-                        .into_iter()
-                        .filter(|(span, _)| !headers.contains(span))
-                        .map(|(_, cause)| cause)
-                        .collect()
-                }
-                false => Vec::new(),
-            };
-        let unread_expression = !unread_expressions.is_empty();
         // Why it was not read whole: the SQL it runs, then its own text.
         let runs = body_outcome
             .runs_not_read
@@ -713,117 +694,148 @@ pub fn analyze_with_run_bodies(
             .flatten()
             .map(|&run| analyzer::IncompleteCause::RunNotRead { run })
             .collect();
-        // An `EXEC (…)` whose argument was not read is that run: one text,
-        // one cause.
-        let argument_run =
-            runs.is_some_and(|runs| runs.contains(&analyzer::RunUnread::ArgumentNotRead));
-        if class == CoverageClass::Partial && !argument_run {
-            causes.push(analyzer::IncompleteCause::OwnTextKept);
-        }
-        // An analyzed statement whose plan did not read text it was given,
-        // that holds text the render could not produce, or an expression
-        // the parser could not read.
-        if class == CoverageClass::Analyzed {
-            if read_in_part.contains(&s.span().start) {
-                causes.push(analyzer::IncompleteCause::OwnTextKept);
+        let own_causes: Vec<analyzer::IncompleteCause> = match class {
+            CoverageClass::Partial => {
+                // An `EXEC (…)` whose argument was not read is that run: one
+                // text, one cause.
+                match runs.is_some_and(|runs| runs.contains(&analyzer::RunUnread::ArgumentNotRead))
+                {
+                    true => Vec::new(),
+                    false => vec![analyzer::IncompleteCause::OwnTextKept],
+                }
             }
-            if holding_unresolved_macro.contains(&s.span().start) {
-                causes.push(analyzer::IncompleteCause::UnresolvedMacro);
+            // An analyzed statement whose plan did not read text it was given,
+            // that holds text the render could not produce, or an expression
+            // the parser could not read.
+            CoverageClass::Analyzed => {
+                let mut own = Vec::new();
+                if read_in_part.contains(&s.span().start) {
+                    own.push(analyzer::IncompleteCause::OwnTextKept);
+                }
+                if holding_unresolved_macro.contains(&s.span().start) {
+                    own.push(analyzer::IncompleteCause::UnresolvedMacro);
+                }
+                // Why each expression of the statement the analysis did not
+                // read was not: the parser could not read it, or it names an
+                // object with a value not known there.
+                let mut spans = Vec::new();
+                // A name written with `IDENTIFIER(…)` is read under the values
+                // in force at the statement.
+                let values = || script_fold.enter_statement(s.span().start);
+                ir::dynamic_sql::statement_unread_expressions(*s, src, &values, &mut spans);
+                own.extend(
+                    spans
+                        .into_iter()
+                        .filter(|(span, _)| !headers.contains(span))
+                        .map(|(_, cause)| cause),
+                );
+                // A template choice in it rests on a value the run does not know.
+                own.extend(held_choices.get(&s.span().start).into_iter().flatten().map(
+                    |condition| analyzer::IncompleteCause::TemplateChoice {
+                        condition: condition.clone(),
+                    },
+                ));
+                own
             }
-            causes.extend(unread_expressions);
-            // A template choice in it rests on a value the run does not know.
-            causes.extend(held_choices.get(&s.span().start).into_iter().flatten().map(
-                |condition| analyzer::IncompleteCause::TemplateChoice {
-                    condition: condition.clone(),
-                },
-            ));
-        }
-        causes.sort();
-        causes.dedup();
+            CoverageClass::Skipped | CoverageClass::Jinja | CoverageClass::Excluded => Vec::new(),
+        };
         // Its own text read in part: what a comparison with another
         // reading of the statement cannot compare.
-        let own_class = match class == CoverageClass::Analyzed
-            && (read_in_part.contains(&s.span().start)
-                || holding_unresolved_macro.contains(&s.span().start)
-                || held_choices.contains_key(&s.span().start)
-                || unread_expression)
-        {
-            true => CoverageClass::Partial,
-            false => class,
+        let own_class = match class {
+            CoverageClass::Analyzed if !own_causes.is_empty() => CoverageClass::Partial,
+            CoverageClass::Analyzed
+            | CoverageClass::Partial
+            | CoverageClass::Skipped
+            | CoverageClass::Jinja
+            | CoverageClass::Excluded => class,
         };
-        let class = match own_class == CoverageClass::Analyzed && !causes.is_empty() {
-            true => CoverageClass::Partial,
-            false => own_class,
+        causes.extend(own_causes);
+        causes.sort();
+        causes.dedup();
+        let class = match own_class {
+            CoverageClass::Analyzed => {
+                // Read whole but for SQL it runs, not read for a reason
+                // another reading of the text may not share.
+                if causes.iter().any(|cause| match cause {
+                    analyzer::IncompleteCause::RunNotRead { run } => run.depends_on_context(),
+                    analyzer::IncompleteCause::TemplateChoice { .. }
+                    | analyzer::IncompleteCause::UnresolvedMacro
+                    | analyzer::IncompleteCause::NameNotKnown
+                    | analyzer::IncompleteCause::OwnTextKept => false,
+                }) {
+                    run_only_spans.push(s.span());
+                }
+                match causes.is_empty() {
+                    true => CoverageClass::Analyzed,
+                    false => CoverageClass::Partial,
+                }
+            }
+            CoverageClass::Partial
+            | CoverageClass::Skipped
+            | CoverageClass::Jinja
+            | CoverageClass::Excluded => own_class,
         };
-        // Read whole but for SQL it runs, not read for a reason another
-        // reading of the text may not share.
-        if own_class == CoverageClass::Analyzed
-            && causes.iter().any(|cause| match cause {
-                analyzer::IncompleteCause::RunNotRead { run } => run.depends_on_context(),
-                analyzer::IncompleteCause::TemplateChoice { .. }
-                | analyzer::IncompleteCause::UnresolvedMacro
-                | analyzer::IncompleteCause::NameNotKnown
-                | analyzer::IncompleteCause::OwnTextKept => false,
-            })
-        {
-            run_only_spans.push(s.span());
-        }
-        // A statement cut short has its unread tail reported as skipped;
-        // one not read whole is reported here.
-        if class == CoverageClass::Partial {
-            report.incomplete.push(analyzer::IncompleteStatement {
-                line_number: placing.written(s.span().start as usize).1.line,
-                statement_prefix: quoted.prefix(s.span(), 60),
-                extent: analyzer::IncompleteExtent::ReadInPart,
-                causes,
-            });
-        }
-        let cut = class == CoverageClass::Analyzed && script_fold.is_cut(s.span());
-        let class = match cut {
-            true => CoverageClass::Partial,
-            false => class,
-        };
-        let own_class = match cut {
-            true => CoverageClass::Partial,
-            false => own_class,
+        let (class, own_class) = match class {
+            // One not read whole is reported here.
+            CoverageClass::Partial => {
+                report.incomplete.push(analyzer::IncompleteStatement {
+                    line_number: placing.written(s.span().start as usize).1.line,
+                    statement_prefix: quoted.prefix(s.span(), 60),
+                    extent: analyzer::IncompleteExtent::ReadInPart,
+                    causes,
+                });
+                (class, own_class)
+            }
+            // One cut short has its unread tail reported as skipped.
+            CoverageClass::Analyzed if script_fold.is_cut(s.span()) => {
+                (CoverageClass::Partial, CoverageClass::Partial)
+            }
+            CoverageClass::Analyzed
+            | CoverageClass::Skipped
+            | CoverageClass::Jinja
+            | CoverageClass::Excluded => (class, own_class),
         };
         match own_class {
             CoverageClass::Skipped | CoverageClass::Partial => unread_spans.push(s.span()),
             CoverageClass::Analyzed | CoverageClass::Jinja | CoverageClass::Excluded => {}
         }
-        unread_spans.extend(headers);
+        unread_spans.extend(headers.iter().copied());
         if lost_analysis.contains(&s.span().start) {
             unread_spans.push(s.span());
         }
-        if class == CoverageClass::Excluded {
-            continue;
-        }
-        if in_body(s.span()) {
-            cov_in_bodies += 1;
-        }
-        // A header of the statement that did not parse is a piece skipped.
-        if class != CoverageClass::Skipped {
-            for header in unparsed_spans(s) {
+        let headers_skipped = match class {
+            CoverageClass::Excluded => continue,
+            // Its one span is itself.
+            CoverageClass::Skipped => {
                 cov_skipped += 1;
-                if in_body(header) {
-                    cov_in_bodies += 1;
-                }
+                Vec::new()
             }
-        }
-        match class {
-            CoverageClass::Skipped => cov_skipped += 1,
-            CoverageClass::Jinja => cov_jinja += 1,
-            CoverageClass::Analyzed => cov_analyzed += 1,
+            CoverageClass::Jinja => {
+                cov_jinja += 1;
+                headers
+            }
+            CoverageClass::Analyzed => {
+                cov_analyzed += 1;
+                headers
+            }
             // Partial is a recognized statement (verb + target known), so it
-            // still counts toward analyzed — the dropped payload is surfaced
+            // still counts toward analyzed: the dropped payload is surfaced
             // via the separate `cov_partial` tally and a confidence downgrade.
             CoverageClass::Partial => {
                 cov_analyzed += 1;
                 cov_partial += 1;
+                headers
             }
-            // Already `continue`d above; no-op keeps the match exhaustive
-            // without a panic.
-            CoverageClass::Excluded => {}
+        };
+        if in_body(s.span()) {
+            cov_in_bodies += 1;
+        }
+        // A header of the statement that did not parse is a piece skipped.
+        for header in headers_skipped {
+            cov_skipped += 1;
+            if in_body(header) {
+                cov_in_bodies += 1;
+            }
         }
     }
     // A statement of a string the script runs as SQL that does not parse,
@@ -1027,10 +1039,7 @@ pub fn analyze_with_run_bodies(
     // known but some of its meaning was dropped, so we cannot claim a full
     // reading. Never escalates below the skipped-based level above.
     if report.summary.statements_partial > 0 {
-        analysis_confidence = match analysis_confidence {
-            analyzer::ConfidenceLevel::High => analyzer::ConfidenceLevel::Medium,
-            other => other,
-        };
+        analysis_confidence = analysis_confidence.min(analyzer::ConfidenceLevel::Medium);
     }
 
     // Degrade confidence when a statement parsed cleanly but its
@@ -1045,10 +1054,7 @@ pub fn analyze_with_run_bodies(
         analysis_confidence = if sql_total > 0 && lost_analysis.len() >= sql_total {
             analyzer::ConfidenceLevel::Low
         } else {
-            match analysis_confidence {
-                analyzer::ConfidenceLevel::High => analyzer::ConfidenceLevel::Medium,
-                other => other,
-            }
+            analysis_confidence.min(analyzer::ConfidenceLevel::Medium)
         };
     }
 
@@ -1334,22 +1340,15 @@ pub fn analyze_with_run_bodies(
         let runs_at = report.subjects.iter().position(|s| s.span == *runner);
         for evidence in &mut finding.evidence {
             evidence.set_subject(runs_at);
-            let analyzer::RiskEvidence::RuleMatch {
-                rendered_line_number: Some(line),
-                rendered_column_number: Some(column),
-                ..
-            } = evidence
-            else {
+            let Some((line, column)) = evidence.analyzed_at() else {
                 continue;
             };
-            let Some(offset) = read_lines.offset_at(src, *line, *column) else {
+            let Some(offset) = read_lines.offset_at(src, line, column) else {
                 continue;
             };
             placing.place(evidence, offset);
-            if let analyzer::RiskEvidence::RuleMatch { location, .. } = evidence {
-                if source_file.is_none() {
-                    *location = None;
-                }
+            if source_file.is_none() {
+                evidence.location = None;
             }
         }
     }

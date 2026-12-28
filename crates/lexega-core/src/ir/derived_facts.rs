@@ -151,9 +151,9 @@ impl TableFunctionRead {
 ///   An `INSERT`'s are its source query's. Sub-scopes (CTE bodies,
 ///   derived tables, scalar subqueries, set-op branches, the sources of
 ///   an `UPDATE`, a `DELETE` and a `MERGE`) do not contribute, except to
-///   `has_where`: a set operation's is true when every branch has a
-///   WHERE, and the WHERE of a CTE or derived table the outer rows come
-///   through unchanged counts ([`RelPlan::feeding_filters`]).
+///   `has_where`: a set operation's is true when every branch that reads a
+///   source has a WHERE, and the WHERE of a CTE or derived table the rows
+///   come through unchanged counts ([`RelPlan::feeding_filters`]).
 /// - **Any-scope** booleans (`has_implicit_cross_join`) — true iff some
 ///   node anywhere in the plan satisfies the predicate.
 /// - **Per-scope-set** lists (`tables_read`, `tables_written`,
@@ -238,11 +238,11 @@ pub struct DerivedFacts {
     pub has_implicit_cross_join: bool,
 
     /// True iff some `RelPlan::Join.on` clause anywhere in the plan
-    /// tree contains a column-vs-literal comparison (a "filter
-    /// predicate" rather than a "table tie"). Comparison set: `=`,
-    /// `<>`, `<`, `<=`, `>`, `>=`. AND-chains are descended; OR is not.
-    /// Used by `Q-SCAN-NOFILT` to distinguish unfiltered cross-table
-    /// scans from joins that carry real filtering. See
+    /// tree holds a condition on one table alone (a "filter predicate"
+    /// rather than a "table tie":
+    /// `crate::ir::queries::conditions_one_table`). Used by
+    /// `Q-SCAN-NOFILT` to distinguish unfiltered cross-table scans from
+    /// joins that carry real filtering. See
     /// `compute_combined_post_walk_facts`.
     pub has_join_predicate_filters: bool,
 
@@ -477,13 +477,11 @@ pub struct DerivedFacts {
     /// in both unqualified (`name`) and qualified (`qualifier.name`)
     /// forms — the qualified form is added only when the user
     /// originally wrote a qualifier (detected by source-text slicing
-    /// of [`ScalarExpr::Column`]'s span). Walks `BinOp` recursively
-    /// inside the predicate; non-binary-non-IsNull operators do not
-    /// contribute.
+    /// of the column's span). `NOT (a IS NOT NULL)` is such a check too.
     pub columns_in_is_null: HashSet<String>,
 
-    /// `(qualifier, column)` pairs from `IS NOT NULL` checks under
-    /// AND-only chains in any `Filter { kind: Where }`,
+    /// `(qualifier, column)` pairs from the `IS NOT NULL` checks each
+    /// `Filter { kind: Where }` holds only with,
     /// anywhere in the plan tree. **Per-scope-set** disposition.
     /// Qualifier is the case-normalized
     /// qualifier-as-written (full path for multi-part references,
@@ -610,10 +608,8 @@ pub(crate) fn derive_facts_from_indexed_plan(
     for held in held_plans {
         walk_nested_query(held, &mut tables, &mut tables_written, &mut cte_refs, &ctx);
     }
-    // Rows that pass a CTE's or derived table's WHERE on their way into the
-    // outer block are filtered as by the block's own. A condition reads what
-    // the queries in it do.
-    if !plan.feeding_filters().is_empty() || plan.values_read_filtered() {
+    // A condition reads what the queries in it do.
+    if plan.has_where() || plan.values_read_filtered() {
         out.has_where = true;
     }
     out.tables_read = finalize_table_set(tables);
@@ -1182,6 +1178,31 @@ fn compute_combined_post_walk_facts(
         bindings: &'a BindingTable,
     }
 
+    impl Combined<'_> {
+        /// The columns `predicate`, a `WHERE`, tests for NULL.
+        fn note_null_tests(&mut self, predicate: &ScalarExpr) {
+            let mut tests = Vec::new();
+            null_tests(predicate, true, true, &mut tests);
+            for test in tests {
+                let Some(binding) = self.bindings.get(test.column) else {
+                    continue;
+                };
+                let name = binding.display_name.key().into_inner();
+                let qualifier = qualifier_from_span(self.source, test.span);
+                if test.is_null {
+                    if let Some(qualifier) = &qualifier {
+                        self.columns_in_is_null
+                            .insert(format!("{qualifier}.{name}"));
+                    }
+                    self.columns_in_is_null.insert(name);
+                } else if test.required {
+                    let qualifier = qualifier.unwrap_or_default();
+                    self.columns_filtered_not_null.insert((qualifier, name));
+                }
+            }
+        }
+    }
+
     impl<'a> RelPlanVisitor<'a> for Combined<'a> {
         fn visit_rel_plan(&mut self, plan: &'a RelPlan) {
             if let RelPlan::Join {
@@ -1193,23 +1214,12 @@ fn compute_combined_post_walk_facts(
                 ..
             } = plan
             {
-                // A comma item that reads no column of the items before it
-                // pairs each of their rows with each of its own: a
-                // cartesian product, whatever the item is (a table, a CTE,
-                // a derived table, a function's rows). One that reads them
-                // (`, UNNEST(o.arr)`, `, LATERAL (… WHERE c.id = o.id)`)
-                // gives each row its own rows, written `LATERAL` or not.
-                if matches!(kind, JoinKind::Cross)
-                    && matches!(origin, crate::ir::JoinOrigin::Comma)
-                    && crate::ir::correlation::plan_referenced_columns(right)
-                        .is_disjoint(&crate::ir::correlation::produced_columns(left))
-                {
+                if crate::ir::correlation::is_comma_product(*kind, *origin, left, right) {
                     self.has_implicit_cross_join = true;
                 }
-                if let Some(expr) = on {
-                    if scalar_has_filter_predicate(expr) {
-                        self.has_join_predicate_filters = true;
-                    }
+                if let Some(on) = on {
+                    self.has_join_predicate_filters |=
+                        crate::ir::queries::conditions_one_table(on, left, right);
                 }
                 match kind {
                     JoinKind::LeftOuter => {
@@ -1243,19 +1253,10 @@ fn compute_combined_post_walk_facts(
                 predicate, kind, ..
             } = plan
             {
-                if matches!(kind, FilterKind::Where) {
-                    walk_predicate_for_isnull(
-                        predicate,
-                        self.source,
-                        self.bindings,
-                        &mut self.columns_in_is_null,
-                    );
-                    walk_predicate_for_isnotnull(
-                        predicate,
-                        self.source,
-                        self.bindings,
-                        &mut self.columns_filtered_not_null,
-                    );
+                match kind {
+                    FilterKind::Where => self.note_null_tests(predicate),
+                    // Both fields are of the `WHERE` alone.
+                    FilterKind::Qualify | FilterKind::Having => {}
                 }
             }
             walk_rel_plan(self, plan);
@@ -1278,114 +1279,6 @@ fn compute_combined_post_walk_facts(
     out.nullable_tables = acc.nullable_tables;
     out.columns_in_is_null = acc.columns_in_is_null;
     out.columns_filtered_not_null = acc.columns_filtered_not_null;
-}
-
-/// Returns `true` iff `expr` contains a `column ⊕ literal` comparison
-/// (where `⊕ ∈ {=, <>, <, <=, >, >=}`) at the top level or under an
-/// AND-chain. OR-chains are not descended — under an OR the filter
-/// is not guaranteed, so it doesn't count as a join-predicate filter.
-///
-/// Closed-enum exhaustive over [`ScalarExpr`].
-fn scalar_has_filter_predicate(expr: &ScalarExpr) -> bool {
-    match expr {
-        ScalarExpr::BinOp {
-            op, left, right, ..
-        } => {
-            let op_upper = op.as_sql_str();
-            if matches!(op_upper, "=" | "<>" | "<" | "<=" | ">" | ">=") {
-                let left_col = is_column_ref(left);
-                let right_col = is_column_ref(right);
-                let left_lit = is_literal_scalar(left);
-                let right_lit = is_literal_scalar(right);
-                if (left_col && right_lit) || (left_lit && right_col) {
-                    return true;
-                }
-                return false;
-            }
-            if op_upper == "AND" {
-                return scalar_has_filter_predicate(left) || scalar_has_filter_predicate(right);
-            }
-            false
-        }
-        // N-ary spelling of the `AND` recursion above. `OR` also
-        // recurses: a disjunct that is a column-vs-literal comparison
-        // is still a filter predicate, which is what the `BinOp` arm
-        // concludes for the nested spelling via its own `AND` walk.
-        ScalarExpr::LogicalChain { operands, .. } => {
-            operands.iter().any(scalar_has_filter_predicate)
-        }
-        // A pattern match is not a column-vs-literal filter predicate,
-        // nor is a run of arithmetic.
-        ScalarExpr::Like { .. } | ScalarExpr::OperatorChain { .. } => false,
-        ScalarExpr::Column { .. }
-        | ScalarExpr::OuterRef { .. }
-        | ScalarExpr::Lit { .. }
-        | ScalarExpr::UnaryOp { .. }
-        | ScalarExpr::FuncCall { .. }
-        | ScalarExpr::Row { .. }
-        | ScalarExpr::Case { .. }
-        | ScalarExpr::Cast { .. }
-        | ScalarExpr::InList { .. }
-        | ScalarExpr::Between { .. }
-        | ScalarExpr::Exists { .. }
-        | ScalarExpr::ScalarSubquery { .. }
-        | ScalarExpr::QuantifiedCmp { .. }
-        | ScalarExpr::RowCmp { .. }
-        | ScalarExpr::WindowFn { .. }
-        | ScalarExpr::FieldAccess { .. }
-        | ScalarExpr::Lambda { .. }
-        | ScalarExpr::PatternVarRef { .. }
-        | ScalarExpr::Opaque { .. } => false,
-    }
-}
-
-/// Whether `expr` is a column reference (`Column` or correlated
-/// `OuterRef`): both same-scope and outer-scope column references
-/// count.
-fn is_column_ref(expr: &ScalarExpr) -> bool {
-    matches!(
-        expr,
-        ScalarExpr::Column { .. } | ScalarExpr::OuterRef { .. }
-    )
-}
-
-/// Whether `expr` is a literal value: plain literal, parenthesized
-/// literal (already lifted in IR), or a unary-arithmetic-sign over a
-/// literal (e.g. `-1`, `+1`). The IR encodes `-x` as
-/// `UnaryOp { op: UnaryOpKind::Neg, arg: x }`, so we descend through it.
-/// Closed-enum exhaustive.
-fn is_literal_scalar(expr: &ScalarExpr) -> bool {
-    use crate::ir::scalar::UnaryOpKind;
-    match expr {
-        ScalarExpr::Lit { .. } => true,
-        ScalarExpr::UnaryOp {
-            op: UnaryOpKind::Neg | UnaryOpKind::Plus,
-            arg,
-            ..
-        } => is_literal_scalar(arg),
-        ScalarExpr::UnaryOp { .. }
-        | ScalarExpr::Column { .. }
-        | ScalarExpr::OuterRef { .. }
-        | ScalarExpr::BinOp { .. }
-        | ScalarExpr::LogicalChain { .. }
-        | ScalarExpr::OperatorChain { .. }
-        | ScalarExpr::FuncCall { .. }
-        | ScalarExpr::Row { .. }
-        | ScalarExpr::Case { .. }
-        | ScalarExpr::Cast { .. }
-        | ScalarExpr::InList { .. }
-        | ScalarExpr::Between { .. }
-        | ScalarExpr::Like { .. }
-        | ScalarExpr::Exists { .. }
-        | ScalarExpr::ScalarSubquery { .. }
-        | ScalarExpr::QuantifiedCmp { .. }
-        | ScalarExpr::RowCmp { .. }
-        | ScalarExpr::WindowFn { .. }
-        | ScalarExpr::FieldAccess { .. }
-        | ScalarExpr::Lambda { .. }
-        | ScalarExpr::PatternVarRef { .. }
-        | ScalarExpr::Opaque { .. } => false,
-    }
 }
 
 // ── column_refs / select_output_columns projection ───────────────────────────
@@ -2634,7 +2527,10 @@ fn expand_star_for_output(
 ) {
     let qualifier_norm = match &star.qualifier {
         StarQualifier::Named(path) => path.first().map(|part| part.name.as_str().to_string()),
-        _ => None,
+        StarQualifier::Unqualified => None,
+        // The fields of a value, or the columns of a source nothing names:
+        // no column of the block's sources.
+        StarQualifier::FromExpr(_) | StarQualifier::Source(_) => return,
     };
     let mut visited: HashSet<usize> = HashSet::new();
     let scan_index: ScanIndex = build_scan_index(scope_input);
@@ -2893,16 +2789,9 @@ fn project_order_by_fact(
 }
 
 fn scalar_u64_value_and_kind(expr: &ScalarExpr) -> (Option<u64>, bool) {
-    match expr {
-        ScalarExpr::Lit {
-            value: Lit::Integer(s),
-            ..
-        }
-        | ScalarExpr::Lit {
-            value: Lit::Float(s),
-            ..
-        } => (s.parse::<u64>().ok(), false),
-        _ => (None, true),
+    match expr.literal() {
+        Some(number) if number.is_number() => (number.count(), false),
+        Some(_) | None => (None, true),
     }
 }
 
@@ -3379,11 +3268,9 @@ fn project_one_aggregate(
         (None, Some("*".to_string()))
     } else {
         let first = &call.args[0];
-        let col = if let ScalarExpr::Column { column, .. } = first {
-            Some(column_id_to_ref(*column, bindings, scan_index))
-        } else {
-            None
-        };
+        let col = first
+            .named_column()
+            .map(|column| column_id_to_ref(column, bindings, scan_index));
         let expr_text = span_text(source, first.span()).to_string();
         let expr_opt = if expr_text.is_empty() {
             None
@@ -4004,12 +3891,13 @@ fn walk(
             // ExpressionFact` bridge in `crate::ir::expression_fact`;
             // `union_branch_index` has no IR-side analog on the
             // flattened `SetOp` spine and is intentionally left `None`.
-            if let (
-                true,
-                Some(JoinSidePrincipal::Relation(left_ref)),
-                Some(JoinSidePrincipal::Relation(right_ref)),
-            ) = (written, principal_table(left), principal_table(right))
-            {
+            // A function's rows are no relation, so no side of an edge.
+            let relation = |side| match principal_table(side)? {
+                JoinSidePrincipal::Relation(table) => Some(table),
+                JoinSidePrincipal::FunctionRows => None,
+            };
+            let edge = relation(left).zip(relation(right)).filter(|_| written);
+            if let Some((left_ref, right_ref)) = edge {
                 join_edges.push(JoinEdge {
                     left: left_ref,
                     right: right_ref,
@@ -4057,12 +3945,7 @@ fn walk(
             // Each branch of a set operation is a query scope of its
             // own: its scalar flags are walked into a scratch instance
             // and do not cross into the set operation, while the table,
-            // write and CTE-reference accumulators are shared. The one
-            // flag folded back is `has_where`: the set operation has a
-            // WHERE only when every branch has one, since a branch
-            // without one reads its tables whole. A branch that is
-            // itself a set operation has one when all its branches do.
-            let mut every_branch_filtered = !inputs.is_empty();
+            // write and CTE-reference accumulators are shared.
             for branch in inputs {
                 let mut scratch = DerivedFacts::empty();
                 // `cte_names` IS shared across SetOp branches, so a
@@ -4080,10 +3963,6 @@ fn walk(
                     containing_cte,
                     ctx,
                 );
-                every_branch_filtered &= scratch.has_where;
-            }
-            if every_branch_filtered {
-                facts.has_where = true;
             }
             // Un-flatten the IR's flattened spine into pairwise
             // syntactic events. The IR collapses
@@ -4138,17 +4017,14 @@ fn walk(
             // non-negative integer literal. Anything else
             // (parameters, expressions, function calls) leaves
             // `limit_value = None`.
-            if matches!(kind, crate::ir::plan::LimitKind::Rows) && facts.limit_value.is_none() {
-                if let Some(crate::ir::scalar::ScalarExpr::Lit {
-                    value: crate::ir::scalar::Lit::Integer(s),
-                    ..
-                }) = limit
-                {
-                    if let Ok(v) = s.parse::<u64>() {
-                        facts.limit_value = Some(v);
-                    }
-                }
-            }
+            let rows = match kind {
+                crate::ir::plan::LimitKind::Rows => limit
+                    .as_ref()
+                    .and_then(ScalarExpr::literal)
+                    .and_then(Lit::count),
+                crate::ir::plan::LimitKind::Percent => None,
+            };
+            facts.limit_value = facts.limit_value.or(rows);
             if let Some(l) = limit {
                 walk_scalar(l, tables, tables_written, cte_refs, ctx);
             }
@@ -5653,95 +5529,86 @@ fn leftmost_join_source_identifier(plan: &RelPlan) -> Option<String> {
     }
 }
 
-/// over the inner expression.
-fn walk_predicate_for_isnull(
-    expr: &ScalarExpr,
-    source: &str,
-    bindings: &BindingTable,
-    out: &mut HashSet<String>,
-) {
-    use crate::ir::scalar::UnaryOpKind;
-    match expr {
-        ScalarExpr::UnaryOp {
-            op: UnaryOpKind::IsNull,
-            arg,
-            ..
-        } => {
-            collect_column_names_in_isnull_arg(arg, source, bindings, out);
-        }
-        ScalarExpr::BinOp { left, right, .. } => {
-            walk_predicate_for_isnull(left, source, bindings, out);
-            walk_predicate_for_isnull(right, source, bindings, out);
-        }
-        ScalarExpr::LogicalChain { operands, .. } | ScalarExpr::OperatorChain { operands, .. } => {
-            for operand in operands {
-                walk_predicate_for_isnull(operand, source, bindings, out);
-            }
-        }
-        ScalarExpr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            walk_predicate_for_isnull(expr, source, bindings, out);
-            walk_predicate_for_isnull(pattern, source, bindings, out);
-            if let Some(e) = escape {
-                walk_predicate_for_isnull(e, source, bindings, out);
-            }
-        }
-        // Everything else: stop here. Don't recurse into
-        // FuncCall, Case, Cast, InList, etc. — `WHERE COALESCE(x, 0)
-        // IS NULL` contributes nothing because the Ident `x`
-        // sits inside a FuncCall arg.
-        _ => {}
-    }
+/// A test of one column for NULL.
+struct NullTest {
+    column: ColumnId,
+    span: crate::lexer::Span,
+    /// `IS NULL`; else `IS NOT NULL`.
+    is_null: bool,
+    /// Whether the whole predicate holds only where the test does.
+    required: bool,
 }
 
-/// Extract column names from inside an `IS NULL` argument, recursing
-/// through `BinOp` only, inserting both the unqualified name and the
-/// qualified `qualifier.name` form when the column reference was
-/// syntactically qualified in the source.
-fn collect_column_names_in_isnull_arg(
-    expr: &ScalarExpr,
-    source: &str,
-    bindings: &BindingTable,
-    out: &mut HashSet<String>,
-) {
-    match expr {
-        ScalarExpr::Column { column, span, .. } | ScalarExpr::OuterRef { column, span, .. } => {
-            let Some(binding) = bindings.get(*column) else {
-                return;
-            };
-            let name_norm = binding.display_name.key().into_inner();
-            out.insert(name_norm.clone());
-            if let Some(qual) = qualifier_from_span(source, *span) {
-                out.insert(format!("{}.{}", qual, name_norm));
+/// The tests for NULL of `predicate`, where the whole holds only where this
+/// part is `holds` (`required`), or may otherwise: `NOT` turns a part, `OR`
+/// leaves either side open. A test of a value a call, a cast or an operator
+/// makes is of no column.
+fn null_tests(predicate: &ScalarExpr, holds: bool, required: bool, out: &mut Vec<NullTest>) {
+    use crate::ir::scalar::{LogicalOp, UnaryOpKind};
+    // Where `a AND b` is to hold both are; where it is not, either is not.
+    let of_each = |op: LogicalOp| match op {
+        LogicalOp::And => required && holds,
+        LogicalOp::Or => required && !holds,
+    };
+    match predicate {
+        ScalarExpr::UnaryOp { op, arg, span: _ } => match op {
+            UnaryOpKind::IsNull | UnaryOpKind::IsNotNull => {
+                if let Some(column) = arg.named_column() {
+                    out.push(NullTest {
+                        column,
+                        span: arg.span(),
+                        is_null: (*op == UnaryOpKind::IsNull) == holds,
+                        required,
+                    });
+                }
             }
-        }
-        ScalarExpr::BinOp { left, right, .. } => {
-            collect_column_names_in_isnull_arg(left, source, bindings, out);
-            collect_column_names_in_isnull_arg(right, source, bindings, out);
-        }
-        ScalarExpr::OperatorChain { operands, .. } => {
-            for operand in operands {
-                collect_column_names_in_isnull_arg(operand, source, bindings, out);
-            }
-        }
-        ScalarExpr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
+            UnaryOpKind::Not => null_tests(arg, !holds, required, out),
+            UnaryOpKind::Neg
+            | UnaryOpKind::Plus
+            | UnaryOpKind::AtLocal
+            | UnaryOpKind::Collate
+            | UnaryOpKind::Prior
+            | UnaryOpKind::Spread
+            | UnaryOpKind::BitwiseNot
+            | UnaryOpKind::SquareRoot
+            | UnaryOpKind::AbsoluteValue
+            | UnaryOpKind::Is(_)
+            | UnaryOpKind::IsNot(_)
+            | UnaryOpKind::Other(_) => {}
+        },
+        ScalarExpr::BinOp {
+            op, left, right, ..
         } => {
-            collect_column_names_in_isnull_arg(expr, source, bindings, out);
-            collect_column_names_in_isnull_arg(pattern, source, bindings, out);
-            if let Some(e) = escape {
-                collect_column_names_in_isnull_arg(e, source, bindings, out);
+            if let Some(op) = op.as_logical_op() {
+                null_tests(left, holds, of_each(op), out);
+                null_tests(right, holds, of_each(op), out);
             }
         }
-        // Other constructs do not contribute.
-        _ => {}
+        ScalarExpr::LogicalChain { op, operands, .. } => {
+            for operand in operands {
+                null_tests(operand, holds, of_each(*op), out);
+            }
+        }
+        ScalarExpr::Column { .. }
+        | ScalarExpr::OuterRef { .. }
+        | ScalarExpr::PatternVarRef { .. }
+        | ScalarExpr::Lit { .. }
+        | ScalarExpr::OperatorChain { .. }
+        | ScalarExpr::FuncCall { .. }
+        | ScalarExpr::Row { .. }
+        | ScalarExpr::Case { .. }
+        | ScalarExpr::Cast { .. }
+        | ScalarExpr::InList { .. }
+        | ScalarExpr::Between { .. }
+        | ScalarExpr::Like { .. }
+        | ScalarExpr::Exists { .. }
+        | ScalarExpr::ScalarSubquery { .. }
+        | ScalarExpr::QuantifiedCmp { .. }
+        | ScalarExpr::RowCmp { .. }
+        | ScalarExpr::WindowFn { .. }
+        | ScalarExpr::FieldAccess { .. }
+        | ScalarExpr::Lambda { .. }
+        | ScalarExpr::Opaque { .. } => {}
     }
 }
 
@@ -5816,95 +5683,6 @@ fn find_unquoted_dot_from_end(text: &str) -> Option<usize> {
         }
     }
     last
-}
-
-/// AND-only descent. `BinOp { op == "AND" }` recurses into both
-/// children; `UnaryOp { op == "IS NOT NULL" }` collects qualified
-/// column refs from the inner expression. Other operators (OR,
-/// comparison, arithmetic) terminate the descent — an `IS NOT NULL`
-/// in an OR branch does NOT guarantee the column is non-NULL.
-fn walk_predicate_for_isnotnull(
-    expr: &ScalarExpr,
-    source: &str,
-    bindings: &BindingTable,
-    out: &mut HashSet<(String, String)>,
-) {
-    use crate::ir::scalar::UnaryOpKind;
-    match expr {
-        ScalarExpr::UnaryOp {
-            op: UnaryOpKind::IsNotNull,
-            arg,
-            ..
-        } => {
-            collect_qualified_refs_for_isnotnull(arg, source, bindings, out);
-        }
-        ScalarExpr::BinOp {
-            op: crate::ir::scalar::BinOpKind::And,
-            left,
-            right,
-            ..
-        } => {
-            walk_predicate_for_isnotnull(left, source, bindings, out);
-            walk_predicate_for_isnotnull(right, source, bindings, out);
-        }
-        // N-ary spelling of the `And` recursion above; the `_` arm
-        // below would otherwise drop every guard in a chained
-        // predicate.
-        ScalarExpr::LogicalChain {
-            op: crate::ir::scalar::LogicalOp::And,
-            operands,
-            ..
-        } => {
-            for operand in operands {
-                walk_predicate_for_isnotnull(operand, source, bindings, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// From inside an `IS NOT NULL`, gather every column reference and
-/// store `(qualifier, name)` pairs. Recurses through `BinOp`
-/// regardless of operator (no filtering inside the IS NOT NULL
-/// argument).
-fn collect_qualified_refs_for_isnotnull(
-    expr: &ScalarExpr,
-    source: &str,
-    bindings: &BindingTable,
-    out: &mut HashSet<(String, String)>,
-) {
-    match expr {
-        ScalarExpr::Column { column, span, .. } | ScalarExpr::OuterRef { column, span, .. } => {
-            let Some(binding) = bindings.get(*column) else {
-                return;
-            };
-            let name_norm = binding.display_name.key().into_inner();
-            let qual = qualifier_from_span(source, *span).unwrap_or_default();
-            out.insert((qual, name_norm));
-        }
-        ScalarExpr::BinOp { left, right, .. } => {
-            collect_qualified_refs_for_isnotnull(left, source, bindings, out);
-            collect_qualified_refs_for_isnotnull(right, source, bindings, out);
-        }
-        ScalarExpr::OperatorChain { operands, .. } => {
-            for operand in operands {
-                collect_qualified_refs_for_isnotnull(operand, source, bindings, out);
-            }
-        }
-        ScalarExpr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            collect_qualified_refs_for_isnotnull(expr, source, bindings, out);
-            collect_qualified_refs_for_isnotnull(pattern, source, bindings, out);
-            if let Some(e) = escape {
-                collect_qualified_refs_for_isnotnull(e, source, bindings, out);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Take the bare last `.`-segment of a (possibly fully-qualified) tag

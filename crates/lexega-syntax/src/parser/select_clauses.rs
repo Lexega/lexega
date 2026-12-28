@@ -132,11 +132,7 @@ impl<'a> Parser<'a> {
         // Check if there's a Jinja block that contains a statement fragment (FROM, WHERE, JOIN, etc.)
         // If so, don't parse it here - let the statement fragment parser handle it
         if let Some(kind) = self.peek_jinja_block_kind() {
-            if matches!(
-                kind,
-                crate::ast::JinjaBlockKind::If | crate::ast::JinjaBlockKind::For
-            ) && self.peek_jinja_block_is_statement_fragment()
-            {
+            if kind.wraps_sql() && self.peek_jinja_block_is_statement_fragment() {
                 // This Jinja block contains FROM/WHERE/JOIN - return empty FROM so
                 // statement fragment parser can handle the entire block
                 return Ok(Vec::new());
@@ -595,11 +591,7 @@ impl<'a> Parser<'a> {
         );
 
         // Determine closing kind
-        let closing_kind = match opening_kind {
-            JinjaBlockKind::If => JinjaBlockKind::EndIf,
-            JinjaBlockKind::For => JinjaBlockKind::EndFor,
-            _ => return None, // Only if/for supported
-        };
+        let closing_kind = opening_kind.closed_by()?;
 
         // Parse the THEN fragment (JOINs + WHERE + HAVING in the primary branch)
         let then_fragment = self
@@ -893,11 +885,11 @@ impl<'a> Parser<'a> {
         use crate::ast::JinjaBlockKind;
 
         // Opening delimiter: {% if/for ... %}
-        let opening_kind = self.peek_jinja_block_kind().unwrap_or(JinjaBlockKind::If);
-        let closing_kind = match opening_kind {
-            JinjaBlockKind::If => JinjaBlockKind::EndIf,
-            JinjaBlockKind::For => JinjaBlockKind::EndFor,
-            _ => JinjaBlockKind::EndIf,
+        let Some((opening_kind, closing_kind)) = self
+            .peek_jinja_block_kind()
+            .and_then(|kind| kind.closed_by().map(|closer| (kind, closer)))
+        else {
+            return Ok(None);
         };
 
         // Parse the opening delimiter to obtain a fully populated JinjaBlockDelimiter
@@ -925,7 +917,15 @@ impl<'a> Parser<'a> {
                 }
                 None // Don't try to parse complex FOR syntax as expression
             }
-            _ => None,
+            JinjaBlockKind::Elif
+            | JinjaBlockKind::Else
+            | JinjaBlockKind::EndIf
+            | JinjaBlockKind::EndFor
+            | JinjaBlockKind::Set
+            | JinjaBlockKind::EndSet
+            | JinjaBlockKind::Docs
+            | JinjaBlockKind::EndDocs
+            | JinjaBlockKind::EndOther => None,
         };
         if !matches!(
             self.peek().map(|t| &t.kind),
@@ -1094,15 +1094,8 @@ impl<'a> Parser<'a> {
         {
             return true;
         }
-        self.peek_jinja_block_kind().is_some_and(|kind| {
-            matches!(
-                kind,
-                crate::ast::JinjaBlockKind::EndIf
-                    | crate::ast::JinjaBlockKind::EndFor
-                    | crate::ast::JinjaBlockKind::Else
-                    | crate::ast::JinjaBlockKind::Elif
-            )
-        })
+        self.peek_jinja_block_kind()
+            .is_some_and(|kind| kind.ends_sql())
     }
 
     /// `GROUP BY …`, with `GROUP AND ORDER BY` read where `and_order`.
@@ -1158,10 +1151,7 @@ impl<'a> Parser<'a> {
         // Check if current token is a Jinja control block (if/for/etc) - if so, skip inline fragment collection
         // because the Jinja block is meant to wrap GROUP BY items, not be consumed as a fragment
         let prefix_inline_fragments = if let Some(kind) = self.peek_jinja_block_kind() {
-            if matches!(
-                kind,
-                crate::ast::JinjaBlockKind::If | crate::ast::JinjaBlockKind::For
-            ) {
+            if kind.wraps_sql() {
                 Vec::new() // Skip - let the grouping-element loop handle the Jinja block
             } else {
                 let InlineFragmentCollection { fragments } =
@@ -1263,9 +1253,7 @@ impl<'a> Parser<'a> {
 
         while !self.group_by_ends_here() {
             let element = self.parse_group_element()?;
-            if !matches!(element.kind, crate::ast::AstGroupElementKind::Expr(_)) {
-                has_grouping_op = true;
-            }
+            has_grouping_op |= element.kind.is_grouping_operator();
             elements.push(element);
 
             // Consume an optional separating comma; stop otherwise.
@@ -3040,8 +3028,6 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_select_order_by(&mut self) -> ParseResult<Option<AstOrderBy>> {
-        use crate::ast::JinjaBlockKind;
-
         if self.words_end(self.idx, &["ORDER", "BY"]).is_none() {
             return Ok(None);
         }
@@ -3114,16 +3100,10 @@ impl<'a> Parser<'a> {
                 break;
             }
 
-            // Stop at Jinja closing/branch delimiters ({% endif %}, {% endfor %}, {% else %}, {% elif %})
+            // Stop at Jinja closing/branch delimiters ({% endif %}, {% else %}, {% endcall %})
             // These belong to an outer Jinja wrapper, not to ORDER BY items
             if let Some(kind) = self.peek_jinja_block_kind() {
-                if matches!(
-                    kind,
-                    JinjaBlockKind::EndIf
-                        | JinjaBlockKind::EndFor
-                        | JinjaBlockKind::Else
-                        | JinjaBlockKind::Elif
-                ) {
+                if kind.ends_sql() {
                     break;
                 }
                 // Opening blocks ({% if %}, {% for %}) are handled by parse_order_by_item -> parse_expr
@@ -3277,11 +3257,7 @@ impl<'a> Parser<'a> {
                     }
                     // Handle Jinja-wrapped OFFSET: {% if cond %}OFFSET n{% endif %}
                     else if let Some(kind) = self.peek_jinja_block_kind() {
-                        if matches!(
-                            kind,
-                            crate::ast::JinjaBlockKind::If | crate::ast::JinjaBlockKind::For
-                        ) && self.jinja_block_contains_keyword(Keyword::Offset)
-                        {
+                        if kind.wraps_sql() && self.jinja_block_contains_keyword(Keyword::Offset) {
                             // Capture the entire Jinja-wrapped OFFSET block as a placeholder expression
                             let block_start = self.current_span().start;
 

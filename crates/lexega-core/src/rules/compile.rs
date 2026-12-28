@@ -356,7 +356,7 @@ pub fn compile_with_lists(
 ) -> Result<CompiledPredicate, CompileError> {
     validate_root_field_paths(predicate)?;
     validate_fact_paths(predicate, FACTS_ROOT, "")?;
-    build_compiled(predicate, lists)
+    build_compiled(predicate, lists, Some(FACTS_ROOT))
 }
 
 /// [`compile_with_lists`] for a predicate read over values of any shape:
@@ -367,20 +367,22 @@ fn compile_any_shape(
     lists: &ValueLists,
 ) -> Result<CompiledPredicate, CompileError> {
     validate_root_field_paths(predicate)?;
-    build_compiled(predicate, lists)
+    build_compiled(predicate, lists, None)
 }
 
-/// The compiled form of a predicate whose paths were checked.
+/// The compiled form of a predicate whose paths were checked, read under
+/// `root`.
 fn build_compiled(
     predicate: &Predicate,
     lists: &ValueLists,
+    root: Option<&'static str>,
 ) -> Result<CompiledPredicate, CompileError> {
     let root_mask = predicate_root_mask(predicate);
     let kind_gate = predicate_kind_gate(predicate);
     let category = super::category::category_of_rule(predicate);
     let reads_reasoning = super::depth::reads_reasoning(predicate);
     let reads_path_facts = super::depth::reads_path_facts(predicate);
-    let eval = Arc::new(build_evaluator(predicate, lists)?);
+    let eval = Arc::new(build_evaluator(predicate, lists, root)?);
     Ok(CompiledPredicate {
         eval,
         root_mask,
@@ -497,17 +499,30 @@ fn check_statement_kinds(s: &ScalarMatch) -> Result<(), CompileError> {
         | ScalarOp::Range { .. } => return Ok(()),
     };
     for literal in literals {
-        let PredicateLiteral::String(name) = literal else {
+        let Some(name) = compared_name(literal) else {
             continue;
         };
-        if let Err(kinds) = statement_kind_named(name) {
+        if let Err(kinds) = statement_kind_named(&name) {
             return Err(CompileError::UnknownStatementKind {
-                kind: name.clone(),
-                suggestion: nearest_name(name, kinds).map(str::to_string),
+                suggestion: nearest_name(&name, kinds).map(str::to_string),
+                kind: name.into_owned(),
             });
         }
     }
     Ok(())
+}
+
+/// What `literal` names where a field holding a name of a closed set is
+/// compared with it; `None` where it asks whether there is a value.
+fn compared_name(literal: &PredicateLiteral) -> Option<Cow<'_, str>> {
+    match literal {
+        PredicateLiteral::String(name) => Some(Cow::Borrowed(name)),
+        // Written as no name: none is equal to it.
+        PredicateLiteral::Bool(_) | PredicateLiteral::Integer(_) | PredicateLiteral::Float(_) => {
+            Some(Cow::Owned(render_literal_for_trace(literal)))
+        }
+        PredicateLiteral::Null | PredicateLiteral::Typed(_) => None,
+    }
 }
 
 /// The names of the top-level fields of `crate::facts::StatementFacts`,
@@ -622,9 +637,8 @@ fn path_root_bit(path: &FieldPath) -> u32 {
 }
 
 /// True iff this scalar op returns false whenever its path is absent —
-/// i.e. it can only match a *present* field. Mirrors `evaluate_scalar`:
-/// the `(_, None)` arm returns false for every op; `Exists`/`IsNull`
-/// are special-cased and CAN succeed on a missing path.
+/// i.e. it can only match a *present* field. `evaluate_scalar` asks it
+/// where the path is absent.
 fn scalar_is_presence_requiring(op: &ScalarOp) -> bool {
     match op {
         // `exists: true` needs the field; `exists: false` matches absence.
@@ -653,9 +667,9 @@ fn scalar_is_presence_requiring(op: &ScalarOp) -> bool {
 }
 
 /// True iff this quantifier returns false on an absent/empty root.
-/// `exists`/`each` need a witness; `all`/`none` are vacuously true on
-/// an empty array, and `count` matches `0` on a missing root — those
-/// can fire with the family absent, so they contribute no gate.
+/// `exists`/`each` need a witness; `none` holds of an empty list and
+/// `count` matches `0` on a missing root, so those contribute no gate, nor
+/// does `all`.
 fn quantifier_is_presence_requiring(q: &Quantifier) -> bool {
     match q {
         Quantifier::Exists(_) | Quantifier::Each(_) => true,
@@ -947,13 +961,24 @@ fn validate_root_field_paths(p: &Predicate) -> Result<(), CompileError> {
 /// Every fact path a rule may name, as `generate_schema` writes them from
 /// the facts types: a block per root (`@StatementFacts`, then each list's
 /// element type) and a line per path, ending ` >Type` for a list of
-/// objects, ` *` where the fields below are not known and ` =Type` for a
+/// objects, ` ?>Type` for one that may be absent without being empty, ` *`
+/// where the fields below are not known and ` =Type` for a
 /// value, or a list of values, of a closed set; then a block per closed
 /// set (`%Type`) listing its values, one per line.
 const FACT_PATHS: &str = include_str!("fact_paths.txt");
 
 /// The root of a statement's facts in [`FACT_PATHS`].
 const FACTS_ROOT: &str = "StatementFacts";
+
+/// What the absence of a list says, where what holds it is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Absence {
+    /// The facts leave the list out because it is empty.
+    Empty,
+    /// The list is not known, or does not apply: nothing is said of its
+    /// elements.
+    NotSaid,
+}
 
 /// What a path in [`FACT_PATHS`] leads to.
 #[derive(Debug, Clone, Copy)]
@@ -962,8 +987,9 @@ enum PathTo {
     Value,
     /// A value, or a list of values, each one of the named closed set's.
     OneOf(&'static str),
-    /// A list of objects, each read under the named root.
-    Elements(&'static str),
+    /// A list of objects, each read under the named root, and what its
+    /// absence says.
+    Elements(&'static str, Absence),
     /// Something whose fields are not known.
     Open,
 }
@@ -1041,11 +1067,18 @@ fn fact_paths() -> &'static FactTable {
                 None => continue,
             };
             let (path, to) = match line.split_once(' ') {
-                Some((path, end)) => match (end.strip_prefix('>'), end.strip_prefix('=')) {
-                    (Some(element), _) => (path, PathTo::Elements(element)),
-                    (None, Some(set)) => (path, PathTo::OneOf(set)),
-                    (None, None) => (path, PathTo::Open),
-                },
+                Some((path, end)) => {
+                    let to = if let Some(element) = end.strip_prefix('>') {
+                        PathTo::Elements(element, Absence::Empty)
+                    } else if let Some(element) = end.strip_prefix("?>") {
+                        PathTo::Elements(element, Absence::NotSaid)
+                    } else if let Some(set) = end.strip_prefix('=') {
+                        PathTo::OneOf(set)
+                    } else {
+                        PathTo::Open
+                    };
+                    (path, to)
+                }
                 None => (line, PathTo::Value),
             };
             let entry = table.roots.entry(root).or_default();
@@ -1077,7 +1110,7 @@ pub enum PathProblem {
 /// Where a valid path leads: the root a quantifier's body is read under,
 /// the closed set its values are of, or neither.
 enum PathEnd {
-    Elements(&'static str),
+    Elements(&'static str, Absence),
     OneOf(&'static str),
     Other,
 }
@@ -1101,7 +1134,7 @@ fn resolve_fact_path(
         match segment {
             FieldName::Index(index) => {
                 match here {
-                    Some(PathTo::Elements(element)) => {
+                    Some(PathTo::Elements(element, _)) => {
                         root = element;
                         at.clear();
                     }
@@ -1116,7 +1149,7 @@ fn resolve_fact_path(
             FieldName::Named(name) => {
                 match here {
                     Some(PathTo::Open) => return Ok(PathEnd::Other),
-                    Some(PathTo::Elements(_)) => {
+                    Some(PathTo::Elements(..)) => {
                         return Err(PathProblem::ThroughList { list: walked });
                     }
                     Some(PathTo::Value) | Some(PathTo::OneOf(_)) | None => {}
@@ -1145,7 +1178,7 @@ fn resolve_fact_path(
         .get(root)
         .and_then(|paths| paths.paths.get(at.as_str()).copied());
     Ok(match end {
-        Some(PathTo::Elements(element)) => PathEnd::Elements(element),
+        Some(PathTo::Elements(element, absence)) => PathEnd::Elements(element, absence),
         Some(PathTo::OneOf(set)) => PathEnd::OneOf(set),
         Some(PathTo::Value) | Some(PathTo::Open) | None => PathEnd::Other,
     })
@@ -1180,15 +1213,15 @@ fn check_closed_set_values(path: String, op: &ScalarOp, set: &str) -> Result<(),
         | ScalarOp::Range { .. } => return Ok(()),
     };
     for literal in literals {
-        let PredicateLiteral::String(value) = literal else {
+        let Some(name) = compared_name(literal) else {
             continue;
         };
-        if !values.contains(&value.as_str()) {
+        if !values.contains(&name.as_ref()) {
             return Err(CompileError::ValueNotInSet {
                 path,
-                value: value.clone(),
+                suggestion: nearest_name(&name, values).map(str::to_string),
+                value: name.into_owned(),
                 set: set.to_string(),
-                suggestion: nearest_name(value, values).map(str::to_string),
             });
         }
     }
@@ -1220,7 +1253,7 @@ fn validate_fact_paths(p: &Predicate, root: &'static str, shown: &str) -> Result
         Predicate::Scalar(s) => {
             match check(&s.path)? {
                 PathEnd::OneOf(set) => check_closed_set_values(named(&s.path), &s.op, set)?,
-                PathEnd::Elements(_) | PathEnd::Other => {}
+                PathEnd::Elements(..) | PathEnd::Other => {}
             }
             s.op.compared_field()
                 .map_or(Ok(()), |field| check(field).map(|_| ()))
@@ -1235,7 +1268,9 @@ fn validate_fact_paths(p: &Predicate, root: &'static str, shown: &str) -> Result
                 Quantifier::Count(_) => return Ok(()),
             };
             match end {
-                PathEnd::Elements(element) => validate_fact_paths(body, element, &named(&r.path)),
+                PathEnd::Elements(element, _) => {
+                    validate_fact_paths(body, element, &named(&r.path))
+                }
                 PathEnd::OneOf(_) | PathEnd::Other => Ok(()),
             }
         }
@@ -1285,6 +1320,7 @@ enum Evaluator {
     /// A quantifier match with its body built once.
     Relational {
         path: FieldPath,
+        absence: Absence,
         quantified: Quantified,
     },
 }
@@ -1299,21 +1335,27 @@ enum Quantified {
     Count(NumericOp),
 }
 
-fn build_evaluator(p: &Predicate, table: &ValueLists) -> Result<Evaluator, CompileError> {
+/// The evaluator of `p`, read under `root` ([`FACT_PATHS`]); `None` where its
+/// paths are not the facts'.
+fn build_evaluator(
+    p: &Predicate,
+    table: &ValueLists,
+    root: Option<&'static str>,
+) -> Result<Evaluator, CompileError> {
     Ok(match p {
         Predicate::AllOf(parts) => Evaluator::AllOf(
             parts
                 .iter()
-                .map(|part| build_evaluator(part, table))
+                .map(|part| build_evaluator(part, table, root))
                 .collect::<Result<Vec<_>, _>>()?,
         ),
         Predicate::AnyOf(parts) => Evaluator::AnyOf(
             parts
                 .iter()
-                .map(|part| build_evaluator(part, table))
+                .map(|part| build_evaluator(part, table, root))
                 .collect::<Result<Vec<_>, _>>()?,
         ),
-        Predicate::Not(inner) => Evaluator::Not(Box::new(build_evaluator(inner, table)?)),
+        Predicate::Not(inner) => Evaluator::Not(Box::new(build_evaluator(inner, table, root)?)),
         Predicate::Scalar(s) => match &s.op {
             ScalarOp::InList(refs) | ScalarOp::NotInList(refs) => Evaluator::List {
                 scalar: s.clone(),
@@ -1346,22 +1388,27 @@ fn build_evaluator(p: &Predicate, table: &ValueLists) -> Result<Evaluator, Compi
             | ScalarOp::IsNull(_)
             | ScalarOp::Range { .. } => Evaluator::Scalar(s.clone()),
         },
-        Predicate::Relational(r) => Evaluator::Relational {
-            path: r.path.clone(),
-            quantified: match &r.quantifier {
-                Quantifier::Exists(inner) => {
-                    Quantified::Exists(Box::new(build_evaluator(inner, table)?))
+        Predicate::Relational(r) => {
+            let end = root.map(|root| resolve_fact_path(root, &r.path, ""));
+            let (element, absence) = match end {
+                Some(Ok(PathEnd::Elements(element, absence))) => (Some(element), absence),
+                Some(Ok(PathEnd::OneOf(_) | PathEnd::Other) | Err(_)) | None => {
+                    (None, Absence::NotSaid)
                 }
-                Quantifier::All(inner) => Quantified::All(Box::new(build_evaluator(inner, table)?)),
-                Quantifier::None(inner) => {
-                    Quantified::None(Box::new(build_evaluator(inner, table)?))
-                }
-                Quantifier::Each(inner) => {
-                    Quantified::Each(Box::new(build_evaluator(inner, table)?))
-                }
-                Quantifier::Count(op) => Quantified::Count(*op),
-            },
-        },
+            };
+            let body = |inner| build_evaluator(inner, table, element).map(Box::new);
+            Evaluator::Relational {
+                path: r.path.clone(),
+                absence,
+                quantified: match &r.quantifier {
+                    Quantifier::Exists(inner) => Quantified::Exists(body(inner)?),
+                    Quantifier::All(inner) => Quantified::All(body(inner)?),
+                    Quantifier::None(inner) => Quantified::None(body(inner)?),
+                    Quantifier::Each(inner) => Quantified::Each(body(inner)?),
+                    Quantifier::Count(op) => Quantified::Count(*op),
+                },
+            }
+        }
     })
 }
 
@@ -1494,8 +1541,13 @@ fn evaluate_node<'v>(
         }
         Evaluator::Scalar(s) => evaluate_scalar(s, &[], value, prefix, trace),
         Evaluator::List { scalar, lists } => evaluate_scalar(scalar, lists, value, prefix, trace),
-        Evaluator::Relational { path, quantified } => {
-            evaluate_relational(path, quantified, value, witnesses, prefix, trace)
+        Evaluator::Relational {
+            path,
+            absence,
+            quantified,
+        } => {
+            let found = find_list(value, path, *absence);
+            evaluate_relational(path, found, quantified, witnesses, prefix, trace)
         }
     }
 }
@@ -1536,7 +1588,7 @@ fn evaluate_scalar(
     prefix: Prefix<'_>,
     mut trace: Option<&mut ExplainTrace>,
 ) -> bool {
-    let resolved = resolve_path(root, &s.path).map(FactValue::value);
+    let resolved = resolve_path(root, &s.path.segments).map(FactValue::value);
     // The composed path string is only ever read inside the explain
     // trace branches below; scalars never emit witnesses. Build it
     // lazily so the hot path (`trace: None`) skips the allocation —
@@ -1606,7 +1658,10 @@ fn evaluate_scalar(
             }
         }
         (ScalarOp::AllInField(field), left) => {
-            pass = all_in(*left, resolve_path(root, field).map(FactValue::value));
+            pass = all_in(
+                *left,
+                resolve_path(root, &field.segments).map(FactValue::value),
+            );
             if let Some(t) = trace.as_deref_mut() {
                 let actual = left.map_or_else(|| "absent".to_string(), |v| t.render_actual(v));
                 if pass {
@@ -1629,10 +1684,19 @@ fn evaluate_scalar(
                 }
             }
         }
-        (_, None) => {
-            pass = false;
+        (op, None) => {
+            pass = !scalar_is_presence_requiring(op);
             if let Some(t) = trace.as_deref_mut() {
-                t.record_unmatched(&scalar_path(), UnmatchReason::PathNotResolved);
+                match pass {
+                    true => t.record_matched(
+                        &scalar_path(),
+                        MatchReason::ScalarOk {
+                            op: op_name,
+                            actual: "absent".to_string(),
+                        },
+                    ),
+                    false => t.record_unmatched(&scalar_path(), UnmatchReason::PathNotResolved),
+                }
             }
         }
         (op, Some(v)) => {
@@ -1872,15 +1936,53 @@ fn render_literal_for_trace(lit: &PredicateLiteral) -> String {
 // Relational evaluation.
 // ─────────────────────────────────────────────────────────────────────
 
+/// What a quantifier finds at its path.
+enum Found<I> {
+    /// A list, with its items.
+    Items(I),
+    /// No list, which is as good as the empty one.
+    Empty,
+    /// A value that is no list.
+    NotAList,
+    /// Nothing, which says nothing of the list's elements.
+    Absent,
+}
+
+/// What `root` holds at `path`, a list whose absence says `absence` where
+/// what holds it is there.
+fn find_list<'v>(
+    root: FactValue<'v>,
+    path: &FieldPath,
+    absence: Absence,
+) -> Found<impl ExactSizeIterator<Item = FactValue<'v>>> {
+    let Some(value) = resolve_path(root, &path.segments) else {
+        let holder = path
+            .segments
+            .split_last()
+            .and_then(|(_, holder)| resolve_path(root, holder));
+        return match (
+            absence,
+            holder.is_some_and(|holder| holder.value().is_object()),
+        ) {
+            (Absence::Empty, true) => Found::Empty,
+            (Absence::Empty, false) | (Absence::NotSaid, true | false) => Found::Absent,
+        };
+    };
+    match value.items() {
+        Some(items) => Found::Items(items),
+        None => Found::NotAList,
+    }
+}
+
+/// Whether `quantified` holds of what is `found` at `path`.
 fn evaluate_relational<'v>(
     path: &FieldPath,
+    found: Found<impl ExactSizeIterator<Item = FactValue<'v>>>,
     quantified: &Quantified,
-    root: FactValue<'v>,
     witnesses: &mut Vec<WitnessCandidate<'v>>,
     prefix: Prefix<'_>,
-    mut trace: Option<&mut ExplainTrace>,
+    trace: Option<&mut ExplainTrace>,
 ) -> bool {
-    let resolved = resolve_path(root, path);
     let field = Prefix::Field(&prefix, path);
     // Read only by explain-trace entries: the hot path renders no path.
     let path_text = if trace.is_some() {
@@ -1888,48 +1990,53 @@ fn evaluate_relational<'v>(
     } else {
         String::new()
     };
-    let items = match resolved.map(FactValue::items) {
-        Some(Some(items)) => items,
-        Some(None) => {
-            // Path resolves but isn't an array. `count: { eq: 0 }` on a
-            // non-array still falls through to the array-shape check
-            // below — treat as zero-length collection for count only.
-            if let Quantified::Count(op) = quantified {
-                let pass = numeric_match(op, 0);
-                if let Some(t) = trace.as_deref_mut() {
-                    if pass {
-                        t.record_matched(&path_text, MatchReason::CountOk { actual: 0 });
-                    } else {
-                        t.record_unmatched(&path_text, UnmatchReason::CountMismatch { actual: 0 });
-                    }
-                }
-                return pass;
-            }
-            if let Some(t) = trace.as_deref_mut() {
-                t.record_unmatched(&path_text, UnmatchReason::NotAnArray);
-            }
-            return false;
+    let (is_empty, no_list) = match found {
+        Found::Items(items) => {
+            return evaluate_items(items, quantified, witnesses, field, &path_text, trace)
         }
-        None => {
-            // Missing path. `count: { eq: 0 }` still meaningful.
-            if let Quantified::Count(op) = quantified {
-                let pass = numeric_match(op, 0);
-                if let Some(t) = trace.as_deref_mut() {
-                    if pass {
-                        t.record_matched(&path_text, MatchReason::CountOk { actual: 0 });
-                    } else {
-                        t.record_unmatched(&path_text, UnmatchReason::CountMismatch { actual: 0 });
-                    }
-                }
-                return pass;
-            }
-            if let Some(t) = trace.as_deref_mut() {
-                t.record_unmatched(&path_text, UnmatchReason::PathNotResolved);
-            }
-            return false;
-        }
+        Found::Empty => (true, UnmatchReason::PathNotResolved),
+        Found::Absent => (false, UnmatchReason::PathNotResolved),
+        Found::NotAList => (false, UnmatchReason::NotAnArray),
     };
+    match quantified {
+        // `count: { eq: 0 }` holds where there is no list at all.
+        Quantified::Count(op) => {
+            let pass = numeric_match(op, 0);
+            if let Some(t) = trace {
+                if pass {
+                    t.record_matched(&path_text, MatchReason::CountOk { actual: 0 });
+                } else {
+                    t.record_unmatched(&path_text, UnmatchReason::CountMismatch { actual: 0 });
+                }
+            }
+            pass
+        }
+        Quantified::None(_) if is_empty => {
+            if let Some(t) = trace {
+                let total_candidates = 0;
+                t.record_matched(&path_text, MatchReason::NonePass { total_candidates });
+            }
+            true
+        }
+        Quantified::None(_) | Quantified::Exists(_) | Quantified::All(_) | Quantified::Each(_) => {
+            if let Some(t) = trace {
+                t.record_unmatched(&path_text, no_list);
+            }
+            false
+        }
+    }
+}
 
+/// Whether `quantified` holds of the `items` of the list at `field`, whose
+/// path is `path_text`.
+fn evaluate_items<'v>(
+    items: impl ExactSizeIterator<Item = FactValue<'v>>,
+    quantified: &Quantified,
+    witnesses: &mut Vec<WitnessCandidate<'v>>,
+    field: Prefix<'_>,
+    path_text: &str,
+    mut trace: Option<&mut ExplainTrace>,
+) -> bool {
     let total = items.len();
     match quantified {
         Quantified::Exists(inner_eval) => {
@@ -1951,7 +2058,7 @@ fn evaluate_relational<'v>(
                     witnesses.extend(local);
                     if let Some(t) = trace.as_deref_mut() {
                         t.record_matched(
-                            &path_text,
+                            path_text,
                             MatchReason::ExistsWitness {
                                 witness_index: i,
                                 total_candidates: total,
@@ -1963,7 +2070,7 @@ fn evaluate_relational<'v>(
             }
             if let Some(t) = trace.as_deref_mut() {
                 t.record_unmatched(
-                    &path_text,
+                    path_text,
                     UnmatchReason::ExistsNoWitness {
                         total_candidates: total,
                     },
@@ -1984,7 +2091,7 @@ fn evaluate_relational<'v>(
             // express vacuous-on-empty.
             if total == 0 {
                 if let Some(t) = trace.as_deref_mut() {
-                    t.record_unmatched(&path_text, UnmatchReason::AllEmpty);
+                    t.record_unmatched(path_text, UnmatchReason::AllEmpty);
                 }
                 return false;
             }
@@ -1999,7 +2106,7 @@ fn evaluate_relational<'v>(
                 ) {
                     if let Some(t) = trace.as_deref_mut() {
                         t.record_unmatched(
-                            &path_text,
+                            path_text,
                             UnmatchReason::AllViolator {
                                 violator_index: i,
                                 total_candidates: total,
@@ -2012,7 +2119,7 @@ fn evaluate_relational<'v>(
             }
             if let Some(t) = trace.as_deref_mut() {
                 t.record_matched(
-                    &path_text,
+                    path_text,
                     MatchReason::AllPass {
                         total_candidates: total,
                     },
@@ -2032,7 +2139,7 @@ fn evaluate_relational<'v>(
                 ) {
                     if let Some(t) = trace.as_deref_mut() {
                         t.record_unmatched(
-                            &path_text,
+                            path_text,
                             UnmatchReason::NoneWitnessPresent {
                                 witness_index: i,
                                 total_candidates: total,
@@ -2044,7 +2151,7 @@ fn evaluate_relational<'v>(
             }
             if let Some(t) = trace.as_deref_mut() {
                 t.record_matched(
-                    &path_text,
+                    path_text,
                     MatchReason::NonePass {
                         total_candidates: total,
                     },
@@ -2084,7 +2191,7 @@ fn evaluate_relational<'v>(
             if let Some(t) = trace.as_deref_mut() {
                 if any {
                     t.record_matched(
-                        &path_text,
+                        path_text,
                         MatchReason::EachPass {
                             witness_count,
                             total_candidates: total,
@@ -2092,7 +2199,7 @@ fn evaluate_relational<'v>(
                     );
                 } else {
                     t.record_unmatched(
-                        &path_text,
+                        path_text,
                         UnmatchReason::EachNoWitness {
                             total_candidates: total,
                         },
@@ -2106,9 +2213,9 @@ fn evaluate_relational<'v>(
             let pass = numeric_match(op, actual);
             if let Some(t) = trace {
                 if pass {
-                    t.record_matched(&path_text, MatchReason::CountOk { actual });
+                    t.record_matched(path_text, MatchReason::CountOk { actual });
                 } else {
-                    t.record_unmatched(&path_text, UnmatchReason::CountMismatch { actual });
+                    t.record_unmatched(path_text, UnmatchReason::CountMismatch { actual });
                 }
             }
             pass
@@ -2120,13 +2227,11 @@ fn evaluate_relational<'v>(
 // Path resolution.
 // ─────────────────────────────────────────────────────────────────────
 
-fn resolve_path<'a>(root: FactValue<'a>, path: &FieldPath) -> Option<FactValue<'a>> {
-    path.segments
-        .iter()
-        .try_fold(root, |current, seg| match seg {
-            FieldName::Named(name) => current.field(name),
-            FieldName::Index(i) => current.item(*i as usize),
-        })
+fn resolve_path<'a>(root: FactValue<'a>, path: &[FieldName]) -> Option<FactValue<'a>> {
+    path.iter().try_fold(root, |current, seg| match seg {
+        FieldName::Named(name) => current.field(name),
+        FieldName::Index(i) => current.item(*i as usize),
+    })
 }
 
 fn compose_path(prefix: &str, path: &FieldPath) -> String {
@@ -2293,7 +2398,10 @@ fn literal_as_f64(lit: &PredicateLiteral) -> Option<f64> {
     match lit {
         PredicateLiteral::Integer(i) => Some(*i as f64),
         PredicateLiteral::Float(f) => Some(*f),
-        _ => None,
+        PredicateLiteral::Bool(_)
+        | PredicateLiteral::String(_)
+        | PredicateLiteral::Null
+        | PredicateLiteral::Typed(_) => None,
     }
 }
 
@@ -2310,7 +2418,11 @@ fn value_as_str(v: &Value) -> Option<&str> {
 fn literal_as_str(lit: &PredicateLiteral) -> Option<&str> {
     match lit {
         PredicateLiteral::String(s) => Some(s.as_str()),
-        _ => None,
+        PredicateLiteral::Bool(_)
+        | PredicateLiteral::Integer(_)
+        | PredicateLiteral::Float(_)
+        | PredicateLiteral::Null
+        | PredicateLiteral::Typed(_) => None,
     }
 }
 

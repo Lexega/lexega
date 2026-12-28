@@ -470,52 +470,40 @@ impl VariableContext {
                 };
                 continue;
             }
-            if section == IniSection::BeforeAny {
-                return Err(format!(
-                    "line {number}: '{trimmed}' comes before any [section]"
-                ));
-            }
-            let read_here = matches!(section, IniSection::Variables | IniSection::Options);
-            let Some(at) = trimmed.find(['=', ':']) else {
-                if read_here {
+            match section {
+                IniSection::BeforeAny => {
                     return Err(format!(
-                        "line {number}: '{trimmed}' is neither a [section], a key = value pair nor a comment"
+                        "line {number}: '{trimmed}' comes before any [section]"
                     ));
                 }
-                continue;
-            };
-            let (key, value) = (trimmed[..at].trim(), &trimmed[at + 1..]);
-            if key.is_empty() {
-                if read_here {
-                    return Err(format!("line {number}: '{trimmed}' has no key"));
+                IniSection::Variables => {
+                    let (key, value) = ini_pair(number, trimmed)?;
+                    let (value, quoted) = strip_ini_quotes(strip_inline_comment(value).trim());
+                    // Explicitly quoted → literal string; bare → JSON-coerce (numbers /
+                    // bools) to match `--var`, falling back to a string.
+                    let parsed = if quoted {
+                        Value::String(value.to_string())
+                    } else {
+                        serde_json::from_str(value)
+                            .unwrap_or_else(|_| Value::String(value.to_string()))
+                    };
+                    pending.push((key.to_ascii_lowercase(), parsed));
                 }
-                continue;
-            }
-            if section == IniSection::Options {
-                // Honor an explicit `variable_substitution = false`.
-                if key.eq_ignore_ascii_case("variable_substitution") {
-                    let (v, _) = strip_ini_quotes(strip_inline_comment(value).trim());
-                    if matches!(
-                        v.to_ascii_lowercase().as_str(),
-                        "false" | "0" | "off" | "no"
-                    ) {
-                        substitution_disabled = true;
+                IniSection::Options => {
+                    let (key, value) = ini_pair(number, trimmed)?;
+                    // Honor an explicit `variable_substitution = false`.
+                    if key.eq_ignore_ascii_case("variable_substitution") {
+                        let (v, _) = strip_ini_quotes(strip_inline_comment(value).trim());
+                        if matches!(
+                            v.to_ascii_lowercase().as_str(),
+                            "false" | "0" | "off" | "no"
+                        ) {
+                            substitution_disabled = true;
+                        }
                     }
                 }
-                continue;
+                IniSection::Other => {}
             }
-            if section != IniSection::Variables {
-                continue;
-            }
-            let (value, quoted) = strip_ini_quotes(strip_inline_comment(value).trim());
-            // Explicitly quoted → literal string; bare → JSON-coerce (numbers /
-            // bools) to match `--var`, falling back to a string.
-            let parsed = if quoted {
-                Value::String(value.to_string())
-            } else {
-                serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()))
-            };
-            pending.push((key.to_ascii_lowercase(), parsed));
         }
         if !saw_variables {
             return Ok(SnowsqlConfigRead::NoVariablesSection);
@@ -680,6 +668,21 @@ fn strip_inline_comment(s: &str) -> &str {
         i += 1;
     }
     s
+}
+
+/// The key and the value of `line`, line `number` of a SnowSQL config: the
+/// key trimmed, the value as written.
+fn ini_pair(number: usize, line: &str) -> Result<(&str, &str), String> {
+    let Some(at) = line.find(['=', ':']) else {
+        return Err(format!(
+            "line {number}: '{line}' is neither a [section], a key = value pair nor a comment"
+        ));
+    };
+    let (key, value) = (line[..at].trim(), &line[at + 1..]);
+    if key.is_empty() {
+        return Err(format!("line {number}: '{line}' has no key"));
+    }
+    Ok((key, value))
 }
 
 /// Strip one layer of matching surrounding single/double quotes. Returns the

@@ -857,7 +857,7 @@ impl<'a> Parser<'a> {
     pub(crate) fn parse_projection_items(
         &mut self,
     ) -> crate::error::ParseResult<Option<Vec<crate::ast::ProjectionItem>>> {
-        use crate::ast::{JinjaBlockKind, ProjectionItem};
+        use crate::ast::ProjectionItem;
 
         let mut items: Vec<ProjectionItem> = Vec::new();
 
@@ -893,67 +893,60 @@ impl<'a> Parser<'a> {
             // This must come BEFORE collect_leading_inline_fragments() to prevent
             // multi-line Jinja blocks from being incorrectly parsed as inline fragments
             if let Some(kind) = self.peek_jinja_block_kind() {
-                match kind {
-                    JinjaBlockKind::If | JinjaBlockKind::For => {
-                        // Check if this Jinja block contains statement fragment keywords (FROM, WHERE, JOIN, etc.)
-                        // If so, stop projection parsing - this is a statement fragment, not a projection item
-                        if self.peek_jinja_block_is_statement_fragment() {
-                            break;
-                        }
+                if kind.wraps_sql() {
+                    // Check if this Jinja block contains statement fragment keywords (FROM, WHERE, JOIN, etc.)
+                    // If so, stop projection parsing - this is a statement fragment, not a projection item
+                    if self.peek_jinja_block_is_statement_fragment() {
+                        break;
+                    }
 
-                        // Parse complete Jinja block at projection level
-                        if let Some(block) = self.parse_jinja_block(kind) {
-                            // Check for optional alias after the block
-                            // NOTE: parse_optional_alias will NOT consume identifiers that look like
-                            // the start of a new projection item (e.g., "o.updated_at" or "col,")
-                            let alias = self.parse_optional_alias();
+                    // Parse complete Jinja block at projection level
+                    if let Some(block) = self.parse_jinja_block(kind) {
+                        // Check for optional alias after the block
+                        // NOTE: parse_optional_alias will NOT consume identifiers that look like
+                        // the start of a new projection item (e.g., "o.updated_at" or "col,")
+                        let alias = self.parse_optional_alias();
 
-                            // Collect trailing inline fragments (e.g., {% if not loop.last %},{% endif %})
-                            // This captures comma-wrapper patterns that follow the block
-                            let InlineFragmentCollection {
-                                fragments: trailing_inline_fragments,
-                            } = self.collect_trailing_inline_fragments();
+                        // Collect trailing inline fragments (e.g., {% if not loop.last %},{% endif %})
+                        // This captures comma-wrapper patterns that follow the block
+                        let InlineFragmentCollection {
+                            fragments: trailing_inline_fragments,
+                        } = self.collect_trailing_inline_fragments();
 
-                            // Check for comma after block (only if no trailing inline fragments captured it)
-                            let has_comma = if trailing_inline_fragments.is_empty() {
-                                if let Some(next) = self.peek() {
-                                    if matches!(
-                                        next.kind,
-                                        TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                                    ) {
-                                        self.advance(); // Consume the comma
-                                        true
-                                    } else {
-                                        false
-                                    }
+                        // Check for comma after block (only if no trailing inline fragments captured it)
+                        let has_comma = if trailing_inline_fragments.is_empty() {
+                            if let Some(next) = self.peek() {
+                                if matches!(
+                                    next.kind,
+                                    TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+                                ) {
+                                    self.advance(); // Consume the comma
+                                    true
                                 } else {
                                     false
                                 }
                             } else {
                                 false
-                            };
-
-                            items.push(ProjectionItem {
-                                node_id: self.id_gen.next(),
-                                kind: crate::ast::ProjectionItemKind::JinjaBlock(block),
-                                has_trailing_comma: has_comma,
-                                prefix_inline_fragments: Vec::new(), // No prefix fragments for statement-level blocks
-                                suffix_inline_fragments: trailing_inline_fragments,
-                                alias,
-                            });
-
-                            continue;
+                            }
                         } else {
-                            return Ok(None);
-                        }
+                            false
+                        };
+
+                        items.push(ProjectionItem {
+                            node_id: self.id_gen.next(),
+                            kind: crate::ast::ProjectionItemKind::JinjaBlock(block),
+                            has_trailing_comma: has_comma,
+                            prefix_inline_fragments: Vec::new(), // No prefix fragments for statement-level blocks
+                            suffix_inline_fragments: trailing_inline_fragments,
+                            alias,
+                        });
+
+                        continue;
+                    } else {
+                        return Ok(None);
                     }
-                    // {% endif %}, {% endfor %}, {% else %}, {% elif %} should not appear here (they close/branch blocks)
-                    JinjaBlockKind::EndIf
-                    | JinjaBlockKind::EndFor
-                    | JinjaBlockKind::Else
-                    | JinjaBlockKind::Elif => break,
-                    // {% set %} - fall through to regular parsing
-                    _ => {}
+                } else if kind.ends_sql() {
+                    break;
                 }
             }
 
@@ -1095,7 +1088,7 @@ impl<'a> Parser<'a> {
                 // These blocks can appear in projections without a preceding comma
                 // Example: SELECT id {% for col in cols %}, {{col}}{% endfor %} FROM t
                 if let Some(kind) = self.peek_jinja_block_kind() {
-                    if matches!(kind, JinjaBlockKind::If | JinjaBlockKind::For) {
+                    if kind.wraps_sql() {
                         // Continue to next iteration to parse the Jinja block
                         continue;
                     }
@@ -1374,7 +1367,7 @@ impl<'a> Parser<'a> {
     fn parse_single_projection_item_in_block(
         &mut self,
     ) -> crate::error::ParseResult<Option<crate::ast::ProjectionItem>> {
-        use crate::ast::{JinjaBlockKind, ProjectionItem, ProjectionItemKind};
+        use crate::ast::{ProjectionItem, ProjectionItemKind};
 
         // First, collect any leading Jinja comments {# ... #}
         // These get attached to the next item, just like in parse_projection_items
@@ -1390,48 +1383,44 @@ impl<'a> Parser<'a> {
 
         // Check if this is a Jinja control block starter (nested block)
         if let Some(kind) = self.peek_jinja_block_kind() {
-            match kind {
-                JinjaBlockKind::If | JinjaBlockKind::For => {
-                    if let Some(block) = self.parse_jinja_block(kind) {
-                        // After nested block, check for trailing Jinja comma pattern
-                        let InlineFragmentCollection {
-                            fragments: trailing_inline_fragments,
-                        } = self.collect_trailing_inline_fragments();
+            if kind.wraps_sql() {
+                if let Some(block) = self.parse_jinja_block(kind) {
+                    // After nested block, check for trailing Jinja comma pattern
+                    let InlineFragmentCollection {
+                        fragments: trailing_inline_fragments,
+                    } = self.collect_trailing_inline_fragments();
 
-                        // Check for plain comma only if no trailing jinja
-                        let has_comma = if trailing_inline_fragments.is_empty() {
-                            if let Some(next) = self.peek() {
-                                matches!(
-                                    next.kind,
-                                    TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                                )
-                            } else {
-                                false
-                            }
+                    // Check for plain comma only if no trailing jinja
+                    let has_comma = if trailing_inline_fragments.is_empty() {
+                        if let Some(next) = self.peek() {
+                            matches!(
+                                next.kind,
+                                TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+                            )
                         } else {
                             false
-                        };
-
-                        if has_comma {
-                            self.advance();
                         }
+                    } else {
+                        false
+                    };
 
-                        return Ok(Some(ProjectionItem {
-                            node_id: self.id_gen.next(),
-                            kind: ProjectionItemKind::JinjaBlock(block),
-                            has_trailing_comma: has_comma,
-                            prefix_inline_fragments: prefix_inline_fragments.clone(),
-                            suffix_inline_fragments: trailing_inline_fragments,
-                            alias: None, // Blocks inside blocks don't have aliases
-                        }));
+                    if has_comma {
+                        self.advance();
                     }
-                    return Ok(None);
+
+                    return Ok(Some(ProjectionItem {
+                        node_id: self.id_gen.next(),
+                        kind: ProjectionItemKind::JinjaBlock(block),
+                        has_trailing_comma: has_comma,
+                        prefix_inline_fragments: prefix_inline_fragments.clone(),
+                        suffix_inline_fragments: trailing_inline_fragments,
+                        alias: None, // Blocks inside blocks don't have aliases
+                    }));
                 }
-                // Stop at closing delimiters - they terminate the projection list
-                JinjaBlockKind::EndIf | JinjaBlockKind::EndFor => {
-                    return Ok(None);
-                }
-                _ => {}
+                return Ok(None);
+            } else if kind.ends_sql() {
+                // It ends the list.
+                return Ok(None);
             }
         }
 

@@ -6,8 +6,8 @@
 
 use super::*;
 use crate::ast::{
-    AstExpr, AstJoin, AstNamePart, AstNamePiece, AstObjectRef, AstSelect, AstStmt, AstTableRef,
-    AstTableSource, FromItem, FromItemKind,
+    AstExpr, AstJoin, AstNamePart, AstNamePiece, AstObjectRef, AstQuery, AstSelect, AstStmt,
+    AstTableRef, AstTableSource, FromItem, FromItemKind,
 };
 use crate::context::node_metadata::{IdentKey, TableRef};
 use crate::error::ExpectInvariant;
@@ -19,7 +19,6 @@ use crate::ir::plan::{
     ResolvedFunc, ResolvedModel, ReturningItem, ScanModifier, StarQualifier, TableSample,
 };
 use crate::ir::scalar::ScalarExpr;
-use crate::ir::schema::Unplaced;
 use crate::ir::slice_span;
 use crate::ir::strict::OpaqueReason;
 use crate::lexer::Span;
@@ -669,20 +668,23 @@ impl<'src> LowerCtx<'src> {
             .take(alias_columns.len().max(body_positions.known.len()))
             .copied()
             .collect();
-        if matches!(body_positions.rest, Unplaced::Listed(_))
-            && !self.open_references.contains(&from_item_node)
-        {
+        if body_positions.rest.is_listed() && !self.open_references.contains(&from_item_node) {
             self.unordered_references.insert(from_item_node);
         }
         self.placed_columns.insert(from_item_node, placed);
+        let (lateral, piped) = match origin {
+            DerivedOrigin::Written => (false, false),
+            DerivedOrigin::Lateral => (true, false),
+            DerivedOrigin::Piped => (false, true),
+        };
         RelPlan::DerivedTable {
             input: Box::new(inner_plan),
             alias,
             columns,
             alias_columns,
             body_columns,
-            lateral: origin == DerivedOrigin::Lateral,
-            piped: origin == DerivedOrigin::Piped,
+            lateral,
+            piped,
             node_id: from_item_node,
             span,
             hints: Vec::new(),
@@ -988,7 +990,6 @@ impl<'src> LowerCtx<'src> {
         self.pop_no_agg_frame();
         lowered?;
         let arity = rows.first().map(|r| r.len()).unwrap_or(0);
-        let mut all_named = true;
         let mut columns: Vec<ColumnId> = Vec::with_capacity(arity);
         for idx in 0..arity {
             let written = tr.alias_columns.as_ref().and_then(|names| names.get(idx));
@@ -998,16 +999,13 @@ impl<'src> LowerCtx<'src> {
                     ColumnName::Folded(self.ident_at(ident.span, kind))
                 })
                 .unwrap_or_else(|| self.values_column_name(idx));
-            all_named &= !display.is_empty();
             let column = self.alloc_tuple_col(from_item_node, values.span, display);
             if let Some(ident) = written {
                 self.allocator.name_written_at(column, ident.span);
             }
             columns.push(column);
         }
-        if all_named {
-            self.named_values.insert(from_item_node);
-        }
+        self.values_sources.insert(from_item_node);
         let alias = tr
             .alias
             .as_ref()
@@ -1173,7 +1171,7 @@ impl<'src> LowerCtx<'src> {
             let select = self.select_star_over(group);
             return self.lower_base_table_ref_subquery_branch(
                 tr,
-                &AstStmt::Select(Box::new(select)),
+                &AstStmt::Query(AstQuery::Select(Box::new(select))),
                 from_item_node,
                 lateral,
             );
@@ -1266,7 +1264,6 @@ impl<'src> LowerCtx<'src> {
             None,       // fetch_clause_span
             None,       // offset_keyword_span
             None,       // for_update
-            None,       // semicolon_token
             None,       // window_clause
         )
     }
@@ -1669,45 +1666,7 @@ impl<'src> LowerCtx<'src> {
                 })
                 .unwrap_or_default(),
             streaming: tr.stream_span,
-            index_hints: tr
-                .index_hints
-                .as_deref()
-                .into_iter()
-                .flatten()
-                .map(|hint| crate::ir::plan::IndexHint {
-                    kind: match hint.kind {
-                        crate::ast::AstIndexHintKind::Use => crate::ir::plan::IndexHintKind::Use,
-                        crate::ast::AstIndexHintKind::Force => {
-                            crate::ir::plan::IndexHintKind::Force
-                        }
-                        crate::ast::AstIndexHintKind::Ignore => {
-                            crate::ir::plan::IndexHintKind::Ignore
-                        }
-                    },
-                    scope: hint.scope.map(|(scope, _)| match scope {
-                        crate::ast::AstIndexHintScope::Join => {
-                            crate::ir::plan::IndexHintScope::Join
-                        }
-                        crate::ast::AstIndexHintScope::OrderBy => {
-                            crate::ir::plan::IndexHintScope::OrderBy
-                        }
-                        crate::ast::AstIndexHintScope::GroupBy => {
-                            crate::ir::plan::IndexHintScope::GroupBy
-                        }
-                    }),
-                    indexes: hint
-                        .index_name_spans
-                        .iter()
-                        .map(|span| {
-                            (
-                                slice_span(self.source, *span).unwrap_or("").to_string(),
-                                *span,
-                            )
-                        })
-                        .collect(),
-                    span: hint.span,
-                })
-                .collect(),
+            index_hints: self.lower_index_hints(tr),
             ..ScanModifier::default()
         };
         let scan = self.registered_scan(scan_table, scan_alias, modifier, scan_node_id, scan_span);
@@ -1871,7 +1830,7 @@ impl<'src> LowerCtx<'src> {
             returning: None,
             output,
             hints: Vec::new(),
-            target_hints: Vec::new(),
+            target_hints: Default::default(),
             node_id: receive.node_id,
             span: receive.span,
         })

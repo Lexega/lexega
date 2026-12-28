@@ -6,7 +6,9 @@ use lexega_syntax::ast::{
     AstSelectItem, AstTimeTravelClause, AstTimeTravelKind, CaseBranch, IfBranch,
     ProjectionItemKind,
 };
-use lexega_syntax::{parse_sql, parse_sql_with_dialect, parse_stmt_from_str, AstExpr, AstStmt};
+use lexega_syntax::{
+    parse_sql, parse_sql_with_dialect, parse_stmt_from_str, AstExpr, AstQuery, AstStmt,
+};
 
 // Helper to unwrap ProjectionItem to SelectItem for tests
 fn as_select_item(item: &lexega_syntax::ast::ProjectionItem) -> &AstSelectItem {
@@ -479,8 +481,8 @@ fn parse_script_ignores_leading_newlines_before_select() {
     let script = parse_sql(src).expect("failed to parse script with leading newlines");
     assert_eq!(script.stmts.len(), 1);
     match &script.stmts[0] {
-        AstStmt::Select(_) => {}
-        _ => panic!("expected SELECT to parse as AstStmt::Select"),
+        AstStmt::Query(AstQuery::Select(_)) => {}
+        _ => panic!("expected SELECT to parse as AstQuery::Select"),
     }
 }
 
@@ -1331,14 +1333,14 @@ END;
 
 #[test]
 fn parse_script_dispatches_select_and_block() {
-    // SELECT should become a single AstStmt::Select
+    // SELECT should become a single AstQuery::Select
     let src_select = "SELECT 1";
 
     let script_select = parse_sql(src_select).expect("failed to parse SELECT script");
     assert_eq!(script_select.stmts.len(), 1);
     match &script_select.stmts[0] {
-        AstStmt::Select(_) => {}
-        _ => panic!("expected SELECT to parse as AstStmt::Select"),
+        AstStmt::Query(AstQuery::Select(_)) => {}
+        _ => panic!("expected SELECT to parse as AstQuery::Select"),
     }
 
     // BEGIN ... END; should become a single AstStmt::Block
@@ -1378,7 +1380,7 @@ END;
         _ => panic!("expected first statement to be a block"),
     }
     match &script.stmts[1] {
-        AstStmt::Select(sel) => {
+        AstStmt::Query(AstQuery::Select(sel)) => {
             // Simple sanity check that the projection parsed as a literal 2.
             match &sel.projection.kind {
                 AstProjectionKind::Columns(items) => {
@@ -1411,11 +1413,11 @@ fn parse_pipe_chain_of_selects() {
         AstStmt::PipeChain { stmts, .. } => {
             assert_eq!(stmts.len(), 2);
             match &stmts[0] {
-                AstStmt::Select(_) => {}
+                AstStmt::Query(AstQuery::Select(_)) => {}
                 _ => panic!("expected first statement to be SELECT"),
             }
             match &stmts[1] {
-                AstStmt::Select(sel) => {
+                AstStmt::Query(AstQuery::Select(sel)) => {
                     assert_eq!(sel.from.len(), 1, "expected single FROM source");
                     let tbl = &sel.from[0];
                     let span = tbl.source.span();
@@ -1439,13 +1441,13 @@ fn parse_pipe_chain_three_stage_with_from_position_refs() {
             assert_eq!(stmts.len(), 3);
             // First statement: simple SELECT 1.
             match &stmts[0] {
-                AstStmt::Select(_) => {}
+                AstStmt::Query(AstQuery::Select(_)) => {}
                 _ => panic!("expected first statement to be SELECT"),
             }
             // Second and third statements: SELECT * FROM $1 / FROM $2.
             for (idx, stmt) in stmts.iter().enumerate().skip(1) {
                 let sel = match stmt {
-                    AstStmt::Select(s) => s,
+                    AstStmt::Query(AstQuery::Select(s)) => s,
                     _ => panic!("expected SELECT in pipe chain"),
                 };
                 assert_eq!(
@@ -1674,7 +1676,7 @@ fn parse_pipe_chain_with_show_and_select() {
                 _ => panic!("expected first stage to be SHOW"),
             }
             match &stmts[1] {
-                AstStmt::Select(_) => {}
+                AstStmt::Query(AstQuery::Select(_)) => {}
                 _ => panic!("expected second stage to be SELECT"),
             }
         }
@@ -1702,7 +1704,7 @@ fn parse_pipe_chain_with_truncate_and_select() {
                 _ => panic!("expected first stage to be TRUNCATE"),
             }
             match &stmts[1] {
-                AstStmt::Select(_) => {}
+                AstStmt::Query(AstQuery::Select(_)) => {}
                 _ => panic!("expected second stage to be SELECT"),
             }
         }
@@ -1718,7 +1720,7 @@ fn parse_flow_stmt_pipe_into_create_table_ctas() {
         AstStmt::PipeChain { stmts, .. } => {
             assert_eq!(stmts.len(), 2, "expected two stages in pipe chain");
             match &stmts[0] {
-                AstStmt::Select(_) => {}
+                AstStmt::Query(AstQuery::Select(_)) => {}
                 _ => panic!("expected first stage to be SELECT"),
             }
             match &stmts[1] {
@@ -1751,7 +1753,7 @@ fn parse_flow_stmt_show_pipe_chain() {
                 _ => panic!("expected first stage to be SHOW"),
             }
             match &stmts[1] {
-                AstStmt::Select(_) => {}
+                AstStmt::Query(AstQuery::Select(_)) => {}
                 _ => panic!("expected second stage to be SELECT"),
             }
         }
@@ -1779,7 +1781,7 @@ fn parse_flow_stmt_truncate_pipe_chain() {
                 _ => panic!("expected first stage to be TRUNCATE"),
             }
             match &stmts[1] {
-                AstStmt::Select(_) => {}
+                AstStmt::Query(AstQuery::Select(_)) => {}
                 _ => panic!("expected second stage to be SELECT"),
             }
         }
@@ -1795,7 +1797,7 @@ fn parse_pipe_chain_with_select_and_insert() {
         AstStmt::PipeChain { stmts, .. } => {
             assert_eq!(stmts.len(), 2, "expected two stages in pipe chain");
             match &stmts[0] {
-                AstStmt::Select(_) => {}
+                AstStmt::Query(AstQuery::Select(_)) => {}
                 _ => panic!("expected first stage to be SELECT"),
             }
             match &stmts[1] {
@@ -2096,7 +2098,7 @@ END;
             let body = &b.body;
             assert_eq!(body.len(), 1, "expected single SELECT in block body");
             match &body[0] {
-                AstStmt::Select(sel) => {
+                AstStmt::Query(AstQuery::Select(sel)) => {
                     let vars = sel
                         .into_target
                         .as_deref()
@@ -2136,7 +2138,7 @@ END;
             let body = &b.body;
             assert_eq!(body.len(), 1, "expected single SELECT in block body");
             match &body[0] {
-                AstStmt::Select(sel) => {
+                AstStmt::Query(AstQuery::Select(sel)) => {
                     let where_clause = sel.where_clause.as_ref().expect("expected WHERE clause");
                     let where_expr = &where_clause.expr;
                     match where_expr {
@@ -2186,7 +2188,7 @@ END;
             let body = &b.body;
             assert_eq!(body.len(), 1, "expected single SELECT in block body");
             match &body[0] {
-                AstStmt::Select(sel) => {
+                AstStmt::Query(AstQuery::Select(sel)) => {
                     let where_clause = sel.where_clause.as_ref().expect("expected WHERE clause");
                     let where_expr = &where_clause.expr;
                     match where_expr {
@@ -2225,7 +2227,7 @@ END;
             let body = &b.body;
             assert_eq!(body.len(), 1, "expected single SELECT in block body");
             let sel = match &body[0] {
-                AstStmt::Select(sel) => sel,
+                AstStmt::Query(AstQuery::Select(sel)) => sel,
                 _ => panic!("expected SELECT in block body"),
             };
             assert_eq!(sel.from.len(), 1, "expected single FROM source");
@@ -2256,7 +2258,7 @@ END;
             let body = &b.body;
             assert_eq!(body.len(), 1, "expected single SELECT in block body");
             let sel = match &body[0] {
-                AstStmt::Select(sel) => sel,
+                AstStmt::Query(AstQuery::Select(sel)) => sel,
                 _ => panic!("expected SELECT in block body"),
             };
             match &sel.projection.kind {
@@ -2458,7 +2460,7 @@ fn parse_create_table_ctas_variant() {
             match query_result {
                 Ok(stmt) => {
                     match stmt.as_ref() {
-                        AstStmt::Select(select) => {
+                        AstStmt::Query(AstQuery::Select(select)) => {
                             // Verify it has one projection item
                             match &select.projection.kind {
                                 AstProjectionKind::Columns(cols) => {
@@ -5838,7 +5840,7 @@ fn a_for_loop_keeps_what_it_iterates() {
             AstStmt::ExecuteImmediate { immediate_span, .. } if executes => {
                 assert!(immediate_span.is_none(), "{src}");
             }
-            AstStmt::Select(_) if !executes => {}
+            AstStmt::Query(AstQuery::Select(_)) if !executes => {}
             other => panic!("{src}: {other:?}"),
         }
         // Node ids are the script's: none is shared with the loop or its body.
@@ -5948,10 +5950,10 @@ fn perform_reads_its_query_as_a_select_and_formats_as_written() {
         for p in &found {
             assert_eq!(p.query.span(), p.span, "{src}");
             let mut first = p.query.as_ref();
-            while let AstStmt::SetSelect(set) = first {
+            while let AstQuery::Set(set) = first {
                 first = set.first.as_ref();
             }
-            let AstStmt::Select(select) = first else {
+            let AstQuery::Select(select) = first else {
                 panic!("expected a select: {first:?}");
             };
             assert_eq!(select.select_span.start, p.span.start, "{src}");
@@ -6398,7 +6400,7 @@ fn a_plpgsql_exit_or_continue_when_reads_its_condition_and_label() {
     // PL/pgSQL's INTO after FROM.
     assert!(all.iter().any(|s| matches!(
         s,
-        AstStmt::Select(select) if select.into_target.is_some()
+        AstStmt::Query(AstQuery::Select(select)) if select.into_target.is_some()
     )));
     let config = lexega_syntax::FormatterConfig {
         dialect: lexega_syntax::dialect::postgres(),

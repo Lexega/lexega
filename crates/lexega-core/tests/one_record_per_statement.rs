@@ -267,7 +267,7 @@ fn positions(sql: &str, dialect: DialectRef, rule: &str) -> Vec<(usize, usize)> 
             continue;
         }
         for evidence in &analysis.evidence {
-            if let RiskEvidence::RuleMatch {
+            if let RiskEvidence {
                 line_number: Some(line),
                 column_number: Some(column),
                 ..

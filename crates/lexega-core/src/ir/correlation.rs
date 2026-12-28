@@ -420,6 +420,38 @@ pub(crate) fn produced_columns_except(plan: &RelPlan, skipped: &RelPlan) -> Hash
     out
 }
 
+/// Whether a join of this kind and origin pairs each row of `left` with each
+/// of `right`, as no condition is written for it: a comma item that reads no
+/// column of the items before it, whatever the item is (a table, a CTE, a
+/// derived table, a function's rows). One that reads them (`, UNNEST(o.arr)`,
+/// `, LATERAL (… WHERE c.id = o.id)`) gives each row its own rows, written
+/// `LATERAL` or not.
+pub(crate) fn is_comma_product(
+    kind: crate::ir::JoinKind,
+    origin: crate::ir::JoinOrigin,
+    left: &RelPlan,
+    right: &RelPlan,
+) -> bool {
+    use crate::ir::{JoinKind, JoinOrigin};
+    let comma = match origin {
+        JoinOrigin::Comma => true,
+        JoinOrigin::Keyword | JoinOrigin::SelectListGenerator => false,
+    };
+    let unconditioned = match kind {
+        JoinKind::Cross => true,
+        JoinKind::Inner
+        | JoinKind::LeftOuter
+        | JoinKind::RightOuter
+        | JoinKind::FullOuter
+        | JoinKind::Asof
+        | JoinKind::LeftSemi
+        | JoinKind::RightSemi
+        | JoinKind::LeftAnti
+        | JoinKind::RightAnti => false,
+    };
+    comma && unconditioned && plan_referenced_columns(right).is_disjoint(&produced_columns(left))
+}
+
 /// Every column `plan` reads, in its expressions and its nested
 /// subqueries'.
 pub fn plan_referenced_columns(plan: &RelPlan) -> HashSet<ColumnId> {
@@ -433,6 +465,22 @@ pub(crate) fn expr_referenced_columns(expr: &ScalarExpr) -> HashSet<ColumnId> {
     let mut out = HashSet::new();
     ScalarRefBridge { out: &mut out }.visit_scalar_expr(expr);
     out
+}
+
+/// Add each column `expr` reads to `into`, with each column its subqueries
+/// read of an enclosing query.
+pub(crate) fn collect_reads(expr: &ScalarExpr, into: &mut HashSet<ColumnId>) {
+    struct Reads<'s>(&'s mut HashSet<ColumnId>);
+    impl<'a> super::visitor::ScalarExprVisitor<'a> for Reads<'_> {
+        fn visit_scalar_expr(&mut self, expr: &'a ScalarExpr) {
+            self.0.extend(expr.named_column());
+            super::visitor::walk_scalar_expr_standalone(self, expr);
+        }
+        fn visit_scalar_subquery(&mut self, _plan: &'a RelPlan, correlates_with: &'a [ColumnId]) {
+            self.0.extend(correlates_with.iter().copied());
+        }
+    }
+    super::visitor::ScalarExprVisitor::visit_scalar_expr(&mut Reads(into), expr);
 }
 
 /// The NodeIds of every source-position node of `plan` (not of its
@@ -589,14 +637,7 @@ struct ReferencedColumns<'a> {
 
 impl<'a, 'p> RelPlanVisitor<'p> for ReferencedColumns<'a> {
     fn visit_scalar_expr(&mut self, expr: &'p ScalarExpr) {
-        match expr {
-            ScalarExpr::Column { column, .. }
-            | ScalarExpr::OuterRef { column, .. }
-            | ScalarExpr::PatternVarRef { column, .. } => {
-                self.out.insert(*column);
-            }
-            _ => {}
-        }
+        self.out.extend(expr.named_column());
         // Walk children: scalar substructure plus any nested subquery
         // plans (which route through `visit_subquery` below).
         let mut bridge = ScalarRefBridge { out: self.out };
@@ -621,14 +662,7 @@ struct ScalarRefBridge<'a> {
 
 impl<'a, 'p> ScalarExprVisitor<'p> for ScalarRefBridge<'a> {
     fn visit_scalar_expr(&mut self, expr: &'p ScalarExpr) {
-        match expr {
-            ScalarExpr::Column { column, .. }
-            | ScalarExpr::OuterRef { column, .. }
-            | ScalarExpr::PatternVarRef { column, .. } => {
-                self.out.insert(*column);
-            }
-            _ => {}
-        }
+        self.out.extend(expr.named_column());
         super::visitor::walk_scalar_expr_standalone(self, expr);
     }
 

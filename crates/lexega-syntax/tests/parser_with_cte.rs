@@ -3,7 +3,7 @@
 
 // WITH clause (Common Table Expressions) tests
 // Based on https://docs.snowflake.com/en/sql-reference/constructs/with
-use lexega_syntax::ast::{AstStmt, CteItem};
+use lexega_syntax::ast::{AstQuery, AstStmt, CteItem};
 use lexega_syntax::parse_sql;
 
 #[test]
@@ -21,7 +21,7 @@ SELECT album_name FROM albums_1976 ORDER BY album_name;
 
     if let Ok(script) = script {
         assert_eq!(script.stmts.len(), 1);
-        if let AstStmt::Select(select) = &script.stmts[0] {
+        if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
             let with_clause = select.with_clause.as_ref().expect("WITH clause");
             assert_eq!(with_clause.ctes.len(), 1);
             assert!(
@@ -56,7 +56,7 @@ SELECT * FROM cte1;
     assert!(script.is_ok(), "failed to parse CTE with column list");
 
     if let Ok(script) = script {
-        if let AstStmt::Select(select) = &script.stmts[0] {
+        if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
             let with_clause = select.with_clause.as_ref().expect("WITH clause");
             if let CteItem::Cte(cte) = &with_clause.ctes[0] {
                 assert_eq!(cte.column_list.len(), 3, "should have 3 columns");
@@ -87,7 +87,7 @@ SELECT album_name, band_name FROM journey_album_info_1976;
     assert!(script.is_ok(), "failed to parse multiple CTEs");
 
     if let Ok(script) = script {
-        if let AstStmt::Select(select) = &script.stmts[0] {
+        if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
             let with_clause = select.with_clause.as_ref().expect("WITH clause");
             assert_eq!(with_clause.ctes.len(), 2, "should have 2 CTEs");
         }
@@ -112,7 +112,7 @@ SELECT current_val FROM current_f ORDER BY current_val;
     assert!(script.is_ok(), "failed to parse recursive CTE");
 
     if let Ok(script) = script {
-        if let AstStmt::Select(select) = &script.stmts[0] {
+        if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
             let with_clause = select.with_clause.as_ref().expect("WITH clause");
             assert!(with_clause.recursive_span.is_some(), "should be RECURSIVE");
             assert_eq!(with_clause.ctes.len(), 1);
@@ -204,7 +204,7 @@ UNION ALL SELECT * FROM cte3;
     assert!(script.is_ok(), "failed to parse three CTEs");
 
     if let Ok(script) = script {
-        if let AstStmt::Select(select) = &script.stmts[0] {
+        if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
             let with_clause = select.with_clause.as_ref().expect("WITH clause");
             assert_eq!(with_clause.ctes.len(), 3, "should have 3 CTEs");
         }
@@ -245,7 +245,7 @@ ORDER BY region, rank;
     );
 
     if let Ok(script) = script {
-        if let AstStmt::Select(select) = &script.stmts[0] {
+        if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
             let with_clause = select.with_clause.as_ref().expect("WITH clause");
             assert_eq!(with_clause.ctes.len(), 2, "should have 2 CTEs");
         }
@@ -290,7 +290,7 @@ LIMIT 100;
     assert!(script.is_ok(), "failed to parse CTE with nested subqueries");
 
     if let Ok(script) = script {
-        if let AstStmt::Select(select) = &script.stmts[0] {
+        if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
             let with_clause = select.with_clause.as_ref().expect("WITH clause");
             assert_eq!(with_clause.ctes.len(), 2, "should have 2 CTEs");
             assert!(select.where_clause.is_some(), "main query has WHERE");
@@ -351,7 +351,7 @@ ORDER BY level, node_id;
     );
 
     if let Ok(script) = script {
-        if let AstStmt::Select(select) = &script.stmts[0] {
+        if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
             let with_clause = select.with_clause.as_ref().expect("WITH clause");
             assert_eq!(with_clause.ctes.len(), 1, "should have 1 recursive CTE");
             assert!(with_clause.recursive_span.is_some(), "should be RECURSIVE");
@@ -410,7 +410,7 @@ OFFSET 10 ROWS FETCH FIRST 50 ROWS ONLY;
     assert!(script.is_ok(), "failed to parse CTE with QUALIFY");
 
     if let Ok(script) = script {
-        if let AstStmt::Select(select) = &script.stmts[0] {
+        if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
             let with_clause = select.with_clause.as_ref().expect("WITH clause");
             assert_eq!(with_clause.ctes.len(), 3, "should have 3 CTEs");
             assert!(select.where_clause.is_some(), "main query has WHERE");
@@ -469,7 +469,7 @@ ORDER BY level, component_id;
     assert!(script.is_ok(), "failed to parse recursive BOM CTE");
 
     if let Ok(script) = script {
-        if let AstStmt::Select(select) = &script.stmts[0] {
+        if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
             let with_clause = select.with_clause.as_ref().expect("WITH clause");
             assert!(with_clause.recursive_span.is_some(), "should be RECURSIVE");
 
@@ -530,7 +530,7 @@ ORDER BY total_year DESC;
     assert!(script.is_ok(), "failed to parse pivoting CTE");
 
     if let Ok(script) = script {
-        if let AstStmt::Select(select) = &script.stmts[0] {
+        if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
             let with_clause = select.with_clause.as_ref().expect("WITH clause");
             assert_eq!(with_clause.ctes.len(), 2, "should have 2 CTEs for pivoting");
         }

@@ -292,10 +292,9 @@ impl Formatter {
                     {
                         // A run of sqlcmd lines keeps the line breaks it is written with.
                         printer.break_lines_as_written(gap_end);
-                    } else if matches!(
-                        next_stmt,
-                        AstStmt::OpaqueContent { .. } | AstStmt::GoBatchSeparator { .. }
-                    ) {
+                    } else if next_stmt.is_unread()
+                        || next_stmt.script_piece() == Some(crate::ast::ScriptPiece::BatchMark)
+                    {
                         printer.newline_if_needed();
                     } else {
                         printer.ensure_blank_line();
@@ -327,8 +326,7 @@ impl Formatter {
             // These emit the original source span verbatim. When a proper
             // formatter is implemented for any of these, move it out of
             // this combined arm into its own arm with the format function.
-            AstStmt::ValuesQuery(_)
-            | AstStmt::ReplaceInto(_)
+            AstStmt::ReplaceInto(_)
             | AstStmt::PgCreateEventTrigger(_)
             | AstStmt::PgAlterEventTrigger(_)
             | AstStmt::AlterFunction(_)
@@ -579,8 +577,7 @@ impl Formatter {
             // ─── Format-function delegations: DML ───
             // (MySQL `TABLE tbl ...` is handled inside format_select, the
             // single chokepoint for every SELECT-formatting path.)
-            AstStmt::Select(_) | AstStmt::SetSelect(_) => statements::format_select(printer, stmt),
-            AstStmt::PipeQuery(pipe) => statements::select::format_pipe_query(printer, pipe),
+            AstStmt::Query(query) => statements::select::format_query(printer, query),
             AstStmt::Insert(s) => statements::format_insert(printer, s),
             AstStmt::MultiInsert(s) => statements::format_multi_insert(printer, s),
             AstStmt::Update(s) => statements::format_update(printer, s),
@@ -761,28 +758,19 @@ impl Formatter {
             // ─── Format-function delegations: Jinja ───
             AstStmt::JinjaConditionalStmt(block) => Self::format_jinja_stmt_block(printer, block),
 
-            // ─── Grant/Revoke: span + optional semicolon token ───
+            // ─── Grant/Revoke/Deny: as written ───
             AstStmt::Grant(g) => {
                 printer.push_span(g.span);
-                if let Some(semi_id) = g.semicolon_token {
-                    printer.push_token_id(semi_id);
-                }
                 Ok(())
             }
 
             AstStmt::Revoke(r) => {
                 printer.push_span(r.span);
-                if let Some(semi_id) = r.semicolon_token {
-                    printer.push_token_id(semi_id);
-                }
                 Ok(())
             }
 
             AstStmt::Deny(d) => {
                 printer.push_span(d.span);
-                if let Some(semi_id) = d.semicolon_token {
-                    printer.push_token_id(semi_id);
-                }
                 Ok(())
             }
 
@@ -889,6 +877,25 @@ impl Formatter {
         }
     }
 
+    /// The statements of a template block's branch, which ends at `end`, each
+    /// with the text up to the next: its `;`.
+    fn format_template_branch(
+        printer: &mut Printer,
+        stmts: &[AstStmt],
+        end: u32,
+    ) -> Result<(), FormatterError> {
+        for (i, stmt) in stmts.iter().enumerate() {
+            if i > 0 {
+                printer.newline();
+            }
+            statements::format_nested_statement(printer, stmt)?;
+            let next = stmts.get(i + 1).map_or(end, |next| next.span().start);
+            printer.emit_all_tokens_until(next);
+        }
+        printer.newline();
+        Ok(())
+    }
+
     /// Format a Jinja conditional block that wraps full SQL statements
     fn format_jinja_stmt_block(
         printer: &mut Printer,
@@ -898,39 +905,32 @@ impl Formatter {
         printer.format_jinja_delimiter(&block.opening)?;
         printer.newline();
 
-        // Format the primary branch statements
-        for (i, stmt) in block.then_stmts.iter().enumerate() {
-            if i > 0 {
-                printer.newline();
-            }
-            statements::format_scripting_statement(printer, stmt)?;
-        }
-        printer.newline();
+        // Each branch ends where the next one, or the block's end, starts.
+        let mut ends: Vec<u32> = block
+            .elif_branches
+            .iter()
+            .map(|branch| branch.delimiter.span.start)
+            .chain(
+                block
+                    .else_branch
+                    .iter()
+                    .map(|branch| branch.delimiter.span.start),
+            )
+            .collect();
+        ends.push(block.closing.span.start);
+        let mut ends = ends.into_iter();
+        let mut end = || ends.next().unwrap_or(block.closing.span.start);
 
-        // Format elif branches
+        Self::format_template_branch(printer, &block.then_stmts, end())?;
         for elif in &block.elif_branches {
             printer.format_jinja_delimiter(&elif.delimiter)?;
             printer.newline();
-            for (i, stmt) in elif.stmts.iter().enumerate() {
-                if i > 0 {
-                    printer.newline();
-                }
-                statements::format_scripting_statement(printer, stmt)?;
-            }
-            printer.newline();
+            Self::format_template_branch(printer, &elif.stmts, end())?;
         }
-
-        // Format else branch
         if let Some(else_branch) = &block.else_branch {
             printer.format_jinja_delimiter(&else_branch.delimiter)?;
             printer.newline();
-            for (i, stmt) in else_branch.stmts.iter().enumerate() {
-                if i > 0 {
-                    printer.newline();
-                }
-                statements::format_scripting_statement(printer, stmt)?;
-            }
-            printer.newline();
+            Self::format_template_branch(printer, &else_branch.stmts, end())?;
         }
 
         // Output closing {% endif %} or {% endfor %}
@@ -965,12 +965,7 @@ impl Formatter {
                     }
                 }
                 // Emit the entire FROM item as a span for simplicity
-                let item_span = match &item.kind {
-                    crate::ast::FromItemKind::TableRef(table_ref) => table_ref.span,
-                    crate::ast::FromItemKind::JinjaBlock(jinja_block) => jinja_block.span,
-                    crate::ast::FromItemKind::JinjaTableName(jinja_name) => jinja_name.span,
-                };
-                printer.push_span(item_span);
+                printer.push_span(item.span());
             }
         }
 
@@ -982,41 +977,21 @@ impl Formatter {
                 printer.push(" ");
             }
 
-            // Format join type and keywords
-            match &join.kind {
-                crate::ast::AstJoinKind::Inner => {
-                    printer.push_keyword("JOIN");
-                }
-                crate::ast::AstJoinKind::LeftOuter => {
-                    printer.push_keyword("LEFT");
-                    printer.push(" ");
-                    printer.push_keyword("JOIN");
-                }
-                crate::ast::AstJoinKind::RightOuter => {
-                    printer.push_keyword("RIGHT");
-                    printer.push(" ");
-                    printer.push_keyword("JOIN");
-                }
-                crate::ast::AstJoinKind::FullOuter => {
-                    printer.push_keyword("FULL");
-                    printer.push(" ");
-                    printer.push_keyword("JOIN");
-                }
-                crate::ast::AstJoinKind::Cross => {
-                    printer.push_keyword("CROSS");
-                    printer.push(" ");
-                    printer.push_keyword("JOIN");
-                }
-                _ => {
-                    // Other join types (Natural, Asof) - emit keyword from span
-                    printer.push_keyword("JOIN");
-                }
+            // The words that say what join it is, as written, then the table.
+            if let Some(words) = printer.tokens_span_within(join.span.start, join.right.span.start)
+            {
+                printer.push_keywords_span(words);
             }
-
             printer.push(" ");
-
-            // Format the right table reference
             printer.push_span(join.right.span);
+            let conditions = [
+                join.match_condition.as_ref().map(|it| it.span),
+                join.nearest.as_ref().map(|it| it.span),
+            ];
+            for condition in conditions.into_iter().flatten() {
+                printer.push(" ");
+                printer.push_span(condition);
+            }
 
             // Format the join constraint (ON or USING)
             match &join.constraint {
@@ -1045,6 +1020,10 @@ impl Formatter {
                     printer.push_span(using.rparen_span);
                 }
                 crate::ast::AstJoinConstraint::None => {}
+            }
+            if let Some(read_order) = &join.read_order {
+                printer.push(" ");
+                printer.push_span(read_order.span);
             }
         }
 

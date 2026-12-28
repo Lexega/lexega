@@ -34,9 +34,7 @@ pub fn classify_placeholders(
     // what it does to the statement is not known. One written more than
     // once is in the worst zone of its copies.
     let placed = |placeholder: &PlaceholderRecord| !placeholder.emissions.is_empty();
-    let unresolved_macro = |placeholder: &PlaceholderRecord| {
-        placeholder.kind == crate::template::records::PlaceholderKind::UnresolvedMacro
-    };
+    let unresolved_macro = |placeholder: &PlaceholderRecord| placeholder.kind.stands_for_sql_text();
     let mut zones: Vec<ImpactZone> = placeholders
         .iter()
         .map(

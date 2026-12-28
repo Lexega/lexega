@@ -384,16 +384,13 @@ pub fn write_text_entries(
         let evidence = entry.evidence();
         let listed = places.of(evidence.len());
         for ev in evidence.iter().take(listed) {
-            let analyzer::RiskEvidence::RuleMatch {
+            let analyzer::RiskEvidence {
                 statement_preview,
                 rule_id,
                 location,
                 message,
                 ..
-            } = ev
-            else {
-                continue;
-            };
+            } = ev;
             let mut parts = Vec::new();
             if let Some(line) = source_line(ev) {
                 parts.push(palette.dim(&format!("Line {}", line)));
@@ -430,6 +427,114 @@ pub fn write_text_entries(
     }
 }
 
+/// How far a report can be trusted, as its head says it.
+pub struct Confidence {
+    pub level: &'static str,
+    /// What the level rests on; empty where nothing the report counts says.
+    pub why: String,
+}
+
+impl std::fmt::Display for Confidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.why.as_str() {
+            "" => f.write_str(self.level),
+            why => write!(f, "{} ({why})", self.level),
+        }
+    }
+}
+
+impl Confidence {
+    pub fn of(report: &analyzer::AnalysisReport) -> Self {
+        use analyzer::{ConfidenceLevel, NotReadKind, RenderCompleteness};
+        let summary = &report.summary;
+        let placeholders = summary.placeholders.as_ref();
+        let (high_impact, low_impact) =
+            placeholders.map_or((0, 0), |found| (found.high_impact, found.low_impact));
+        let count = |n: usize, one: &str, many: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {many}")),
+        };
+        let not_read = report.not_read_by_kind();
+        let branches = not_read
+            .get(&NotReadKind::TemplateBranch)
+            .map_or(0, Vec::len);
+        let other: usize = not_read.values().map(Vec::len).sum::<usize>() - branches;
+        let not_rendered = match summary.render_completeness {
+            RenderCompleteness::NotRendered => {
+                Some("template could not be rendered; analysis ran on template text".to_string())
+            }
+            RenderCompleteness::Full
+            | RenderCompleteness::PartialLowImpactOnly
+            | RenderCompleteness::Partial => None,
+        };
+        // Each thing that lowers it; the file they are in is one not fully
+        // checked too, which is said where nothing else is.
+        let mut lowers: Vec<String> = [
+            not_rendered,
+            (high_impact > 0).then(|| {
+                format!("{high_impact} high-impact, {low_impact} low-impact placeholders")
+            }),
+            count(
+                branches,
+                "template branch not rendered",
+                "template branches not rendered",
+            ),
+            count(
+                other,
+                "statement not fully analyzed",
+                "statements not fully analyzed",
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if lowers.is_empty() {
+            lowers.extend(count(
+                summary.coverage_gaps.len(),
+                "file not fully checked",
+                "files not fully checked",
+            ));
+        }
+        let (level, nothing_lowers) = match &summary.analysis_confidence {
+            ConfidenceLevel::High if low_impact > 0 => (
+                "HIGH",
+                format!("partial render, {low_impact} low-impact placeholders only"),
+            ),
+            ConfidenceLevel::High => ("HIGH", "full render, no placeholders".to_string()),
+            ConfidenceLevel::Medium => ("MEDIUM", String::new()),
+            ConfidenceLevel::Low => ("LOW", String::new()),
+        };
+        Self {
+            level,
+            why: match lowers.is_empty() {
+                true => nothing_lowers,
+                false => lowers.join("; "),
+            },
+        }
+    }
+}
+
+/// The title of the Markdown report's table of the findings at `level`, and
+/// how many there are; `None` where they get no table.
+fn markdown_section(
+    level: analyzer::RiskLevel,
+    summary: &analyzer::AnalysisSummary,
+) -> Option<(&'static str, usize)> {
+    match level {
+        analyzer::RiskLevel::Critical => Some(("🔴 Critical", summary.critical_count)),
+        analyzer::RiskLevel::High => Some(("🟠 High Risk", summary.high_count)),
+        analyzer::RiskLevel::Medium => Some(("🟡 Medium", summary.medium_count)),
+        // Told in the details alone where there is worse.
+        analyzer::RiskLevel::Low => {
+            let worse = summary.critical_count + summary.high_count + summary.medium_count;
+            (worse == 0).then_some(("🟢 Low", summary.low_count))
+        }
+        // Context entries are listed on their own.
+        analyzer::RiskLevel::Info => None,
+    }
+}
+
 pub fn print_analyze_markdown(
     report: &lexega_core::analyzer::AnalysisReport,
     input_path: &str,
@@ -437,8 +542,6 @@ pub fn print_analyze_markdown(
     depth_note: Option<&str>,
     run_notes: &[String],
 ) {
-    use lexega_core::analyzer::RiskLevel;
-
     let summary = &report.summary;
 
     // Header with summary
@@ -474,28 +577,17 @@ pub fn print_analyze_markdown(
     println!();
 
     // Quick confidence indicator
-    let confidence_str = match (&summary.render_completeness, &summary.analysis_confidence) {
-        (lexega_core::analyzer::RenderCompleteness::NotRendered, _) => {
-            "🔴 **LOW** - template could not be rendered; analysis ran on template text"
-        }
-        (
-            lexega_core::analyzer::RenderCompleteness::Full,
-            lexega_core::analyzer::ConfidenceLevel::High,
-        ) => "✅ **HIGH** - full render, no placeholders",
-        (
-            lexega_core::analyzer::RenderCompleteness::Partial,
-            lexega_core::analyzer::ConfidenceLevel::High,
-        )
-        | (
-            lexega_core::analyzer::RenderCompleteness::PartialLowImpactOnly,
-            lexega_core::analyzer::ConfidenceLevel::High,
-        ) => "✅ **HIGH** - partial render, low-impact only",
-        (_, lexega_core::analyzer::ConfidenceLevel::Medium) => {
-            "⚠️ **MEDIUM** - some high-impact placeholders"
-        }
-        (_, _) => "🔴 **LOW** - significant placeholders in critical zones",
+    let confidence = Confidence::of(report);
+    let mark = match &summary.analysis_confidence {
+        analyzer::ConfidenceLevel::High => "✅",
+        analyzer::ConfidenceLevel::Medium => "⚠️",
+        analyzer::ConfidenceLevel::Low => "🔴",
     };
-    println!("**Confidence**: {}", confidence_str);
+    let why = match confidence.why.as_str() {
+        "" => String::new(),
+        why => format!(" - {why}"),
+    };
+    println!("**Confidence**: {mark} **{}**{why}", confidence.level);
     println!();
     if let Some(note) = depth_note {
         println!("**Note**: {}", note);
@@ -511,91 +603,19 @@ pub fn print_analyze_markdown(
     let mut findings_by_level: Vec<_> = report.findings.iter().collect();
     findings_by_level.sort_by_key(|finding| std::cmp::Reverse(finding.risk_level()));
 
-    // Critical findings
-    let critical_findings: Vec<_> = findings_by_level
-        .iter()
-        .filter(|s| matches!(s.risk_level(), RiskLevel::Critical))
-        .collect();
-
-    if !critical_findings.is_empty() {
-        println!(
-            "### 🔴 Critical ({})
-",
-            summary.critical_count
-        );
-        println!("| Finding | Location |");
-        println!("|--------|----------|");
-        for finding in &critical_findings {
-            let location = get_finding_location(finding);
-            let message = markdown_cell(finding.message());
-            println!("| {} | {} |", message, location);
-        }
-        println!();
-    }
-
-    // High findings
-    let high_findings: Vec<_> = findings_by_level
-        .iter()
-        .filter(|s| matches!(s.risk_level(), RiskLevel::High))
-        .collect();
-
-    if !high_findings.is_empty() {
-        println!(
-            "### 🟠 High Risk ({})
-",
-            summary.high_count
-        );
-        println!("| Finding | Location |");
-        println!("|--------|----------|");
-        for finding in &high_findings {
-            let location = get_finding_location(finding);
-            let message = markdown_cell(finding.message());
-            println!("| {} | {} |", message, location);
-        }
-        println!();
-    }
-
-    // Medium findings
-    let medium_findings: Vec<_> = findings_by_level
-        .iter()
-        .filter(|s| matches!(s.risk_level(), RiskLevel::Medium))
-        .collect();
-
-    if !medium_findings.is_empty() {
-        println!(
-            "### 🟡 Medium ({})
-",
-            summary.medium_count
-        );
-        println!("| Finding | Location |");
-        println!("|--------|----------|");
-        for finding in &medium_findings {
-            let location = get_finding_location(finding);
-            let message = markdown_cell(finding.message());
-            println!("| {} | {} |", message, location);
-        }
-        println!();
-    }
-
-    // Low findings (only show if no higher severity findings exist)
-    let low_findings: Vec<_> = findings_by_level
-        .iter()
-        .filter(|s| matches!(s.risk_level(), RiskLevel::Low))
-        .collect();
-
-    if !low_findings.is_empty()
-        && summary.critical_count == 0
-        && summary.high_count == 0
-        && summary.medium_count == 0
+    for of_level in findings_by_level.chunk_by(|one, other| one.risk_level() == other.risk_level())
     {
-        println!(
-            "### 🟢 Low ({})
-",
-            summary.low_count
-        );
+        let Some((title, count)) = of_level
+            .first()
+            .and_then(|finding| markdown_section(finding.risk_level(), summary))
+        else {
+            continue;
+        };
+        println!("### {title} ({count})");
+        println!();
         println!("| Finding | Location |");
         println!("|--------|----------|");
-        for finding in &low_findings {
+        for finding in of_level {
             let location = get_finding_location(finding);
             let message = markdown_cell(finding.message());
             println!("| {} | {} |", message, location);
@@ -694,37 +714,28 @@ fn print_entry_details(finding: &lexega_core::analyzer::RuleMatch) {
     if !evidence.is_empty() {
         println!();
         for ev in evidence.iter().take(5) {
-            if let lexega_core::analyzer::RiskEvidence::RuleMatch {
-                statement_preview,
-                rule_id: finding_value,
-                location,
-                message,
-                ..
-            } = ev
-            {
-                let mut parts = Vec::new();
-                if let Some(line) = source_line(ev) {
-                    parts.push(format!("Line {}", line));
+            let mut parts = Vec::new();
+            if let Some(line) = source_line(ev) {
+                parts.push(format!("Line {}", line));
+            }
+            if !ev.rule_id.is_empty() {
+                parts.push(format!("`{}`", ev.rule_id));
+            }
+            if let Some(preview) = &ev.statement_preview {
+                if !preview.is_empty() {
+                    parts.push(format!("`{}`", preview));
                 }
-                if !finding_value.is_empty() {
-                    parts.push(format!("`{}`", finding_value));
-                }
-                if let Some(preview) = statement_preview {
-                    if !preview.is_empty() {
-                        parts.push(format!("`{}`", preview));
-                    }
-                }
-                // Add clickable location link
-                if let Some(loc) = location {
-                    parts.push(loc.clone());
-                }
-                if !parts.is_empty() {
-                    println!("- {}", parts.join(" • "));
-                }
-                // A merged finding whose places differ in message: this one's.
-                if let Some(own) = message.as_deref() {
-                    println!("  {own}");
-                }
+            }
+            // Add clickable location link
+            if let Some(loc) = &ev.location {
+                parts.push(loc.clone());
+            }
+            if !parts.is_empty() {
+                println!("- {}", parts.join(" • "));
+            }
+            // A merged finding whose places differ in message: this one's.
+            if let Some(own) = ev.message.as_deref() {
+                println!("  {own}");
             }
         }
         if evidence.len() > 5 {
@@ -737,19 +748,11 @@ fn print_entry_details(finding: &lexega_core::analyzer::RuleMatch) {
 /// The line an evidence item is shown at: its line in the file the user
 /// wrote where it is placed there, else the template line where the render
 /// carries one, else its `line_number`.
-pub(crate) fn source_line(evidence: &analyzer::RiskEvidence) -> Option<usize> {
-    match evidence {
-        analyzer::RiskEvidence::RuleMatch {
-            position: Some(at), ..
-        } => Some(at.line),
-        analyzer::RiskEvidence::RuleMatch {
-            line_number,
-            template_line_number,
-            ..
-        } => template_line_number.or(*line_number),
-        analyzer::RiskEvidence::TableReference { .. }
-        | analyzer::RiskEvidence::PredicateInfo { .. } => None,
-    }
+pub fn source_line(evidence: &analyzer::RiskEvidence) -> Option<usize> {
+    let placed = evidence.position.map(|at| at.line);
+    placed
+        .or(evidence.template_line_number)
+        .or(evidence.line_number)
 }
 
 /// Extract location string from finding evidence
@@ -761,15 +764,13 @@ pub fn get_finding_location(finding: &lexega_core::analyzer::RuleMatch) -> Strin
 
     // Get first evidence with line number
     for ev in evidence {
-        if let lexega_core::analyzer::RiskEvidence::RuleMatch { .. } = ev {
-            let Some(line) = source_line(ev) else {
-                continue;
-            };
-            if evidence.len() > 1 {
-                return format!("Line {} (+{} more)", line, evidence.len() - 1);
-            } else {
-                return format!("Line {}", line);
-            }
+        let Some(line) = source_line(ev) else {
+            continue;
+        };
+        if evidence.len() > 1 {
+            return format!("Line {} (+{} more)", line, evidence.len() - 1);
+        } else {
+            return format!("Line {}", line);
         }
     }
 
@@ -808,15 +809,8 @@ pub fn print_finding_explanation(report: &analyzer::AnalysisReport, source: &str
             continue;
         };
         for evidence in entry.evidence() {
-            let (line, column) = match evidence {
-                analyzer::RiskEvidence::RuleMatch {
-                    rendered_line_number: Some(line),
-                    rendered_column_number: Some(column),
-                    ..
-                } => (*line, *column),
-                analyzer::RiskEvidence::RuleMatch { .. }
-                | analyzer::RiskEvidence::TableReference { .. }
-                | analyzer::RiskEvidence::PredicateInfo { .. } => continue,
+            let Some((line, column)) = evidence.analyzed_at() else {
+                continue;
             };
             let Some(offset) = line_index.offset_at(source, line, column) else {
                 continue;

@@ -15,7 +15,7 @@ pub mod triggers;
 #[doc(hidden)]
 pub mod writes;
 
-use crate::{catalog, dialect, facts, ir, IdentKey};
+use crate::{catalog, dialect, ir, IdentKey};
 
 /// What `plan`, a statement that drops, replaces, renames or swaps a
 /// schema or database ([`ir::lower_ddl::changes_a_namespace`]), does
@@ -34,11 +34,18 @@ pub fn namespace_change(
     // A database's or a catalog's name is its own; a schema's, and a
     // database's where the dialect's database is the schema (MySQL,
     // Databricks), is in the database its name or the session gives.
-    let schema_level = match dialect.syntax_meaning().database_level {
-        dialect::DatabaseLevel::Schema => plan.object_kind == facts::identity::ObjectKind::Database,
-        dialect::DatabaseLevel::AboveSchema | dialect::DatabaseLevel::NotStated => false,
+    use ir::lower_ddl::NamespaceKind;
+    let kind = ir::lower_ddl::namespace_kind(plan.object_kind)?;
+    let database = match (kind, dialect.syntax_meaning().database_level) {
+        (NamespaceKind::Schema, _) | (NamespaceKind::Database, dialect::DatabaseLevel::Schema) => {
+            false
+        }
+        (
+            NamespaceKind::Database,
+            dialect::DatabaseLevel::AboveSchema | dialect::DatabaseLevel::NotStated,
+        )
+        | (NamespaceKind::Catalog, _) => true,
     };
-    let database = plan.object_kind != facts::identity::ObjectKind::Schema && !schema_level;
     let name = |target: &ir::ddl_plan::DdlTarget| match database {
         true => catalog::NamespaceName {
             database: Some(IdentKey::new_as(

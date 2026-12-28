@@ -609,15 +609,18 @@ impl<'a> Parser<'a> {
                 // They're complete single-delimiter blocks: {% set var = expr %}
                 return self.parse_set_statement_as_inline_fragment();
             }
-            _ => return None,
+            JinjaBlockKind::Elif
+            | JinjaBlockKind::Else
+            | JinjaBlockKind::EndIf
+            | JinjaBlockKind::EndFor
+            | JinjaBlockKind::EndSet
+            | JinjaBlockKind::Docs
+            | JinjaBlockKind::EndDocs
+            | JinjaBlockKind::EndOther => return None,
         };
 
         let opening = self.parse_inline_block_opening(opening_kind.clone())?;
-        let closing_kind = match opening_kind {
-            JinjaBlockKind::If => JinjaBlockKind::EndIf,
-            JinjaBlockKind::For => JinjaBlockKind::EndFor,
-            _ => return None,
-        };
+        let closing_kind = opening_kind.closed_by()?;
 
         // Parse the "then" branch content
         let content = self.parse_inline_block_branch_content(&closing_kind)?;
@@ -677,7 +680,7 @@ impl<'a> Parser<'a> {
         &mut self,
         closing_kind: &crate::ast::JinjaBlockKind,
     ) -> Option<Option<crate::ast::JinjaInlineBlockContent>> {
-        use crate::ast::{JinjaBlockKind, JinjaInlineBlockContent};
+        use crate::ast::JinjaInlineBlockContent;
         use crate::lexer::Keyword;
 
         let mut content: Option<JinjaInlineBlockContent> = None;
@@ -705,11 +708,9 @@ impl<'a> Parser<'a> {
                 TokenKind::JinjaStmtOpen => {
                     let kind = self.peek_jinja_block_kind()?;
                     // Stop at closing, elif, or else delimiters
-                    if kind == *closing_kind
-                        || matches!(kind, JinjaBlockKind::Elif | JinjaBlockKind::Else)
-                    {
+                    if kind == *closing_kind || kind.is_branch() {
                         return Some(content);
-                    } else if matches!(kind, JinjaBlockKind::If | JinjaBlockKind::For) {
+                    } else if kind.wraps_sql() {
                         // Nested Jinja block - parse it recursively
                         // Pass false for in_projection_context, true for is_trailing (inside block)
                         if content.is_none() {
@@ -2879,7 +2880,7 @@ impl<'a> Parser<'a> {
     /// the FROM list, then its operators. `None`, consuming nothing, where
     /// the list is followed by anything but `|>`, `;`, a closing `)` or the
     /// end: there the `FROM` is a template's clause fragment.
-    pub(crate) fn try_parse_pipe_from_query(&mut self) -> ParseResult<Option<AstStmt>> {
+    pub(crate) fn try_parse_pipe_from_query(&mut self) -> ParseResult<Option<AstQuery>> {
         use crate::lexer::Punctuation;
         let from = (self.idx, self.recovery_errors.len());
         let Some(from_span) = self
@@ -2918,25 +2919,37 @@ impl<'a> Parser<'a> {
         self.parse_pipe_query(None, input, span).map(Some)
     }
 
-    /// `query` and the pipe operators written after it, where the dialect
-    /// reads pipe queries and one follows; `query` itself otherwise. The
-    /// `WITH` written before the query, outside any parentheses, names
-    /// tables its operators read too: it is the pipe query's.
-    pub(crate) fn continue_pipe_query(&mut self, mut query: AstStmt) -> ParseResult<AstStmt> {
-        let piped = self.dialect.supports_pipe_syntax() && self.pipe_arrow_at(self.idx);
-        if !piped {
-            return Ok(query);
+    /// `query` with `with`, the `WITH` written before it, and the pipe
+    /// operators written after it, where the dialect reads pipe queries and
+    /// one follows. The operators read the tables `with` names too: it is
+    /// then the pipe query's.
+    pub(crate) fn continue_pipe_query(
+        &mut self,
+        with: Option<AstWithClause>,
+        query: AstQuery,
+    ) -> ParseResult<AstQuery> {
+        if self.dialect.supports_pipe_syntax() && self.pipe_arrow_at(self.idx) {
+            let query_span = query.span();
+            let span = Span {
+                start: with
+                    .as_ref()
+                    .map_or(query_span.start, |with| with.span.start),
+                end: query_span.end,
+            };
+            let input = AstPipeInput::Query(Box::new(query));
+            return self.parse_pipe_query(with.map(Box::new), input, span);
         }
-        let with = take_leading_with(&mut query, self.tokens);
-        let query_span = query.span();
-        let span = Span {
-            start: with
-                .as_ref()
-                .map_or(query_span.start, |with| with.span.start),
-            end: query_span.end,
+        let Some(with) = with else {
+            return Ok(query);
         };
-        let input = AstPipeInput::Query(Box::new(query));
-        self.parse_pipe_query(with.map(Box::new), input, span)
+        query.led_by(with).map_err(|with| {
+            ParseError::new(
+                with.span,
+                ParseErrorKind::InvalidStatement {
+                    message: "A WITH before a parenthesized query that has its own".to_string(),
+                },
+            )
+        })
     }
 
     /// The pipe query whose input, `input`, spans `input_span` with the
@@ -2946,7 +2959,7 @@ impl<'a> Parser<'a> {
         with_clause: Option<Box<AstWithClause>>,
         input: AstPipeInput,
         input_span: Span,
-    ) -> ParseResult<AstStmt> {
+    ) -> ParseResult<AstQuery> {
         let mut operators = Vec::new();
         while let Some(arrow_span) = self
             .peek()
@@ -2968,7 +2981,7 @@ impl<'a> Parser<'a> {
             });
         }
         let end = operators.last().map_or(input_span.end, |op| op.span.end);
-        Ok(AstStmt::PipeQuery(Box::new(AstPipeQuery {
+        Ok(AstQuery::Pipe(Box::new(AstPipeQuery {
             node_id: self.id_gen.next(),
             with_clause,
             input,
@@ -2979,6 +2992,7 @@ impl<'a> Parser<'a> {
             },
             paren_syntax_id: None,
             paren_span: None,
+            outer_tail: None,
         })))
     }
 
@@ -3126,7 +3140,7 @@ impl<'a> Parser<'a> {
                 window,
             })))
         } else if at(Keyword::Set) {
-            let assignments = crate::parser::sql_stmt::parse_set_assignments_natural(self);
+            let assignments = crate::parser::sql_stmt::parse_set_assignments_natural(self)?;
             if assignments.is_empty() {
                 return Err(missing("an assignment"));
             }
@@ -4307,7 +4321,13 @@ impl<'a> Parser<'a> {
         };
 
         // Parse [TOP <number|expr> [PERCENT] [WITH TIES]]
-        let top = self.try_parse_top_clause()?;
+        let paren = TokenKind::Punctuation(crate::lexer::Punctuation::LParen);
+        let before_paren = self.peek_ahead(1).is_some_and(|next| next.kind == paren);
+        let calls_top = before_paren && !self.dialect.select_takes_top();
+        let top = match calls_top {
+            true => None,
+            false => self.try_parse_top_clause()?,
+        };
         // Redshift writes ALL | DISTINCT after TOP: `SELECT TOP 10 DISTINCT …`.
         if top.is_some() && set_quantifier.is_none() {
             if let Some(tok) = self.peek() {
@@ -4581,19 +4601,12 @@ impl<'a> Parser<'a> {
                         None,
                         None,
                         None,
-                        None,
                     )));
                 }
 
                 // Check for Jinja structural delimiters (endif, endfor, else, elif)
                 if let Some(kind) = self.peek_jinja_block_kind() {
-                    if matches!(
-                        kind,
-                        JinjaBlockKind::EndIf
-                            | JinjaBlockKind::EndFor
-                            | JinjaBlockKind::Else
-                            | JinjaBlockKind::Elif
-                    ) {
+                    if kind.ends_sql() {
                         let span = crate::parser::sql_stmt::build_select_span(
                             select_span,
                             projection.span.end,
@@ -4616,7 +4629,6 @@ impl<'a> Parser<'a> {
                             None,
                             None,
                             into_target.clone(),
-                            None,
                             None,
                             None,
                             None,
@@ -4659,7 +4671,6 @@ impl<'a> Parser<'a> {
                             None,
                             None,
                             None,
-                            None,
                         )));
                     }
                     TokenKind::Punctuation(crate::lexer::Punctuation::Semi) => {
@@ -4687,7 +4698,6 @@ impl<'a> Parser<'a> {
                             None,
                             None,
                             into_target.clone(),
-                            None,
                             None,
                             None,
                             None,
@@ -4728,7 +4738,6 @@ impl<'a> Parser<'a> {
                             None,
                             None,
                             None,
-                            None,
                         )));
                     }
                     // Stop at pipe operator for pipe chains - build and return
@@ -4762,7 +4771,6 @@ impl<'a> Parser<'a> {
                             None,
                             None,
                             None,
-                            None,
                         )));
                     }
                     _ => {}
@@ -4774,7 +4782,7 @@ impl<'a> Parser<'a> {
         let mut statement_fragments = Vec::new();
         while self.peek().is_some() {
             if let Some(kind) = self.peek_jinja_block_kind() {
-                if matches!(kind, JinjaBlockKind::If | JinjaBlockKind::For) {
+                if kind.wraps_sql() {
                     // Check if this Jinja block contains statement fragment keywords (FROM, WHERE, JOIN, etc.)
                     if self.peek_jinja_block_is_statement_fragment() {
                         // Parse statement fragment: {% if %}FROM/WHERE/JOIN{% endif %}
@@ -5035,7 +5043,8 @@ impl<'a> Parser<'a> {
                 end = end.max(where_clause.span.end);
             }
             if let Some(from_item) = from.last() {
-                if let crate::ast::FromItemKind::TableRef(tbl) = &from_item.kind {
+                end = end.max(from_item.span().end);
+                if let Some(tbl) = from_item.as_table_ref() {
                     // The reference's span holds what follows its source
                     // (`STREAM ( t )`, time travel, a sample, options).
                     let mut tbl_end = tbl.span.end.max(tbl.source.span().end);
@@ -5114,7 +5123,6 @@ impl<'a> Parser<'a> {
             } else {
                 Some(Box::new(for_locking))
             },
-            None,
             window_clause,
         );
         select.pre_limit_extension_clauses = Box::new(pre_limit_extension_clauses);
@@ -6263,28 +6271,4 @@ enum PipeStart {
     Clause,
     /// A word a column may be named: after an operand, `|` is bitwise OR.
     Name,
-}
-
-/// The `WITH` written before `query`, outside any parentheses, taken off
-/// it: a SELECT's, or the first operand's of a set operation. The query
-/// then starts at its first token after the `WITH`, among `tokens`.
-fn take_leading_with(query: &mut AstStmt, tokens: &[Token]) -> Option<AstWithClause> {
-    if let AstStmt::SetSelect(set) = query {
-        if set.paren_span.is_some() {
-            return None;
-        }
-        return take_leading_with(&mut set.first, tokens);
-    }
-    let AstStmt::Select(select) = query else {
-        return None;
-    };
-    if select.paren_span.is_some() {
-        return None;
-    }
-    let with = select.with_clause.take()?;
-    let after = tokens.partition_point(|tok| tok.span.start < with.span.end);
-    if let Some(tok) = tokens.get(after) {
-        select.span.start = tok.span.start;
-    }
-    Some(*with)
 }

@@ -107,7 +107,6 @@ pub(crate) fn parse_deny(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         grantees,
         cascade,
         grantor,
-        semicolon_token: None,
     })))
 }
 

@@ -185,7 +185,7 @@ OUTER APPLY dbo.GetReports(d.DeptMgrID) r;
 
     for stmt in &script.stmts {
         match stmt {
-            lexega_core::AstStmt::Select(select) => {
+            lexega_core::AstStmt::Query(lexega_core::AstQuery::Select(select)) => {
                 assert!(
                     !select.from.is_empty(),
                     "SELECT with APPLY should have FROM clause"

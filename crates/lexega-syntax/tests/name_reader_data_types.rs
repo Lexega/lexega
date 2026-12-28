@@ -4,13 +4,13 @@
 //! A data type's name is read as a name of parts, but never with a dashed
 //! part: a `-` after a type is a subtraction.
 
-use lexega_syntax::{parse_sql_with_dialect, AstStmt};
+use lexega_syntax::{parse_sql_with_dialect, AstQuery, AstStmt};
 
 /// The one statement `sql` holds, as its tree prints.
 fn tree(sql: &str) -> String {
     let script = parse_sql_with_dialect(sql, &*lexega_syntax::dialect::postgres())
         .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    let [stmt @ AstStmt::Select(_)] = script.stmts.as_slice() else {
+    let [stmt @ AstStmt::Query(AstQuery::Select(_))] = script.stmts.as_slice() else {
         panic!("{sql}: expected one SELECT, got {:?}", script.stmts);
     };
     format!("{stmt:?}")

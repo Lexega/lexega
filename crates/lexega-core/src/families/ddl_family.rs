@@ -135,7 +135,124 @@ pub(crate) enum FamilyReader {
     None,
 }
 
+/// What a statement of a table's family does to it ([`DdlFamily::of_a_table`]).
+pub(crate) enum TableFamily {
+    /// Makes, alters, renames, empties or drops it.
+    Changes(ir::TablePlan),
+    /// Maintains the table named, which stays as it is.
+    Maintains(Option<ir::TableTarget>),
+}
+
 impl DdlFamily<'_> {
+    /// What the statement does to a table, where its family is a table's.
+    pub(crate) fn of_a_table(self) -> Option<TableFamily> {
+        match self {
+            DdlFamily::Table(plan, _) => Some(TableFamily::Changes(plan)),
+            DdlFamily::TableMaintenance(plan) => Some(TableFamily::Maintains(plan.target)),
+            DdlFamily::Stage(..)
+            | DdlFamily::DynamicTable(..)
+            | DdlFamily::View(..)
+            | DdlFamily::Pipe(..)
+            | DdlFamily::Tag(..)
+            | DdlFamily::FileFormat(..)
+            | DdlFamily::Session(..)
+            | DdlFamily::Stream(..)
+            | DdlFamily::NetworkRule(..)
+            | DdlFamily::ResourceMonitor(..)
+            | DdlFamily::ComputePool(..)
+            | DdlFamily::GitRepository(..)
+            | DdlFamily::CreateExternalFunction(..)
+            | DdlFamily::ImageRepository(..)
+            | DdlFamily::Streamlit(..)
+            | DdlFamily::Service(..)
+            | DdlFamily::Notebook(..)
+            | DdlFamily::SemanticView(..)
+            | DdlFamily::CortexSearchService(..)
+            | DdlFamily::McpServer(..)
+            | DdlFamily::ApplicationPackage(..)
+            | DdlFamily::Application(..)
+            | DdlFamily::Listing(..)
+            | DdlFamily::ManagedAccount(..)
+            | DdlFamily::OrgAccount(..)
+            | DdlFamily::StageFileCommand(..)
+            | DdlFamily::Secret(..)
+            | DdlFamily::Share(..)
+            | DdlFamily::Datashare(..)
+            | DdlFamily::Schema(..)
+            | DdlFamily::Catalog(..)
+            | DdlFamily::Use(..)
+            | DdlFamily::Task(..)
+            | DdlFamily::Alert(..)
+            | DdlFamily::Dmf(..)
+            | DdlFamily::ReplGroup(..)
+            | DdlFamily::Function(..)
+            | DdlFamily::Procedure(..)
+            | DdlFamily::Database(..)
+            | DdlFamily::Warehouse(..)
+            | DdlFamily::StorageCredential(..)
+            | DdlFamily::Volume(..)
+            | DdlFamily::ExternalLocation(..)
+            | DdlFamily::AbacPolicy(..)
+            | DdlFamily::Connection(..)
+            | DdlFamily::MssqlCreateExternalDataSource(..)
+            | DdlFamily::MssqlAlterExternalDataSource(..)
+            | DdlFamily::ForeignServer(..)
+            | DdlFamily::MssqlAlterServerConfiguration(..)
+            | DdlFamily::MysqlLoadData(..)
+            | DdlFamily::Event(..)
+            | DdlFamily::CreateMysqlTrigger(..)
+            | DdlFamily::CreateMssqlTrigger(..)
+            | DdlFamily::CreateForeignTable(..)
+            | DdlFamily::ImportForeignSchema(..)
+            | DdlFamily::UserMapping(..)
+            | DdlFamily::Flow(..)
+            | DdlFamily::Policy(..)
+            | DdlFamily::Integration(..)
+            | DdlFamily::Plan(..)
+            | DdlFamily::MssqlBackup(..)
+            | DdlFamily::MssqlDbcc(..)
+            | DdlFamily::MssqlKeyManagement(..)
+            | DdlFamily::MssqlSecurityPolicy(..)
+            | DdlFamily::MssqlKeyBackup(..)
+            | DdlFamily::MssqlAssembly(..)
+            | DdlFamily::MssqlAddSignature(..)
+            | DdlFamily::MssqlAlterServiceMasterKey(..)
+            | DdlFamily::PgAlterDefaultPrivileges(..)
+            | DdlFamily::MssqlRestore(..)
+            | DdlFamily::PgCopy(..)
+            | DdlFamily::Bq(..)
+            | DdlFamily::Mssql(..)
+            | DdlFamily::Principal
+            | DdlFamily::CommentOn(..)
+            | DdlFamily::Show
+            | DdlFamily::ExecuteImmediate(..)
+            | DdlFamily::ExecuteImmediateFrom(..)
+            | DdlFamily::PgPrepare(..)
+            | DdlFamily::MssqlExecuteAs(..)
+            | DdlFamily::MssqlRevert(..)
+            | DdlFamily::MssqlSetuser(..)
+            | DdlFamily::MssqlAuditDdl(..)
+            | DdlFamily::MssqlEventDdl(..)
+            | DdlFamily::MssqlSecurityObjectDdl(..)
+            | DdlFamily::MssqlExec(..)
+            | DdlFamily::Call(..)
+            | DdlFamily::Stub(..)
+            | DdlFamily::Query
+            | DdlFamily::Declare(..)
+            | DdlFamily::Cursor(..)
+            | DdlFamily::DeclareTable(..)
+            | DdlFamily::CreateFunction(..)
+            | DdlFamily::CreateTableFunction(..)
+            | DdlFamily::CreateProcedure(..)
+            | DdlFamily::Privilege(..)
+            | DdlFamily::Handler(..)
+            | DdlFamily::AlterUser(..)
+            | DdlFamily::AlterAccount(..)
+            | DdlFamily::Unparsed
+            | DdlFamily::Unread => None,
+        }
+    }
+
     /// The span of each text its plan was given and did not read: an MCP
     /// server's specification that is no YAML mapping. Text the parser kept
     /// as written is the statement's own ([`ast::AstStmt::unread`]).
@@ -570,11 +687,12 @@ pub fn ddl_family<'s>(
             credentials,
             copy_options,
             into_stage,
+            source,
             ..
         } => DdlFamily::Stage(ir::lower_copy_into_location_to_stage_plan(
             *span,
             *node_id,
-            *from_span,
+            source.is_err().then_some(*from_span),
             sql,
             ir::StageLocation {
                 url: location_url.as_deref(),
@@ -619,8 +737,7 @@ pub fn ddl_family<'s>(
             *span,
             *node_id,
             sql,
-            *query_span,
-            source.as_ref().ok(),
+            source.is_err().then_some(*query_span),
             ir::StageLocation {
                 url: location_url.as_deref(),
                 span: *location_url_span,
@@ -1697,10 +1814,10 @@ pub fn ddl_family<'s>(
             }
         }
         // The query reading reads these.
-        ast::AstStmt::Select(_)
-        | ast::AstStmt::SetSelect(_)
-        | ast::AstStmt::ValuesQuery(_)
-        | ast::AstStmt::PipeQuery(_)
+        ast::AstStmt::Query(ast::AstQuery::Select(_))
+        | ast::AstStmt::Query(ast::AstQuery::Set(_))
+        | ast::AstStmt::Query(ast::AstQuery::Values(_))
+        | ast::AstStmt::Query(ast::AstQuery::Pipe(_))
         | ast::AstStmt::Insert(_)
         | ast::AstStmt::ReplaceInto(_)
         | ast::AstStmt::MultiInsert(_)

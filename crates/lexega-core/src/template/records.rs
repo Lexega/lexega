@@ -40,6 +40,28 @@ pub enum PlaceholderKind {
     UndefinedVar,
 }
 
+impl PlaceholderKind {
+    /// Whether a placeholder of this kind stands for SQL text the run cannot
+    /// see, not for a value or a name in the SQL around it.
+    pub fn stands_for_sql_text(&self) -> bool {
+        match self {
+            // What a macro nothing defines writes may be any SQL
+            Self::UnresolvedMacro => true,
+            // A relation, a column or a schema: a name in the SQL
+            Self::Relation | Self::Column | Self::Schema => false,
+            // What a query, an adapter's method, the environment, a variable
+            // or the invocation gives: a value
+            Self::QueryResult
+            | Self::AdapterCall
+            | Self::EnvVar
+            | Self::Var
+            | Self::InvocationContext => false,
+            // A value an expression gives
+            Self::UnknownConstruct | Self::UndefinedVar => false,
+        }
+    }
+}
+
 /// Record of a placeholder inserted during rendering
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaceholderRecord {

@@ -189,10 +189,10 @@ rules:
     triggers:
       all_of:
         - kind: grant
-        - privilege.role_grant_impact.inherited_privileges:
-            gt: 0
-        - privilege.role_grant_impact.parent_role.normalized:
-            in: [ACCOUNTADMIN, SECURITYADMIN, SYSADMIN, USERADMIN, ORGADMIN, PUBLIC, "ACCOUNT ADMINS", "METASTORE ADMINS", "WORKSPACE ADMINS", ACCOUNT_ADMINS, METASTORE_ADMINS, WORKSPACE_ADMINS]
+        - privilege.role_grant_impacts:
+            exists:
+              parent_role.normalized:
+                in: [ACCOUNTADMIN, SECURITYADMIN, SYSADMIN, USERADMIN, ORGADMIN, PUBLIC, "ACCOUNT ADMINS", "METASTORE ADMINS", "WORKSPACE ADMINS", ACCOUNT_ADMINS, METASTORE_ADMINS, WORKSPACE_ADMINS]
 
   - id: GRT-ACCESS-EXP-HI
     risk_level: medium
@@ -200,17 +200,16 @@ rules:
     triggers:
       all_of:
         - kind: grant
-        - privilege.role_grant_impact.inherited_privileges:
-            gt: 0
-        - privilege.role_grant_impact.parent_role.normalized:
-            not_in: [ACCOUNTADMIN, SECURITYADMIN, SYSADMIN, USERADMIN, ORGADMIN, PUBLIC, "ACCOUNT ADMINS", "METASTORE ADMINS", "WORKSPACE ADMINS", ACCOUNT_ADMINS, METASTORE_ADMINS, WORKSPACE_ADMINS]
-        - privilege.role_grant_impact.child_role.normalized:
-            not_in: [ACCOUNTADMIN, SECURITYADMIN, SYSADMIN, USERADMIN, ORGADMIN, PUBLIC, "ACCOUNT ADMINS", "METASTORE ADMINS", "WORKSPACE ADMINS", ACCOUNT_ADMINS, METASTORE_ADMINS, WORKSPACE_ADMINS]
-        - any_of:
-            - privilege.role_grant_impact.inherited_privileges:
-                gte: 50
-            - privilege.role_grant_impact.affected_users:
-                gte: 10
+        - privilege.role_grant_impacts:
+            exists:
+              all_of:
+                - parent_role.normalized:
+                    not_in: [ACCOUNTADMIN, SECURITYADMIN, SYSADMIN, USERADMIN, ORGADMIN, PUBLIC, "ACCOUNT ADMINS", "METASTORE ADMINS", "WORKSPACE ADMINS", ACCOUNT_ADMINS, METASTORE_ADMINS, WORKSPACE_ADMINS]
+                - child_role.normalized:
+                    not_in: [ACCOUNTADMIN, SECURITYADMIN, SYSADMIN, USERADMIN, ORGADMIN, PUBLIC, "ACCOUNT ADMINS", "METASTORE ADMINS", "WORKSPACE ADMINS", ACCOUNT_ADMINS, METASTORE_ADMINS, WORKSPACE_ADMINS]
+                - any_of:
+                    - inherited_privileges: { gte: 50 }
+                    - affected_users: { gte: 10 }
 
   - id: GRT-ACCESS-EXP
     risk_level: info
@@ -218,16 +217,15 @@ rules:
     triggers:
       all_of:
         - kind: grant
-        - privilege.role_grant_impact.inherited_privileges:
-            gt: 0
-        - privilege.role_grant_impact.parent_role.normalized:
-            not_in: [ACCOUNTADMIN, SECURITYADMIN, SYSADMIN, USERADMIN, ORGADMIN, PUBLIC, "ACCOUNT ADMINS", "METASTORE ADMINS", "WORKSPACE ADMINS", ACCOUNT_ADMINS, METASTORE_ADMINS, WORKSPACE_ADMINS]
-        - privilege.role_grant_impact.child_role.normalized:
-            not_in: [ACCOUNTADMIN, SECURITYADMIN, SYSADMIN, USERADMIN, ORGADMIN, PUBLIC, "ACCOUNT ADMINS", "METASTORE ADMINS", "WORKSPACE ADMINS", ACCOUNT_ADMINS, METASTORE_ADMINS, WORKSPACE_ADMINS]
-        - privilege.role_grant_impact.inherited_privileges:
-            lt: 50
-        - privilege.role_grant_impact.affected_users:
-            lt: 10
+        - privilege.role_grant_impacts:
+            exists:
+              all_of:
+                - parent_role.normalized:
+                    not_in: [ACCOUNTADMIN, SECURITYADMIN, SYSADMIN, USERADMIN, ORGADMIN, PUBLIC, "ACCOUNT ADMINS", "METASTORE ADMINS", "WORKSPACE ADMINS", ACCOUNT_ADMINS, METASTORE_ADMINS, WORKSPACE_ADMINS]
+                - child_role.normalized:
+                    not_in: [ACCOUNTADMIN, SECURITYADMIN, SYSADMIN, USERADMIN, ORGADMIN, PUBLIC, "ACCOUNT ADMINS", "METASTORE ADMINS", "WORKSPACE ADMINS", ACCOUNT_ADMINS, METASTORE_ADMINS, WORKSPACE_ADMINS]
+                - inherited_privileges: { lt: 50 }
+                - affected_users: { lt: 10 }
 
 
   - id: GRT-BROAD-PRIV-HI
@@ -1491,7 +1489,9 @@ rules:
     triggers:
       all_of:
         - kind: copy_into_location
-        - ddl.stage.unbounded_export: true
+        - any_of:
+            - ddl.stage.unbounded_export: true
+            - query.has_tautology_where: true
 
   - id: SNW-EXPORT-CLASSIFIED
     risk_level: high
@@ -2295,7 +2295,7 @@ rules:
 
   - id: SNW-AGGPOL-COND
     risk_level: info
-    message: "Aggregation policy uses conditional logic (CASE): its minimum group size differs by condition, such as by role."
+    message: "Aggregation policy uses conditional logic (CASE, IFF or DECODE): its minimum group size differs by condition, such as by role."
     triggers:
       all_of:
         - kind: create_aggregation_policy
@@ -2424,7 +2424,7 @@ rules:
 
   - id: SNW-PROJPOL-COND
     risk_level: info
-    message: "Projection policy uses conditional logic (CASE): whether a column may be projected differs by condition, such as by role."
+    message: "Projection policy uses conditional logic (CASE, IFF or DECODE): whether a column may be projected differs by condition, such as by role."
     triggers:
       all_of:
         - kind:
@@ -2515,7 +2515,7 @@ rules:
 
   - id: SNW-JOINPOL-COND
     risk_level: info
-    message: "Join policy uses conditional logic (CASE): the join restriction differs by condition, such as by role."
+    message: "Join policy uses conditional logic (CASE, IFF or DECODE): the join restriction differs by condition, such as by role."
     triggers:
       all_of:
         - kind:
@@ -2564,9 +2564,15 @@ rules:
       all_of:
         - kind: create_masking_policy
         - policy.variant.body_terminal_flows:
-            all:
+            exists:
               all_of:
                 - kind: identity
+                - arg_position: 0
+        # Another value only where the masked one is NULL hides nothing.
+        - policy.variant.body_terminal_flows:
+            all:
+              all_of:
+                - kind: { in: [identity, for_null] }
                 - arg_position: 0
 
   - id: MASK-BODY-CHG
@@ -5670,7 +5676,7 @@ rules:
 
   - id: TBL-OVERWRITE
     risk_level: critical
-    message: "INSERT OVERWRITE, or a REPLACE WHERE whose condition holds for every row, replaces every row of {query.writes_table.0.table.canonical}: rows the inserted query does not return are deleted."
+    message: "INSERT OVERWRITE, or a REPLACE WHERE or REPLACE ON whose condition holds for every row, replaces every row of {query.writes_table.0.table.canonical}: rows the inserted query does not return are deleted."
     triggers:
       all_of:
         - kind: { in: [insert, multi_insert] }
@@ -6167,7 +6173,9 @@ rules:
     triggers:
       all_of:
         - kind: redshift_unload
-        - ddl.stage.unbounded_export: true
+        - any_of:
+            - ddl.stage.unbounded_export: true
+            - query.has_tautology_where: true
 
   - id: RS-UNLOAD-CLASSIFIED
     risk_level: high
@@ -6702,15 +6710,18 @@ rules:
                 each:
                   all_of:
                     - kind: inner
+                    # `<=>` and `IS NOT DISTINCT FROM` join NULL to NULL.
                     - on_columns:
                         exists:
-                          any_of:
-                            - left.nullability.kind: catalog_nullable
-                            - right.nullability.kind: catalog_nullable
+                          all_of:
+                            - matches_nulls: false
+                            - any_of:
+                                - left.nullability.kind: catalog_nullable
+                                - right.nullability.kind: catalog_nullable
 
   - id: Q-FLOW-DROP-REF
     risk_level: high
-    message: "Statement references a table or view that was dropped by a prior statement in this script or in a file run before it. This statement will fail at runtime."
+    message: "Statement references a table, view or stream that was dropped by a prior statement in this script or in a file run before it. This statement will fail at runtime."
     triggers:
       all_of:
         - query.stale_table_refs:
@@ -7166,6 +7177,15 @@ rules:
                     any_of:
                       - table.schema.normalized: { in_list: rebuilt_schemas }
                       - table.canonical: { in_list: rebuilt_tables }
+        # A MERGE that only inserts writes no row the table has.
+        - not:
+            all_of:
+              - kind: merge
+              - query.merge.branches:
+                  count: { gt: 0 }
+              - query.merge.branches:
+                  all:
+                    action: insert
 
   - id: DML-MERGE-DELETE
     risk_level: medium
@@ -8532,9 +8552,11 @@ rules:
     triggers:
       all_of:
         - kind: bq_export_data
-        - ddl.bq_export_data.body.where_clause: { exists: false }
-        - ddl.bq_export_data.body.having_clause: { exists: false }
-        - ddl.bq_export_data.body.qualify_clause: { exists: false }
+        - any_of:
+            - query.has_where: false
+            - query.has_tautology_where: true
+        - query.has_having: false
+        - query.has_qualify: false
 
   - id: BQ-MODEL-UNBOUNDED
     risk_level: low
@@ -8542,9 +8564,11 @@ rules:
     triggers:
       all_of:
         - kind: bq_create_model
-        - ddl.bq_create_model.body.where_clause: { exists: false }
-        - ddl.bq_create_model.body.having_clause: { exists: false }
-        - ddl.bq_create_model.body.qualify_clause: { exists: false }
+        - any_of:
+            - query.has_where: false
+            - query.has_tautology_where: true
+        - query.has_having: false
+        - query.has_qualify: false
 
 
   - id: BQ-EXPORT-AWS-LEAK
@@ -10462,6 +10486,46 @@ rules:
       diff.events:
         each:
           kind: where_condition_changed
+
+  - id: DIFF-CLAUSE-CHG
+    risk_level: info
+    message: "Clause {witness.edit}: {witness.clause_noun}. The statement may read, return or write other rows or columns than before. Verify that this is intended."
+    triggers:
+      diff.events:
+        each:
+          kind: clause_changed
+
+  - id: DIFF-POLICY-BODY-CHG
+    risk_level: medium
+    message: "Policy {witness.policy.name} has another body. Who sees which rows or values may have changed. Verify the new condition."
+    triggers:
+      diff.events:
+        each:
+          kind: policy_body_changed
+
+  - id: DIFF-ORDERBY-ADD
+    risk_level: info
+    message: "ORDER BY {witness.columns} added. With a LIMIT, the query may return other rows."
+    triggers:
+      diff.events:
+        each:
+          kind: order_by_added
+
+  - id: DIFF-ORDERBY-RMV
+    risk_level: info
+    message: "ORDER BY {witness.columns} removed. The rows come in no set order, and with a LIMIT the query may return other rows."
+    triggers:
+      diff.events:
+        each:
+          kind: order_by_removed
+
+  - id: DIFF-STMT-CHG
+    risk_level: info
+    message: "Statement edited: {witness.parts}. No other change finding describes this edit. Verify that it is intended."
+    triggers:
+      diff.events:
+        each:
+          kind: statement_edited
 
   - id: DIFF-MERGE-ON-CHG
     risk_level: medium

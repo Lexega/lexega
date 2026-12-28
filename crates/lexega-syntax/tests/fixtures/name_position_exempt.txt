@@ -6,7 +6,7 @@ alter_table.rs::dropped_columns_lead_here	a column's name after DROP with COLUMN
 alter_table.rs::exclusion_element_at	an EXCLUDE element's collation's and operator class's names, read only to bound the element; its expression and operator are kept
 alter_table.rs::filegroup_end	a filegroup's or partition scheme's name, read only to bound its ON; the clause is kept as text
 alter_table.rs::index_parameters_at	a tablespace's name, read only to bound the index's parameters; the parameters are kept as text
-alter_table.rs::named_action_end	the names an action kept as text writes, read only to bound the action; dropped_object_name_at and inherited_table_at read the names kept
+alter_table.rs::named_action_end	the names an action kept as text writes, read only to bound the action; dropped_object_name_at, privacy_policy_at and inherited_table_at read the names kept
 alter_table.rs::parse_dropped_columns	a dropped column's name, read only to bound the DROP COLUMN; dropped_columns_at reads the names kept
 alter_table.rs::partition_maintenance_end	partition names and the table a partition is exchanged with, read only to bound the action; the action is kept as text
 alter_table.rs::read_index_options	a full-text parser's name, read only to bound the index's options
@@ -56,7 +56,7 @@ create_table.rs::written_option_end	a collation's, a filegroup's, a connection's
 create_view.rs::parse_create_view_options	a storage format (Redshift `USING ICEBERG`), a word, not an object name
 insert.rs::dml_target_hints	the target's name, read only to find the hints after it; dml_target_read reads the name
 mssql_audit.rs::event_session_clauses_end	an event's or target's package-qualified name, read only to bound the clause it is in; the clauses are kept as text
-mysql_load_data.rs::load_assignments_end	an assigned column's name, read only to bound its assignment; the assignments are kept as text
+mysql_load_data.rs::load_assignments	an assigned column's name, kept as its span beside the value
 mysql_load_data.rs::load_clause_end	partition, character set and column names, read only to bound the clause each is in; the clauses are kept as text
 pg_admin.rs::aggregate_end	the aggregate's, its return type's and its assembly's names, read only to bound the CREATE AGGREGATE; the statement is kept as text
 pg_admin.rs::create_rule_is_condition	a lookahead that tells T-SQL's CREATE RULE from PostgreSQL's; try_parse_mssql_create_rule_stmt reads the name

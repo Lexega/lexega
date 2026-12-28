@@ -34,6 +34,46 @@ pub enum StatementClassification {
     Unknown,
 }
 
+impl StatementClassification {
+    /// Whether it is SQL the analysis read: no template directive, and not
+    /// skipped.
+    pub fn is_sql(&self) -> bool {
+        match self {
+            Self::DmlRead | Self::DmlWrite | Self::Ddl | Self::Security | Self::Control => true,
+            Self::Jinja | Self::Unknown => false,
+        }
+    }
+}
+
+/// Whether a statement of `action` goes over the rows of the table it names
+/// and leaves them as they are: it repairs, optimizes, vacuums, analyzes,
+/// caches, reindexes.
+fn works_on_rows(action: crate::facts::DdlAction) -> bool {
+    use crate::facts::DdlAction as A;
+    match action {
+        A::Maintenance => true,
+        // The object it makes or changes is listed as such.
+        A::Create
+        | A::Alter
+        | A::Drop
+        | A::Rename
+        | A::Truncate
+        | A::Comment
+        | A::Refresh
+        | A::Restore
+        | A::Grant
+        | A::Revoke
+        | A::BulkLoad => false,
+        A::Configure
+        | A::Inspect
+        | A::Lock
+        | A::ControlFlow
+        | A::Transaction
+        | A::Backup
+        | A::Execute => false,
+    }
+}
+
 /// Classify a [`StatementKind`] into a [`StatementClassification`].
 ///
 /// This is the single source of truth for statement classification on
@@ -60,6 +100,7 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::BulkInsert
         | K::CopyIntoTable
         | K::PgCopy
+        | K::RedshiftCopy
         | K::MssqlBulkInsert
         | K::MssqlReceive
         | K::BqLoadData
@@ -348,7 +389,6 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::DropStream
         | K::CopyIntoLocation
         | K::RedshiftUnload
-        | K::RedshiftCopy
         | K::CreateGroup
         | K::AlterGroup
         | K::Comment
@@ -565,6 +605,8 @@ pub struct StatementSemantics {
     /// The statement is in the body of a routine, trigger, event, task or
     /// rule, which the statement creating it defines and does not run.
     pub defined: bool,
+    /// What an edit of its words makes of it.
+    pub(crate) undertaking: Undertaking,
     /// The kind of `ddl_target`, where the statement acts on it (changes
     /// or locks it): none for a target the statement only reads.
     pub(crate) acted_object_kind: Option<ObjectKind>,
@@ -599,6 +641,53 @@ pub struct StatementSemantics {
     /// The tables of the three lists that an attached catalog is asked
     /// for, from every fact of the statement.
     pub(crate) catalog_subjects: Vec<CatalogSubject>,
+}
+
+/// What an edit of a statement's words makes of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Undertaking {
+    /// One act on what the statement names (`DROP`, `GRANT`, `ALTER … ADD`,
+    /// `CALL`, `SET`): in other words it is another act.
+    Act,
+    /// What stays the same statement when a part of it is edited: a
+    /// definition, a query or a write, a body, SQL text it runs.
+    #[default]
+    Work,
+}
+
+/// The [`Undertaking`] a statement of `fact` is; `holds_statements` where
+/// the statements of a body stand in it.
+fn undertaking(fact: &StatementFacts, holds_statements: bool) -> Undertaking {
+    use crate::facts::DdlAction;
+    let holds_query = fact.query.as_ref().is_some_and(|q| !q.scopes.is_empty());
+    let runs_text = !fact.dynamic_sql_calls.is_empty() || fact.execute_immediate_from.is_some();
+    if holds_statements || holds_query || runs_text {
+        return Undertaking::Work;
+    }
+    match (&fact.ddl, &fact.query) {
+        (Some(ddl), _) => match ddl.action {
+            DdlAction::Create | DdlAction::ControlFlow => Undertaking::Work,
+            DdlAction::Alter
+            | DdlAction::Drop
+            | DdlAction::Rename
+            | DdlAction::Truncate
+            | DdlAction::Comment
+            | DdlAction::Refresh
+            | DdlAction::Maintenance
+            | DdlAction::Configure
+            | DdlAction::Inspect
+            | DdlAction::Lock
+            | DdlAction::Transaction
+            | DdlAction::BulkLoad
+            | DdlAction::Backup
+            | DdlAction::Restore
+            | DdlAction::Grant
+            | DdlAction::Revoke
+            | DdlAction::Execute => Undertaking::Act,
+        },
+        (None, Some(_)) => Undertaking::Work,
+        (None, None) => Undertaking::Act,
+    }
 }
 
 /// A table a statement names, for the question whether an attached
@@ -677,6 +766,7 @@ impl StatementSemantics {
             kind: _,
             span: _,
             defined: _,
+            undertaking: _,
             has_where: _,
             has_tautology_where: _,
             tables_read,
@@ -778,12 +868,7 @@ impl StatementLedger {
     pub fn sql_statements(&self) -> usize {
         self.entries
             .values()
-            .filter(|s| {
-                !matches!(
-                    s.classification,
-                    StatementClassification::Jinja | StatementClassification::Unknown
-                )
-            })
+            .filter(|s| s.classification.is_sql())
             .count()
     }
 
@@ -929,16 +1014,8 @@ impl StatementLedger {
         let ddl_object = fact.ddl.as_ref().and_then(|d| d.target.as_ref());
         let ddl_target: Option<TableRef> =
             ddl_object.map(|obj| facts_tableref_to_metadata(&obj.name));
-        let table_shaped = ddl_object.is_some_and(|obj| {
-            matches!(
-                obj.kind,
-                crate::facts::ObjectKind::Table
-                    | crate::facts::ObjectKind::View
-                    | crate::facts::ObjectKind::MaterializedView
-                    | crate::facts::ObjectKind::DynamicTable
-                    | crate::facts::ObjectKind::ExternalTable
-            )
-        });
+        let table_shaped =
+            ddl_object.is_some_and(|obj| crate::ir::lower_dispatch::names_a_relation(obj.kind));
         // The objects after the first of a list (`DROP TABLE a, b`), and
         // those it changes besides (a rename's new name, a swap's partner).
         let further_ddl: Vec<TableRef> = fact
@@ -971,42 +1048,24 @@ impl StatementLedger {
             && tables_read.is_empty()
         {
             if let Some(target) = &ddl_target {
-                if matches!(
-                    fact.pg_copy.as_ref().map(|p| p.direction),
-                    Some(crate::facts::PgCopyDirection::To)
-                ) {
-                    tables_read.push(target.clone());
-                } else {
-                    tables_written.push(target.clone());
+                match fact.pg_copy.as_ref().map(|p| p.direction) {
+                    Some(crate::facts::PgCopyDirection::To) => tables_read.push(target.clone()),
+                    // A load of any other dialect goes into the table.
+                    Some(crate::facts::PgCopyDirection::From) | None => {
+                        tables_written.push(target.clone())
+                    }
                 }
                 target_listed = true;
             }
         }
 
-        // Maintenance statements (REPAIR / OPTIMIZE / VACUUM /
-        // RESTORE / DESCRIBE HISTORY / CACHE / UNCACHE / REINDEX) touch
-        // their target table — `query: None` on the maintenance projection
-        // means the ledger has no other path to record the access.
-        // `RESTORE` is a write (it rewrites the table state to a
-        // prior version); every other maintenance form is read-only
-        // metadata / partition reorganization. A target that is no
-        // relation (`REINDEX INDEX`, `REINDEX SCHEMA`) is no table read.
-        if fact.ddl.as_ref().is_some_and(|d| {
-            d.action == crate::facts::DdlAction::Maintenance
-                && d.target
-                    .as_ref()
-                    .is_some_and(|target| crate::ir::lower_dispatch::names_a_relation(target.kind))
-        }) && tables_read.is_empty()
-            && tables_written.is_empty()
-        {
-            if let Some(target) = &ddl_target {
-                if matches!(fact.kind, crate::facts::StatementKind::DbxRestore) {
-                    tables_written.push(target.clone());
-                } else {
-                    tables_read.push(target.clone());
-                }
-                target_listed = true;
-            }
+        // A maintenance statement reads the table it works on, and no query
+        // of it says so. A target that is no relation (`REINDEX INDEX`,
+        // `REINDEX SCHEMA`) is no table read; a restore is a write, counted
+        // above.
+        let reads_its_target = fact.ddl.as_ref().is_some_and(|d| works_on_rows(d.action));
+        if reads_its_target && table_shaped && tables_read.is_empty() && tables_written.is_empty() {
+            tables_read.extend(ddl_target.clone());
         }
 
         // The tables an attached catalog is asked for are the ones the
@@ -1052,12 +1111,7 @@ impl StatementLedger {
             catalog_subjects.extend(
                 q.writes_table
                     .iter()
-                    .filter(|te| {
-                        !matches!(
-                            te.access_kind,
-                            crate::facts::query::TableAccessKind::Created
-                        )
-                    })
+                    .filter(|te| !te.access_kind.makes())
                     .map(|te| subject(te, span.start)),
             );
         }
@@ -1173,6 +1227,12 @@ impl StatementLedger {
             defined: defined_regions
                 .iter()
                 .any(|r| span.start >= r.start && span.end <= r.end),
+            undertaking: undertaking(
+                fact,
+                body_regions
+                    .iter()
+                    .any(|r| span.start < r.start && r.end <= span.end),
+            ),
             has_where,
             has_tautology_where,
             tables_read,
@@ -1224,16 +1284,7 @@ impl StatementLedger {
         let tables_read: HashSet<String> = self
             .entries
             .values()
-            .filter(|s| {
-                matches!(
-                    s.classification,
-                    StatementClassification::DmlRead
-                        | StatementClassification::DmlWrite
-                        | StatementClassification::Security
-                        | StatementClassification::Control
-                        | StatementClassification::Ddl
-                )
-            })
+            .filter(|s| s.classification.is_sql())
             .flat_map(|s| s.tables_read())
             .map(|t| t.canonical())
             .collect();
@@ -1411,6 +1462,7 @@ impl StatementLedger {
                     objects,
                     reads,
                     defined: s.defined,
+                    undertaking: s.undertaking,
                     runs: Vec::new(),
                     span: s.span,
                 }
@@ -1454,6 +1506,10 @@ pub struct StatementSubject {
     /// and it runs only when that is called or fires.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub defined: bool,
+    /// What an edit of its words makes of it.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub undertaking: Undertaking,
     /// The statements of the SQL text this statement runs, where the text
     /// is known: the body of an `EXECUTE IMMEDIATE` or of a procedure's
     /// dynamic SQL.
@@ -1589,7 +1645,8 @@ impl MetricsCollector {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_statement_kind, CatalogSubject, StatementLedger, StatementSemantics, SubjectObject,
+        classify_statement_kind, CatalogSubject, StatementLedger, StatementSemantics,
+        SubjectObject, Undertaking,
     };
     use crate::ast::NodeId;
     use crate::context::node_metadata::TableRef;
@@ -1650,6 +1707,7 @@ mod tests {
                 kind,
                 span,
                 defined: false,
+                undertaking: Undertaking::Work,
                 has_where: true,
                 has_tautology_where: false,
                 tables_read: Vec::new(),

@@ -1542,6 +1542,11 @@ const JINJA_BLOCKS: &[(&str, &str)] = &[
     ("autoescape", "endautoescape"),
 ];
 
+/// Whether `word` is the tag that ends a block.
+pub(crate) fn ends_a_block(word: &str) -> bool {
+    JINJA_BLOCKS.iter().any(|(_, closer)| *closer == word)
+}
+
 /// Whether `source` writes Jinja: holds a `{{`, `{%` or `{#` outside the
 /// SQL comments `dialect`'s lexer reads in it, Jinja read first. A
 /// delimiter in a comment is the comment's text, so `/* '{{x}}' */` writes

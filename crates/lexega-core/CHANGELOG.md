@@ -1,5 +1,27 @@
 # Changelog
 
+## 3.6.0
+
+### Breaking
+
+- `RiskEvidence` is a struct with the fields its variant `RuleMatch` had. The variants `TableReference` and `PredicateInfo` are gone. The JSON of a finding is the same.
+- `RelPlan`: `Insert`, `Update`, `Delete` and `Merge` have `target_hints` as `TargetHints`, which also holds MySQL's index hints. `Pivot` has `pivot_columns` in place of `pivot_column`, and the new fields `items` and `unnamed_reads`.
+- `MergedRead` was `ReturnedMerge`. `MatchRecognizeBody::partition_by` is a list of `MatchPartitionKey`, and the new field `unnamed_reads` is a list of `MergedRead`.
+- `BinOpKind` and `UnaryOpKind` have `Other`, which holds an `OperatorName`. `BinOpKind` also has `JsonDeletePath`. `as_sql_str` returns a `Cow<'static, str>` on both.
+- `PredicateOp` has `NullSafe`, `Truth` and `Strict`, and `PredicateFact` has `cast`.
+- Policies: `AggregationPolicyShape`, `ProjectionPolicyShape` and `JoinPolicyShape` have `body` in place of their `has_…` flags. `AggregationPolicyShape::min_group_size` is gone too. `PolicyStatementFacts::Projection` holds a `ProjectionPolicyBody`. The three facts structs have `default_result`. `MaskTerminalFlow` has `ForNull` and `NotKnown`.
+- Calls: `CallSite` has `statement`, its `callee_name_span` is a `Span`, and its `args` are `CallArgument`s, as `RoutineCall::arguments` are. `CallSiteKind` has `Function`, `BoundArgument` has `From`, and `StepParameter` has `needed`. A `DynamicSqlClassifier` implementation adds `routine_known`.
+- What a script makes: `Made::View` holds a `MadeView`. `MadeTable` has `External` and `Foreign`, and its `Snapshot` holds the statement. `DroppedObjectKind` has `Stream`. `StatementEffect` has `NotRead`.
+- Renamed or retyped: `ExistenceTest` has `holds` and `fails` in place of `absent`. `GrantImpacts::roles` was `role`. `DdlOptions::duplicates` was `replaces_duplicates`. `StagePlan::unread_export_unfiltered` was `unbounded_export`. `PrivilegeObject::level` was `class_level`. `AssignedValue::exprs` was `expr`.
+- New fields: `JoinColumnPair::matches_nulls`, `MultiInsertTarget::placement`, `ProjectionEvent::implied_name`, `PrivilegeFacts::role_grant_impacts`, `StatementSubject::undertaking`, `TautologyFinding::key` and `covers_null`. `TableFacts` has `privacy_policy_added`, `privacy_policy_dropped` and `storage_lifecycle_policy_removed`.
+- `DiffEvent` has `ClauseChanged` and `StatementEdited`. `PropertyChangeKind` has `Swap`.
+- `OpaqueScalarReason::MultiInsertWhen` is gone. So are `compare_values`, `lit_to_value`, `expr_to_simple_fact`, `comparison_op_to_kind`, `swap_comparison_operator` and `selected_into`. Use `Constant::compared`, `Constant::of_literal`, `Claim`, `ComparisonOp::swapped` and `into_values`.
+
+### Added
+
+- `Claim` takes a condition apart, and `Constant` is the value of an expression that reads no row.
+- `RelPlanVisitor::visit_call` is called for each function call in a plan. It has a default.
+
 ## 3.5.1
 
 ### Breaking

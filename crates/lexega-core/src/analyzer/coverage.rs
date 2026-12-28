@@ -593,8 +593,9 @@ impl CoverageEntry {
     /// runs, and with `--strict pedantic` each statement there read with a
     /// limitation. A gap on the base side of a change is never refused.
     pub fn strict_refusals(&self, mode: StrictMode) -> Vec<StrictRefusal> {
-        if matches!(mode, StrictMode::Permissive) {
-            return Vec::new();
+        match mode {
+            StrictMode::Permissive => return Vec::new(),
+            StrictMode::Strict | StrictMode::Pedantic => {}
         }
         let not_analyzed = |label: &str, reason: String| StrictRefusal {
             label: label.to_string(),

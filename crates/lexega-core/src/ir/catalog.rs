@@ -78,6 +78,24 @@ pub enum FunctionKind {
     WindowAggregate,
 }
 
+impl FunctionKind {
+    /// Whether a call with no `OVER` clause aggregates.
+    pub fn aggregates(self) -> bool {
+        match self {
+            FunctionKind::Aggregate | FunctionKind::WindowAggregate => true,
+            FunctionKind::Scalar | FunctionKind::Window => false,
+        }
+    }
+
+    /// Whether a call takes an `OVER` clause.
+    pub fn takes_over(self) -> bool {
+        match self {
+            FunctionKind::Window | FunctionKind::WindowAggregate => true,
+            FunctionKind::Scalar | FunctionKind::Aggregate => false,
+        }
+    }
+}
+
 /// Determinism classification.
 ///
 /// A `Deterministic` function always produces the same output for the
@@ -237,6 +255,21 @@ pub enum NullBehavior {
     Unknown,
 }
 
+impl NullBehavior {
+    /// Whether the function may give a value that is not NULL where an
+    /// argument is: a call of it says what a NULL stands for.
+    pub fn absorbs_null(self) -> bool {
+        match self {
+            Self::NeverNull
+            | Self::CoalesceLike
+            | Self::BranchOnCondition
+            | Self::BranchOnNotNull
+            | Self::NullOnlyWhenAllNull => true,
+            Self::Strict | Self::Unknown => false,
+        }
+    }
+}
+
 // ────────────────────────────────────────────────────────────────────────
 // FunctionCatalog
 // ────────────────────────────────────────────────────────────────────────
@@ -258,13 +291,7 @@ pub fn is_temporal_function(func: &super::plan::ResolvedFunc, catalog: &Function
 /// Whether `data_type`, as a catalog or a statement declares it, holds a
 /// date or a time.
 pub fn is_temporal_data_type(data_type: &str) -> bool {
-    use crate::facts::literal::DataTypeKind as K;
-    crate::facts::extract::written_type_kind(data_type).is_some_and(|kind| {
-        matches!(
-            kind,
-            K::Date | K::Time | K::Timestamp | K::TimestampTz | K::TimestampLtz | K::TimestampNtz
-        )
-    })
+    crate::facts::extract::written_type_kind(data_type).is_some_and(|kind| kind.is_temporal())
 }
 
 /// Per-session function catalog.
@@ -291,6 +318,8 @@ pub struct FunctionCatalog {
     /// Whether the dialect names the one value column of a call written
     /// with no alias after the function ([`FunctionSignature::yields_one_value`]).
     value_named_for_function: bool,
+    /// What a division by zero gives under the catalog's dialect.
+    zero_divisor: ZeroDivisor,
     /// The volatile functions whose every call in one statement returns
     /// one value: the current time, read once per statement.
     statement_stable: HashSet<FunctionId>,
@@ -319,6 +348,9 @@ pub struct FunctionCatalog {
     /// own from one of a user's ([`names_dialects_function`]) and nothing
     /// else: what such a call is given is not shown as a built-in's is.
     own_names: HashSet<Vec<IdentKey>>,
+    /// The functions held here that the dialect does not define
+    /// ([`functions_of_others`]).
+    of_others: HashSet<IdentKey>,
 }
 
 /// How many times a call of a function evaluates one of its arguments
@@ -336,13 +368,22 @@ pub(crate) enum ArgumentRuns {
 /// The arguments a function's value is one of ([`ArgumentEvaluation`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ChosenArguments {
-    /// Any of them (`COALESCE`).
-    Any,
-    /// Any after the first, a condition or an index (`IIF`).
-    AfterFirst,
-    /// Its first, or none (`NULLIF`).
-    First,
-    /// A result of `DECODE(expr, search, result, …, [default])`.
+    /// The first that is not NULL (`COALESCE`).
+    FirstNotNull,
+    /// Any of them, chosen by value (`GREATEST`).
+    ByValue,
+    /// Its second where the first, a condition, holds, else its third
+    /// (`IIF`).
+    ByCondition,
+    /// Its second where the first is not NULL, else its third (`NVL2`).
+    ByNotNull,
+    /// The one after the first whose place the first gives, NULL where none
+    /// has it (`CHOOSE`).
+    ByPlace,
+    /// Its first, or NULL (`NULLIF`).
+    FirstOrNull,
+    /// A result of `DECODE(expr, search, result, …, [default])`, NULL where
+    /// it has no default and no search is met.
     Results,
 }
 
@@ -378,9 +419,11 @@ impl ArgumentEvaluation {
             return None;
         }
         Some(match self.chooses {
-            ChosenArguments::Any => arguments,
-            ChosenArguments::AfterFirst => arguments.into_iter().skip(1).collect(),
-            ChosenArguments::First => arguments.into_iter().take(1).collect(),
+            ChosenArguments::FirstNotNull | ChosenArguments::ByValue => arguments,
+            ChosenArguments::ByCondition
+            | ChosenArguments::ByNotNull
+            | ChosenArguments::ByPlace => arguments.into_iter().skip(1).collect(),
+            ChosenArguments::FirstOrNull => arguments.into_iter().take(1).collect(),
             ChosenArguments::Results => {
                 let count = arguments.len();
                 arguments
@@ -449,6 +492,7 @@ impl FunctionCatalog {
             by_name: HashMap::new(),
             yielded: HashMap::new(),
             value_named_for_function: false,
+            zero_divisor: ZeroDivisor::Fails,
             statement_stable: HashSet::new(),
             bare_values: HashMap::new(),
             bare_values_in_scripts: true,
@@ -457,6 +501,7 @@ impl FunctionCatalog {
             evaluations: HashMap::new(),
             builtin_names: HashSet::new(),
             own_names: HashSet::new(),
+            of_others: HashSet::new(),
         }
     }
 
@@ -486,7 +531,16 @@ impl FunctionCatalog {
             }
         }
         catalog.seed_bare_values(dialect);
-        catalog.bare_values_in_scripts = dialect != CatalogDialect::Snowflake;
+        catalog.bare_values_in_scripts = match dialect {
+            CatalogDialect::Snowflake => false,
+            CatalogDialect::Default
+            | CatalogDialect::BigQuery
+            | CatalogDialect::PostgreSql
+            | CatalogDialect::Databricks
+            | CatalogDialect::MySql
+            | CatalogDialect::MsSql
+            | CatalogDialect::Redshift => true,
+        };
         for row in ARGUMENT_ROLES {
             if row.dialects.contains(&dialect) || dialect == CatalogDialect::Default {
                 catalog.argument_roles.insert(
@@ -512,6 +566,7 @@ impl FunctionCatalog {
             }
         }
         catalog.value_named_for_function = value_named_for_function(dialect);
+        catalog.zero_divisor = zero_divisor(dialect);
         let listed: &[&[&str]] = match dialect {
             CatalogDialect::Snowflake => &[
                 SNOWFLAKE_BUILTIN_TABLE_FUNCTIONS,
@@ -522,7 +577,8 @@ impl FunctionCatalog {
             CatalogDialect::MsSql => &[MSSQL_BUILTIN_FUNCTIONS],
             CatalogDialect::Databricks => &[DATABRICKS_BUILTIN_FUNCTIONS],
             CatalogDialect::Redshift => &[POSTGRES_BUILTIN_FUNCTIONS, REDSHIFT_BUILTIN_FUNCTIONS],
-            CatalogDialect::MySql | CatalogDialect::Default => &[],
+            CatalogDialect::MySql => &[MYSQL_BUILTIN_FUNCTIONS],
+            CatalogDialect::Default => &[],
         };
         for names in listed {
             catalog.builtin_names.extend(
@@ -531,6 +587,11 @@ impl FunctionCatalog {
                     .map(|name| IdentKey::new_as(name, crate::dialect::NameKind::Routine)),
             );
         }
+        catalog.of_others.extend(
+            functions_of_others(dialect)
+                .iter()
+                .map(|name| IdentKey::new_as(name, crate::dialect::NameKind::Routine)),
+        );
         catalog
             .own_names
             .extend(own_functions(dialect).lines().map(|name| {
@@ -538,13 +599,6 @@ impl FunctionCatalog {
                     .map(|part| IdentKey::new_as(part, crate::dialect::NameKind::Routine))
                     .collect()
             }));
-        if dialect == CatalogDialect::MySql {
-            catalog.builtin_names.extend(
-                MYSQL_BUILTIN_FUNCTIONS
-                    .iter()
-                    .map(|name| IdentKey::new_as(name, crate::dialect::NameKind::Routine)),
-            );
-        }
         catalog
     }
 
@@ -574,7 +628,10 @@ impl FunctionCatalog {
     /// (BigQuery: built-in function names are case-insensitive, user
     /// functions' are not).
     pub fn is_builtin(&self, name: &IdentKey) -> bool {
-        let defined = |k: &IdentKey| self.by_name.contains_key(k) || self.builtin_names.contains(k);
+        let defined = |k: &IdentKey| {
+            let held = self.by_name.contains_key(k) || self.builtin_names.contains(k);
+            held && !self.of_others.contains(k)
+        };
         defined(name) || defined(&Self::defined_key(name))
     }
 
@@ -619,10 +676,28 @@ impl FunctionCatalog {
         self.value_named_for_function
     }
 
+    /// What a division by zero gives under the catalog's dialect.
+    pub fn zero_divisor(&self) -> ZeroDivisor {
+        self.zero_divisor
+    }
+
     /// Whether every call of `id` in one statement returns one value,
     /// though the catalog marks the function volatile.
     pub(crate) fn is_statement_stable(&self, id: FunctionId) -> bool {
         self.statement_stable.contains(&id)
+    }
+
+    /// [`FunctionCatalog::evaluation`] of the function a call resolves to or
+    /// is written with.
+    pub(crate) fn evaluation_of(
+        &self,
+        func: &super::plan::ResolvedFunc,
+    ) -> Option<ArgumentEvaluation> {
+        let name = match func {
+            super::plan::ResolvedFunc::Resolved { id, .. } => &self.signature(*id)?.display_name,
+            super::plan::ResolvedFunc::Unresolved { raw_name, .. } => raw_name,
+        };
+        self.evaluation(&IdentKey::new_as(name, crate::dialect::NameKind::Routine))
     }
 
     /// The function a bare, unquoted `name` is under the catalog's dialect,
@@ -774,19 +849,13 @@ impl FunctionCatalog {
     /// Returns `false` for forged ids (conservative: an unknown id
     /// does not promote to aggregate shape).
     pub fn is_aggregate_shape(&self, id: FunctionId) -> bool {
-        matches!(
-            self.kind(id),
-            Some(FunctionKind::Aggregate) | Some(FunctionKind::WindowAggregate)
-        )
+        self.kind(id).is_some_and(FunctionKind::aggregates)
     }
 
     /// Whether a resolved id supports an `OVER(…)` clause. Returns
     /// `false` for forged ids.
     pub fn is_window_shape(&self, id: FunctionId) -> bool {
-        matches!(
-            self.kind(id),
-            Some(FunctionKind::Window) | Some(FunctionKind::WindowAggregate)
-        )
+        self.kind(id).is_some_and(FunctionKind::takes_over)
     }
 }
 
@@ -3956,7 +4025,9 @@ const fn evaluates(
 const ARGUMENT_EVALUATION: &[DialectEvaluation] = {
     use ArgumentRuns::{AnyTimes, AtMostOnce, Once};
     use CatalogDialect::{BigQuery, Databricks, MsSql, MySql, PostgreSql, Redshift, Snowflake};
-    use ChosenArguments::{AfterFirst, Any, First, Results};
+    use ChosenArguments::{
+        ByCondition, ByNotNull, ByPlace, ByValue, FirstNotNull, FirstOrNull, Results,
+    };
     const ALL: &[CatalogDialect] = &[
         Snowflake, BigQuery, PostgreSql, Databricks, MySql, MsSql, Redshift,
     ];
@@ -3967,7 +4038,7 @@ const ARGUMENT_EVALUATION: &[DialectEvaluation] = {
         evaluates(
             &[Snowflake, BigQuery, PostgreSql, Databricks, MySql, Redshift],
             "COALESCE",
-            Any,
+            FirstNotNull,
             1,
             Once,
             AtMostOnce,
@@ -3976,34 +4047,34 @@ const ARGUMENT_EVALUATION: &[DialectEvaluation] = {
         // the following CASE expression … As such, the input values
         // (expression1, expression2, expressionN, and so on) are evaluated
         // multiple times."
-        evaluates(&[MsSql], "COALESCE", Any, 1, AnyTimes, AnyTimes),
+        evaluates(&[MsSql], "COALESCE", FirstNotNull, 1, AnyTimes, AnyTimes),
         // The greatest or least value needs every argument.
-        evaluates(ALL, "GREATEST", Any, 1, Once, Once),
-        evaluates(ALL, "LEAST", Any, 1, Once, Once),
+        evaluates(ALL, "GREATEST", ByValue, 1, Once, Once),
+        evaluates(ALL, "LEAST", ByValue, 1, Once, Once),
         evaluates(
             &[Snowflake, BigQuery, Databricks, MySql],
             "IFNULL",
-            Any,
+            FirstNotNull,
             2,
             Once,
             AtMostOnce,
         ),
         // SQL Server, COALESCE: "Because ISNULL is a function, it's
         // evaluated only once." MySQL's and Spark's `ISNULL(x)` is a test.
-        evaluates(&[MsSql], "ISNULL", Any, 2, Once, AtMostOnce),
+        evaluates(&[MsSql], "ISNULL", FirstNotNull, 2, Once, AtMostOnce),
         evaluates(
             &[Snowflake, Databricks, Redshift],
             "NVL",
-            Any,
+            FirstNotNull,
             2,
             Once,
             AtMostOnce,
         ),
-        evaluates(&[MsSql], "IIF", AfterFirst, 3, Once, AtMostOnce),
+        evaluates(&[MsSql], "IIF", ByCondition, 3, Once, AtMostOnce),
         evaluates(
             &[BigQuery, Databricks, MySql],
             "IF",
-            AfterFirst,
+            ByCondition,
             3,
             Once,
             AtMostOnce,
@@ -4011,7 +4082,7 @@ const ARGUMENT_EVALUATION: &[DialectEvaluation] = {
         evaluates(
             &[Snowflake, Databricks],
             "IFF",
-            AfterFirst,
+            ByCondition,
             3,
             Once,
             AtMostOnce,
@@ -4019,16 +4090,16 @@ const ARGUMENT_EVALUATION: &[DialectEvaluation] = {
         evaluates(
             &[Snowflake, Databricks, Redshift],
             "NVL2",
-            AfterFirst,
+            ByNotNull,
             3,
             Once,
             AtMostOnce,
         ),
-        evaluates(&[MsSql], "CHOOSE", AfterFirst, 2, Once, AtMostOnce),
+        evaluates(&[MsSql], "CHOOSE", ByPlace, 2, Once, AtMostOnce),
         evaluates(
             &[Snowflake, BigQuery, PostgreSql, Databricks, Redshift],
             "NULLIF",
-            First,
+            FirstOrNull,
             2,
             Once,
             Once,
@@ -4037,7 +4108,7 @@ const ARGUMENT_EVALUATION: &[DialectEvaluation] = {
         // if the arguments are not equal." SQL Server, NULLIF: a
         // time-dependent function in it "could cause the function to be
         // evaluated twice".
-        evaluates(&[MySql, MsSql], "NULLIF", First, 2, AnyTimes, Once),
+        evaluates(&[MySql, MsSql], "NULLIF", FirstOrNull, 2, AnyTimes, Once),
         evaluates(
             &[Snowflake, Databricks, Redshift],
             "DECODE",
@@ -4145,6 +4216,28 @@ const fn value_named_for_function(dialect: CatalogDialect) -> bool {
         | CatalogDialect::MySql
         | CatalogDialect::MsSql
         | CatalogDialect::Redshift => false,
+    }
+}
+
+/// What `a / 0`, `a % 0` and `a DIV 0` give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZeroDivisor {
+    /// The statement fails.
+    Fails,
+    /// NULL: MySQL, in a query under every SQL mode.
+    GivesNull,
+}
+
+const fn zero_divisor(dialect: CatalogDialect) -> ZeroDivisor {
+    match dialect {
+        CatalogDialect::MySql => ZeroDivisor::GivesNull,
+        CatalogDialect::Default
+        | CatalogDialect::Snowflake
+        | CatalogDialect::BigQuery
+        | CatalogDialect::Databricks
+        | CatalogDialect::PostgreSql
+        | CatalogDialect::MsSql
+        | CatalogDialect::Redshift => ZeroDivisor::Fails,
     }
 }
 
@@ -4934,6 +5027,192 @@ fn own_functions(dialect: CatalogDialect) -> &'static str {
         | CatalogDialect::Default => "",
     }
 }
+
+/// The functions the shared signatures hold that `dialect` is known not to
+/// define: a script's own of the name is the one a call runs. None where
+/// that is not known of any.
+fn functions_of_others(dialect: CatalogDialect) -> &'static [&'static str] {
+    match dialect {
+        // In PostgreSQL 16's `pg_proc` under no `pg_catalog` name, and no
+        // keyword of its grammar.
+        CatalogDialect::PostgreSql => POSTGRES_LACKS,
+        CatalogDialect::Snowflake
+        | CatalogDialect::BigQuery
+        | CatalogDialect::Databricks
+        | CatalogDialect::MySql
+        | CatalogDialect::MsSql
+        | CatalogDialect::Redshift
+        | CatalogDialect::Default => &[],
+    }
+}
+
+const POSTGRES_LACKS: &[&str] = &[
+    "APPROX_COUNT_DISTINCT",
+    "APPROX_DISTINCT",
+    "APPROX_PERCENTILE",
+    "APPROX_TOP_K",
+    "ARRAYS_OVERLAP",
+    "ARRAY_COMPACT",
+    "ARRAY_CONCAT_AGG",
+    "ARRAY_CONSTRUCT",
+    "ARRAY_CONTAINS",
+    "ARRAY_DISTINCT",
+    "ARRAY_FLATTEN",
+    "ARRAY_INTERSECTION",
+    "ARRAY_SIZE",
+    "ARRAY_SLICE",
+    "ARRAY_UNION_AGG",
+    "AS_ARRAY",
+    "AS_BINARY",
+    "AS_BOOLEAN",
+    "AS_FLOAT",
+    "AS_INTEGER",
+    "AS_OBJECT",
+    "AS_VARCHAR",
+    "BITMAP_CONSTRUCT_AGG",
+    "BITMAP_OR_AGG",
+    "BUILD_OBJECT_AGG",
+    "CHECKSUM_AGG",
+    "CLASSIFIER",
+    "CONVERT_TIMEZONE",
+    "COUNT_IF",
+    "CURDATE",
+    "CURRENT_DATETIME",
+    "CURRENT_USER_ID",
+    "CURTIME",
+    "DATEADD",
+    "DATEDIFF",
+    "DATE_DIFF",
+    "DATE_SUB",
+    "DAY",
+    "DAYOFMONTH",
+    "EXPLODE",
+    "EXPLODE_OUTER",
+    "FARM_FINGERPRINT",
+    "FIRST",
+    "FLATTEN",
+    "FROM_JSON",
+    "GENERATOR",
+    "GET",
+    "GETDATE",
+    "GET_PATH",
+    "GROUPING_ID",
+    "GROUP_CONCAT",
+    "HASH",
+    "HASHBYTES",
+    "HLL",
+    "HLL_ACCUMULATE",
+    "HLL_COMBINE",
+    "HLL_ESTIMATE",
+    "HLL_EXPORT",
+    "HLL_IMPORT",
+    "HOUR",
+    "IF",
+    "IFF",
+    "IFNULL",
+    "IIF",
+    "INLINE",
+    "INLINE_OUTER",
+    "IS_ARRAY",
+    "IS_BINARY",
+    "IS_BOOLEAN",
+    "IS_DATE",
+    "IS_FLOAT",
+    "IS_INTEGER",
+    "IS_NULL_VALUE",
+    "IS_OBJECT",
+    "IS_TIME",
+    "IS_TIMESTAMP_LTZ",
+    "IS_TIMESTAMP_NTZ",
+    "IS_TIMESTAMP_TZ",
+    "IS_VARCHAR",
+    "JSON_TUPLE",
+    "KURTOSIS",
+    "LAST",
+    "LCASE",
+    "LEN",
+    "LISTAGG",
+    "LOGICAL_AND",
+    "LOGICAL_OR",
+    "MAP_AGG",
+    "MAP_CONTAINS_KEY",
+    "MAP_DELETE",
+    "MAP_ENTRIES",
+    "MAP_INSERT",
+    "MAP_KEYS",
+    "MAP_PICK",
+    "MAP_SIZE",
+    "MAP_VALUES",
+    "MATCH_NUMBER",
+    "MAX_BY",
+    "MD5_BINARY",
+    "MD5_HEX",
+    "MEDIAN",
+    "MINUTE",
+    "MIN_BY",
+    "MONTH",
+    "NVL",
+    "NVL2",
+    "OBJECT_AGG",
+    "OBJECT_CONSTRUCT",
+    "OBJECT_DELETE",
+    "OBJECT_INSERT",
+    "OBJECT_KEYS",
+    "OBJECT_PICK",
+    "OPENJSON",
+    "PARSE_JSON",
+    "POSEXPLODE",
+    "POSEXPLODE_OUTER",
+    "PREV",
+    "RAND",
+    "RATIO_TO_REPORT",
+    "RLIKE",
+    "SECOND",
+    "SEQ1",
+    "SEQ2",
+    "SEQ4",
+    "SEQ8",
+    "SHA",
+    "SHA1",
+    "SHA1_BINARY",
+    "SHA1_HEX",
+    "SHA2",
+    "SHA2_BINARY",
+    "SHA2_HEX",
+    "SKEWNESS",
+    "SPLIT_TO_TABLE",
+    "STACK",
+    "STRING_SPLIT",
+    "STRIP_NULL_VALUE",
+    "STRTOK_SPLIT_TO_TABLE",
+    "STRTOK_TO_ARRAY",
+    "SYSDATE",
+    "TDIGEST",
+    "TIMEADD",
+    "TIMEDIFF",
+    "TO_TIME",
+    "TO_VARCHAR",
+    "TRUNCATE",
+    "TRY_CAST",
+    "TRY_PARSE_JSON",
+    "TRY_TO_DATE",
+    "TRY_TO_DECIMAL",
+    "TRY_TO_DOUBLE",
+    "TRY_TO_NUMBER",
+    "TRY_TO_TIMESTAMP",
+    "UCASE",
+    "UNIFORM",
+    "UTC_DATE",
+    "UTC_TIME",
+    "UTC_TIMESTAMP",
+    "UUID_STRING",
+    "VARIANCE_POP",
+    "VARIANCE_SAMP",
+    "XXHASH64",
+    "YEAR",
+    "ZEROIFNULL",
+    "ZIPF",
+];
 
 /// Whether a call naming the parts `name` names a function of `dialect`'s
 /// own, not a user's: a built-in, another its reference lists, or one in a

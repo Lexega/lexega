@@ -50,7 +50,7 @@ impl NodeIdCollector {
 
     fn visit_stmt(&mut self, stmt: &AstStmt) {
         match stmt {
-            AstStmt::Select(select) => {
+            AstStmt::Query(AstQuery::Select(select)) => {
                 self.push_context("Select");
                 self.visit_select(select);
                 self.pop_context();
@@ -153,7 +153,7 @@ impl NodeIdCollector {
                         // CTE query is Box<AstStmt>, visit it
                         self.push_context("CTEQuery");
                         match cte.query.as_ref() {
-                            AstStmt::Select(select) => {
+                            AstStmt::Query(AstQuery::Select(select)) => {
                                 self.visit_select(select);
                             }
                             _ => {
@@ -308,7 +308,7 @@ impl NodeIdCollector {
         // Visit subquery if present
         if let Some(subquery) = table_ref.source.subquery() {
             self.push_context("Subquery");
-            if let AstStmt::Select(select) = subquery {
+            if let AstStmt::Query(AstQuery::Select(select)) = subquery {
                 self.visit_select(select);
             } else {
                 self.visit_stmt(subquery);

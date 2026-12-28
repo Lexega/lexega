@@ -21,10 +21,15 @@ use super::scalar::{QuantifiedRhs, ScalarExpr};
 /// witness determinism in `src/facts/extract/walker.rs`.
 pub fn resolved_func_is_volatile(func: &ResolvedFunc, catalog: &FunctionCatalog) -> bool {
     match func {
-        ResolvedFunc::Resolved { id, .. } => catalog
-            .signature(*id)
-            .map(|s| s.determinism == Determinism::Volatile)
-            .unwrap_or(false),
+        ResolvedFunc::Resolved { id, .. } => {
+            catalog
+                .signature(*id)
+                .is_some_and(|signature| match signature.determinism {
+                    Determinism::Volatile => true,
+                    // One value to a statement.
+                    Determinism::Stable | Determinism::Deterministic => false,
+                })
+        }
         ResolvedFunc::Unresolved { .. } => false,
     }
 }

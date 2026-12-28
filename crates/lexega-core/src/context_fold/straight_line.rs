@@ -27,7 +27,6 @@ use crate::lexer::token::Span;
 use crate::read_relations::ReadRelations;
 use crate::script_reader::{FoldReader, RunsFold, ScriptRequest};
 use crate::script_state::{FoldStart, ScriptReasoningInputs, ScriptWalk};
-use crate::statement_runs::ContextKind;
 use crate::{analyzer, ast, dialect, facts, ir, run_bodies, template, IdentKey};
 
 /// What a variable holds before a statement, in plain order.
@@ -175,9 +174,7 @@ fn is_label(stmt: &ast::AstStmt) -> bool {
 /// it is called, unless the statement runs it in place (a `DO` block).
 fn runs_with_holder(role: ast::BodyRole, step: Option<&StatementStep>) -> bool {
     match role {
-        ast::BodyRole::Routine => {
-            step.is_some_and(|step| matches!(step.opens, Some(ContextKind::Anonymous)))
-        }
+        ast::BodyRole::Routine => step.is_some_and(StatementStep::runs_in_place),
         ast::BodyRole::Branch
         | ast::BodyRole::Else
         | ast::BodyRole::Loop
@@ -808,7 +805,7 @@ fn values_in(
 ) {
     prepass.values_at(
         position,
-        state.variables.iter().map(|(id, held)| (*id, held.text())),
+        |id| state.variables.get(&id).and_then(|held| held.text()),
         |id| state.variables.contains_key(&id),
         bound,
     )
@@ -876,7 +873,7 @@ fn renamed_to(prepass: &ScriptPrepass) -> BTreeSet<IdentKey> {
 fn plain_runs(prepass: &ScriptPrepass, sql: &str) -> Vec<ScriptRun> {
     use crate::context_fold::text_flows::{BodyText, ScriptRunText, TargetRun};
     use crate::context_fold::variables::variable_key;
-    use ir::dynamic_sql::TextPiece;
+    use ir::dynamic_sql::{parameter_at, TextPiece};
     // Whether `pieces`, run by the statement at `owner`, name a parameter
     // of the routine whose body holds it.
     let names_parameter = |pieces: &[TextPiece], owner: Span| {
@@ -885,7 +882,9 @@ fn plain_runs(prepass: &ScriptPrepass, sql: &str) -> Vec<ScriptRun> {
             .into_iter()
             .any(|piece| match piece {
                 TextPiece::Variable { name, .. } => {
-                    variable_key(name, sql).is_some_and(|key| parameters.contains(&key))
+                    let written = sql.get(name.start as usize..name.end as usize);
+                    written.is_some_and(|name| parameter_at(name, parameters).is_some())
+                        || variable_key(name, sql).is_some_and(|key| parameters.contains(&key))
                 }
                 TextPiece::Literal(_)
                 | TextPiece::QuotedLiteral(_)

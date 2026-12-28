@@ -23,8 +23,8 @@ use lexega_syntax::ast::{
 };
 use lexega_syntax::dialect;
 use lexega_syntax::{
-    format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe_with_dialect, AstStmt,
-    DialectRef, FormatterConfig, Span,
+    format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe_with_dialect, AstQuery,
+    AstStmt, DialectRef, FormatterConfig, Span,
 };
 
 #[test]
@@ -1673,7 +1673,10 @@ fn snowflake_alter_account_set_policy_leaves_what_follows_it() {
         alter_account_action(first),
         AstAlterAccountActionKind::SetPolicy { .. }
     ));
-    assert!(matches!(second, AstStmt::Select(_)), "{second:?}");
+    assert!(
+        matches!(second, AstStmt::Query(AstQuery::Select(_))),
+        "{second:?}"
+    );
     // Words after the name that are no part of the clause keep the property
     // reading.
     for sql in [
@@ -2146,7 +2149,7 @@ fn snowflake_from_stage_name() {
     for name in STAGE_NAMES {
         for (written, path) in [("", None), ("/f.csv", Some("/f.csv"))] {
             let sql = format!("SELECT $1 FROM @{name}{written} s;");
-            let AstStmt::Select(select) = one_statement(&sql, &sf) else {
+            let AstStmt::Query(AstQuery::Select(select)) = one_statement(&sql, &sf) else {
                 panic!("{sql}: not a SELECT");
             };
             let FromItemKind::TableRef(table) = &select.from[0].kind else {
@@ -2162,7 +2165,7 @@ fn snowflake_from_stage_name() {
         }
     }
     let sql = "SELECT $1 FROM @stg_raw/f.csv (FILE_FORMAT => 'ff') s;";
-    let AstStmt::Select(select) = one_statement(sql, &sf) else {
+    let AstStmt::Query(AstQuery::Select(select)) = one_statement(sql, &sf) else {
         panic!("{sql}: not a SELECT");
     };
     let FromItemKind::TableRef(table) = &select.from[0].kind else {
@@ -2176,7 +2179,7 @@ fn snowflake_from_stage_name() {
     );
     assert!(stage_of(table).is_some_and(|s| s.options.is_some()));
     let sql = "SELECT * FROM orders o;";
-    let AstStmt::Select(select) = one_statement(sql, &sf) else {
+    let AstStmt::Query(AstQuery::Select(select)) = one_statement(sql, &sf) else {
         panic!("{sql}: not a SELECT");
     };
     let FromItemKind::TableRef(table) = &select.from[0].kind else {

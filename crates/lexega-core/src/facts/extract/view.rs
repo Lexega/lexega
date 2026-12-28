@@ -680,8 +680,18 @@ pub enum ViewDdlKind {
     DropMaterializedView,
 }
 
-/// Build a public `StatementFacts` from a for a
-/// view-lifecycle statement. The caller selects the [`ViewDdlKind`]
+impl ViewDdlKind {
+    /// What the statement does to the view.
+    pub(crate) fn action(self) -> DdlAction {
+        match self {
+            ViewDdlKind::CreateView | ViewDdlKind::CreateMaterializedView => DdlAction::Create,
+            ViewDdlKind::AlterView | ViewDdlKind::AlterMaterializedView => DdlAction::Alter,
+            ViewDdlKind::DropView | ViewDdlKind::DropMaterializedView => DdlAction::Drop,
+        }
+    }
+}
+
+/// Build a public `StatementFacts` for a view-lifecycle statement. The caller selects the [`ViewDdlKind`]
 /// from the originating `AstStmt` variant. The projection exposes the
 /// structural inputs the VIEW-* rules compose against — namely
 /// `ddl.options.or_replace` and `ddl.options.cascade`.
@@ -698,11 +708,7 @@ pub fn derive_facts_from_view_ddl_plan(
         ViewDdlKind::AlterMaterializedView => StatementKind::AlterMaterializedView,
         ViewDdlKind::DropMaterializedView => StatementKind::DropMaterializedView,
     };
-    let action = match kind {
-        ViewDdlKind::CreateView | ViewDdlKind::CreateMaterializedView => DdlAction::Create,
-        ViewDdlKind::AlterView | ViewDdlKind::AlterMaterializedView => DdlAction::Alter,
-        ViewDdlKind::DropView | ViewDdlKind::DropMaterializedView => DdlAction::Drop,
-    };
+    let action = kind.action();
     let object_kind = match kind {
         ViewDdlKind::CreateMaterializedView
         | ViewDdlKind::AlterMaterializedView

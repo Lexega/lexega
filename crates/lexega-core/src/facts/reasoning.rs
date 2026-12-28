@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::ast::{AstCallArg, AstExpr, AstProcedureParam, AstScript, AstStmt, NodeId};
+use crate::ast::{AstExpr, AstProcedureParam, AstScript, AstStmt, NodeId};
 use crate::context::node_metadata::IdentKey;
 use crate::ir::catalog_context::{IndexedCatalogContext, TagRef};
 use crate::ir::column::{BindingTable, ColumnId};
@@ -189,17 +189,32 @@ pub enum CallSiteKind {
     MssqlExec,
     /// `CALL proc(args)`.
     Call,
+    /// `f(args)` in an expression of a statement.
+    Function,
+}
+
+impl CallSiteKind {
+    /// Whether the call is a statement of its own, not a function's in an
+    /// expression ([`crate::dialect::ParameterBinding::place`]).
+    pub fn is_statement(self) -> bool {
+        match self {
+            CallSiteKind::MssqlExec | CallSiteKind::Call => true,
+            CallSiteKind::Function => false,
+        }
+    }
 }
 
 /// A routine call site whose callee may reach a dynamic-SQL sink.
 pub struct CallSite<'a> {
+    /// The statement that makes the call.
+    pub statement: Span,
     pub span: Span,
-    pub callee_name_span: Option<Span>,
+    pub callee_name_span: Span,
     /// The routine, by the parts of its name, where a variable written at
     /// `callee_name_span` names it (`EXEC @p …`).
     pub callee: Option<&'a [IdentKey]>,
     pub args_span: Option<Span>,
-    pub args: &'a [AstCallArg],
+    pub args: &'a [crate::ir::dynamic_sql::CallArgument<'a>],
     pub node_id: NodeId,
     pub kind: CallSiteKind,
     /// The keys of the parameters of the procedure or function whose body
@@ -330,7 +345,8 @@ pub enum ReadAt {
 /// Reach of a privilege grant through the catalog's role hierarchy.
 #[derive(Default)]
 pub struct GrantImpacts {
-    pub role: Option<RoleGrantImpactFacts>,
+    /// One for each role the statement gives a role.
+    pub roles: Vec<RoleGrantImpactFacts>,
     pub object: Option<ObjectGrantImpactFacts>,
 }
 
@@ -448,6 +464,7 @@ pub const REASONING_FIELDS: &[(&str, &str)] = &[
     ("*", "repeated_subqueries"),
     // Access a grant opens up, read from the catalog's grant graph.
     ("privilege", "role_grant_impact"),
+    ("privilege", "role_grant_impacts"),
     ("privilege", "object_grant_impact"),
 ];
 
@@ -857,6 +874,10 @@ pub trait DynamicSqlClassifier {
     /// the classifier reads variables.
     fn call_site_calls(&self, site: &CallSite<'_>) -> Vec<DynamicSqlCallIr>;
 
+    /// Whether the run defines a routine a call names, its name written at
+    /// `callee`: [`Self::call_site_calls`] gives nothing for any other.
+    fn routine_known(&self, callee: Span) -> bool;
+
     /// The procedures the variable written at `variable`, which an `EXEC`
     /// calls its procedure by, may name, as the classifier reads variables.
     fn procedures_named(&self, _variable: Span, _source: &str) -> ProceduresNamed {
@@ -896,6 +917,10 @@ impl DynamicSqlClassifier for SyntacticClassifier {
 
     fn call_site_calls(&self, _site: &CallSite<'_>) -> Vec<DynamicSqlCallIr> {
         Vec::new()
+    }
+
+    fn routine_known(&self, _callee: Span) -> bool {
+        false
     }
 }
 

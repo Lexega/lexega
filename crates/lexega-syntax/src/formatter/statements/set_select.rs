@@ -21,18 +21,21 @@ pub fn format_set_select(
 ) -> Result<(), FormatterError> {
     printer.enter_recursion("set_select")?;
 
-    // Emit opening paren if this SetSelect is parenthesized, from its `(`
-    // on, so the comments after it are its own.
-    if let Some(paren_id) = set_select.paren_syntax_id {
-        if let Some(parens) = printer.get_subquery(paren_id) {
-            printer.reset_token_index_at(parens.span.start);
-            printer.emit_comments_before(parens.span.start);
-        }
-        super::select::push_open_parens(printer, paren_id);
+    // Its `WITH` and its `(`, from the first of them on, so the comments
+    // after it are its own.
+    if set_select.paren_syntax_id.is_some() || set_select.with_clause.is_some() {
+        let start = set_select.start();
+        printer.reset_token_index_at(start);
+        printer.emit_comments_before(start);
     }
+    super::select::format_query_start(
+        printer,
+        set_select.with_clause.as_deref(),
+        set_select.paren_syntax_id,
+        |printer| printer.newline(),
+    )?;
 
-    // Dispatch handles Select vs nested SetSelect
-    super::format_select(printer, &set_select.first)?;
+    super::select::format_query(printer, &set_select.first)?;
     for branch in &set_select.rest {
         // The set operator (UNION/INTERSECT/EXCEPT [ALL|DISTINCT])
         printer.newline();
@@ -43,7 +46,7 @@ pub fn format_set_select(
             branch.modifier,
         );
         printer.newline();
-        super::format_select(printer, &branch.query)?;
+        super::select::format_query(printer, &branch.query)?;
     }
 
     // Trailing ORDER BY / LIMIT / OFFSET applying to the whole set operation.
@@ -72,11 +75,6 @@ pub fn format_set_select(
     // Emit closing paren if this SetSelect is parenthesized
     if let Some(paren_id) = set_select.paren_syntax_id {
         super::select::push_close_parens(printer, paren_id, set_select.outer_tail.as_deref())?;
-    }
-
-    // Emit semicolon if present (scripting/Jinja context)
-    if let Some(semi_id) = set_select.semicolon_token {
-        printer.push_token_id(semi_id);
     }
 
     printer.exit_recursion();

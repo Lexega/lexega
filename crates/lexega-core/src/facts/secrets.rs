@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use lexega_syntax::secrets::{string_literal_content, Naming, SecretPlace};
 
-use crate::ast::{AstExpr, AstMysqlSetKind, AstStmt};
+use crate::ast::{AstExpr, AstMysqlSetKind, AstQuery, AstStmt};
 use crate::catalog::Resolution;
 use crate::catalog::{CatalogIndex, RelationsAt};
 use crate::context::node_metadata::IdentKey;
@@ -607,11 +607,11 @@ pub(crate) fn script_values(stmt: &AstStmt) -> Vec<ScriptValue<'_>> {
         | AstStmt::CreateTask(_)
         | AstStmt::CreateMssqlTrigger(_)
         | AstStmt::Insert(_)
-        | AstStmt::Select(_)
+        | AstStmt::Query(AstQuery::Select(_))
         | AstStmt::Perform(_)
-        | AstStmt::SetSelect(_)
-        | AstStmt::ValuesQuery(_)
-        | AstStmt::PipeQuery(_)
+        | AstStmt::Query(AstQuery::Set(_))
+        | AstStmt::Query(AstQuery::Values(_))
+        | AstStmt::Query(AstQuery::Pipe(_))
         | AstStmt::ReplaceInto(_)
         | AstStmt::MultiInsert(_)
         | AstStmt::Update(_)
@@ -1973,7 +1973,9 @@ fn reads_a_key(op: BinOpKind) -> bool {
         | BinOpKind::StartsWith
         | BinOpKind::Overlaps
         | BinOpKind::SoundsLike
-        | BinOpKind::MemberOf => false,
+        | BinOpKind::MemberOf
+        | BinOpKind::JsonDeletePath
+        | BinOpKind::Other(_) => false,
     }
 }
 
@@ -2023,7 +2025,9 @@ fn compares(op: BinOpKind) -> bool {
         | BinOpKind::BitAnd
         | BinOpKind::BitOr
         | BinOpKind::Exponent
-        | BinOpKind::Overlaps => false,
+        | BinOpKind::Overlaps
+        | BinOpKind::JsonDeletePath
+        | BinOpKind::Other(_) => false,
     }
 }
 

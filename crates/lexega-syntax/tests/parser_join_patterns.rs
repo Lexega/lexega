@@ -9,7 +9,7 @@ use lexega_syntax::{ast::*, format_sql, parse_stmt_from_str};
 fn parse_select(sql: &str) -> AstSelect {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse");
     match stmt {
-        AstStmt::Select(select) => select.as_ref().clone(),
+        AstStmt::Query(AstQuery::Select(select)) => select.as_ref().clone(),
         _ => panic!("Expected SELECT statement"),
     }
 }
@@ -113,7 +113,7 @@ fn first_table_has_alias(sql: &str, dialect: &dyn lexega_syntax::Dialect) -> boo
     lexega_syntax::parse_sql_with_dialect(sql, dialect).is_ok_and(|script| {
         matches!(
             script.stmts.as_slice(),
-            [AstStmt::Select(select)] if select.from.first().is_some_and(|t| t.alias.is_some())
+            [AstStmt::Query(AstQuery::Select(select))] if select.from.first().is_some_and(|t| t.alias.is_some())
         )
     })
 }
@@ -242,7 +242,7 @@ fn a_join_written_inside_another_takes_the_condition_that_follows_it() {
     ] {
         let script = parse_sql_with_dialect(sql, &*dialect).expect("parses");
         assert!(script.cut_statements.is_empty(), "{}", dialect.name());
-        let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+        let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
             panic!(
                 "{}: expected one SELECT: {:?}",
                 dialect.name(),
@@ -296,7 +296,7 @@ fn a_join_written_inside_another_takes_the_condition_that_follows_it() {
 fn first_join(sql: &str, dialect: &str) -> AstJoin {
     let dialect = lexega_syntax::dialect_from_name(dialect).expect("dialect");
     let script = lexega_syntax::parse_sql_with_dialect(sql, dialect.as_ref()).expect("parses");
-    let Some(AstStmt::Select(select)) = script.stmts.first() else {
+    let Some(AstStmt::Query(AstQuery::Select(select))) = script.stmts.first() else {
         panic!("not a SELECT: {sql}: {:?}", script.stmts);
     };
     let FromItemKind::TableRef(table) = &select.from[0].kind else {
@@ -407,7 +407,7 @@ fn an_alias_after_a_join_group_names_the_group() {
         "SELECT * FROM (users u JOIN orders o ON u.id = o.user_id) AS j (c1, c2) WHERE c1 = 1";
     let dialect = lexega_syntax::dialect_from_name("postgresql").expect("dialect");
     let script = lexega_syntax::parse_sql_with_dialect(sql, dialect.as_ref()).expect("parses");
-    let Some(AstStmt::Select(select)) = script.stmts.first() else {
+    let Some(AstStmt::Query(AstQuery::Select(select))) = script.stmts.first() else {
         panic!("not a SELECT: {:?}", script.stmts);
     };
     let FromItemKind::TableRef(table) = &select.from[0].kind else {

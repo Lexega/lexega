@@ -87,8 +87,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
             cursor_name,
             cursor_token,
             for_token,
-            query_span,
-            parsed_query,
+            source,
             semicolon_token,
             ..
         } => {
@@ -99,8 +98,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
                 cursor_name,
                 *cursor_token,
                 *for_token,
-                *query_span,
-                parsed_query.as_ref().map(|q| q.as_ref()),
+                source,
             )?;
             if let Some(semi_id) = semicolon_token {
                 printer.push_token_id(*semi_id);
@@ -216,7 +214,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
             cursor_name,
             cursor_token,
             for_token,
-            query,
+            source,
             updatability,
             semicolon_token,
             ..
@@ -227,7 +225,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
                 cursor_name,
                 *cursor_token,
                 *for_token,
-                query.as_ref(),
+                source,
                 updatability.as_ref().map(|clause| clause.span()),
             )?;
             if let Some(semi_id) = semicolon_token {
@@ -497,7 +495,6 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
             using_lparen_span,
             using_rparen_span,
             into_vars,
-            semicolon_token,
             ..
         } => {
             format_execute_immediate(
@@ -513,17 +510,10 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
                 *using_rparen_span,
                 into_vars,
             )?;
-            // Emit semicolon if captured from scripting/Jinja context
-            if let Some(semi_id) = semicolon_token {
-                printer.push_token_id(*semi_id);
-            }
         }
         // SQL DML statements that can appear in scripting blocks
-        AstStmt::Select(_) => {
-            crate::formatter::statements::format_select(printer, stmt)?;
-        }
-        AstStmt::SetSelect(_) => {
-            crate::formatter::statements::format_select(printer, stmt)?;
+        AstStmt::Query(query) => {
+            crate::formatter::statements::select::format_query(printer, query)?;
         }
         AstStmt::Insert(i) => {
             crate::formatter::statements::format_insert(printer, i)?;
@@ -724,9 +714,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         }
         // Every other statement is no scripting construct: it formats as at
         // the top of a script, inside a block or a procedure body alike.
-        AstStmt::ValuesQuery(_)
-        | AstStmt::PipeQuery(_)
-        | AstStmt::MssqlReceive(_)
+        AstStmt::MssqlReceive(_)
         | AstStmt::MssqlExecuteAs(_)
         | AstStmt::MssqlRevert { .. }
         | AstStmt::MssqlAuditDdl(_)
@@ -1043,50 +1031,28 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
     Ok(())
 }
 
-/// Format a statement WITHOUT span tracking (for nested statements only)
-///
-/// ARCHITECTURAL NOTE: This is for statements INSIDE blocks/procedures/loops.
-/// Only top-level statements should use begin_span/end_span.
-/// Nested statements are formatted recursively but not tracked in SpanMap.
-fn format_nested_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), FormatterError> {
-    format_statement(printer, stmt)
+/// Format a statement of a list inside another one: a block's, a loop's, a
+/// template branch's. The text between it and the next, its `;` too, is the
+/// list's to print, and starts where the statement ends, whatever of it its own
+/// printer wrote from no token.
+pub(crate) fn format_nested_statement(
+    printer: &mut Printer,
+    stmt: &AstStmt,
+) -> Result<(), FormatterError> {
+    format_statement(printer, stmt)?;
+    printer.reset_token_index_at(stmt.span().end);
+    Ok(())
 }
 
-/// Determine if a statement is a "major" statement that should have blank lines around it.
-///
-/// Major statements: DML (SELECT, INSERT, UPDATE, DELETE, MERGE), DDL (CREATE, ALTER, DROP),
-/// control flow (IF, WHILE, FOR, LOOP, REPEAT, CASE), and CALL.
-///
-/// Minor statements: LET, DECLARE, assignments, RETURN, BREAK, CONTINUE.
-fn is_major_statement(stmt: &AstStmt) -> bool {
-    matches!(
-        stmt,
-        // Control flow
-        AstStmt::If { .. }
-        | AstStmt::While { .. }
-        | AstStmt::For { .. }
-        | AstStmt::Loop { .. }
-        | AstStmt::Repeat { .. }
-        | AstStmt::CaseStmt { .. }
-        | AstStmt::Block { .. }
-        // DML
-        | AstStmt::Select(_)
-        | AstStmt::SetSelect(_)
-        | AstStmt::Insert(_)
-        | AstStmt::MultiInsert(_)
-        | AstStmt::Update(_)
-        | AstStmt::Delete(_)
-        | AstStmt::Merge(_)
-        // DDL
-        | AstStmt::CreateTable(_)
-        | AstStmt::CreateView(_)
-        | AstStmt::CreateStage(_)
-        | AstStmt::Drop(_)
-        | AstStmt::Truncate(_)
-        // Other major operations
-        | AstStmt::Call { .. }
-        | AstStmt::PipeChain { .. }
-    )
+/// Parts a statement of a body from the one before it: it starts a line, or,
+/// for a small step, stands on that one's line, after its `;` or a space.
+fn start_next_statement(printer: &mut Printer, stmt: &AstStmt) {
+    if !stmt.is_a_small_step() {
+        printer.newline();
+    } else if !printer.ends_with_semicolon() {
+        printer.emit_comments_before(stmt.span().start);
+        printer.space_if_needed();
+    }
 }
 
 /// Format BEGIN...END block content (without begin_span - caller handles it)
@@ -1127,6 +1093,13 @@ fn format_block_content(
 
         if indent_declare {
             printer.indent_up();
+        }
+
+        if !declare_on_newlines {
+            if let Some(first) = declare_span.and_then(|kw| printer.token_span_from(kw.end)) {
+                printer.emit_comments_before(first.start);
+            }
+            printer.space_if_needed();
         }
 
         for (i, decl) in decls.iter().enumerate() {
@@ -1200,8 +1173,8 @@ fn format_block_inner_content(
     };
 
     for (i, stmt) in body.iter().enumerate() {
-        if i > 0 && is_major_statement(stmt) {
-            printer.newline();
+        if i > 0 {
+            start_next_statement(printer, stmt);
         }
 
         format_nested_statement(printer, stmt)?;
@@ -1348,6 +1321,20 @@ fn format_let(
     Ok(())
 }
 
+/// What a cursor is declared over: the query laid out, or a name.
+fn format_cursor_source(
+    printer: &mut Printer,
+    source: &crate::ast::AstCursorSource,
+) -> Result<(), FormatterError> {
+    match source {
+        crate::ast::AstCursorSource::Query(query) => super::format_select(printer, query),
+        crate::ast::AstCursorSource::ResultSet(name) => {
+            printer.push_span(*name);
+            Ok(())
+        }
+    }
+}
+
 /// Format LET cursor_name CURSOR FOR query
 fn format_let_cursor(
     printer: &mut Printer,
@@ -1356,8 +1343,7 @@ fn format_let_cursor(
     cursor_name: &AstIdentifier,
     cursor_token: Option<crate::cst::TokenId>,
     for_token: Option<crate::cst::TokenId>,
-    query_span: Span,
-    parsed_query: Option<&AstStmt>,
+    source: &Result<crate::ast::AstCursorSource, crate::ast::UnreadText>,
 ) -> Result<(), FormatterError> {
     if let Some(token_id) = let_token {
         printer.push_token_id(token_id);
@@ -1391,11 +1377,10 @@ fn format_let_cursor(
         printer.space();
     }
 
-    // Format the query - prefer parsed query, fallback to span
-    if let Some(query) = parsed_query {
-        super::format_select(printer, query)?;
-    } else {
-        printer.push_span(query_span);
+    match source {
+        Ok(source) => format_cursor_source(printer, source)?,
+        // As written.
+        Err(text) => printer.push_span(text.span),
     }
 
     // Restore indentation if we indented
@@ -1744,7 +1729,7 @@ fn format_declaration_body(printer: &mut Printer, decl: &AstStmt) -> Result<(), 
             cursor_name,
             cursor_token,
             for_token,
-            query,
+            source,
             updatability,
             semicolon_token,
             ..
@@ -1764,9 +1749,7 @@ fn format_declaration_body(printer: &mut Printer, decl: &AstStmt) -> Result<(), 
                 printer.space();
             }
 
-            // Format the parsed query recursively
-            // The query formatter (e.g., format_select) handles its own leading trivia
-            super::format_select(printer, query.as_ref())?;
+            format_cursor_source(printer, source)?;
 
             // Emit optional cursor sensitivity clause (FOR READ ONLY / FOR UPDATE)
             if let Some(cs_span) = cursor_sensitivity_span {
@@ -1914,7 +1897,7 @@ fn format_declare_cursor(
     cursor_name: &AstIdentifier,
     cursor_token: Option<crate::cst::TokenId>,
     for_token: Option<crate::cst::TokenId>,
-    query: &AstStmt,
+    source: &crate::ast::AstCursorSource,
     cursor_sensitivity_span: Option<Span>,
 ) -> Result<(), FormatterError> {
     let push_keyword =
@@ -1963,8 +1946,7 @@ fn format_declare_cursor(
         printer.space();
     }
 
-    // Format the parsed query recursively
-    super::format_select(printer, query)?;
+    format_cursor_source(printer, source)?;
 
     // Emit optional cursor sensitivity clause (FOR READ ONLY / FOR UPDATE)
     if let Some(cs_span) = cursor_sensitivity_span {
@@ -2008,6 +1990,8 @@ fn format_if(
         } else {
             if if_on_newlines {
                 printer.newline();
+            } else {
+                printer.space();
             }
             // ELSEIF uses token ID if available
             if let Some(token_id) = branch.if_token {
@@ -2037,6 +2021,8 @@ fn format_if(
 
         if if_on_newlines {
             printer.newline();
+        } else {
+            printer.space();
         }
 
         if indent_if {
@@ -2045,8 +2031,8 @@ fn format_if(
 
         // Format body statements with proper semicolon and trailing trivia handling
         for (stmt_idx, stmt) in branch.body.iter().enumerate() {
-            if stmt_idx > 0 && is_major_statement(stmt) {
-                printer.newline();
+            if stmt_idx > 0 {
+                start_next_statement(printer, stmt);
             }
             format_nested_statement(printer, stmt)?;
             // Gap to next sibling; for the last statement of the branch, to the
@@ -2077,6 +2063,8 @@ fn format_if(
     if !else_body.is_empty() {
         if if_on_newlines {
             printer.newline();
+        } else {
+            printer.space();
         }
         if let Some(token_id) = else_token {
             printer.push_token_id(token_id);
@@ -2087,6 +2075,8 @@ fn format_if(
         }
         if if_on_newlines {
             printer.newline();
+        } else {
+            printer.space();
         }
 
         if indent_if {
@@ -2094,8 +2084,8 @@ fn format_if(
         }
 
         for (stmt_idx, stmt) in else_body.iter().enumerate() {
-            if stmt_idx > 0 && is_major_statement(stmt) {
-                printer.newline();
+            if stmt_idx > 0 {
+                start_next_statement(printer, stmt);
             }
             format_nested_statement(printer, stmt)?;
             // Gap to next sibling; for the last ELSE statement, to END IF.
@@ -2119,6 +2109,8 @@ fn format_if(
 
     if if_on_newlines {
         printer.newline();
+    } else {
+        printer.space();
     }
     // Use token ID for END if available
     if let Some(token_id) = end_token {
@@ -2201,8 +2193,8 @@ fn format_case_stmt(
 
         for (i, stmt) in branch.body.iter().enumerate() {
             // Add blank line before major statements (except the first)
-            if i > 0 && is_major_statement(stmt) {
-                printer.newline();
+            if i > 0 {
+                start_next_statement(printer, stmt);
             }
             format_nested_statement(printer, stmt)?;
 
@@ -2244,8 +2236,8 @@ fn format_case_stmt(
 
         for (i, stmt) in else_body.iter().enumerate() {
             // Add blank line before major statements (except the first)
-            if i > 0 && is_major_statement(stmt) {
-                printer.newline();
+            if i > 0 {
+                start_next_statement(printer, stmt);
             }
             format_nested_statement(printer, stmt)?;
 
@@ -2332,6 +2324,8 @@ fn format_while(
 
     if loop_on_newlines {
         printer.newline();
+    } else {
+        printer.space();
     }
 
     if indent_loop {
@@ -2343,8 +2337,8 @@ fn format_while(
 
     for (i, stmt) in body.iter().enumerate() {
         // Add blank line before major statements (except the first)
-        if i > 0 && is_major_statement(stmt) {
-            printer.newline();
+        if i > 0 {
+            start_next_statement(printer, stmt);
         }
         format_nested_statement(printer, stmt)?;
         // Gap to next sibling; for the last statement, to END WHILE.
@@ -2367,6 +2361,8 @@ fn format_while(
 
     if loop_on_newlines {
         printer.newline();
+    } else {
+        printer.space();
     }
     // Use token ID for END if available
     if let Some(token_id) = end_token {
@@ -2445,6 +2441,8 @@ fn format_for(
 
     if loop_on_newlines {
         printer.newline();
+    } else {
+        printer.space();
     }
 
     if indent_loop {
@@ -2455,8 +2453,8 @@ fn format_for(
     let end_boundary = end_span.map(|s| s.start);
 
     for (i, stmt) in body.iter().enumerate() {
-        if i > 0 && is_major_statement(stmt) {
-            printer.newline();
+        if i > 0 {
+            start_next_statement(printer, stmt);
         }
         format_nested_statement(printer, stmt)?;
 
@@ -2481,6 +2479,8 @@ fn format_for(
 
     if loop_on_newlines {
         printer.newline();
+    } else {
+        printer.space();
     }
     // Use token ID for END if available
     if let Some(token_id) = end_token {
@@ -2555,6 +2555,8 @@ fn format_foreach(
 
     if loop_on_newlines {
         printer.newline();
+    } else {
+        printer.space();
     }
     if indent_loop {
         printer.indent_up();
@@ -2562,8 +2564,8 @@ fn format_foreach(
 
     let end_boundary = fe.end_span.map(|s| s.start);
     for (i, stmt) in fe.body.iter().enumerate() {
-        if i > 0 && is_major_statement(stmt) {
-            printer.newline();
+        if i > 0 {
+            start_next_statement(printer, stmt);
         }
         format_nested_statement(printer, stmt)?;
         let gap_target = if i + 1 < fe.body.len() {
@@ -2584,6 +2586,8 @@ fn format_foreach(
     }
     if loop_on_newlines {
         printer.newline();
+    } else {
+        printer.space();
     }
     // END LOOP
     if let Some(token_id) = fe.end_token {
@@ -2628,6 +2632,8 @@ fn format_repeat(
 
     if loop_on_newlines {
         printer.newline();
+    } else {
+        printer.space();
     }
 
     if indent_loop {
@@ -2640,8 +2646,8 @@ fn format_repeat(
 
     for (i, stmt) in body.iter().enumerate() {
         // Add blank line before major statements (except the first)
-        if i > 0 && is_major_statement(stmt) {
-            printer.newline();
+        if i > 0 {
+            start_next_statement(printer, stmt);
         }
         format_nested_statement(printer, stmt)?;
         // Gap to next sibling; for the last statement, to UNTIL.
@@ -2662,6 +2668,8 @@ fn format_repeat(
 
     if loop_on_newlines {
         printer.newline();
+    } else {
+        printer.space();
     }
 
     // Use token ID for UNTIL if available
@@ -2717,6 +2725,8 @@ fn format_loop(
 
     if loop_on_newlines {
         printer.newline();
+    } else {
+        printer.space();
     }
 
     if indent_loop {
@@ -2728,8 +2738,8 @@ fn format_loop(
 
     for (i, stmt) in body.iter().enumerate() {
         // Add blank line before major statements (except the first)
-        if i > 0 && is_major_statement(stmt) {
-            printer.newline();
+        if i > 0 {
+            start_next_statement(printer, stmt);
         }
         format_nested_statement(printer, stmt)?;
         // Gap to next sibling; for the last statement, to END LOOP.
@@ -2752,6 +2762,8 @@ fn format_loop(
 
     if loop_on_newlines {
         printer.newline();
+    } else {
+        printer.space();
     }
     // Use token ID for END if available
     if let Some(token_id) = end_token {

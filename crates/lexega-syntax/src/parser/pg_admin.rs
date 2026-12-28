@@ -1360,28 +1360,32 @@ impl<'a> Parser<'a> {
             .peek_non_trivia()
             .is_some_and(|tok| tok.lexeme(self.source) == "-")
             && self.word_at(self.idx + 1, "V");
-        let kind = match kind {
-            PgSetKind::SetParameter if ends || verbose => PgSetKind::ShowParameter,
-            PgSetKind::ResetParameter if ends => PgSetKind::ResetAll,
-            PgSetKind::SetRole
-            | PgSetKind::SetSessionAuthorization
-            | PgSetKind::SetSearchPath
-            | PgSetKind::SetParameter
-            | PgSetKind::ResetRole
-            | PgSetKind::ResetSessionAuthorization
-            | PgSetKind::ResetSearchPath
-            | PgSetKind::ResetParameter
-            | PgSetKind::ResetAll
-            | PgSetKind::ShowParameter => kind,
-        };
-        if matches!(kind, PgSetKind::SetParameter | PgSetKind::ResetParameter) && !named {
-            return Err(ParseError::new(
+        let unnamed = || {
+            ParseError::new(
                 leading_tok.span,
                 ParseErrorKind::InvalidStatement {
                     message: format!("{leading_lexeme} names no configuration parameter"),
                 },
-            ));
-        }
+            )
+        };
+        let kind = match kind {
+            PgSetKind::SetParameter if ends || verbose => PgSetKind::ShowParameter,
+            PgSetKind::ResetParameter if ends => PgSetKind::ResetAll,
+            // The parameter's name is what follows.
+            PgSetKind::SetParameter | PgSetKind::ResetParameter => match named {
+                true => kind,
+                false => return Err(unnamed()),
+            },
+            // Its words name what it sets, or all of them.
+            PgSetKind::SetRole
+            | PgSetKind::SetSessionAuthorization
+            | PgSetKind::SetSearchPath
+            | PgSetKind::ResetRole
+            | PgSetKind::ResetSessionAuthorization
+            | PgSetKind::ResetSearchPath
+            | PgSetKind::ResetAll
+            | PgSetKind::ShowParameter => kind,
+        };
 
         // Every form names its parameter but one that resets or shows every
         // parameter; nothing is consumed.

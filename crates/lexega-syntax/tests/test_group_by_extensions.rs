@@ -197,14 +197,14 @@ fn test_group_by_case_expression() {
 
 /// The kinds of the statements `sql` parses into under `dialect`.
 fn statement_kinds(sql: &str, dialect: lexega_syntax::dialect::DialectRef) -> Vec<&'static str> {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     let script = lexega_syntax::parse_sql_with_dialect(sql, dialect.as_ref())
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
     script
         .stmts
         .iter()
         .map(|stmt| {
-            if matches!(stmt, AstStmt::Select(_)) {
+            if matches!(stmt, AstStmt::Query(AstQuery::Select(_))) {
                 "select"
             } else if matches!(stmt, AstStmt::Update(_)) {
                 "update"

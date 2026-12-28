@@ -73,15 +73,21 @@ pub struct PrivilegeFacts {
     /// PostgreSQL `GRANTED BY <role>` names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_principal: Option<PrincipalRef>,
-    /// Effective-access impact of a `GRANT ROLE <parent> TO ROLE
-    /// <child>` statement, computed from the catalog's grant graph.
-    /// Omitted for non-role grants or when no catalog is attached.
+    /// Effective-access impact of giving a role a role (`GRANT ROLE <parent>
+    /// TO ROLE <child>`, PostgreSQL and MySQL `GRANT <parent> TO <child>`),
+    /// computed from the catalog's grant graph; of several, the one that
+    /// brings the most privileges. Omitted for other grants, where it brings
+    /// none, and when no catalog is attached.
     pub role_grant_impact: Option<RoleGrantImpactFacts>,
-    /// Effective-access impact of an object-privilege grant
-    /// `GRANT <privs> ON <object> TO ROLE <r>`, computed from the
-    /// catalog's grant graph downstream of the grantee. Omitted for
-    /// role-to-role grants, non-role grantees, or when no catalog is
-    /// attached.
+    /// `role_grant_impact` for each role given to each grantee, in the order
+    /// written (`GRANT a, b TO c`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_grant_impacts: Vec<RoleGrantImpactFacts>,
+    /// Effective-access impact of giving roles a privilege on an object or
+    /// its ownership (`GRANT <privs> ON <object> TO ROLE <r>`), computed from
+    /// the catalog's grant graph downstream of the grantees. Omitted for
+    /// role-to-role grants, grantees that are no roles or that the graph
+    /// does not hold, or when no catalog is attached.
     pub object_grant_impact: Option<ObjectGrantImpactFacts>,
     /// For `GRANT … ON {ALL | FUTURE} <plural> IN <scope>`, the
     /// singular object kind that the grant operates on (`Tables` →
@@ -177,23 +183,24 @@ pub struct RoleGrantImpactFacts {
     pub affected_users: u64,
 }
 
-/// Effective-access expansion produced by an object-privilege grant.
-/// Computed from the catalog's grant graph downstream of the grantee
-/// role and surfaces the "how broad is the grantee?" axis (the
-/// privilege list and target object are already on the parent
+/// Effective-access expansion produced by an object-privilege grant or an
+/// ownership transfer. Computed from the catalog's grant graph downstream
+/// of the grantee roles and surfaces the "how broad are the grantees?" axis
+/// (the privilege list and target object are already on the parent
 /// `privilege` fact).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct ObjectGrantImpactFacts {
-    /// The role receiving the object privilege.
+    /// The role receiving the object privilege; of several, the one that
+    /// reaches the most users.
     pub grantee_role: IdentName,
     /// Distinct roles that effectively hold the granted privilege after
-    /// this statement: the grantee role plus all transitive downstream
+    /// this statement: the grantee roles plus all transitive downstream
     /// roles in the role hierarchy.
     pub total_roles_with_access: u64,
     /// Distinct users who effectively gain the granted privilege — the
-    /// transitive user count of the grantee role.
+    /// transitive user count of the grantee roles.
     pub affected_users: u64,
 }
 

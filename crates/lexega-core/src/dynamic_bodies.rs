@@ -381,8 +381,10 @@ pub fn bound_arguments<'a>(
         src.get(span.start as usize..span.end as usize)
             .map(placeholder_name)
     };
-    if let ast::AstStmt::ExecuteImmediate { using_args, .. } = stmt {
-        using_args
+    use ast::AstRun;
+    match stmt.run() {
+        Some(AstRun::Text(run)) => run
+            .using
             .iter()
             .map(|arg| {
                 (
@@ -390,45 +392,46 @@ pub fn bound_arguments<'a>(
                     &arg.expr,
                 )
             })
-            .collect()
-    } else if let ast::AstStmt::MssqlExec(exec) = stmt {
-        let args = exec.args.as_deref().unwrap_or_default();
-        match exec.called_name_span() {
-            Some(_) => {
-                let listed = args
-                    .get(1)
-                    .and_then(|list| {
-                        let span = list.value.span();
-                        src.get(span.start as usize..span.end as usize)
-                    })
-                    .and_then(ir::span_extract::string_literal_value)
-                    .map(|list| listed_parameters(&list))
-                    .unwrap_or_default();
-                args.iter()
-                    .skip(2)
-                    .enumerate()
-                    .filter_map(|(at, arg)| {
-                        let bound = match &arg.name {
-                            Some(bound) => name(bound.span),
-                            None => listed.get(at).cloned(),
-                        };
-                        Some((Some(bound?), &arg.value))
-                    })
-                    .collect()
+            .collect(),
+        Some(AstRun::Exec(exec)) => {
+            let args = exec.args.as_deref().unwrap_or_default();
+            match exec.called_name_span() {
+                Some(_) => {
+                    let listed = args
+                        .get(1)
+                        .and_then(|list| {
+                            let span = list.value.span();
+                            src.get(span.start as usize..span.end as usize)
+                        })
+                        .and_then(ir::span_extract::string_literal_value)
+                        .map(|list| listed_parameters(&list))
+                        .unwrap_or_default();
+                    args.iter()
+                        .skip(2)
+                        .enumerate()
+                        .filter_map(|(at, arg)| {
+                            let bound = match &arg.name {
+                                Some(bound) => name(bound.span),
+                                None => listed.get(at).cloned(),
+                            };
+                            Some((Some(bound?), &arg.value))
+                        })
+                        .collect()
+                }
+                None => args.iter().skip(1).map(|arg| (None, &arg.value)).collect(),
             }
-            None => args.iter().skip(1).map(|arg| (None, &arg.value)).collect(),
         }
-    } else if let ast::AstStmt::PgExecute(execute) = stmt {
         // Text not read binds no value it reads.
-        execute
+        Some(AstRun::Prepared(execute)) => execute
             .args
             .as_deref()
             .unwrap_or_default()
             .iter()
             .map(|arg| (None, arg))
-            .collect()
-    } else {
-        Vec::new()
+            .collect(),
+        // A call's arguments are its routine's parameters'; the others bind none.
+        Some(AstRun::Call(_) | AstRun::Prepare(_) | AstRun::QueryRows(_) | AstRun::File(_))
+        | None => Vec::new(),
     }
 }
 
@@ -527,7 +530,7 @@ impl BuiltText {
     /// and that statement parses.
     pub fn single_statement(&self) -> Option<&ast::AstStmt> {
         match self.script.as_ref()?.stmts.as_slice() {
-            [stmt] if !is_unparsed_statement(stmt) => Some(stmt),
+            [stmt] if !stmt.is_unread() => Some(stmt),
             [..] => None,
         }
     }
@@ -536,7 +539,7 @@ impl BuiltText {
     /// each parses.
     pub fn statements(&self) -> Option<&[ast::AstStmt]> {
         let stmts = self.script.as_ref()?.stmts.as_slice();
-        (!stmts.is_empty() && !stmts.iter().any(is_unparsed_statement)).then_some(stmts)
+        (!stmts.is_empty() && !stmts.iter().any(ast::AstStmt::is_unread)).then_some(stmts)
     }
 }
 
@@ -1046,9 +1049,7 @@ impl DynamicBodies {
                 // does not hold: no statement is there to read.
                 let read = self.keep.masking
                     && self.depth < BodyBudget::MAX_DEPTH
-                    && parts
-                        .iter()
-                        .any(|part| part.quoting != ir::dynamic_sql::HoleQuoting::LitQuoter)
+                    && parts.iter().any(|part| !part.quoting.writes_a_literal())
                     && !joined.text.trim().is_empty()
                     && (self.depth == 0 || self.charge(&joined.text));
                 if let Some(first) = parts.first().filter(|_| read) {
@@ -1604,7 +1605,7 @@ impl DynamicBodies {
         if script.stmts.is_empty() {
             return Err(BodyNotRead::NoStatement);
         }
-        if script.stmts.iter().any(is_unparsed_statement) {
+        if script.stmts.iter().any(ast::AstStmt::is_unread) {
             return Err(BodyNotRead::NotParsed { listed: false });
         }
         let text = built.text.as_str();
@@ -1759,13 +1760,8 @@ enum BodyParse {
 /// it was read, it holds text in no statement, or one of its statements, at
 /// any depth, does not parse.
 pub fn definition_unread(stmt: &ast::AstStmt) -> bool {
-    if let ast::AstStmt::CreateProcedure(procedure) = stmt {
-        match procedure.language {
-            ast::AstRoutineLanguage::Sql => {}
-            ast::AstRoutineLanguage::Other(_) => return true,
-        }
-    }
-    if !stmt.unread().is_empty() {
+    let another_language = stmt.routine().is_some_and(|routine| routine.is_foreign());
+    if another_language || !stmt.unread().is_empty() {
         return true;
     }
     let mut read = false;
@@ -1783,13 +1779,6 @@ pub fn definition_unread(stmt: &ast::AstStmt) -> bool {
         }
     }
     !read
-}
-
-fn is_unparsed_statement(stmt: &ast::AstStmt) -> bool {
-    matches!(
-        stmt,
-        ast::AstStmt::OpaqueContent { .. } | ast::AstStmt::Error { .. }
-    )
 }
 
 /// Whether `script`, the parse of SQL text a script runs, holds a statement
@@ -1854,7 +1843,7 @@ fn holds_a_statement(script: &ast::AstScript, tokens: &[lexer::Token]) -> bool {
     let mut parsed = false;
     let mut after_unparsed = false;
     for stmt in &script.stmts {
-        if is_unparsed_statement(stmt) {
+        if stmt.is_unread() {
             after_unparsed = true;
             continue;
         }
@@ -1875,8 +1864,11 @@ pub type DecodedLiterals = std::collections::BTreeMap<(u32, u32), Option<(String
 /// [`DecodedLiterals`]), joined in order.
 pub struct JoinedRun {
     pub text: String,
-    /// Each part's text, placed in `text` as one of its own.
+    /// Each part's text, placed in `text` as one of its own; none for one
+    /// the marks around it change.
     pub places: ir::dynamic_sql::LiteralPlaces,
+    /// Whether the text of every part is in `text`: each literal decodes.
+    pub read_whole: bool,
 }
 
 impl JoinedRun {
@@ -1887,15 +1879,20 @@ impl JoinedRun {
         dialect: &dyn dialect::Dialect,
         decoded_literals: &mut DecodedLiterals,
     ) -> Self {
+        use ir::dynamic_sql::{HoleQuoting, QuoteMarks};
+        let mut read_whole = true;
         let mut text = String::new();
         let mut places = ir::dynamic_sql::LiteralPlaces::default();
         let folding = dialect::NormalizationConfig::from_dialect(dialect.name());
         for part in parts {
             let literal = part.literal;
             let Some(raw) = src.get(literal.start as usize..literal.end as usize) else {
+                read_whole = false;
                 continue;
             };
-            if part.quoting == ir::dynamic_sql::HoleQuoting::LitQuoter {
+            let quoting = part.quoting;
+            let whole = part.within.is_none() && part.marks == QuoteMarks::BOTH;
+            if whole && quoting.writes_a_literal() {
                 // The literal as written, quotes and all.
                 places.own.push(ir::dynamic_sql::LiteralPlace {
                     at: text.len(),
@@ -1911,28 +1908,56 @@ impl JoinedRun {
                 })
                 .as_ref()
             else {
+                read_whole = false;
                 continue;
             };
             let (from, to) = match part.within {
                 None => (0, decoded.len()),
                 Some(within) => ir::dynamic_sql::decoded_range(decoded, map, literal.start, within),
             };
-            if part.quoting != ir::dynamic_sql::HoleQuoting::IdentQuoter {
-                places.push_literal(&mut text, literal, decoded, map, from..to);
-                continue;
-            }
-            // A name written with a mark doubled is no text of the literal's.
-            let (open, close) = folding.identifier_marks();
-            match decoded.contains(close) {
-                true => text.push_str(&folding.quoted(decoded)),
-                false => {
-                    text.push(open);
-                    places.push_literal(&mut text, literal, decoded, map, from..to);
-                    text.push(close);
+            // The marks around the text, and the text where one in it is
+            // written otherwise: then it is no text of the literal's.
+            let value = decoded.get(from..to).unwrap_or_default();
+            let (open, changed, close) = match quoting {
+                HoleQuoting::Raw | HoleQuoting::Number | HoleQuoting::OwnText => (None, None, None),
+                HoleQuoting::IdentQuoter => {
+                    let (open, close) = folding.identifier_marks();
+                    let doubled = value.contains(close).then(|| {
+                        let twice = String::from_iter([close, close]);
+                        value.replace(close, &twice)
+                    });
+                    (Some(open), doubled, Some(close))
                 }
+                HoleQuoting::LitQuoter => {
+                    let escapes = dialect.backslash_escapes_in_single_quoted_strings();
+                    let marked = value.contains('\'') || (escapes && value.contains('\\'));
+                    let doubled = marked.then(|| {
+                        let value = value.replace('\'', "''");
+                        match escapes {
+                            true => value.replace('\\', "\\\\"),
+                            false => value,
+                        }
+                    });
+                    (Some('\''), doubled, Some('\''))
+                }
+                HoleQuoting::QuotesDoubled(times) => {
+                    let marks = "'".repeat(1 << u32::from(times).min(4));
+                    let doubled = value.contains('\'').then(|| value.replace('\'', &marks));
+                    (None, doubled, None)
+                }
+            };
+            text.extend(open.filter(|_| part.marks.opens));
+            match changed {
+                Some(changed) => text.push_str(&changed),
+                None => places.push_literal(&mut text, literal, decoded, map, from..to),
             }
+            text.extend(close.filter(|_| part.marks.closes));
         }
-        Self { text, places }
+        Self {
+            text,
+            places,
+            read_whole,
+        }
     }
 
     /// The comments the lexer reads in the text ([`lexer::comment_spans`]),

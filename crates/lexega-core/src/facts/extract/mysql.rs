@@ -389,6 +389,7 @@ pub(super) fn project_mysql_load_data_statement(plan: &MysqlLoadDataPlan) -> Sta
             .clone()
             .map(|(path, at)| WrittenText::at(path, at)),
         cloud_scheme,
+        duplicate_rows: plan.duplicates.map(super::dml::duplicate_handling),
     };
     let target = plan.target_table.as_ref().map(|name| {
         ObjectRef::new(

@@ -136,7 +136,7 @@ pub enum PrivilegeObject {
         /// DATA METRIC FUNCTION and the source spelled an arg-type
         /// list (possibly empty `()`).
         function_signature_present: bool,
-        /// SQL Server's class written before `::` that no kind types.
+        /// SQL Server's class of the securable, where it is known.
         class: Option<crate::ast::AstSecurableClass>,
     },
     /// `ON ALL <plural> IN { DATABASE <db> | SCHEMA <sch> }`: `kind` is the
@@ -213,15 +213,12 @@ pub enum PrincipalNamespace {
     Server,
 }
 
-/// The level at which a T-SQL securable of a class no kind types holds its
-/// permissions, as "Securables" lists the scopes: the server's ("The
-/// **server** securable scope contains … Availability group, Endpoint, Login,
-/// Server role"), else a database's (its database and schema scopes: an
-/// application role, an assembly, an asymmetric key, a certificate, a
-/// contract, a full-text catalog or stoplist, a message type, a remote
-/// service binding, a route, a search property list, a service, a symmetric
-/// key, a type, an XML schema collection; and a database scoped
-/// credential).
+/// The level at which a T-SQL securable holds its permissions, as
+/// "Securables" lists the scopes: the server's ("The **server** securable
+/// scope contains … Availability group, Endpoint, Login, Server role"), else
+/// a database's (the database itself, and what its database and schema
+/// scopes hold; a database scoped credential, an external language and an
+/// external library are a database's too).
 pub fn securable_level(class: crate::ast::AstSecurableClass) -> PrincipalNamespace {
     use crate::ast::AstSecurableClass as C;
     match class {
@@ -231,26 +228,45 @@ pub fn securable_level(class: crate::ast::AstSecurableClass) -> PrincipalNamespa
         | C::AsymmetricKey
         | C::Certificate
         | C::Contract
+        | C::Database
         | C::DatabaseScopedCredential
+        | C::ExternalLanguage
+        | C::ExternalLibrary
         | C::FulltextCatalog
         | C::FulltextStoplist
         | C::MessageType
+        | C::Object
         | C::RemoteServiceBinding
+        | C::Role
         | C::Route
+        | C::Schema
         | C::SearchPropertyList
         | C::Service
         | C::SymmetricKey
         | C::Type
+        | C::User
         | C::XmlSchemaCollection => PrincipalNamespace::Database,
     }
 }
 
+/// Where the principals a T-SQL permission is given to are, `None` where it
+/// is not known: for one on `object`, at its level; for one on none, which
+/// is a server permission, at the server's.
+fn holders_at(object: Option<&PrivilegeObject>) -> Option<PrincipalNamespace> {
+    match object {
+        Some(object) => object.level(),
+        None => Some(PrincipalNamespace::Server),
+    }
+}
+
 impl PrivilegeObject {
-    /// The level at which it holds its permissions, where its class is one
-    /// no kind types ([`securable_level`]); `None` for any other object.
-    pub fn class_level(&self) -> Option<PrincipalNamespace> {
+    /// The level at which a T-SQL securable holds its permissions
+    /// ([`securable_level`]); `None` where its class is not known, and for
+    /// an object T-SQL does not write.
+    pub fn level(&self) -> Option<PrincipalNamespace> {
         match self {
             PrivilegeObject::Single { class, .. } => class.map(securable_level),
+            PrivilegeObject::CurrentDatabase { .. } => Some(PrincipalNamespace::Database),
             PrivilegeObject::Account
             | PrivilegeObject::Metastore
             | PrivilegeObject::Nameless(_)
@@ -258,8 +274,38 @@ impl PrivilegeObject {
             | PrivilegeObject::FutureInScope { .. }
             | PrivilegeObject::All { .. }
             | PrivilegeObject::Default { .. }
-            | PrivilegeObject::CurrentDatabase { .. }
             | PrivilegeObject::DatabaseLevel { .. } => None,
+        }
+    }
+
+    /// Where the principals that can own it are (T-SQL, "ALTER
+    /// AUTHORIZATION"): a login owns a database and what the server holds, a
+    /// database principal what a database holds.
+    fn owners_at(&self) -> Option<PrincipalNamespace> {
+        use crate::ast::AstSecurableClass as Class;
+        match self {
+            PrivilegeObject::Single {
+                class: Some(Class::Database),
+                ..
+            }
+            | PrivilegeObject::CurrentDatabase { .. } => Some(PrincipalNamespace::Server),
+            PrivilegeObject::Single { .. }
+            | PrivilegeObject::Account
+            | PrivilegeObject::Metastore
+            | PrivilegeObject::Nameless(_)
+            | PrivilegeObject::AllInScope { .. }
+            | PrivilegeObject::FutureInScope { .. }
+            | PrivilegeObject::All { .. }
+            | PrivilegeObject::Default { .. }
+            | PrivilegeObject::DatabaseLevel { .. } => self.level(),
+        }
+    }
+
+    /// Whether it is known to be the server's ([`Self::level`]).
+    pub fn is_of_server(&self) -> bool {
+        match self.level() {
+            Some(PrincipalNamespace::Server) => true,
+            Some(PrincipalNamespace::Database) | None => false,
         }
     }
 }
@@ -267,93 +313,31 @@ impl PrivilegeObject {
 impl PrivilegePlan {
     /// Gives each grantee of unstated kind, and the principal `AS` names,
     /// the kind `created` answers for its name in the namespace the
-    /// statement's securable puts it: database principals for a statement
-    /// on a schema, a database, a user, a role or a schema object, or a
-    /// database permission written with no `ON`, and for the new owner of
-    /// one of those but a database; server principals for a server
-    /// permission and for the new owner of a database, a login. A grantee
-    /// of a statement on another securable may be either and keeps its kind
-    /// unknown.
+    /// statement's securable puts it: where the securable's permissions are
+    /// held ([`PrivilegeObject::level`]), or its owners are. A grantee of a
+    /// statement on several securables, or on one whose level is not known,
+    /// keeps its kind unknown.
     pub fn settle_grantees(
         &mut self,
         created: impl Fn(Span, PrincipalNamespace) -> Option<CreatedPrincipal>,
     ) {
-        let in_database = |object: &PrivilegeObject| match object {
-            PrivilegeObject::Single { kind, .. } => {
-                matches!(
-                    kind,
-                    AstObjectKind::Schema
-                        | AstObjectKind::Database
-                        | AstObjectKind::User
-                        | AstObjectKind::Role
-                        | AstObjectKind::SchemaObject
-                ) || object.class_level() == Some(PrincipalNamespace::Database)
-            }
-            PrivilegeObject::CurrentDatabase { .. } => true,
-            PrivilegeObject::Account
-            | PrivilegeObject::Metastore
-            | PrivilegeObject::Nameless(_)
-            | PrivilegeObject::AllInScope { .. }
-            | PrivilegeObject::FutureInScope { .. }
-            | PrivilegeObject::All { .. }
-            | PrivilegeObject::Default { .. }
-            | PrivilegeObject::DatabaseLevel { .. } => false,
-        };
-        // A server permission is written with no `ON`.
         let (namespace, grantees): (Option<PrincipalNamespace>, Vec<&mut PrivilegeGrantee>) =
             match &mut self.shape {
                 PrivilegeShape::Privilege {
                     objects, grantees, ..
-                } => match objects.as_slice() {
-                    [object] if in_database(object) => (
-                        Some(PrincipalNamespace::Database),
-                        grantees.iter_mut().collect(),
-                    ),
-                    [object] if object.class_level() == Some(PrincipalNamespace::Server) => (
-                        Some(PrincipalNamespace::Server),
-                        grantees.iter_mut().collect(),
-                    ),
-                    [] => (
-                        Some(PrincipalNamespace::Server),
-                        grantees.iter_mut().collect(),
-                    ),
-                    [_] | [_, _, ..] => (None, Vec::new()),
-                },
+                } => (
+                    match objects.as_slice() {
+                        [] | [_] => holders_at(objects.first()),
+                        [_, _, ..] => None,
+                    },
+                    grantees.iter_mut().collect(),
+                ),
                 PrivilegeShape::Deny {
                     object, grantees, ..
-                } => match object {
-                    Some(object) if in_database(object) => (
-                        Some(PrincipalNamespace::Database),
-                        grantees.iter_mut().collect(),
-                    ),
-                    Some(object) if object.class_level() == Some(PrincipalNamespace::Server) => (
-                        Some(PrincipalNamespace::Server),
-                        grantees.iter_mut().collect(),
-                    ),
-                    None => (
-                        Some(PrincipalNamespace::Server),
-                        grantees.iter_mut().collect(),
-                    ),
-                    Some(_) => (None, Vec::new()),
-                },
+                } => (holders_at(object.as_ref()), grantees.iter_mut().collect()),
                 PrivilegeShape::Ownership {
                     object, grantee, ..
-                } => {
-                    let of_database = matches!(
-                        object,
-                        PrivilegeObject::Single {
-                            kind: AstObjectKind::Database,
-                            ..
-                        } | PrivilegeObject::CurrentDatabase { .. }
-                    );
-                    if of_database {
-                        (Some(PrincipalNamespace::Server), vec![grantee])
-                    } else if in_database(object) {
-                        (Some(PrincipalNamespace::Database), vec![grantee])
-                    } else {
-                        (None, Vec::new())
-                    }
-                }
+                } => (object.owners_at(), vec![grantee]),
                 PrivilegeShape::Role { grantee, .. }
                 | PrivilegeShape::DatabaseRole { grantee, .. } => {
                     (Some(PrincipalNamespace::Database), vec![grantee])
@@ -535,6 +519,19 @@ pub struct PrivilegeOptions {
 // ---------------------------------------------------------------------------
 // Lowering: AstGrant / AstRevoke → PrivilegePlan.
 // ---------------------------------------------------------------------------
+
+/// The plan of a statement about privileges.
+pub fn lower_privilege_statement(
+    statement: crate::ast::types::AstPrivilegeStatement<'_>,
+) -> PrivilegePlan {
+    use crate::ast::types::AstPrivilegeStatement as P;
+    match statement {
+        P::Grant(grant) => lower_grant_to_privilege_plan(grant),
+        P::Revoke(revoke) => lower_revoke_to_privilege_plan(revoke),
+        P::Deny(deny) => lower_deny_to_privilege_plan(deny),
+        P::AlterAuthorization(alter) => lower_alter_authorization_to_privilege_plan(alter),
+    }
+}
 
 /// Project a typed `AstGrant` into the IR-side `PrivilegePlan`.
 pub fn lower_grant_to_privilege_plan(g: &AstGrant) -> PrivilegePlan {

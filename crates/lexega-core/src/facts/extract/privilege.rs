@@ -162,6 +162,7 @@ pub(super) fn project_privilege_facts(
                 cascade: false,
                 as_principal,
                 role_grant_impact: None,
+                role_grant_impacts: Vec::new(),
                 object_grant_impact: None,
                 target_plural_kind,
                 table_variant,
@@ -192,6 +193,7 @@ pub(super) fn project_privilege_facts(
             cascade: false,
             as_principal,
             role_grant_impact: None,
+            role_grant_impacts: Vec::new(),
             object_grant_impact: None,
             target_plural_kind: None,
             table_variant: None,
@@ -226,6 +228,7 @@ pub(super) fn project_privilege_facts(
                 cascade: false,
                 as_principal,
                 role_grant_impact: None,
+                role_grant_impacts: Vec::new(),
                 object_grant_impact: None,
                 target_plural_kind: None,
                 table_variant: None,
@@ -256,6 +259,7 @@ pub(super) fn project_privilege_facts(
             cascade: false,
             as_principal,
             role_grant_impact: None,
+            role_grant_impacts: Vec::new(),
             object_grant_impact: None,
             target_plural_kind: None,
             table_variant: None,
@@ -298,6 +302,7 @@ pub(super) fn project_privilege_facts(
                 cascade: false,
                 as_principal,
                 role_grant_impact: None,
+                role_grant_impacts: Vec::new(),
                 object_grant_impact: None,
                 target_plural_kind,
 
@@ -326,6 +331,7 @@ pub(super) fn project_privilege_facts(
             cascade: false,
             as_principal,
             role_grant_impact: None,
+            role_grant_impacts: Vec::new(),
             object_grant_impact: None,
             target_plural_kind: None,
             table_variant: None,
@@ -366,6 +372,7 @@ pub(super) fn project_privilege_facts(
                 cascade: deny_cascade,
                 as_principal,
                 role_grant_impact: None,
+                role_grant_impacts: Vec::new(),
                 object_grant_impact: None,
                 target_plural_kind: None,
                 table_variant,
@@ -766,12 +773,16 @@ pub fn derive_facts_from_privilege_plan_with_reasoning(
     let mut facts = derive_facts_from_privilege_plan(plan, source);
     let impacts = reasoning.grant_impacts(plan, source);
     if let Some(p) = facts.privilege.as_mut() {
-        if impacts.role.is_some() {
-            p.role_grant_impact = impacts.role;
+        let mut widest: Option<&crate::facts::privilege::RoleGrantImpactFacts> = None;
+        for impact in &impacts.roles {
+            let most = widest.map(|widest| widest.inherited_privileges);
+            if most.is_none_or(|most| impact.inherited_privileges > most) {
+                widest = Some(impact);
+            }
         }
-        if impacts.object.is_some() {
-            p.object_grant_impact = impacts.object;
-        }
+        p.role_grant_impact = widest.cloned();
+        p.role_grant_impacts = impacts.roles;
+        p.object_grant_impact = impacts.object;
     }
     facts
 }

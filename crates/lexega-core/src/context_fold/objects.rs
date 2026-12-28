@@ -7,7 +7,7 @@
 
 use crate::context_fold::variables::variable_key;
 use crate::dynamic_bodies::{bound_values, BindKey};
-use crate::families::ddl_family::{ddl_family, DdlFamily};
+use crate::families::ddl_family::{ddl_family, TableFamily};
 use crate::relations::effects::{procedure_rename, ProcedureRename};
 use crate::{ast, dialect, facts, ir, lexer, IdentKey};
 
@@ -99,6 +99,8 @@ pub enum PropertyChangeKind {
     Clear,
     /// A rename: the properties move to `to`.
     Rename { to: ir::TableTarget },
+    /// A swap: each table has the other's.
+    Swap { with: ir::TableTarget },
 }
 
 impl PropertyChange {
@@ -118,26 +120,36 @@ impl PropertyChange {
     ) {
         let span = stmt.span();
         // `sp_rename` of a table moves it.
-        if let ast::AstStmt::MssqlExec(exec) = stmt {
-            if let Some(ProcedureRename::Table { from, to }) = procedure_rename(exec, sql) {
-                changes.push(PropertyChange {
-                    table: table_target(&from),
-                    change: PropertyChangeKind::Rename {
-                        to: table_target(&to),
-                    },
-                });
+        match stmt.run() {
+            Some(ast::AstRun::Exec(exec)) => {
+                match procedure_rename(exec, sql) {
+                    Some(ProcedureRename::Table { from, to }) => changes.push(PropertyChange {
+                        table: table_target(&from),
+                        change: PropertyChangeKind::Rename {
+                            to: table_target(&to),
+                        },
+                    }),
+                    // A column's new name moves no property; which table one
+                    // not read renames is not known.
+                    Some(ProcedureRename::Column { .. } | ProcedureRename::Unread { .. })
+                    | None => {}
+                }
+                return;
             }
-            return;
+            Some(
+                ast::AstRun::Text(_)
+                | ast::AstRun::Call(_)
+                | ast::AstRun::Prepare(_)
+                | ast::AstRun::Prepared(_)
+                | ast::AstRun::QueryRows(_)
+                | ast::AstRun::File(_),
+            )
+            | None => {}
         }
         // T-SQL `ALTER SCHEMA s TRANSFER [OBJECT ::] t`: the table moves
         // into `s`.
-        if let ast::AstStmt::AlterSchema(alter) = stmt {
-            if let ast::AstAlterSchemaActionKind::Transfer {
-                entity,
-                securable_span,
-                ..
-            } = &alter.action.kind
-            {
+        if let Some(ast::AstSchemaStatement::Alter(alter)) = stmt.schema_statement() {
+            if let Some((entity, securable_span)) = alter.transferred() {
                 let object = entity.is_none_or(|entity| match entity.kind {
                     ast::AstSchemaTransferEntityKind::Object => true,
                     ast::AstSchemaTransferEntityKind::Type
@@ -145,7 +157,7 @@ impl PropertyChange {
                 });
                 let schema = ir::utils::slice_span(sql, alter.name_span).map(str::trim);
                 if let (true, Some(schema)) = (object, schema) {
-                    let from = ir::table_plan::target_from_span(sql, *securable_span);
+                    let from = ir::table_plan::target_from_span(sql, securable_span);
                     let to = ir::TableTarget {
                         schema: Some(schema.to_string()),
                         span: alter.name_span,
@@ -174,14 +186,15 @@ impl PropertyChange {
             }
             return;
         }
-        if let DdlFamily::TableMaintenance(plan) = family {
-            if let Some(target) = plan.target {
-                maintained.insert((span.start, span.end), target);
+        let plan = match family.of_a_table() {
+            Some(TableFamily::Changes(plan)) => plan,
+            Some(TableFamily::Maintains(target)) => {
+                if let Some(target) = target {
+                    maintained.insert((span.start, span.end), target);
+                }
+                return;
             }
-            return;
-        }
-        let DdlFamily::Table(plan, _) = family else {
-            return;
+            None => return,
         };
         let properties = || {
             plan.properties
@@ -228,22 +241,29 @@ impl PropertyChange {
         }
         // `ALTER TABLE … RENAME TO <name>` and `SET SCHEMA <schema>`, after
         // what else it changes.
-        if let ast::AstStmt::AlterTable(alter) = stmt {
-            for action in &alter.actions {
-                if let ast::AstAlterTableActionKind::RenameTo { new_name_span, .. } = action.kind {
-                    let to = ir::table_plan::target_from_span(sql, new_name_span);
-                    push(table.clone(), PropertyChangeKind::Rename { to });
-                } else if let ast::AstAlterTableActionKind::SetSchema { schema } = action.kind {
-                    if let Some(written) = ir::utils::slice_span(sql, schema) {
-                        let to = ir::TableTarget {
+        for action in stmt.altered_table().iter().flat_map(|alter| &alter.actions) {
+            let change = match action.kind.table_move() {
+                Some(ast::AstTableMove::To(name)) => PropertyChangeKind::Rename {
+                    to: ir::table_plan::target_from_span(sql, name),
+                },
+                Some(ast::AstTableMove::IntoSchema(schema)) => {
+                    let Some(written) = ir::utils::slice_span(sql, schema) else {
+                        continue;
+                    };
+                    PropertyChangeKind::Rename {
+                        to: ir::TableTarget {
                             schema: Some(written.trim().to_string()),
                             span: schema,
                             ..table.clone()
-                        };
-                        push(table.clone(), PropertyChangeKind::Rename { to });
+                        },
                     }
                 }
-            }
+                Some(ast::AstTableMove::With(other)) => PropertyChangeKind::Swap {
+                    with: ir::table_plan::target_from_span(sql, other),
+                },
+                None => continue,
+            };
+            push(table.clone(), change);
         }
     }
 }
@@ -275,11 +295,11 @@ pub struct PrincipalEvent {
 }
 
 impl PrincipalEvent {
-    /// What `stmt` makes of the names of the principals it creates or
-    /// drops: a user, a role or an application role, of the database; a
+    /// What `stmt` makes of the names of the principals it creates, renames
+    /// or drops: a user, a role or an application role, of the database; a
     /// login or a server role, of the server.
     pub(crate) fn of(stmt: &ast::AstStmt, sql: &str) -> Vec<Self> {
-        use ast::types::PrincipalKind as Kind;
+        use ast::types::{AstPrincipalStatement as Statement, PrincipalKind as Kind};
         use ir::privilege_plan::CreatedPrincipal as Created;
         let principal = |kind: Kind, server_scope: bool| match kind {
             Kind::User => Some(Created::User),
@@ -289,26 +309,35 @@ impl PrincipalEvent {
             Kind::Login => Some(Created::Login),
             Kind::Group | Kind::DatabaseRole => None,
         };
-        let (names, made, left): (Vec<lexer::token::Span>, Created, Option<Created>) =
-            if let ast::AstStmt::CreatePrincipal(create) = stmt {
-                let Some(created) = principal(create.principal_kind, create.server_scope) else {
-                    return Vec::new();
-                };
-                let left = (!create.if_not_exists).then_some(created);
-                (vec![create.name_span], created, left)
-            } else if let ast::AstStmt::DropPrincipal(drop) = stmt {
-                let Some(dropped) = principal(drop.principal_kind, drop.server_scope) else {
-                    return Vec::new();
-                };
-                (drop.names.clone(), dropped, None)
-            } else {
-                return Vec::new();
-            };
+        // The kind it is about, and each name with the principal it stands
+        // for after.
+        type Names = Vec<(lexer::token::Span, Option<Created>)>;
+        let (kind, names): (Option<Created>, Names) = match stmt.principal() {
+            Some(Statement::Create(create)) => {
+                let kind = principal(create.principal_kind, create.server_scope);
+                let left = kind.filter(|_| !create.if_not_exists);
+                (kind, vec![(create.name_span, left)])
+            }
+            Some(Statement::Alter(alter)) => {
+                let kind = principal(alter.principal_kind, alter.server_scope);
+                let renamed = alter.renamed_to.map(|new_name| (new_name, kind));
+                let old = renamed.map(|_| (alter.name_span, None));
+                (kind, old.into_iter().chain(renamed).collect())
+            }
+            Some(Statement::Drop(drop)) => (
+                principal(drop.principal_kind, drop.server_scope),
+                drop.names.iter().map(|&name| (name, None)).collect(),
+            ),
+            None => (None, Vec::new()),
+        };
+        let Some(kind) = kind else {
+            return Vec::new();
+        };
         names
             .into_iter()
-            .filter_map(|name| {
+            .filter_map(|(name, left)| {
                 Some(Self {
-                    namespace: made.namespace(),
+                    namespace: kind.namespace(),
                     name: principal_key(sql, name)?,
                     left,
                     at: name,

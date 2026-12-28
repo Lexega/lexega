@@ -16,8 +16,7 @@ use super::ddl_plan::CreateDisposition;
 use super::ddl_plan::DdlTarget;
 use crate::ast::{
     AstAlterStage, AstAlterStageActionKind, AstCopyOption, AstCreateStage, AstDrop,
-    AstStageCredentialOption, AstStageCredentialOptionValue, AstStageCredentialsKind,
-    AstUnloadSource, NodeId,
+    AstStageCredentialOption, AstStageCredentialOptionValue, AstStageCredentialsKind, NodeId,
 };
 use crate::lexer::token::Span;
 
@@ -69,13 +68,10 @@ pub struct StagePlan {
     /// `StageCredentials::StorageIntegration`,
     /// which simply records that the stage references an integration.
     pub set_storage_integration: bool,
-    /// `COPY INTO <location> FROM <source>` whose FROM clause is either
-    /// a bare table reference (no WHERE possible without subquery
-    /// wrapping) or a parenthesized subquery without a `WHERE` keyword.
-    /// Always `false` for `Create`, `Alter`, and `Drop` actions — only
-    /// set when
-    /// `action == StageAction::CopyToLocation`.
-    pub unbounded_export: bool,
+    /// An unload whose query was not parsed: whether its text holds no
+    /// `WHERE`. Always `false` for one whose query was, whose facts say
+    /// ([`crate::facts::query::QueryFacts::has_where`]).
+    pub unread_export_unfiltered: bool,
     /// `CREATE STAGE` or `ALTER STAGE` whose `extras` vector
     /// (defensive-design unrecognized clauses) is non-empty: the parser
     /// preserved a clause it does not structurally understand. Drives
@@ -264,7 +260,7 @@ pub fn lower_create_stage_to_stage_plan(
         set_tag: false,
         unset_tag: false,
         set_storage_integration: false,
-        unbounded_export: false,
+        unread_export_unfiltered: false,
         has_unknown_clauses: !s.extras.is_empty(),
         node_id: s.node_id,
         span: s.span,
@@ -368,7 +364,7 @@ pub fn lower_alter_stage_to_stage_plan(
         set_tag,
         unset_tag,
         set_storage_integration,
-        unbounded_export: false,
+        unread_export_unfiltered: false,
         has_unknown_clauses: !s.extras.is_empty(),
         node_id: s.node_id,
         span: s.span,
@@ -397,7 +393,7 @@ pub fn lower_drop_stage_to_stage_plan(s: &AstDrop, source: &str) -> StagePlan {
         set_tag: false,
         unset_tag: false,
         set_storage_integration: false,
-        unbounded_export: false,
+        unread_export_unfiltered: false,
         has_unknown_clauses: false,
         node_id: s.node_id,
         span: s.span,
@@ -439,15 +435,11 @@ fn classify_alter_encryption_type(source: &str, span: Span) -> bool {
 /// stage lowerings; downstream content predicates (CRED-*) match
 /// against the same `StageCredentials` / `url_literal` fields.
 ///
-/// The `unbounded_export` flag is computed from the FROM clause
-/// shape: a bare table reference is always unbounded (no `WHERE` is
-/// possible without wrapping in a subquery); a parenthesized
-/// subquery is unbounded only when it contains no `WHERE` keyword.
-/// Drives `SNW-EXPORT-UNBOUNDED`.
+/// `unread_source` is the FROM clause where its query was not parsed.
 pub fn lower_copy_into_location_to_stage_plan(
     span: Span,
     node_id: NodeId,
-    from_span: Span,
+    unread_source: Option<Span>,
     source: &str,
     location: StageLocation<'_>,
     credentials: &[AstStageCredentialOption],
@@ -463,7 +455,6 @@ pub fn lower_copy_into_location_to_stage_plan(
     };
     let url_literal = location.url_literal();
     let url_password_literals = location.url_password_literals(source);
-    let unbounded_export = classify_copy_into_location_unbounded(source, from_span);
     StagePlan {
         renamed_to: None,
         source_stage: None,
@@ -479,7 +470,8 @@ pub fn lower_copy_into_location_to_stage_plan(
         set_tag: false,
         unset_tag: false,
         set_storage_integration: false,
-        unbounded_export,
+        unread_export_unfiltered: unread_source
+            .is_some_and(|from| unread_copy_is_unfiltered(source, from)),
         has_unknown_clauses: false,
         copy_options: copy_options.to_vec(),
         target: into_stage
@@ -533,7 +525,7 @@ pub fn lower_copy_into_table_to_stage_plan(
         set_tag: false,
         unset_tag: false,
         set_storage_integration: false,
-        unbounded_export: false,
+        unread_export_unfiltered: false,
         has_unknown_clauses: false,
         copy_options: copy_options.to_vec(),
         // The table a load writes is its query's write target.
@@ -554,8 +546,7 @@ pub fn lower_unload_to_stage_plan(
     span: Span,
     node_id: NodeId,
     source: &str,
-    query_span: Span,
-    query: Option<&AstUnloadSource>,
+    unread_query: Option<Span>,
     location: StageLocation<'_>,
     credentials: &[AstStageCredentialOption],
 ) -> StagePlan {
@@ -585,7 +576,8 @@ pub fn lower_unload_to_stage_plan(
         set_tag: false,
         unset_tag: false,
         set_storage_integration: false,
-        unbounded_export: classify_unload_unbounded(source, query_span, query),
+        unread_export_unfiltered: unread_query
+            .is_some_and(|query| unread_unload_is_unfiltered(source, query)),
         has_unknown_clauses: false,
         node_id,
         span,
@@ -632,41 +624,20 @@ pub fn lower_redshift_copy_to_stage_plan(
         set_tag: false,
         unset_tag: false,
         set_storage_integration: false,
-        // COPY's bulk LOAD is an ingest, not an export; the unbounded-export
-        // check (an UNLOAD/COPY-INTO concern) does not apply.
-        unbounded_export: false,
+        // COPY's bulk LOAD is an ingest, not an export.
+        unread_export_unfiltered: false,
         has_unknown_clauses: false,
         node_id,
         span,
     }
 }
 
-/// Classify the FROM clause of a `COPY INTO <location>` statement as
-/// unbounded (no row filter) or bounded.
-///
-/// Detection rule:
-/// - bare table reference (no `(` in the FROM-clause text) → always
-///   unbounded, since `WHERE` can only attach to a subquery wrapper;
-/// - parenthesized subquery (`(` present) → unbounded only when no
-///   `WHERE` keyword appears in the clause.
-///
-/// Tokenizes the FROM-clause source slice through the standard lexer
-/// rather than performing a string scan, so `WHERE`/`(` inside string
-/// literals or comments do not influence the classification.
-fn classify_copy_into_location_unbounded(source: &str, from_span: Span) -> bool {
-    use crate::lexer::{Punctuation, TokenKind};
-
-    let Some(text) = source.get(from_span.start as usize..from_span.end as usize) else {
-        return false;
-    };
-    let has_lparen =
-        crate::ir::normalize::tokenize_in_force(text, &crate::dialect::SnowflakeDialect)
-            .tokens
-            .iter()
-            .any(|tok| matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)));
-    // A bare table reference is always unbounded; a subquery only when it
-    // has no WHERE.
-    !has_lparen || lacks_where(text)
+/// Whether the FROM clause at `from_span` of a `COPY INTO <location>` whose
+/// source was not parsed holds no `WHERE`.
+fn unread_copy_is_unfiltered(source: &str, from_span: Span) -> bool {
+    source
+        .get(from_span.start as usize..from_span.end as usize)
+        .is_some_and(lacks_where)
 }
 
 /// True when `text`, tokenized as it stands, holds no `WHERE` keyword: a
@@ -680,29 +651,15 @@ fn lacks_where(text: &str) -> bool {
         .any(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::Where)))
 }
 
-/// Classify an UNLOAD's query as unbounded (reads a table, no `WHERE`). The query is read
-/// from the parsed statement's span; where it was not parsed, from the text
-/// inside the `('…')` argument. Either is the source text of the quoted
-/// argument, its quotes doubled, so a string the query holds is read as
-/// empty literals around bare words: a `WHERE` or `FROM` written inside it
-/// counts.
-fn classify_unload_unbounded(
-    source: &str,
-    query_span: Span,
-    query: Option<&AstUnloadSource>,
-) -> bool {
-    let text = match query {
-        Some(AstUnloadSource::Subquery(stmt)) => {
-            let span = stmt.span();
-            source.get(span.start as usize..span.end as usize)
-        }
-        // A whole table is read with no filter.
-        Some(AstUnloadSource::Table { .. }) => return true,
-        None => source
-            .get(query_span.start as usize..query_span.end as usize)
-            .map(|t| t.trim_matches(|c: char| matches!(c, '(' | ')' | '\'') || c.is_whitespace())),
-    };
-    text.is_some_and(|t| reads_from(t) && lacks_where(t))
+/// Whether an UNLOAD's query, not parsed, reads a table with no `WHERE`: read
+/// from the text inside the `('…')` argument at `query_span`, its quotes
+/// doubled, so a string the query holds is read as empty literals around bare
+/// words: a `WHERE` or `FROM` written inside it counts.
+fn unread_unload_is_unfiltered(source: &str, query_span: Span) -> bool {
+    source
+        .get(query_span.start as usize..query_span.end as usize)
+        .map(|t| t.trim_matches(|c: char| matches!(c, '(' | ')' | '\'') || c.is_whitespace()))
+        .is_some_and(|t| reads_from(t) && lacks_where(t))
 }
 
 /// True when the query text holds a `FROM` keyword: it reads a table.

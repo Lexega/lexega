@@ -23,8 +23,8 @@ use crate::ast::NodeId;
 // via `use super::*;`; it is unused in the lib-only build path.
 #[cfg_attr(not(test), allow(unused_imports))]
 use super::plan::{
-    AggregateCall, CteBody, FilterKind, JoinMerges, MergeAction, MergeBranch, PivotValues, RelPlan,
-    SetPairingKind,
+    AggregateCall, CteBody, FilterKind, JoinMerges, MatchRecognizeBody, MergeAction, MergeBranch,
+    PivotValues, RelPlan, RowsPerMatch, SetPairingKind,
 };
 use super::scalar::{FieldStep, QuantifiedRhs, ScalarExpr};
 
@@ -72,6 +72,60 @@ impl RelPlan {
     /// first, then each side's, less the columns those stand for.
     pub fn wrapped_columns(&self) -> Vec<ColumnId> {
         self.wrapped_columns_with(&mut |_, own| own.to_vec())
+    }
+
+    /// Lists again, on a node that keeps a list of the columns it passes, its
+    /// input's columns, which are listed by now.
+    pub(crate) fn list_passed_columns(&mut self) {
+        match self {
+            // The input's, then the values the traversal makes.
+            RelPlan::ConnectBy {
+                input,
+                output_columns,
+                pseudo_columns,
+                ..
+            } => {
+                *output_columns = input.output_schema();
+                output_columns.extend(pseudo_columns.iter().copied());
+            }
+            RelPlan::MatchRecognize {
+                input,
+                body,
+                output_columns,
+                ..
+            } => *output_columns = columns_a_match_yields(input, body),
+            RelPlan::Scan { .. }
+            | RelPlan::Project { .. }
+            | RelPlan::Filter { .. }
+            | RelPlan::Aggregate { .. }
+            | RelPlan::Window { .. }
+            | RelPlan::Join { .. }
+            | RelPlan::SetOp { .. }
+            | RelPlan::Sort { .. }
+            | RelPlan::Limit { .. }
+            | RelPlan::Explain { .. }
+            | RelPlan::CreateAsQuery { .. }
+            | RelPlan::CreateTableForm { .. }
+            | RelPlan::Unnest { .. }
+            | RelPlan::Pivot { .. }
+            | RelPlan::Unpivot { .. }
+            | RelPlan::TableSample { .. }
+            | RelPlan::InvalidInput { .. }
+            | RelPlan::ParseRecovery { .. }
+            | RelPlan::Opaque { .. }
+            | RelPlan::Values { .. }
+            | RelPlan::CteRef { .. }
+            | RelPlan::ModelRef { .. }
+            | RelPlan::DerivedTable { .. }
+            | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
+            | RelPlan::WithScope { .. }
+            | RelPlan::Insert { .. }
+            | RelPlan::Update { .. }
+            | RelPlan::Delete { .. }
+            | RelPlan::Merge { .. }
+            | RelPlan::MultiInsert { .. } => {}
+        }
     }
 
     /// As [`Self::wrapped_columns`], each source's list taken as
@@ -162,8 +216,16 @@ impl RelPlan {
             | RelPlan::TableSample { input, .. } => input.output_schema_with(source_columns),
 
             RelPlan::SetOp { columns, .. } => columns.iter().map(|column| column.output).collect(),
-            RelPlan::MatchRecognize { output_columns, .. }
-            | RelPlan::ConnectBy { output_columns, .. } => output_columns.clone(),
+            RelPlan::ConnectBy { output_columns, .. } => output_columns.clone(),
+            RelPlan::MatchRecognize {
+                output_columns,
+                body,
+                ..
+            } => {
+                let mut out = output_columns.clone();
+                out.extend(body.unnamed_reads.iter().map(|read| read.column));
+                out
+            }
 
             // The select list above reads what the node computed
             // before its aggregates.
@@ -179,7 +241,7 @@ impl RelPlan {
 
             // PIVOT semantics: the output schema is
             //   (input.wrapped_columns()
-            //     − {pivot_column}
+            //     − {pivot_columns}
             //     − {ColumnIds referenced as aggregate args})
             //   ++ output_columns (synthesized one-per-pivot-value).
             //
@@ -193,23 +255,20 @@ impl RelPlan {
             // (synth value cols only).
             RelPlan::Pivot {
                 input,
-                pivot_column,
+                pivot_columns,
                 aggregates,
                 output_columns,
+                unnamed_reads,
                 ..
             } => {
-                let mut drop: std::collections::HashSet<ColumnId> =
-                    std::collections::HashSet::new();
-                drop.insert(*pivot_column);
-                for agg in aggregates {
-                    collect_columns_from_aggregate_args(agg, &mut drop);
-                }
+                let drop = columns_a_pivot_takes(pivot_columns, aggregates);
                 let mut out: Vec<ColumnId> = input
                     .wrapped_columns_with(source_columns)
                     .into_iter()
                     .filter(|c| !drop.contains(c))
                     .collect();
                 out.extend(output_columns.iter().copied());
+                out.extend(unnamed_reads.iter().map(|read| read.column));
                 out
             }
 
@@ -433,6 +492,14 @@ impl<C> Unplaced<C> {
                 Unplaced::Listed(listed.into_iter().filter_map(f).collect())
             }
             Unplaced::Open => Unplaced::Open,
+        }
+    }
+
+    /// Whether the plan lists columns whose positions it does not know.
+    pub fn is_listed(&self) -> bool {
+        match self {
+            Unplaced::Nothing | Unplaced::Open => false,
+            Unplaced::Listed(_) => true,
         }
     }
 
@@ -721,9 +788,7 @@ impl RelPlan {
                         Some(Unplaced::Nothing | Unplaced::Open) | None => outputs.len(),
                     },
                     SetPairingKind::Name { .. } => {
-                        let unplaced = branches
-                            .iter()
-                            .any(|branch| matches!(branch.rest, Unplaced::Listed(_)));
+                        let unplaced = branches.iter().any(|branch| branch.rest.is_listed());
                         if unplaced {
                             0
                         } else {
@@ -790,33 +855,18 @@ impl RelPlan {
             RelPlan::MatchRecognize { input, body, .. } => {
                 let measures = body.measures.iter().map(|measure| measure.output);
                 match body.rows_per_match {
-                    super::plan::RowsPerMatch::AllRows(_) => {
-                        input.positional_columns_with(table).then(measures)
-                    }
+                    RowsPerMatch::AllRows(_) => input.positional_columns_with(table).then(measures),
                     // With neither, the node lists its input's columns
                     // in place of its own.
-                    super::plan::RowsPerMatch::OneRow
+                    RowsPerMatch::OneRow
                         if body.partition_by.is_empty() && body.measures.is_empty() =>
                     {
                         ColumnPositions::unknown()
                     }
-                    super::plan::RowsPerMatch::OneRow => {
-                        let keys: Vec<ColumnId> = body
-                            .partition_by
-                            .iter()
-                            .map_while(|key| {
-                                if let ScalarExpr::Column { column, .. } = key {
-                                    Some(*column)
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        let rest = match keys.len() < body.partition_by.len() {
-                            true => Unplaced::Open,
-                            false => Unplaced::Nothing,
-                        };
-                        ColumnPositions { known: keys, rest }.then(measures)
+                    RowsPerMatch::OneRow => {
+                        let keys: Vec<ColumnId> =
+                            body.partition_by.iter().map(|key| key.output).collect();
+                        ColumnPositions::closed(keys).then(measures)
                     }
                 }
             }
@@ -830,17 +880,13 @@ impl RelPlan {
             // that names no values yields columns the plan cannot count.
             RelPlan::Pivot {
                 input,
-                pivot_column,
+                pivot_columns,
                 aggregates,
                 pivot_values,
                 output_columns,
                 ..
             } => {
-                let mut dropped = std::collections::HashSet::new();
-                dropped.insert(*pivot_column);
-                for call in aggregates {
-                    collect_columns_from_aggregate_args(call, &mut dropped);
-                }
+                let dropped = columns_a_pivot_takes(pivot_columns, aggregates);
                 let passed = input.positional_columns_with(table).without(&dropped);
                 match pivot_values {
                     PivotValues::ValueList(_) => passed.then(output_columns.iter().copied()),
@@ -976,6 +1022,35 @@ fn returned_positions(items: &[super::plan::ReturningItem]) -> ColumnPositions {
 // Pivot pass-through helpers.
 // ────────────────────────────────────────────────────────────────────────
 
+/// The columns a `MATCH_RECOGNIZE` of `body` over `input` yields: with every
+/// row of a match its input's, with one row a match the partition keys, a
+/// computed one too; then the measures. With neither key nor measure, its
+/// input's.
+pub(crate) fn columns_a_match_yields(input: &RelPlan, body: &MatchRecognizeBody) -> Vec<ColumnId> {
+    let mut out = match body.rows_per_match {
+        RowsPerMatch::AllRows(_) => input.wrapped_columns(),
+        RowsPerMatch::OneRow => body.partition_by.iter().map(|key| key.output).collect(),
+    };
+    out.extend(body.measures.iter().map(|measure| measure.output));
+    match out.is_empty() {
+        true => input.wrapped_columns(),
+        false => out,
+    }
+}
+
+/// The columns of its input a `PIVOT` takes, which are none of its output:
+/// those `FOR` names and those its aggregates read.
+pub fn columns_a_pivot_takes(
+    pivot_columns: &[ColumnId],
+    aggregates: &[AggregateCall],
+) -> std::collections::HashSet<ColumnId> {
+    let mut taken: std::collections::HashSet<ColumnId> = pivot_columns.iter().copied().collect();
+    for call in aggregates {
+        collect_columns_from_aggregate_args(call, &mut taken);
+    }
+    taken
+}
+
 /// Collect every [`ColumnId`] referenced (as `ScalarExpr::Column`) by
 /// the positional and named arguments of an aggregate call. Used by
 /// PIVOT to determine which input columns are *consumed* by the
@@ -1000,7 +1075,10 @@ pub fn collect_columns_from_aggregate_args(
 
 /// Recursive walk over [`ScalarExpr`] collecting every `Column`
 /// reference. Exhaustive per closed-enum discipline.
-fn collect_columns_from_scalar(expr: &ScalarExpr, out: &mut std::collections::HashSet<ColumnId>) {
+pub(crate) fn collect_columns_from_scalar(
+    expr: &ScalarExpr,
+    out: &mut std::collections::HashSet<ColumnId>,
+) {
     match expr {
         ScalarExpr::Column { column, .. } | ScalarExpr::PatternVarRef { column, .. } => {
             out.insert(*column);
@@ -1481,9 +1559,15 @@ mod tests {
                 limit: None,
                 having: None,
             }],
-            pivot_column: alloc.fresh_test(),
+            items: vec![crate::ir::plan::PivotItem {
+                calls: 0..1,
+                span: sp(),
+                value: None,
+            }],
+            pivot_columns: vec![alloc.fresh_test()],
             pivot_values: PivotValues::ValueList(vec![lit_int(1), lit_int(2)]),
             output_columns: piv_out.clone(),
+            unnamed_reads: Vec::new(),
             default_on_null: None,
             node_id: nid(),
             span: sp(),
@@ -1511,6 +1595,7 @@ mod tests {
                 pattern: PatternExpr::Empty,
                 define: vec![],
                 symbols: SymbolTable::default(),
+                unnamed_reads: Vec::new(),
                 raw_span: sp(),
             },
             output_columns: mr_out.clone(),
@@ -1707,9 +1792,15 @@ mod tests {
                 limit: None,
                 having: None,
             }],
-            pivot_column: col_bucket,
+            items: vec![crate::ir::plan::PivotItem {
+                calls: 0..1,
+                span: sp(),
+                value: None,
+            }],
+            pivot_columns: vec![col_bucket],
             pivot_values: PivotValues::ValueList(vec![lit_int(1), lit_int(2)]),
             output_columns: piv_out.clone(),
+            unnamed_reads: Vec::new(),
             default_on_null: None,
             node_id: nid(),
             span: sp(),
@@ -1814,7 +1905,7 @@ mod tests {
             returning: None,
             returned_merges: Vec::new(),
             output: None,
-            target_hints: Vec::new(),
+            target_hints: Default::default(),
             node_id: nid(),
             span: sp(),
             hints: Vec::new(),
@@ -1845,7 +1936,7 @@ mod tests {
             node_id: nid(),
             span: sp(),
             hints: Vec::new(),
-            target_hints: Vec::new(),
+            target_hints: Default::default(),
         };
         assert!(upd.output_schema().is_empty());
 
@@ -1867,7 +1958,7 @@ mod tests {
             node_id: nid(),
             span: sp(),
             hints: Vec::new(),
-            target_hints: Vec::new(),
+            target_hints: Default::default(),
         };
         assert!(del.output_schema().is_empty());
 
@@ -1893,7 +1984,7 @@ mod tests {
             node_id: nid(),
             span: sp(),
             hints: Vec::new(),
-            target_hints: Vec::new(),
+            target_hints: Default::default(),
         };
         assert!(mg.output_schema().is_empty());
         // A statement that returns no rows has no column at any position.
@@ -2134,9 +2225,11 @@ mod tests {
         RelPlan::Pivot {
             input: Box::new(input),
             aggregates: Vec::new(),
-            pivot_column,
+            items: Vec::new(),
+            pivot_columns: vec![pivot_column],
             pivot_values: PivotValues::ValueList(values.iter().map(|_| lit_int(1)).collect()),
             output_columns: values,
+            unnamed_reads: Vec::new(),
             default_on_null: None,
             node_id: nid(),
             span: sp(),
@@ -2352,9 +2445,15 @@ mod tests {
         let pivot = |input: RelPlan| RelPlan::Pivot {
             input: Box::new(input),
             aggregates: vec![count_call(summed)],
-            pivot_column: below[1],
+            items: vec![crate::ir::plan::PivotItem {
+                calls: 0..1,
+                span: sp(),
+                value: None,
+            }],
+            pivot_columns: vec![below[1]],
             pivot_values: PivotValues::ValueList(vec![lit_int(1), lit_int(2)]),
             output_columns: values.clone(),
+            unnamed_reads: Vec::new(),
             default_on_null: None,
             node_id: nid(),
             span: sp(),
@@ -2390,26 +2489,25 @@ mod tests {
         assert_eq!(open.positional_columns(), open_after(&[]));
     }
 
+    /// The partition key `column`.
+    fn key(column_id: ColumnId) -> crate::ir::plan::MatchPartitionKey {
+        crate::ir::plan::MatchPartitionKey {
+            expr: column(column_id),
+            output: column_id,
+        }
+    }
+
     fn match_recognize(
         input: RelPlan,
-        partition_by: Vec<ScalarExpr>,
+        partition_by: Vec<crate::ir::plan::MatchPartitionKey>,
         measures: &[ColumnId],
         rows_per_match: RowsPerMatch,
     ) -> RelPlan {
-        // What lowering lists: the input's columns or the keys that are
-        // columns, then the measures.
+        // What lowering lists: the input's columns or the keys, then the
+        // measures.
         let mut output_columns = match rows_per_match {
             RowsPerMatch::AllRows(_) => input.output_schema(),
-            RowsPerMatch::OneRow => partition_by
-                .iter()
-                .filter_map(|key| {
-                    if let ScalarExpr::Column { column, .. } = key {
-                        Some(*column)
-                    } else {
-                        None
-                    }
-                })
-                .collect(),
+            RowsPerMatch::OneRow => partition_by.iter().map(|key| key.output).collect(),
         };
         output_columns.extend(measures);
         RelPlan::MatchRecognize {
@@ -2432,6 +2530,7 @@ mod tests {
                 pattern: PatternExpr::Empty,
                 define: vec![],
                 symbols: SymbolTable::default(),
+                unnamed_reads: Vec::new(),
                 raw_span: sp(),
             },
             output_columns,
@@ -2461,22 +2560,25 @@ mod tests {
         // One row a match: the keys and the measures are the node's own,
         // whatever the input places.
         for input in [closed.clone(), scan(&mut alloc, "t", 2)] {
-            let one = match_recognize(
-                input,
-                vec![column(below[1])],
-                &[measure],
-                RowsPerMatch::OneRow,
-            );
+            let one = match_recognize(input, vec![key(below[1])], &[measure], RowsPerMatch::OneRow);
             assert_eq!(one.positional_columns(), known(&[below[1], measure]));
         }
-        // A key that is no column is a column the node does not list.
+        // A key that is no column has a column of its own.
+        let made = alloc.fresh_test();
+        let one = crate::ir::plan::MatchPartitionKey {
+            expr: lit_int(1),
+            output: made,
+        };
         let computed = match_recognize(
             closed.clone(),
-            vec![column(below[0]), lit_int(1), column(below[1])],
+            vec![key(below[0]), one, key(below[1])],
             &[measure],
             RowsPerMatch::OneRow,
         );
-        assert_eq!(computed.positional_columns(), open_after(&[below[0]]));
+        assert_eq!(
+            computed.positional_columns(),
+            known(&[below[0], made, below[1], measure])
+        );
         // With no key and no measure the node lists its input's columns.
         let bare = match_recognize(closed, vec![], &[], RowsPerMatch::OneRow);
         assert_eq!(bare.positional_columns(), open_after(&[]));

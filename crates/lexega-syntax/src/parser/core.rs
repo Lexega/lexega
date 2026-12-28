@@ -1297,6 +1297,12 @@ impl<'a> Parser<'a> {
             TokenKind::JinjaEndSet => Some(JinjaBlockKind::EndSet),
             TokenKind::JinjaDocs => Some(JinjaBlockKind::Docs),
             TokenKind::JinjaEndDocs => Some(JinjaBlockKind::EndDocs),
+            TokenKind::JinjaEndFilter | TokenKind::JinjaEndCall => Some(JinjaBlockKind::EndOther),
+            TokenKind::Identifier { .. }
+                if crate::parser::jinja_expr::ends_a_block(next_tok.lexeme(self.source)) =>
+            {
+                Some(JinjaBlockKind::EndOther)
+            }
             _ => None,
         }
     }
@@ -1666,6 +1672,8 @@ impl<'a> Parser<'a> {
         // The statement last read, until a `;` ends it: text after it that
         // starts no statement and does not parse is its unread tail.
         let mut unterminated: Option<crate::ast::NodeId> = None;
+        // The `CREATE SCHEMA` whose elements the next statement may be one of.
+        let mut open_schema: Option<usize> = None;
         // The script's first statement starts a batch, as does each after `GO`.
         let mut first_of_batch = true;
         // The index of each `GO`: a statement reads no further than the
@@ -1793,6 +1801,8 @@ impl<'a> Parser<'a> {
                 None
             };
             unterminated = self.note_statement_read(before, saved_idx, &stmt, tail);
+            open_schema = open_schema.filter(|_| before.is_some());
+            open_schema = self.note_schema_element(&mut stmts, open_schema, saved_idx, &stmt);
             let stmt = self.sent_by_psql_gexec(stmt);
             stmts.push(stmt);
         }
@@ -1989,9 +1999,7 @@ impl<'a> Parser<'a> {
         body: Option<&AstStmt>,
     ) {
         let sql = *language == crate::ast::AstRoutineLanguage::Sql;
-        let statements = body.is_some_and(|body| {
-            !matches!(body, AstStmt::Error { .. } | AstStmt::OpaqueContent { .. })
-        });
+        let statements = body.is_some_and(|body| !body.is_unread());
         if statements && sql {
             self.read_bodies.push(span);
         }
@@ -2085,9 +2093,7 @@ impl<'a> Parser<'a> {
             self.cut_statements
                 .push(crate::ast::CutStatement { stmt, tail });
         }
-        if matches!(read, AstStmt::OpaqueContent { .. } | AstStmt::Error { .. })
-            || self.consumed_semicolon()
-        {
+        if read.is_unread() || self.consumed_semicolon() {
             return None;
         }
         let mut last = read;
@@ -2127,14 +2133,15 @@ impl<'a> Parser<'a> {
                 })
             })
             .map(|trivia| trivia.span);
-        let read = !matches!(stmt, AstStmt::OpaqueContent { .. } | AstStmt::Error { .. });
         match command_span {
-            Some(command_span) if read => AstStmt::PsqlGexec(Box::new(crate::ast::AstPsqlGexec {
-                node_id: self.id_gen.next(),
-                span: stmt.span(),
-                query: Box::new(stmt),
-                command_span,
-            })),
+            Some(command_span) if !stmt.is_unread() => {
+                AstStmt::PsqlGexec(Box::new(crate::ast::AstPsqlGexec {
+                    node_id: self.id_gen.next(),
+                    span: stmt.span(),
+                    query: Box::new(stmt),
+                    command_span,
+                }))
+            }
             Some(_) | None => stmt,
         }
     }
@@ -2397,6 +2404,9 @@ impl<'a> Parser<'a> {
                                 stmt,
                             });
                         }
+                        // Read as text below, as the tag that opens its
+                        // block is.
+                        crate::ast::JinjaBlockKind::EndOther => {}
                         crate::ast::JinjaBlockKind::EndIf
                         | crate::ast::JinjaBlockKind::EndFor
                         | crate::ast::JinjaBlockKind::EndSet
@@ -2594,7 +2604,7 @@ impl<'a> Parser<'a> {
                 self.try_parse_set_or_select_stmt()
             }
             // Standalone VALUES query (PostgreSQL): VALUES (1,'a'), (2,'b') [ORDER BY ...] [LIMIT ...]
-            TokenKind::Keyword(Keyword::Values) => self.try_parse_values_query_stmt(),
+            TokenKind::Keyword(Keyword::Values) => self.try_parse_set_or_select_stmt(),
             TokenKind::Keyword(Keyword::Update) => self.try_parse_update_stmt_with_parser(),
             TokenKind::Keyword(Keyword::Delete) => self.try_parse_delete_stmt_with_parser(),
             TokenKind::Keyword(Keyword::Merge) => self.try_parse_merge_stmt_with_parser(),
@@ -4993,7 +5003,7 @@ impl<'a> Parser<'a> {
             // A pipe query written from its FROM list (`FROM t |> WHERE …`).
             TokenKind::Keyword(Keyword::From) if self.dialect.supports_pipe_syntax() => {
                 match self.try_parse_pipe_from_query()? {
-                    Some(pipe) => Ok(pipe),
+                    Some(pipe) => Ok(AstStmt::Query(pipe)),
                     None => self.try_parse_clause_fragment_as_stmt(),
                 }
             }
@@ -5040,16 +5050,13 @@ impl<'a> Parser<'a> {
                 }
             },
         };
-        // A query may be followed by pipe operators (`SELECT … |> WHERE …`).
-        let stmt = result?;
-        let query = matches!(
-            stmt,
-            AstStmt::Select(_) | AstStmt::SetSelect(_) | AstStmt::ValuesQuery(_)
-        );
-        match query {
-            true => self.continue_pipe_query(stmt),
-            false => Ok(stmt),
-        }
+        result
+    }
+
+    /// Whether the current token is the keyword `keyword`.
+    pub(crate) fn at_keyword(&self, keyword: Keyword) -> bool {
+        self.peek()
+            .is_some_and(|tok| tok.kind == TokenKind::Keyword(keyword))
     }
 
     /// Parse a flow statement (with pipe operators), returning a Result.
@@ -5368,13 +5375,9 @@ impl<'a> Parser<'a> {
         );
 
         // Determine what closes this block
-        let closing_kind = match opening_kind {
-            JinjaBlockKind::If => JinjaBlockKind::EndIf,
-            JinjaBlockKind::For => JinjaBlockKind::EndFor,
-            _ => {
-                self.idx = saved_idx;
-                return None;
-            }
+        let Some(closing_kind) = opening_kind.closed_by() else {
+            self.idx = saved_idx;
+            return None;
         };
 
         // Try to parse the content of the primary branch
@@ -5568,12 +5571,7 @@ impl<'a> Parser<'a> {
             // CRITICAL: Check for block-ending delimiters BEFORE consuming the token
             // This prevents consuming {% else %}, {% elif %}, {% endif %} as part of opaque content
             if let Some(kind) = self.peek_jinja_block_kind() {
-                if kind == *closing_kind
-                    || matches!(
-                        kind,
-                        crate::ast::JinjaBlockKind::Elif | crate::ast::JinjaBlockKind::Else
-                    )
-                {
+                if kind == *closing_kind || kind.is_branch() {
                     break;
                 }
             }
@@ -5632,12 +5630,7 @@ impl<'a> Parser<'a> {
             // Check for block-ending delimiters (endif, endfor, else, elif)
             if let Some(kind) = self.peek_jinja_block_kind() {
                 // Stop at closing delimiter or branch delimiters
-                if kind == *closing_kind
-                    || matches!(
-                        kind,
-                        crate::ast::JinjaBlockKind::Elif | crate::ast::JinjaBlockKind::Else
-                    )
-                {
+                if kind == *closing_kind || kind.is_branch() {
                     break;
                 }
             }
@@ -5713,56 +5706,7 @@ impl<'a> Parser<'a> {
             let stmt_result = self.parse_statement();
 
             match stmt_result {
-                Ok(mut stmt) => {
-                    // Successfully parsed - now capture semicolon if present
-                    // Peek for semicolon after the statement (never consume it)
-                    let captured_semicolon = if let Some(semi_tok) = self.peek_non_trivia() {
-                        if matches!(
-                            semi_tok.kind,
-                            TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                        ) {
-                            Some(self.current_token_id())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    // Attach semicolon to statement if supported
-                    match &mut stmt {
-                        AstStmt::Select(ref mut s) => s.semicolon_token = captured_semicolon,
-                        AstStmt::SetSelect(ref mut s) => s.semicolon_token = captured_semicolon,
-                        AstStmt::Insert(ref mut s) => s.semicolon_token = captured_semicolon,
-                        AstStmt::Update(ref mut s) => s.semicolon_token = captured_semicolon,
-                        AstStmt::Delete(ref mut s) => s.semicolon_token = captured_semicolon,
-                        AstStmt::Merge(ref mut s) => s.semicolon_token = captured_semicolon,
-                        AstStmt::CreateTable(ref mut s) => s.semicolon_token = captured_semicolon,
-                        AstStmt::CreateView(ref mut s) => s.semicolon_token = captured_semicolon,
-                        AstStmt::Call {
-                            ref mut semicolon_token,
-                            ..
-                        } => {
-                            *semicolon_token = captured_semicolon;
-                        }
-                        AstStmt::Grant(ref mut g) => {
-                            g.semicolon_token = captured_semicolon;
-                        }
-                        AstStmt::Revoke(ref mut r) => {
-                            r.semicolon_token = captured_semicolon;
-                        }
-                        AstStmt::Deny(ref mut d) => {
-                            d.semicolon_token = captured_semicolon;
-                        }
-                        AstStmt::ExecuteImmediate {
-                            ref mut semicolon_token,
-                            ..
-                        } => {
-                            *semicolon_token = captured_semicolon;
-                        }
-                        _ => {} // Other statement types don't support semicolon_token yet
-                    }
-
+                Ok(stmt) => {
                     statements.push(stmt);
                 }
                 Err(_parse_err) if is_stmt_keyword => {
@@ -5775,13 +5719,7 @@ impl<'a> Parser<'a> {
                         if let Some(next_tok) = self.peek() {
                             // Stop at Jinja delimiters (closing or branch)
                             if let Some(kind) = self.peek_jinja_block_kind() {
-                                if kind == *closing_kind
-                                    || matches!(
-                                        kind,
-                                        crate::ast::JinjaBlockKind::Elif
-                                            | crate::ast::JinjaBlockKind::Else
-                                    )
-                                {
+                                if kind == *closing_kind || kind.is_branch() {
                                     break;
                                 }
                             }
@@ -7643,11 +7581,30 @@ impl<'a> Parser<'a> {
         open: usize,
     ) -> Option<(Vec<PropertyListItem>, usize)> {
         let past = self.parens_end(open)?;
-        let close = past - 1;
-        let mut bounds = Vec::new();
-        let (mut from, mut depth) = (open + 1, 0usize);
-        for (at, token) in self.tokens.iter().enumerate().take(close).skip(open + 1) {
-            let kind = &token.kind;
+        let mut items = Vec::new();
+        let mut at = open + 1;
+        while let Some(item) = self.property_list_item(at, past - 1) {
+            at = item.end;
+            items.push(item);
+        }
+        Some((items, past))
+    }
+
+    /// Whether the token at `at` is a comma.
+    pub(crate) fn is_comma_at(&self, at: usize) -> bool {
+        self.tokens
+            .get(at)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Comma)))
+    }
+
+    /// The next entry of a property list from token `at`, past the commas
+    /// there; its value runs to the next comma outside brackets. `None` where
+    /// the list ends, at `close`, before one starts.
+    fn property_list_item(&self, at: usize, close: usize) -> Option<PropertyListItem> {
+        let first = (at..close).find(|at| !self.is_comma_at(*at))?;
+        let (mut end, mut depth) = (first, 0usize);
+        while end < close && (depth > 0 || !self.is_comma_at(end)) {
+            let kind = &self.tokens[end].kind;
             if matches!(
                 kind,
                 TokenKind::Punctuation(Punctuation::LParen | Punctuation::LBracket)
@@ -7658,35 +7615,25 @@ impl<'a> Parser<'a> {
                 TokenKind::Punctuation(Punctuation::RParen | Punctuation::RBracket)
             ) {
                 depth = depth.saturating_sub(1);
-            } else if depth == 0 && matches!(kind, TokenKind::Punctuation(Punctuation::Comma)) {
-                bounds.push((from, at));
-                from = at + 1;
             }
+            end += 1;
         }
-        bounds.push((from, close));
+        // The key: one token, and each `.part` written after it.
         let dot = |t: &Token| matches!(t.kind, TokenKind::Punctuation(Punctuation::Dot));
-        let items = bounds
-            .into_iter()
-            .filter(|(first, end)| first < end)
-            .map(|(first, end)| {
-                // The key: one token, and each `.part` written after it.
-                let mut key_end = first + 1;
-                while key_end + 1 < end && dot(&self.tokens[key_end]) {
-                    key_end += 2;
-                }
-                let assigned = self
-                    .tokens
-                    .get(key_end)
-                    .is_some_and(|t| matches!(t.kind, TokenKind::Operator(Operator::Eq)));
-                PropertyListItem {
-                    first,
-                    key_end,
-                    value_at: if assigned { key_end + 1 } else { key_end },
-                    end,
-                }
-            })
-            .collect();
-        Some((items, past))
+        let mut key_end = first + 1;
+        while key_end + 1 < end && dot(&self.tokens[key_end]) {
+            key_end += 2;
+        }
+        let assigned = self
+            .tokens
+            .get(key_end)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Operator(Operator::Eq)));
+        Some(PropertyListItem {
+            first,
+            key_end,
+            value_at: if assigned { key_end + 1 } else { key_end },
+            end,
+        })
     }
 
     /// The span of the tokens `first..past`; `None` where there are none.
@@ -7740,35 +7687,63 @@ impl<'a> Parser<'a> {
     }
 
     /// The entries of the property list whose `(` is the token at `open`
-    /// ([`Self::property_list_items`]), each value read as an expression.
-    /// Empty where no list opens there. The current token is left where it
-    /// is.
+    /// ([`Self::property_list_items`]), each value read as an expression: one
+    /// that ends where the entry may, at a comma or the list's end, says where
+    /// that is, so the commas in its `ARRAY<STRUCT<STRING, STRING>>` are its
+    /// own. Empty where no list opens there. The current token is left where
+    /// it is.
     pub(crate) fn property_list_entries(
         &mut self,
         open: usize,
     ) -> Vec<crate::ast::AstTableProperty> {
-        let Some((items, _)) = self.property_list_items(open) else {
+        let Some(past) = self.parens_end(open) else {
             return Vec::new();
         };
-        items
-            .into_iter()
-            .filter_map(|item| {
-                Some(crate::ast::AstTableProperty {
-                    span: self.tokens_span(item.first, item.end)?,
-                    key_span: self.tokens_span(item.first, item.key_end)?,
-                    value: item
-                        .has_value()
-                        .then(|| self.expr_of_tokens(item.value_at, item.end))
-                        .flatten(),
-                    value_span: item
-                        .has_value()
-                        .then(|| self.tokens_span(item.value_at, item.end))
-                        .flatten(),
-                    options: self.switched_options(item.value_at, item.end),
-                    switch: self.option_switch(item.value_at, item.end),
-                })
+        let close = past - 1;
+        let mut entries = Vec::new();
+        let mut at = open + 1;
+        while let Some(mut item) = self.property_list_item(at, close) {
+            let value = match item.has_value() {
+                true => self.listed_value(item.value_at, close),
+                false => None,
+            };
+            let value = value.map(|(value, end)| {
+                item.end = end;
+                value
+            });
+            at = item.end;
+            let (Some(span), Some(key_span)) = (
+                self.tokens_span(item.first, item.end),
+                self.tokens_span(item.first, item.key_end),
+            ) else {
+                continue;
+            };
+            entries.push(crate::ast::AstTableProperty {
+                span,
+                key_span,
+                value,
+                value_span: self.tokens_span(item.value_at, item.end),
+                options: self.switched_options(item.value_at, item.end),
+                switch: self.option_switch(item.value_at, item.end),
+            });
+        }
+        entries
+    }
+
+    /// The value at token `at` of an entry of a property list that ends at
+    /// `close`, as an expression, and the index past it: a comma's or `close`.
+    /// `None` where no expression ends at one. The current token is left
+    /// where it is.
+    fn listed_value(&mut self, at: usize, close: usize) -> Option<(crate::ast::AstExpr, usize)> {
+        let kept = std::mem::replace(&mut self.idx, at);
+        let read = self.with_hard_limit(close, |p| {
+            p.try_read(|p| {
+                let value = p.parse_expr_without_recovery()?;
+                (p.idx == close || p.is_comma_at(p.idx)).then_some((value, p.idx))
             })
-            .collect()
+        });
+        self.idx = kept;
+        read
     }
 
     /// The entries of the property list a value from `value_at` to before
@@ -9092,6 +9067,7 @@ fn occupies_text(tok: &Token) -> bool {
 #[cfg(test)]
 mod recovery_fragmentation_tests {
     use super::*;
+    use crate::ast::AstQuery;
     use crate::lexer::tokenize;
 
     fn parse(sql: &str) -> AstScript {
@@ -9126,7 +9102,10 @@ mod recovery_fragmentation_tests {
             script.stmts.first()
         );
         assert!(
-            matches!(script.stmts.last(), Some(AstStmt::Select(_))),
+            matches!(
+                script.stmts.last(),
+                Some(AstStmt::Query(AstQuery::Select(_)))
+            ),
             "the following SELECT must be preserved; got {:?}",
             script.stmts.last()
         );
@@ -9144,7 +9123,10 @@ mod recovery_fragmentation_tests {
             "subquery failure must not fragment; stmts: {:?}",
             script.stmts
         );
-        assert!(matches!(script.stmts.last(), Some(AstStmt::Select(_))));
+        assert!(matches!(
+            script.stmts.last(),
+            Some(AstStmt::Query(AstQuery::Select(_)))
+        ));
     }
 
     // A FROM names at least one table, and a comma in its list another.
@@ -9199,7 +9181,7 @@ mod recovery_fragmentation_tests {
             let mut opaque = !parser.get_recovery_errors().is_empty();
             for stmt in &script.stmts {
                 opaque |= matches!(stmt, AstStmt::OpaqueContent { .. } | AstStmt::Error { .. });
-                let AstStmt::Select(select) = stmt else {
+                let AstStmt::Query(AstQuery::Select(select)) = stmt else {
                     continue;
                 };
                 for item in &select.from {
@@ -9534,6 +9516,7 @@ mod recovery_fragmentation_tests {
 #[cfg(test)]
 mod tolerant_parse_tests {
     use super::*;
+    use crate::ast::AstQuery;
     use crate::lexer::tokenize;
 
     #[test]
@@ -9551,7 +9534,7 @@ mod tolerant_parse_tests {
         // All should be Select statements
         for stmt in &result.ast.stmts {
             assert!(
-                matches!(stmt, AstStmt::Select(_)),
+                matches!(stmt, AstStmt::Query(AstQuery::Select(_))),
                 "Should be Select: {:?}",
                 stmt
             );
@@ -9575,8 +9558,14 @@ mod tolerant_parse_tests {
         );
 
         // First and third should be Select
-        assert!(matches!(&result.ast.stmts[0], AstStmt::Select(_)));
-        assert!(matches!(&result.ast.stmts[2], AstStmt::Select(_)));
+        assert!(matches!(
+            &result.ast.stmts[0],
+            AstStmt::Query(AstQuery::Select(_))
+        ));
+        assert!(matches!(
+            &result.ast.stmts[2],
+            AstStmt::Query(AstQuery::Select(_))
+        ));
 
         // Second should be Error
         assert!(matches!(&result.ast.stmts[1], AstStmt::Error { .. }));
@@ -9596,11 +9585,11 @@ mod tolerant_parse_tests {
         // First and last should be Select
         assert!(matches!(
             result.ast.stmts.first().unwrap(),
-            AstStmt::Select(_)
+            AstStmt::Query(AstQuery::Select(_))
         ));
         assert!(matches!(
             result.ast.stmts.last().unwrap(),
-            AstStmt::Select(_)
+            AstStmt::Query(AstQuery::Select(_))
         ));
     }
 
@@ -9686,7 +9675,7 @@ mod tolerant_parse_tests {
             .ast
             .stmts
             .iter()
-            .any(|s| matches!(&s, AstStmt::Select(_)));
+            .any(|s| matches!(&s, AstStmt::Query(AstQuery::Select(_))));
         assert!(has_select, "Should recover and parse SELECT");
     }
 

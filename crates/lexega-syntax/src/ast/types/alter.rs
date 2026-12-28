@@ -41,6 +41,92 @@ pub struct AstAlterTable {
     pub actions: Vec<AstAlterTableAction>,
 }
 
+/// What an `ALTER TABLE` action does with the table's name
+/// ([`AstAlterTableActionKind::table_move`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstTableMove {
+    /// `RENAME TO <name>`.
+    To(Span),
+    /// PostgreSQL `SET SCHEMA <schema>`.
+    IntoSchema(Span),
+    /// Snowflake `SWAP WITH <table>`: the two change names.
+    With(Span),
+}
+
+impl AstAlterTableActionKind {
+    /// The name it gives the table, where it gives it another.
+    pub fn table_move(&self) -> Option<AstTableMove> {
+        match self {
+            Self::RenameTo { new_name_span, .. } => Some(AstTableMove::To(*new_name_span)),
+            Self::SetSchema { schema } => Some(AstTableMove::IntoSchema(*schema)),
+            Self::SwapWith {
+                other_table_span, ..
+            } => Some(AstTableMove::With(*other_table_span)),
+            Self::RenameColumn { .. }
+            | Self::ChangeColumn { .. }
+            | Self::AddColumn { .. }
+            | Self::DropColumn { .. }
+            | Self::AlterColumn { .. }
+            | Self::AlterColumnList { .. }
+            | Self::AddConstraint { .. }
+            | Self::DropConstraint { .. }
+            | Self::ClusterBy { .. }
+            | Self::DropClusteringKey { .. }
+            | Self::SuspendRecluster { .. }
+            | Self::ResumeRecluster { .. }
+            | Self::Set { .. }
+            | Self::Unset { .. }
+            | Self::AddRowAccessPolicy(_)
+            | Self::DropRowAccessPolicy { .. }
+            | Self::DropAllRowAccessPolicies { .. }
+            | Self::SetRowFilter { .. }
+            | Self::DropRowFilter { .. }
+            | Self::SetAggregationPolicy { .. }
+            | Self::UnsetAggregationPolicy { .. }
+            | Self::SetJoinPolicy { .. }
+            | Self::UnsetJoinPolicy { .. }
+            | Self::SetColumnMaskingPolicy(_)
+            | Self::UnsetColumnMaskingPolicy { .. }
+            | Self::SetColumnMask { .. }
+            | Self::AddColumnMasked { .. }
+            | Self::DropColumnMask { .. }
+            | Self::SetColumnProjectionPolicy(_)
+            | Self::UnsetColumnProjectionPolicy { .. }
+            | Self::SetTag { .. }
+            | Self::UnsetTag { .. }
+            | Self::SetColumnTag { .. }
+            | Self::UnsetColumnTag { .. }
+            | Self::AddSearchOptimization { .. }
+            | Self::DropSearchOptimization { .. }
+            | Self::SetDataMetricSchedule { .. }
+            | Self::UnsetDataMetricSchedule { .. }
+            | Self::AddDataMetricFunction { .. }
+            | Self::DropDataMetricFunction { .. }
+            | Self::AddStorageLifecyclePolicy { .. }
+            | Self::DropStorageLifecyclePolicy { .. }
+            | Self::SetOptions { .. }
+            | Self::SetDefaultCollate { .. }
+            | Self::DropPrimaryKey { .. }
+            | Self::AlterColumnSetOptions { .. }
+            | Self::AlterColumnDropNotNull { .. }
+            | Self::AlterColumnSetDataType { .. }
+            | Self::AlterColumnSetDefault { .. }
+            | Self::AlterColumnDropDefault { .. }
+            | Self::SetTblProperties { .. }
+            | Self::UnsetTblProperties { .. }
+            | Self::RowLevelSecurity { .. }
+            | Self::OwnerTo { .. }
+            | Self::AttachPartition { .. }
+            | Self::DetachPartition { .. }
+            | Self::SwitchTo { .. }
+            | Self::GovernanceSpan { .. }
+            | Self::Unknown { .. }
+            | Self::TriggerState { .. }
+            | Self::NamedAction { .. } => None,
+        }
+    }
+}
+
 impl AstAlterTable {
     /// Each `ENABLE` or `DISABLE TRIGGER` among the actions, with the triggers
     /// it takes.
@@ -735,8 +821,9 @@ pub enum AstAlterTableActionKind {
         kind: AstNamedTableAction,
         span: Span,
         /// The name a `DROP` of a constraint, index or key gives the object
-        /// it drops (`IF EXISTS` skipped), or the parent table `[NO]
-        /// INHERIT` names; `None` for any other action.
+        /// it drops (`IF EXISTS` skipped), the privacy policy added or
+        /// dropped, or the parent table `[NO] INHERIT` names; `None` for any
+        /// other action.
         name_span: Option<Span>,
         /// The string each `LOCATION` of the action writes, quotes
         /// included: the path `SET LOCATION '…'` moves the table's or a
@@ -747,6 +834,78 @@ pub enum AstAlterTableActionKind {
         /// written as the action's syntax is.
         unread: Option<UnreadText>,
     },
+}
+
+impl AstAlterTableActionKind {
+    /// The text of an action kept whole as written, whose leading words are
+    /// still to say what it is; `None` for an action read, in part too.
+    pub(crate) fn as_written(&self) -> Option<Span> {
+        match self {
+            Self::GovernanceSpan { text } | Self::Unknown { text } => Some(text.span),
+            Self::NamedAction { .. }
+            | Self::AddConstraint { .. }
+            | Self::AddColumn { .. }
+            | Self::RenameTo { .. }
+            | Self::RenameColumn { .. }
+            | Self::ChangeColumn { .. }
+            | Self::SwapWith { .. }
+            | Self::DropColumn { .. }
+            | Self::AlterColumn { .. }
+            | Self::AlterColumnList { .. }
+            | Self::DropConstraint { .. }
+            | Self::ClusterBy { .. }
+            | Self::DropClusteringKey { .. }
+            | Self::SuspendRecluster { .. }
+            | Self::ResumeRecluster { .. }
+            | Self::Set { .. }
+            | Self::Unset { .. }
+            | Self::AddRowAccessPolicy { .. }
+            | Self::DropRowAccessPolicy { .. }
+            | Self::DropAllRowAccessPolicies { .. }
+            | Self::SetRowFilter { .. }
+            | Self::DropRowFilter { .. }
+            | Self::SetAggregationPolicy { .. }
+            | Self::UnsetAggregationPolicy { .. }
+            | Self::SetJoinPolicy { .. }
+            | Self::UnsetJoinPolicy { .. }
+            | Self::SetColumnMaskingPolicy { .. }
+            | Self::UnsetColumnMaskingPolicy { .. }
+            | Self::SetColumnMask { .. }
+            | Self::AddColumnMasked { .. }
+            | Self::DropColumnMask { .. }
+            | Self::SetColumnProjectionPolicy { .. }
+            | Self::UnsetColumnProjectionPolicy { .. }
+            | Self::SetTag { .. }
+            | Self::UnsetTag { .. }
+            | Self::SetColumnTag { .. }
+            | Self::UnsetColumnTag { .. }
+            | Self::AddSearchOptimization { .. }
+            | Self::DropSearchOptimization { .. }
+            | Self::SetDataMetricSchedule { .. }
+            | Self::UnsetDataMetricSchedule { .. }
+            | Self::AddDataMetricFunction { .. }
+            | Self::DropDataMetricFunction { .. }
+            | Self::AddStorageLifecyclePolicy { .. }
+            | Self::DropStorageLifecyclePolicy { .. }
+            | Self::SetOptions { .. }
+            | Self::SetDefaultCollate { .. }
+            | Self::DropPrimaryKey { .. }
+            | Self::AlterColumnSetOptions { .. }
+            | Self::AlterColumnDropNotNull { .. }
+            | Self::AlterColumnSetDataType { .. }
+            | Self::AlterColumnSetDefault { .. }
+            | Self::AlterColumnDropDefault { .. }
+            | Self::SetTblProperties { .. }
+            | Self::UnsetTblProperties { .. }
+            | Self::RowLevelSecurity { .. }
+            | Self::OwnerTo { .. }
+            | Self::SetSchema { .. }
+            | Self::AttachPartition { .. }
+            | Self::DetachPartition { .. }
+            | Self::TriggerState { .. }
+            | Self::SwitchTo { .. } => None,
+        }
+    }
 }
 
 /// What a [`AstAlterTableActionKind::NamedAction`] is, by its leading words.
@@ -767,6 +926,8 @@ pub enum AstNamedTableAction {
     DropPeriod,
     /// MariaDB `DROP SYSTEM VERSIONING`.
     DropSystemVersioning,
+    /// Snowflake `ADD PRIVACY POLICY name [ENTITY KEY (columns)]`.
+    AddPrivacyPolicy,
     /// Snowflake `DROP PRIVACY POLICY name`.
     DropPrivacyPolicy,
     /// `ADD PRIMARY KEY …`
@@ -883,6 +1044,73 @@ pub enum AstNamedTableAction {
     /// Iceberg `DROP {BRANCH | TAG} [IF EXISTS] name`: a name of a snapshot
     /// of the table is dropped.
     DropSnapshotName,
+}
+
+impl AstNamedTableAction {
+    /// Whether an `ALTER [MATERIALIZED] VIEW` takes the action too: Redshift's
+    /// `ALTER {DISTKEY | DISTSTYLE | SORTKEY}` and `ROW LEVEL SECURITY {ON |
+    /// OFF}`, and Databricks' refresh schedule.
+    pub(crate) fn is_a_views_too(self) -> bool {
+        match self {
+            Self::Distribution | Self::RowLevelSecurity | Self::RefreshSchedule => true,
+            // A view has no keys, constraints, indexes, partitions, columns
+            // or files of its own, and no storage to change.
+            Self::DropConstraint
+            | Self::DropIndex
+            | Self::DropForeignKey
+            | Self::DropCheck
+            | Self::DropPartition
+            | Self::DropPeriod
+            | Self::DropSystemVersioning
+            | Self::AddPrimaryKey
+            | Self::AddUnique
+            | Self::AddCheck
+            | Self::AddIndex
+            | Self::AddPartition
+            | Self::AddPeriod
+            | Self::AddDefault
+            | Self::CheckConstraint
+            | Self::NocheckConstraint
+            | Self::ChangeTracking
+            | Self::FiletableNamespace
+            | Self::Rebuild
+            | Self::RenameIndex
+            | Self::RenameConstraint
+            | Self::AlterIndex
+            | Self::AlterConstraint
+            | Self::ValidateConstraint
+            | Self::TableOption
+            | Self::Inherit
+            | Self::NoInherit
+            | Self::ReplicaIdentity
+            | Self::PartitionMaintenance
+            | Self::SearchOptimization
+            | Self::DropUnique
+            | Self::KeysState
+            | Self::DropFeature { .. }
+            | Self::PredictiveOptimization
+            | Self::ReplaceColumns
+            | Self::SetLocation
+            | Self::AppendFrom
+            | Self::RefreshFiles
+            | Self::AddFiles
+            | Self::RemoveFiles
+            | Self::IdentifierFields
+            | Self::DropSnapshotName => false,
+            // Snowflake's privacy policy stands on tables only, and its
+            // interactive tables are tables.
+            Self::AddPrivacyPolicy
+            | Self::DropPrivacyPolicy
+            | Self::Refresh
+            | Self::SuspendRefresh
+            | Self::ResumeRefresh => false,
+            // The view's own reader reads its `RESET (…)`; triggers and
+            // rules are enabled on tables.
+            Self::ResetOptions | Self::EnableTrigger | Self::DisableTrigger | Self::RuleState => {
+                false
+            }
+        }
+    }
 }
 
 /// PG `ROW LEVEL SECURITY` toggle on `ALTER TABLE`.
@@ -1176,12 +1404,19 @@ pub enum AstAlterViewActionKind {
 }
 
 impl AstAlterView {
+    /// The definition an `AS` restates; `None` for any other action.
+    pub fn definition(&self) -> Option<&AstViewDefinition> {
+        if let AstAlterViewActionKind::Definition(definition) = &self.action.kind {
+            Some(definition)
+        } else {
+            None
+        }
+    }
+
     /// The definition an `AS` restates and its query, where the query
     /// parsed; `None` for any other action.
     pub fn parsed_definition(&self) -> Option<(&AstViewDefinition, &AstStmt)> {
-        let AstAlterViewActionKind::Definition(definition) = &self.action.kind else {
-            return None;
-        };
+        let definition = self.definition()?;
         let query = definition.query.as_deref().ok()?;
         Some((definition, query))
     }

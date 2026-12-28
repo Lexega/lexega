@@ -13,8 +13,8 @@
 /// validates that all source bytes are accounted for. If any comments were lost,
 /// the formatter would fail during span validation.
 use lexega_syntax::{
-    format_sql_with_config, parse_sql, parse_stmt_from_str, verify_formatting_safe, AstStmt,
-    FormatterConfig, MIN_PARSE_STACK_BYTES,
+    format_sql_with_config, parse_sql, parse_stmt_from_str, verify_formatting_safe, AstQuery,
+    AstStmt, FormatterConfig, MIN_PARSE_STACK_BYTES,
 };
 
 /// Formats `sql` and asserts the result holds its tokens and comments, and
@@ -806,7 +806,7 @@ fn a_comment_after_a_set_operations_order_by_is_kept() {
     // The last operand ends before the clauses the set operation takes.
     let sql = "select a from t union select a from s order by 1 limit 5";
     let script = parse_sql(sql).expect("parses");
-    let Some(AstStmt::SetSelect(set)) = script.stmts.first() else {
+    let Some(AstStmt::Query(AstQuery::Set(set))) = script.stmts.first() else {
         panic!("a set operation: {:?}", script.stmts);
     };
     let right = set.last().span();

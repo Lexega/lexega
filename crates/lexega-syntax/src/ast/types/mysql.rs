@@ -25,15 +25,28 @@ pub struct AstMysqlLoadData {
     pub local: bool,
     /// Span of the `INFILE '<path>'` file-path string literal.
     pub infile_path_span: Span,
-    /// Span of `REPLACE` before `INTO`: an input row that meets a row on a
-    /// unique key replaces it, the row held deleted first.
-    pub replace_span: Option<Span>,
+    /// `REPLACE` or `IGNORE`: what becomes of a row that duplicates a unique
+    /// key.
+    pub duplicates: Option<AstDuplicateRows>,
     /// Span of the `INTO TABLE <name>` target (possibly qualified). `None` only
     /// when the clause is malformed / absent.
     pub target_table_span: Option<Span>,
     /// The assignments of the `SET col = expr, …` clause, the statement's
     /// last, from the first assigned column to the statement's end.
     pub set_span: Option<Span>,
+    /// Those assignments, in the order written.
+    pub set: Vec<AstLoadAssignment>,
+}
+
+/// `col = expr` of a `LOAD DATA`'s `SET`.
+#[derive(Debug, Clone)]
+pub struct AstLoadAssignment {
+    pub node_id: crate::ast::NodeId,
+    /// The column's name as written.
+    pub column_span: Span,
+    /// The value; `None` for `DEFAULT`.
+    pub value: Option<Box<AstExpr>>,
+    pub span: Span,
 }
 
 /// MySQL `RENAME TABLE a TO b [, c TO d, ...]` — renames one or more tables

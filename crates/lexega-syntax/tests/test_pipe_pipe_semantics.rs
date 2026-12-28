@@ -5,11 +5,13 @@
 // - Snowflake/PostgreSQL/BigQuery/MSSQL: || is string concatenation (arithmetic precedence)
 // - MySQL: || is logical OR (same precedence as OR keyword)
 
-use lexega_syntax::ast::{AstExpr, AstProjectionKind, BinaryOperator, ProjectionItemKind};
+use lexega_syntax::ast::{
+    AstExpr, AstProjectionKind, BinaryOperator, LogicalChainOperator, ProjectionItemKind,
+};
 use lexega_syntax::dialect::{bigquery, mssql, mysql, postgres, snowflake, Dialect};
 use lexega_syntax::lexer::tokenize_with_dialect;
 use lexega_syntax::parser::try_parse_script_with_dialect;
-use lexega_syntax::AstStmt;
+use lexega_syntax::{AstQuery, AstStmt};
 
 // ============================================================================
 // Helper: extract the expression from the first projection column
@@ -20,7 +22,7 @@ fn extract_first_expr(sql: &str, dialect: &dyn Dialect) -> AstExpr {
     let script = try_parse_script_with_dialect(sql, &result.tokens, dialect).expect("should parse");
     assert_eq!(script.stmts.len(), 1, "expected 1 statement");
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             AstProjectionKind::Columns(items) => {
                 assert!(!items.is_empty(), "expected at least one projection item");
                 match &items[0].kind {
@@ -191,32 +193,19 @@ fn test_snowflake_concat_in_arithmetic_context() {
 
 #[test]
 fn test_mysql_logical_or_chain() {
-    // In MySQL: a || b || c  chains as logical OR
+    // In MySQL: a || b || c is one run of logical ORs, as a OR b OR c is.
     let expr = first_projection_expr("SELECT a || b || c", &*mysql());
-    match &expr {
-        AstExpr::BinaryOp {
-            operator: BinaryOperator::LogicalOr,
-            left,
-            ..
-        } => {
-            match left.as_ref() {
-                AstExpr::BinaryOp {
-                    operator: BinaryOperator::LogicalOr,
-                    ..
-                } => {
-                    // Correct: left-associative logical OR chain
-                }
-                other => panic!(
-                    "Expected nested LogicalOr, got {:?}",
-                    std::mem::discriminant(other)
-                ),
-            }
-        }
-        other => panic!(
-            "Expected LogicalOr at top, got {:?}",
-            std::mem::discriminant(other)
-        ),
-    }
+    let AstExpr::LogicalChain {
+        operator, operands, ..
+    } = &expr
+    else {
+        panic!(
+            "Expected one run of ORs, got {:?}",
+            std::mem::discriminant(&expr)
+        );
+    };
+    assert_eq!(*operator, LogicalChainOperator::Or);
+    assert_eq!(operands.len(), 3);
 }
 
 // ============================================================================

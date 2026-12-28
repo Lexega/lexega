@@ -293,7 +293,6 @@ impl<'a> Parser<'a> {
     /// The index past the one action at `i`: one a dialect documents, or a
     /// word a template writes some of.
     fn one_view_action_end(&mut self, i: usize) -> Option<usize> {
-        use crate::ast::AstNamedTableAction as N;
         // A whole action.
         const WORDS: &[&[&str]] = &[
             &["AUTO", "REFRESH", "NO"],
@@ -364,8 +363,9 @@ impl<'a> Parser<'a> {
                 None => Some(k),
             };
         }
-        if let Some((named @ (N::Distribution | N::RowLevelSecurity | N::RefreshSchedule), past)) =
-            self.named_table_action_lead(i)
+        if let Some((named, past)) = self
+            .named_table_action_lead(i)
+            .filter(|(named, _)| named.is_a_views_too())
         {
             return self.named_action_end(i, past, named).map(|(end, _)| end);
         }
@@ -1655,23 +1655,17 @@ impl<'a> Parser<'a> {
     // Utility helpers
     // ========================================================================
 
-    /// Consume a balanced parenthesized group including the opening and closing parens.
-    /// Returns the end position (after closing paren).
     /// The entries of the option list whose `(` is at `open`
-    /// ([`crate::parser::create_view::view_option_entries`]); none where no
-    /// list opens there or it does not close.
-    fn view_option_list(&self, open: usize) -> Vec<crate::ast::AstObjectProperty> {
-        let opens = self
-            .tokens
-            .get(open)
-            .is_some_and(|tok| tok.kind == TokenKind::Punctuation(Punctuation::LParen));
-        opens
-            .then(|| self.closing_paren_index(open))
-            .flatten()
-            .map(|close| crate::parser::create_view::view_option_entries(self, open + 1, close))
-            .unwrap_or_default()
+    /// ([`Self::property_list_entries`]).
+    fn view_option_list(&mut self, open: usize) -> Vec<crate::ast::AstObjectProperty> {
+        self.property_list_entries(open)
+            .iter()
+            .map(crate::ast::AstObjectProperty::of_entry)
+            .collect()
     }
 
+    /// Consume a balanced parenthesized group including the opening and closing parens.
+    /// Returns the end position (after closing paren).
     fn consume_alter_view_balanced(&mut self) -> ParseResult<u32> {
         let from = self.idx;
         let mut end = self.current_span().start;

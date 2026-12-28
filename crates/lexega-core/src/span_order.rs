@@ -8,7 +8,7 @@ use crate::lexer::token::Span;
 
 /// Spans that nest or lie apart, each with its place in the list it is from:
 /// by where they start, one before those it holds, each with the last before
-/// it that ends after it.
+/// it that doesn't end before it.
 #[derive(Debug, Clone, Default)]
 pub struct SpanOrder {
     spans: Vec<(Span, usize)>,
@@ -27,7 +27,7 @@ impl SpanOrder {
             while open
                 .last()
                 .and_then(|&j| spans.get(j))
-                .is_some_and(|(before, _)| before.end <= span.end)
+                .is_some_and(|(before, _)| before.end < span.end)
             {
                 open.pop();
             }

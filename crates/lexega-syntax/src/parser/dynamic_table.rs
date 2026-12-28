@@ -193,8 +193,10 @@ pub(crate) fn try_parse_create_dynamic_table(p: &mut Parser<'_>) -> ParseResult<
 
     // Optional column definitions ( col1 TYPE, col2 TYPE, ... )
     let mut columns_span: Option<Span> = None;
+    let mut elements = None;
     if let Some(tok) = p.peek_non_trivia() {
         if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+            elements = p.table_elements_at(p.idx).map(|(_, elements)| elements);
             let lparen = p
                 .advance()
                 .expect_invariant("LParen consumed after match for column definitions");
@@ -410,6 +412,7 @@ pub(crate) fn try_parse_create_dynamic_table(p: &mut Parser<'_>) -> ParseResult<
         clone_source,
         clone_time_travel,
         columns_span,
+        elements,
         target_lag_span,
         warehouse_span,
         warehouse,

@@ -550,7 +550,16 @@ impl ParseError {
                     None
                 ))
             }
-            _ => None,
+            // No hint beyond the message.
+            ParseErrorKind::InvalidExpression { .. }
+            | ParseErrorKind::InvalidStatement { .. }
+            | ParseErrorKind::InvalidSyntax { .. }
+            | ParseErrorKind::Internal { .. }
+            | ParseErrorKind::RecursionLimitExceeded { .. }
+            | ParseErrorKind::StatementTooDeep { .. }
+            | ParseErrorKind::UnknownJinjaTag { .. }
+            | ParseErrorKind::JinjaInInvalidLocation { .. }
+            | ParseErrorKind::UnsupportedDialectFeature { .. } => None,
         }
     }
 }
@@ -705,10 +714,25 @@ impl ParseErrorKind {
     /// Resource-exhaustion errors (depth cap or stack budget): never absorbed
     /// by intra-statement recovery, contained only at the statement boundary.
     pub(crate) fn is_resource_exhaustion(&self) -> bool {
-        matches!(
-            self,
-            ParseErrorKind::RecursionLimitExceeded { .. } | ParseErrorKind::StatementTooDeep { .. }
-        )
+        match self {
+            ParseErrorKind::RecursionLimitExceeded { .. }
+            | ParseErrorKind::StatementTooDeep { .. } => true,
+            ParseErrorKind::UnexpectedToken { .. }
+            | ParseErrorKind::UnexpectedEof { .. }
+            | ParseErrorKind::InvalidExpression { .. }
+            | ParseErrorKind::InvalidStatement { .. }
+            | ParseErrorKind::UnmatchedKeyword { .. }
+            | ParseErrorKind::MissingClause { .. }
+            | ParseErrorKind::InvalidSyntax { .. }
+            | ParseErrorKind::Internal { .. }
+            | ParseErrorKind::UnclosedJinjaBlock { .. }
+            | ParseErrorKind::MismatchedJinjaEndTag { .. }
+            | ParseErrorKind::UnexpectedJinjaEndTag { .. }
+            | ParseErrorKind::InvalidJinjaExpression { .. }
+            | ParseErrorKind::UnknownJinjaTag { .. }
+            | ParseErrorKind::JinjaInInvalidLocation { .. }
+            | ParseErrorKind::UnsupportedDialectFeature { .. } => false,
+        }
     }
 
     /// Get a human-readable error message for this error kind.

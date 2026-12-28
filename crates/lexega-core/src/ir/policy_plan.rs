@@ -29,8 +29,8 @@ use crate::ast::{
     AstCreateRowAccessPolicy, AstCreateSessionPolicy, AstDropAggregationPolicy,
     AstDropAuthenticationPolicy, AstDropJoinPolicy, AstDropMaskingPolicy, AstDropNetworkPolicy,
     AstDropPasswordPolicy, AstDropPgPolicy, AstDropProjectionPolicy, AstDropRowAccessPolicy,
-    AstDropSessionPolicy, AstExpr, AstFunctionArg, AstNetworkPolicyPropertyKind,
-    CreatePolicyProperty, NodeId, PgCascadeRestrict, PgPolicyCommand as AstPgPolicyCommand,
+    AstDropSessionPolicy, AstExpr, AstNetworkPolicyPropertyKind, CreatePolicyProperty, NodeId,
+    PgCascadeRestrict, PgPolicyCommand as AstPgPolicyCommand,
     PgPolicyPermissiveness as AstPgPolicyPermissiveness,
 };
 use crate::ir::span_extract::{extract_integer_literal_value, extract_string_literal_value};
@@ -1029,31 +1029,27 @@ pub fn lower_drop_authentication_policy_to_policy_plan(
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Aggregation policy lowering (body-expression analysis).
+// Aggregation policy lowering.
 // ─────────────────────────────────────────────────────────────────────
 
-/// Aggregation-policy structured payload. Body analysis populates the
-/// three boolean shape flags plus the smallest `MIN_GROUP_SIZE`
-/// literal observed; ALTER tracks `had_body_change` separately for
-/// the SNW-AGGPOL-NOCONST-CHG predicate.
+/// Aggregation-policy structured payload.
 #[derive(Debug, Clone, Default)]
 pub struct AggregationPolicyShape {
-    pub min_group_size: Option<u32>,
-    /// The body's default result is `NO_AGGREGATION_CONSTRAINT`.
-    pub has_no_aggregation_constraint: bool,
-    pub has_conditional_body: bool,
+    /// The body `CREATE` or `ALTER … SET BODY` gives.
+    pub body: Option<Box<AstExpr>>,
+    /// `ALTER … SET BODY`.
     pub had_body_change: bool,
 }
 
 /// Lower a typed [`AstCreateAggregationPolicy`] into a [`PolicyPlan`].
 pub fn lower_create_aggregation_policy_to_policy_plan(
     p: &AstCreateAggregationPolicy,
-    source: &str,
+    _source: &str,
 ) -> PolicyPlan {
-    let mut shape = AggregationPolicyShape::default();
-    if let Some(body) = p.body.as_deref() {
-        analyze_aggregation_body(body, source, &mut shape);
-    }
+    let shape = AggregationPolicyShape {
+        body: p.body.clone(),
+        had_body_change: false,
+    };
     let comment = match p.comment_span {
         Some(value_span) => PolicyCommentAction::Set { value_span },
         None => PolicyCommentAction::Unchanged,
@@ -1077,7 +1073,7 @@ pub fn lower_create_aggregation_policy_to_policy_plan(
 /// Lower a typed [`AstAlterAggregationPolicy`] into a [`PolicyPlan`].
 pub fn lower_alter_aggregation_policy_to_policy_plan(
     p: &AstAlterAggregationPolicy,
-    source: &str,
+    _source: &str,
 ) -> PolicyPlan {
     use AstAlterAggregationPolicyActionKind as A;
     let mut shape = AggregationPolicyShape::default();
@@ -1091,9 +1087,7 @@ pub fn lower_alter_aggregation_policy_to_policy_plan(
             A::RenameTo { new_name_span, .. } => renamed_to_span = Some(*new_name_span),
             A::SetBody { expression, .. } => {
                 shape.had_body_change = true;
-                if let Some(expr) = expression.as_deref() {
-                    analyze_aggregation_body(expr, source, &mut shape);
-                }
+                shape.body.clone_from(expression);
             }
             A::SetComment { value_span, .. } => {
                 comment = PolicyCommentAction::Set {
@@ -1143,141 +1137,28 @@ pub fn lower_drop_aggregation_policy_to_policy_plan(p: &AstDropAggregationPolicy
     }
 }
 
-/// Populate an aggregation policy's shape from its body expression.
-fn analyze_aggregation_body(expr: &AstExpr, source: &str, shape: &mut AggregationPolicyShape) {
-    walk_aggregation_body(expr, source, shape);
-    shape.has_no_aggregation_constraint = returns_no_aggregation_constraint(expr, source);
-}
-
-/// Whether `leaf` holds for the default result of a policy body: the body
-/// itself when it is no `CASE`, otherwise its `ELSE`, which every role no
-/// `WHEN` names receives. A `CASE` without `ELSE` defaults to NULL: undecided,
-/// which holds.
-fn default_result(expr: &AstExpr, leaf: &impl Fn(&AstExpr) -> bool) -> bool {
-    let Some(_frame) = crate::ir::lower::enter_nested() else {
-        return false;
-    };
-    if let AstExpr::Case { else_expr, .. } = expr {
-        return else_expr.as_deref().is_none_or(|e| default_result(e, leaf));
-    }
-    leaf(expr)
-}
-
-/// Whether the default result of an aggregation-policy body is
-/// `NO_AGGREGATION_CONSTRAINT`.
-fn returns_no_aggregation_constraint(expr: &AstExpr, source: &str) -> bool {
-    default_result(expr, &|leaf| {
-        if let AstExpr::Ident { column_ref, .. } = leaf {
-            return crate::ir::utils::slice_span(source, column_ref.name.span)
-                .is_some_and(|text| text.eq_ignore_ascii_case("NO_AGGREGATION_CONSTRAINT"));
-        }
-        if let AstExpr::FunctionCall { func_name, .. } = leaf {
-            return crate::ir::utils::slice_span(source, func_name.span).is_some_and(|text| {
-                text.trim()
-                    .eq_ignore_ascii_case("NO_AGGREGATION_CONSTRAINT")
-            });
-        }
-        false
-    })
-}
-
-/// Walk an aggregation-policy body expression. Populates
-/// `has_conditional_body` / `min_group_size` based on the expression shape.
-///
-/// Body forms:
-/// - `AGGREGATION_CONSTRAINT(MIN_GROUP_SIZE => N)` function call
-/// - `MIN_GROUP_SIZE = N` binary op
-/// - `CASE WHEN … THEN … ELSE … END` — recursively analyzed into branches
-fn walk_aggregation_body(expr: &AstExpr, source: &str, shape: &mut AggregationPolicyShape) {
-    // A body nested deeper than the stack lets the analyzer walk is not
-    // read past that depth.
-    let Some(_frame) = crate::ir::lower::enter_nested() else {
-        return;
-    };
-    match expr {
-        AstExpr::FunctionCall {
-            func_name, args, ..
-        } => {
-            if let Some(name_text) = crate::ir::utils::slice_span(source, func_name.span) {
-                let name_trim = name_text.trim();
-                if name_trim.eq_ignore_ascii_case("AGGREGATION_CONSTRAINT") {
-                    for arg in args {
-                        if let AstFunctionArg::Named { name, value, .. } = &**arg {
-                            let arg_name = crate::ir::utils::slice_span(source, name.span)
-                                .map(|s| s.trim())
-                                .unwrap_or("");
-                            if arg_name.eq_ignore_ascii_case("MIN_GROUP_SIZE") {
-                                if let Some(n) = literal_u32(value, source) {
-                                    shape.min_group_size = Some(n);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        AstExpr::BinaryOp { left, right, .. } => {
-            // Match `MIN_GROUP_SIZE = N` shape.
-            if let AstExpr::Ident { column_ref, .. } = left.as_ref() {
-                if crate::ir::utils::slice_span(source, column_ref.name.span)
-                    .map(|s| s.eq_ignore_ascii_case("MIN_GROUP_SIZE"))
-                    .unwrap_or(false)
-                {
-                    if let Some(n) = literal_u32(right, source) {
-                        shape.min_group_size = Some(n);
-                    }
-                }
-            }
-        }
-        AstExpr::Case {
-            whens, else_expr, ..
-        } => {
-            shape.has_conditional_body = true;
-            for when in whens {
-                walk_aggregation_body(&when.result, source, shape);
-            }
-            if let Some(else_expr) = else_expr {
-                walk_aggregation_body(else_expr, source, shape);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn literal_u32(expr: &AstExpr, source: &str) -> Option<u32> {
-    if let AstExpr::Literal { literal, .. } = expr {
-        let span = literal.span();
-        return extract_integer_literal_value(span, source).map(|v| v as u32);
-    }
-    None
-}
-
 // ─────────────────────────────────────────────────────────────────────
-// Projection policy lowering (body-expression analysis).
+// Projection policy lowering.
 // ─────────────────────────────────────────────────────────────────────
 
-/// Projection-policy structured payload. Body analysis recognizes the
-/// `PROJECTION_CONSTRAINT(ALLOW => …, ENFORCEMENT => …)` shape and the
-/// `CASE`-branched conditional shape.
+/// Projection-policy structured payload.
 #[derive(Debug, Clone, Default)]
 pub struct ProjectionPolicyShape {
-    pub has_allow_list: bool,
-    /// The body's default result allows projection or states no enforcement.
-    pub has_enforcement_disabled: bool,
-    pub has_enforcement_enabled: bool,
-    pub has_conditional_body: bool,
+    /// The body `CREATE` or `ALTER … SET BODY` gives.
+    pub body: Option<Box<AstExpr>>,
+    /// `ALTER … SET BODY`.
     pub had_body_change: bool,
 }
 
 /// Lower a typed [`AstCreateProjectionPolicy`] into a [`PolicyPlan`].
 pub fn lower_create_projection_policy_to_policy_plan(
     p: &AstCreateProjectionPolicy,
-    source: &str,
+    _source: &str,
 ) -> PolicyPlan {
-    let mut shape = ProjectionPolicyShape::default();
-    if let Some(body) = p.body_expr.as_deref() {
-        analyze_projection_body(body, source, &mut shape);
-    }
+    let shape = ProjectionPolicyShape {
+        body: p.body_expr.clone(),
+        had_body_change: false,
+    };
     let comment = match p.comment_span {
         Some(value_span) => PolicyCommentAction::Set { value_span },
         None => PolicyCommentAction::Unchanged,
@@ -1301,7 +1182,7 @@ pub fn lower_create_projection_policy_to_policy_plan(
 /// Lower a typed [`AstAlterProjectionPolicy`] into a [`PolicyPlan`].
 pub fn lower_alter_projection_policy_to_policy_plan(
     p: &AstAlterProjectionPolicy,
-    source: &str,
+    _source: &str,
 ) -> PolicyPlan {
     use AstAlterProjectionPolicyActionKind as A;
     let mut shape = ProjectionPolicyShape::default();
@@ -1314,9 +1195,7 @@ pub fn lower_alter_projection_policy_to_policy_plan(
         A::RenameTo { new_name_span, .. } => renamed_to_span = Some(*new_name_span),
         A::SetBody { body_expr, .. } => {
             shape.had_body_change = true;
-            if let Some(expr) = body_expr.as_deref() {
-                analyze_projection_body(expr, source, &mut shape);
-            }
+            shape.body.clone_from(body_expr);
         }
         A::SetComment {
             comment_value_span, ..
@@ -1369,121 +1248,28 @@ pub fn lower_drop_projection_policy_to_policy_plan(p: &AstDropProjectionPolicy) 
     }
 }
 
-/// Walk a projection-policy body expression. Recognizes
-/// `PROJECTION_CONSTRAINT(ALLOW => true|false, ENFORCEMENT => 'NULLIFY'|…)`
-/// and `CASE WHEN … THEN … ELSE … END`.
-fn analyze_projection_body(expr: &AstExpr, source: &str, shape: &mut ProjectionPolicyShape) {
-    walk_projection_body(expr, source, shape);
-    shape.has_enforcement_disabled = default_result(expr, &|leaf| {
-        named_call_arg(leaf, source, "PROJECTION_CONSTRAINT", "ALLOW")
-            .is_some_and(|value| literal_bool(value, source) == Some(true))
-            || named_call_arg(leaf, source, "PROJECTION_CONSTRAINT", "ENFORCEMENT")
-                .and_then(|value| literal_string(value, source))
-                .is_some_and(|text| text.trim().eq_ignore_ascii_case("NONE"))
-    });
-}
-
-fn walk_projection_body(expr: &AstExpr, source: &str, shape: &mut ProjectionPolicyShape) {
-    // A body nested deeper than the stack lets the analyzer walk is not
-    // read past that depth.
-    let Some(_frame) = crate::ir::lower::enter_nested() else {
-        return;
-    };
-    match expr {
-        AstExpr::FunctionCall {
-            func_name, args, ..
-        } => {
-            if let Some(name_text) = crate::ir::utils::slice_span(source, func_name.span) {
-                if name_text
-                    .trim()
-                    .eq_ignore_ascii_case("PROJECTION_CONSTRAINT")
-                {
-                    for arg in args {
-                        if let AstFunctionArg::Named { name, value, .. } = &**arg {
-                            let arg_name = crate::ir::utils::slice_span(source, name.span)
-                                .map(|s| s.trim())
-                                .unwrap_or("");
-                            if arg_name.eq_ignore_ascii_case("ALLOW") {
-                                if literal_bool(value, source) == Some(true) {
-                                    shape.has_allow_list = true;
-                                }
-                            } else if arg_name.eq_ignore_ascii_case("ENFORCEMENT") {
-                                if let Some(text) = literal_string(value, source) {
-                                    if !text.trim().eq_ignore_ascii_case("NONE") {
-                                        shape.has_enforcement_enabled = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        AstExpr::Case {
-            whens, else_expr, ..
-        } => {
-            shape.has_conditional_body = true;
-            for when in whens {
-                walk_projection_body(&when.result, source, shape);
-            }
-            if let Some(else_expr) = else_expr {
-                walk_projection_body(else_expr, source, shape);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn literal_bool(expr: &AstExpr, source: &str) -> Option<bool> {
-    if let AstExpr::Literal { literal, .. } = expr {
-        let raw = crate::ir::utils::slice_span(source, literal.span())?
-            .trim()
-            .to_ascii_uppercase();
-        return match raw.as_str() {
-            "TRUE" => Some(true),
-            "FALSE" => Some(false),
-            _ => None,
-        };
-    }
-    None
-}
-
-fn literal_string(expr: &AstExpr, source: &str) -> Option<String> {
-    if let AstExpr::Literal { literal, .. } = expr {
-        return extract_string_literal_value(literal.span(), source);
-    }
-    None
-}
-
 // ─────────────────────────────────────────────────────────────────────
-// Join policy lowering (body-expression analysis). Ninth policy kind.
+// Join policy lowering.
 // ─────────────────────────────────────────────────────────────────────
 
-/// Join-policy structured payload. Body analysis recognizes the
-/// `JOIN_CONSTRAINT(JOIN_REQUIRED => true|false)` shape and the
-/// `CASE`-branched conditional shape. A `JOIN_REQUIRED => FALSE` body
-/// imposes no join restriction (permissive); `TRUE` requires a join
-/// predicate. Which is acceptable is YAML policy.
+/// Join-policy structured payload.
 #[derive(Debug, Clone, Default)]
 pub struct JoinPolicyShape {
-    /// Body uses (or branches to) `JOIN_CONSTRAINT(JOIN_REQUIRED => TRUE)`.
-    pub has_join_required: bool,
-    /// The body's default result is `JOIN_CONSTRAINT(JOIN_REQUIRED => FALSE)`
-    /// — the policy permits unrestricted joins.
-    pub has_join_not_required: bool,
-    pub has_conditional_body: bool,
+    /// The body `CREATE` or `ALTER … SET BODY` gives.
+    pub body: Option<Box<AstExpr>>,
+    /// `ALTER … SET BODY`.
     pub had_body_change: bool,
 }
 
 /// Lower a typed [`AstCreateJoinPolicy`] into a [`PolicyPlan`].
 pub fn lower_create_join_policy_to_policy_plan(
     p: &AstCreateJoinPolicy,
-    source: &str,
+    _source: &str,
 ) -> PolicyPlan {
-    let mut shape = JoinPolicyShape::default();
-    if let Some(body) = p.body_expr.as_deref() {
-        analyze_join_body(body, source, &mut shape);
-    }
+    let shape = JoinPolicyShape {
+        body: p.body_expr.clone(),
+        had_body_change: false,
+    };
     let comment = match p.comment_span {
         Some(value_span) => PolicyCommentAction::Set { value_span },
         None => PolicyCommentAction::Unchanged,
@@ -1505,7 +1291,7 @@ pub fn lower_create_join_policy_to_policy_plan(
 }
 
 /// Lower a typed [`AstAlterJoinPolicy`] into a [`PolicyPlan`].
-pub fn lower_alter_join_policy_to_policy_plan(p: &AstAlterJoinPolicy, source: &str) -> PolicyPlan {
+pub fn lower_alter_join_policy_to_policy_plan(p: &AstAlterJoinPolicy, _source: &str) -> PolicyPlan {
     use AstAlterJoinPolicyActionKind as A;
     let mut shape = JoinPolicyShape::default();
     let mut renamed_to_span: Option<Span> = None;
@@ -1517,9 +1303,7 @@ pub fn lower_alter_join_policy_to_policy_plan(p: &AstAlterJoinPolicy, source: &s
         A::RenameTo { new_name_span } => renamed_to_span = Some(*new_name_span),
         A::SetBody { body_expr, .. } => {
             shape.had_body_change = true;
-            if let Some(expr) = body_expr.as_deref() {
-                analyze_join_body(expr, source, &mut shape);
-            }
+            shape.body.clone_from(body_expr);
         }
         A::SetComment { comment_value_span } => {
             comment = PolicyCommentAction::Set {
@@ -1567,88 +1351,6 @@ pub fn lower_drop_join_policy_to_policy_plan(p: &AstDropJoinPolicy) -> PolicyPla
         },
         node_id: p.node_id,
         span: p.span,
-    }
-}
-
-/// Walk a join-policy body expression. Recognizes
-/// `JOIN_CONSTRAINT(JOIN_REQUIRED => true|false)` and the CASE-branched
-/// conditional shape.
-fn analyze_join_body(expr: &AstExpr, source: &str, shape: &mut JoinPolicyShape) {
-    walk_join_body(expr, source, shape);
-    shape.has_join_not_required = default_result(expr, &|leaf| {
-        named_call_arg(leaf, source, "JOIN_CONSTRAINT", "JOIN_REQUIRED")
-            .is_some_and(|value| literal_bool(value, source) == Some(false))
-    });
-}
-
-/// The value of a named argument of a function call, `None` where the
-/// expression is no call of `function` or has no such argument.
-fn named_call_arg<'a>(
-    expr: &'a AstExpr,
-    source: &str,
-    function: &str,
-    argument: &str,
-) -> Option<&'a AstExpr> {
-    let AstExpr::FunctionCall {
-        func_name, args, ..
-    } = expr
-    else {
-        return None;
-    };
-    let is_call = crate::ir::utils::slice_span(source, func_name.span)
-        .is_some_and(|text| text.trim().eq_ignore_ascii_case(function));
-    if !is_call {
-        return None;
-    }
-    args.iter().find_map(|arg| {
-        let AstFunctionArg::Named { name, value, .. } = &**arg else {
-            return None;
-        };
-        crate::ir::utils::slice_span(source, name.span)
-            .is_some_and(|text| text.trim().eq_ignore_ascii_case(argument))
-            .then_some(&**value)
-    })
-}
-
-fn walk_join_body(expr: &AstExpr, source: &str, shape: &mut JoinPolicyShape) {
-    // A body nested deeper than the stack lets the analyzer walk is not
-    // read past that depth.
-    let Some(_frame) = crate::ir::lower::enter_nested() else {
-        return;
-    };
-    match expr {
-        AstExpr::FunctionCall {
-            func_name, args, ..
-        } => {
-            if let Some(name_text) = crate::ir::utils::slice_span(source, func_name.span) {
-                if name_text.trim().eq_ignore_ascii_case("JOIN_CONSTRAINT") {
-                    for arg in args {
-                        if let AstFunctionArg::Named { name, value, .. } = &**arg {
-                            let arg_name = crate::ir::utils::slice_span(source, name.span)
-                                .map(|s| s.trim())
-                                .unwrap_or("");
-                            if arg_name.eq_ignore_ascii_case("JOIN_REQUIRED")
-                                && literal_bool(value, source) == Some(true)
-                            {
-                                shape.has_join_required = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        AstExpr::Case {
-            whens, else_expr, ..
-        } => {
-            shape.has_conditional_body = true;
-            for when in whens {
-                walk_join_body(&when.result, source, shape);
-            }
-            if let Some(else_expr) = else_expr {
-                walk_join_body(else_expr, source, shape);
-            }
-        }
-        _ => {}
     }
 }
 

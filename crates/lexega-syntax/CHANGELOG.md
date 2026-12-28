@@ -4,6 +4,29 @@
 describe behaviour visible to users of the crate: what parses, what the AST
 carries, and how formatting changes.
 
+## 3.6.0
+
+### Breaking
+
+- `AstStmt::Query` holds an `AstQuery`. It replaces `Select`, `SetSelect`, `ValuesQuery` and `PipeQuery`. `AstSetSelect::first`, `AstSetBranch::query`, `AstPipeInput::Query`, `AstPipeSetOperation::queries` and `AstPerform::query` hold an `AstQuery` too.
+- `semicolon_token` is gone from `AstSelect`, `AstSetSelect`, `AstInsert`, `AstUpdate`, `AstDelete`, `AstMerge`, `AstCreateTable`, `AstCreateView`, `AstGrant`, `AstRevoke`, `AstDeny` and `AstStmt::ExecuteImmediate`.
+- `AstStmt::DeclareCursor` and `LetCursor` have `source` (`AstCursorSource`) in place of `query` and `parsed_query`.
+- Renamed or retyped: `AstMultiInsertWhenClause::condition` was `condition_span`. `AstMysqlLoadData::duplicates` was `replace_span`. `AstCreateForeignTable::partition_of` was `is_partition`. `AstCreateSchema::elements` was `elements_follow`. `PivotColumnNames::AggregateThenTypedValue` was `AggregateThenValue`. `Dialect::item_naming` was `names_an_item_by_what_it_holds`. `StringCode::Routine` holds a `RoutineCode`.
+- New fields: `AstSetSelect::with_clause`, `AstValuesQuery::with_clause`, `AstPipeQuery::outer_tail`, `AstMysqlLoadData::set`, `AstCreateDynamicTable::elements`, `AstCreateType::elements`, `AstCreateExternalTable::{elements, partition_columns, partition_columns_in_paths, table_properties, if_not_exists_span, unread}`, `AstCreateForeignTable::{elements, partition_bound, inherits, unread}`, `AstBqCreateSnapshotTable::if_not_exists_span`, `AstFunctionRoutine::returned_table`, `AstCreatePrincipal::more_names`, `AstAlterPrincipal::{more_names, renamed_to}`, `NormalizationConfig::element_names_keep_case` and `SyntaxMeaning::{schema_holds, cast_over_length}`.
+- New variants: `Operator::{Other, HashMinus}`, `BinaryOperator::{Other, OtherPrefix, JsonDeletePath}`, `NameKind::Element`, `ArgumentPlace::Rest`, `AstNamedTableAction::AddPrivacyPolicy`, `AstMergeActionKind::Unread`, `JinjaBlockKind::EndOther` and seven in `AstSecurableClass`, such as `Schema` and `Role`. `AstMergeActionKind::InsertRow` has `columns`.
+
+### Added
+
+- `AstStmt` has methods that group statements: `as_query`, `write`, `run`, `routine`, `control`, `cursor`, `privilege`, `principal`, `table_statement`, `view_statement`, `schema_statement`, `listed_objects` and others. Each gives a type such as `AstWrite` or `AstRun`.
+- `Dialect` has new methods, each with a default, such as `schema_elements`, `select_takes_top`, `is_system_column` and `columns_hold_fields`.
+- `OperatorName` holds the name of an operator that has no variant of its own, such as PostgreSQL's `<#>`.
+
+### Fixed
+
+- These now parse: a PostgreSQL operator the lexer didn't know (`a -|- b`), T-SQL `MERGE … UPDATE SET t.a += s.b`, BigQuery `INSERT (a, b) ROW` in a `MERGE`, BigQuery `UNION ALL (FROM t |> SELECT a) ORDER BY a`, and Snowflake `ADD PRIVACY POLICY`.
+- `SELECT top(a)` is a call to a function in PostgreSQL, MySQL, BigQuery and Databricks. It was a `TOP` clause.
+- Snowflake's `INSERT ALL WHEN … THEN` keeps each condition as an expression, and words that belong to no clause as unread text.
+
 ## 3.5.1
 
 ### Breaking

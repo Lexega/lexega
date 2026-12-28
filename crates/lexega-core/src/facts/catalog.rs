@@ -114,6 +114,45 @@ pub enum Nullability {
     Unknown,
 }
 
+impl Nullability {
+    /// Whether the column is declared `NOT NULL`, which holds of every row
+    /// wherever it is read. What analysis concluded holds in one scope.
+    pub fn declared_not_null(&self) -> bool {
+        match self {
+            Self::CatalogNonNullable => true,
+            Self::CatalogNullable
+            | Self::DerivedNonNullable { .. }
+            | Self::DerivedNullable { .. }
+            | Self::FilteredNonNullable
+            | Self::Unknown => false,
+        }
+    }
+
+    /// Whether the column is declared one that may be NULL, and nothing in
+    /// the scope it is read in says it is not.
+    pub(crate) fn declared_nullable(&self) -> bool {
+        match self {
+            Self::CatalogNullable => true,
+            Self::CatalogNonNullable
+            | Self::DerivedNonNullable { .. }
+            | Self::DerivedNullable { .. }
+            | Self::FilteredNonNullable
+            | Self::Unknown => false,
+        }
+    }
+
+    /// Whether the column is known to be NULL in some row read.
+    pub(crate) fn known_nullable(&self) -> bool {
+        match self {
+            Self::CatalogNullable | Self::DerivedNullable { .. } => true,
+            Self::CatalogNonNullable
+            | Self::DerivedNonNullable { .. }
+            | Self::FilteredNonNullable
+            | Self::Unknown => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]

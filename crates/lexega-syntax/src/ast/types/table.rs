@@ -7,6 +7,17 @@
 use super::*;
 use crate::lexer::Span;
 
+/// The items of the column list a table's definition writes, by kind.
+#[derive(Debug, Clone, Default)]
+pub struct AstTableElements {
+    pub columns: Vec<AstCreateTableColumn>,
+    pub constraints: Vec<AstCreateTableConstraint>,
+    /// The `LIKE table [INCLUDING …]` items, which are no columns.
+    pub like_elements: Vec<AstTableLikeItem>,
+    /// The `PERIOD FOR …` items, which are no columns.
+    pub periods: Vec<AstTablePeriod>,
+}
+
 /// A table's column-list item `LIKE table [INCLUDING …]`.
 #[derive(Debug, Clone)]
 pub struct AstTableLikeItem {
@@ -334,6 +345,7 @@ pub struct AstCreateTable {
     pub with_row_access_policy_span: Option<Span>,
     /// The `WITH <option>` clause no other field holds (`WITH CONTACT = …`).
     pub with_contact_span: Option<Span>,
+    /// `USING TEMPLATE (<query>)` and the options after it.
     pub using_template_span: Option<Span>,
     pub from_archive_span: Option<Span>,
     pub from_snapshot_set_span: Option<Span>,
@@ -341,8 +353,6 @@ pub struct AstCreateTable {
     /// table's or a partition's list, where no column list is written), then
     /// those a `PARTITIONED BY (name type …)` adds.
     pub columns: Vec<AstCreateTableColumn>,
-    /// Optional semicolon token ID when CREATE TABLE appears in scripting context
-    pub semicolon_token: Option<crate::cst::TokenId>,
     pub constraints: Vec<AstCreateTableConstraint>,
 }
 
@@ -557,6 +567,51 @@ pub enum AstConstraintKind {
     },
 }
 
+impl AstConstraintKind {
+    /// The columns a `PRIMARY KEY` lists: none where it is a column's own.
+    /// `None` for any other constraint.
+    pub fn primary_key(&self) -> Option<&[Span]> {
+        match self {
+            AstConstraintKind::PrimaryKey { columns, .. } => Some(columns),
+            AstConstraintKind::Unique { .. }
+            | AstConstraintKind::ForeignKey { .. }
+            | AstConstraintKind::Check { .. }
+            | AstConstraintKind::Exclude { .. }
+            | AstConstraintKind::NotNull { .. }
+            | AstConstraintKind::Default { .. }
+            | AstConstraintKind::Connection { .. }
+            | AstConstraintKind::Expect { .. } => None,
+        }
+    }
+}
+
+impl AstConstraintKind {
+    /// The expressions it holds, where the parser read them: a `CHECK`'s or an
+    /// expectation's condition, a default's value, what an exclusion compares
+    /// and its predicate.
+    pub fn exprs(&self) -> Vec<&AstExpr> {
+        match self {
+            Self::Check { condition } | Self::Expect { condition, .. } => {
+                condition.as_deref().into_iter().collect()
+            }
+            Self::Default { value, .. } => value.as_deref().into_iter().collect(),
+            Self::Exclude {
+                elements,
+                predicate,
+                ..
+            } => {
+                let elements = elements.iter().map(|element| &element.expr);
+                elements.chain(predicate.as_deref()).collect()
+            }
+            Self::PrimaryKey { .. }
+            | Self::Unique { .. }
+            | Self::ForeignKey { .. }
+            | Self::NotNull { .. }
+            | Self::Connection { .. } => Vec::new(),
+        }
+    }
+}
+
 /// The index a key is held by, as its constraint writes it.
 #[derive(Debug, Clone, Default)]
 pub struct AstKeyIndex {
@@ -639,6 +694,15 @@ pub struct AstConstraintState {
     pub comment: Option<Span>,
 }
 
+impl AstConstraintState {
+    /// Whether every row written while the constraint stands meets it. One not
+    /// validated leaves the rows there before it, of which a table or a column
+    /// made with it has none.
+    pub fn is_enforced(&self) -> bool {
+        self.enforced != Some(false) && self.enabled != Some(false) && !self.not_for_replication
+    }
+}
+
 /// What a pipeline does with a row that fails an expectation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AstExpectationAction {
@@ -661,6 +725,22 @@ pub enum AstCreateTableVariant {
     UsingTemplate,
     FromArchive,
     FromSnapshotSet,
+}
+
+impl AstCreateTableVariant {
+    /// Whether the table's options may stand after the source the form
+    /// names, past what its own reader takes.
+    pub(crate) fn takes_options_after_its_source(&self) -> bool {
+        match self {
+            Self::Like | Self::Clone | Self::UsingTemplate => true,
+            // Its options are read with it: before its query, or, with none,
+            // after its columns.
+            Self::Plain | Self::Copy | Self::Ctas => false,
+            // `… WHERE <expression>` and `… IDENTIFIER '<id>'` end the
+            // statement.
+            Self::FromArchive | Self::FromSnapshotSet => false,
+        }
+    }
 }
 
 /// Databricks CLONE kind: DEEP or SHALLOW
@@ -714,6 +794,25 @@ pub enum AstTablePersistence {
     /// PostgreSQL `UNLOGGED`: the table persists, its writes skip the
     /// write-ahead log; it is not replicated and is emptied after a crash.
     Unlogged,
+}
+
+impl AstTablePersistence {
+    /// Whether the table lives no longer than the session.
+    pub fn is_temporary(self) -> bool {
+        match self {
+            AstTablePersistence::Temporary | AstTablePersistence::Volatile => true,
+            AstTablePersistence::Transient | AstTablePersistence::Unlogged => false,
+        }
+    }
+
+    pub fn is_transient(self) -> bool {
+        match self {
+            AstTablePersistence::Transient => true,
+            AstTablePersistence::Temporary
+            | AstTablePersistence::Volatile
+            | AstTablePersistence::Unlogged => false,
+        }
+    }
 }
 
 /// What a PostgreSQL temporary table does at each commit.
@@ -984,8 +1083,6 @@ pub struct AstCreateView {
     /// not parse; `None` for a view with no query (`AS REPLICA OF`, a view
     /// over a data source).
     pub query: Option<Result<Box<AstStmt>, UnreadText>>,
-    /// Optional semicolon token ID when CREATE VIEW appears in scripting/Jinja context
-    pub semicolon_token: Option<crate::cst::TokenId>,
 
     /// The entries of the view's `TBLPROPERTIES (…)` (Databricks), in
     /// order.
@@ -1248,6 +1345,8 @@ pub struct AstCreateDynamicTable {
     pub clone_time_travel: Option<Box<AstTimeTravelClause>>,
     /// Optional span covering the column definitions (parenthesized list)
     pub columns_span: Option<Span>,
+    /// What that list holds.
+    pub elements: Option<AstTableElements>,
     /// Span covering TARGET_LAG = ...
     pub target_lag_span: Option<Span>,
     /// Span covering WAREHOUSE = ...

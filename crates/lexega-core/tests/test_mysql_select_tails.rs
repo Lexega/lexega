@@ -13,7 +13,7 @@
 
 use lexega_core::analyzer::RuleMatch;
 use lexega_core::ast::{
-    AstIndexHintKind, AstIndexHintScope, AstIntoFileKind, AstSelectIntoTarget, AstStmt,
+    AstIndexHintKind, AstIndexHintScope, AstIntoFileKind, AstQuery, AstSelectIntoTarget, AstStmt,
     AstTextSearchModifierKind, LockStrength,
 };
 use lexega_core::dialect::{mysql, snowflake};
@@ -53,7 +53,7 @@ fn single_select(sql: &str) -> Box<lexega_core::ast::AstSelect> {
         sql
     );
     match script.stmts.remove(0) {
-        AstStmt::Select(sel) => sel,
+        AstStmt::Query(AstQuery::Select(sel)) => sel,
         other => panic!("expected Select for {:?}, got {}", sql, stmt_name(&other)),
     }
 }

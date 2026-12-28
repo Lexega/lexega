@@ -263,6 +263,17 @@ pub enum AstDescribeKind {
     Other,
 }
 
+impl AstDescribeKind {
+    /// Whether what it describes is an object by its name, and not a query, a
+    /// query's result or a transaction by its id.
+    pub(crate) fn names_an_object(&self) -> bool {
+        match self {
+            Self::Object(_) | Self::Detail | Self::SearchOptimization | Self::Other => true,
+            Self::Result | Self::Transaction | Self::Query => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AstDescribe {
     pub node_id: crate::ast::NodeId,

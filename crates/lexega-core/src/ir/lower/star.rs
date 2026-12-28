@@ -4,7 +4,7 @@
 //! Stars: `*` and `t.*`, their modifiers, and the columns each expands to.
 
 use super::*;
-use crate::ast::AstExpr;
+use crate::ast::{AstExpr, AstStarOf};
 use crate::context::node_metadata::IdentKey;
 use crate::ir::column::{ColumnId, ColumnName, WrittenColumn};
 use crate::ir::normalize::NameKind;
@@ -13,7 +13,7 @@ use crate::ir::plan::{
     SlotColumn, StarExclude, StarPathPart, StarQualifier, StarRename, StarReplace,
 };
 use crate::ir::scalar::{ScalarExpr, ScopeId};
-use crate::ir::schema::{ColumnPositions, Position, Unplaced};
+use crate::ir::schema::{ColumnPositions, Position};
 use crate::ir::slice_span;
 use crate::lexer::Span;
 use std::collections::BTreeSet;
@@ -280,7 +280,7 @@ pub(super) fn binding_leaves_columns_unplaced(binding: &CteBinding) -> bool {
         CteBody::NonRecursive(body) => body,
         CteBody::Recursive { anchor, .. } => anchor,
     };
-    matches!(body.positional_columns().rest, Unplaced::Listed(_))
+    body.positional_columns().rest.is_listed()
 }
 
 /// The name under which a star with these modifiers exposes `name` on
@@ -386,75 +386,33 @@ impl<'src> LowerCtx<'src> {
         item_span: Span,
         aliases: Option<&AliasMap>,
     ) -> Result<Option<ProjectStar>, LowerError> {
-        match expr {
-            AstExpr::UnqualifiedStar {
-                exclude,
-                replace,
-                rename,
-                ..
-            } => Ok(Some(ProjectStar {
-                qualifier: StarQualifier::Unqualified,
-                exclude: self.lower_star_exclude(exclude.as_deref()),
-                replace: self.lower_star_replace(replace.as_deref())?,
-                rename: self.lower_star_rename(rename.as_deref()),
-                ilike: None,
-                top_level_pure: false,
-                enumerated: Vec::new(),
-                itemized: Vec::new(),
-                complete: false,
-                unordered: 0,
-                unplaced: 0,
-                produced: 0,
-                listed: Vec::new(),
-                span: item_span,
-            })),
-            AstExpr::QualifiedStar {
-                qualifier,
-                exclude,
-                replace,
-                rename,
-                ..
-            } => Ok(Some(ProjectStar {
-                qualifier: StarQualifier::Named(self.star_qualifier_path(qualifier)),
-                exclude: self.lower_star_exclude(exclude.as_deref()),
-                replace: self.lower_star_replace(replace.as_deref())?,
-                rename: self.lower_star_rename(rename.as_deref()),
-                ilike: None,
-                top_level_pure: false,
-                enumerated: Vec::new(),
-                itemized: Vec::new(),
-                complete: false,
-                unordered: 0,
-                unplaced: 0,
-                produced: 0,
-                listed: Vec::new(),
-                span: item_span,
-            })),
-            AstExpr::QualifiedStarFromExpr { base, .. } => {
-                // `expr.*` — struct / object unpacking. Lower the
-                // base expression so nested scalar subqueries /
-                // correlated refs still propagate through the
-                // visitor.
-                let lowered = self.lower_expr(base, aliases)?;
-                Ok(Some(ProjectStar {
-                    qualifier: StarQualifier::FromExpr(Box::new(lowered)),
-                    exclude: Vec::new(),
-                    replace: Vec::new(),
-                    rename: Vec::new(),
-                    ilike: None,
-                    top_level_pure: false,
-                    enumerated: Vec::new(),
-                    itemized: Vec::new(),
-                    complete: false,
-                    unordered: 0,
-                    unplaced: 0,
-                    produced: 0,
-                    listed: Vec::new(),
-                    span: item_span,
-                }))
+        let Some(star) = expr.as_star() else {
+            return Ok(None);
+        };
+        let qualifier = match star.of {
+            AstStarOf::Sources => StarQualifier::Unqualified,
+            AstStarOf::Named(source) => StarQualifier::Named(self.star_qualifier_path(source)),
+            // The value whose fields it gives is read.
+            AstStarOf::Value(value) => {
+                StarQualifier::FromExpr(Box::new(self.lower_expr(value, aliases)?))
             }
-            _ => Ok(None),
-        }
+        };
+        Ok(Some(ProjectStar {
+            qualifier,
+            exclude: self.lower_star_exclude(star.exclude),
+            replace: self.lower_star_replace(star.replace)?,
+            rename: self.lower_star_rename(star.rename),
+            ilike: None,
+            top_level_pure: false,
+            enumerated: Vec::new(),
+            itemized: Vec::new(),
+            complete: false,
+            unordered: 0,
+            unplaced: 0,
+            produced: 0,
+            listed: Vec::new(),
+            span: item_span,
+        }))
     }
 
     pub(super) fn star_qualifier_path(&self, obj: &crate::ast::AstObjectRef) -> Vec<StarPathPart> {
@@ -633,7 +591,7 @@ impl<'src> LowerCtx<'src> {
             .collect();
         let mut read = Vec::with_capacity(candidates.len());
         for candidate in candidates {
-            if candidate.hidden || !keeps(&candidate.name) {
+            if candidate.hidden || !candidate.name.as_ref().is_none_or(&keeps) {
                 continue;
             }
             read.push(match candidate.column {
@@ -786,7 +744,7 @@ impl<'src> LowerCtx<'src> {
             // `sources[..merged]` have their joins' merged columns listed.
             let mut merged = 0;
             for (candidate, column) in std::mem::take(candidates).into_iter().zip(&held) {
-                if let StarPlace::Of(item) = candidate.place {
+                if let Some(item) = candidate.place.source() {
                     if let Some(ahead) = sources[merged..].iter().position(|s| *s == item) {
                         for source in &sources[merged..=merged + ahead] {
                             ordered &= self.push_merged(*source, &mut arranged);
@@ -840,7 +798,7 @@ impl<'src> LowerCtx<'src> {
                 };
                 out.push(StarCandidate {
                     column: StarColumn::Listed(*merged),
-                    name: binding.display_name.key(),
+                    name: Some(binding.display_name.key()),
                     display: binding.display_name.clone(),
                     source: None,
                     place: StarPlace::Merged {
@@ -902,8 +860,7 @@ impl<'src> LowerCtx<'src> {
                 None => fits = false,
             }
             fits &= !(bare && self.unknown_merges.contains(&at));
-            let after_open = open
-                .is_none_or(|source| matches!(candidate.place, StarPlace::Of(of) if of == source));
+            let after_open = open.is_none_or(|source| candidate.place.source() == Some(source));
             match candidate.place {
                 StarPlace::Merged { ordered, .. } => fits &= ordered,
                 StarPlace::Of(source) => {
@@ -984,8 +941,6 @@ impl<'src> LowerCtx<'src> {
     /// those `entries`, the block's scope entries in FROM order, list,
     /// and for a table that lists none the columns the catalog declares
     /// for it. A column of no source keeps its place among the entries.
-    /// A listed column with no display name is left out: no name
-    /// reaches it.
     pub(super) fn source_columns<'e>(
         &self,
         sources: &[crate::ast::NodeId],
@@ -1009,14 +964,16 @@ impl<'src> LowerCtx<'src> {
             }
             // The written name where the entry answers to it; else the name
             // an alias's column list gives the column.
-            let display = match self.allocator.bindings().get(entry.column_id) {
-                Some(binding) if !binding.display_name.is_empty() => {
-                    match binding.display_name.key() == entry.column_name {
-                        true => binding.display_name.clone(),
-                        false => ColumnName::Folded(entry.column_name.clone()),
-                    }
-                }
-                Some(_) | None => continue,
+            let display = match &entry.column_name {
+                None => ColumnName::default(),
+                Some(name) => self
+                    .allocator
+                    .bindings()
+                    .get(entry.column_id)
+                    .map(|binding| &binding.display_name)
+                    .filter(|display| display.key() == *name)
+                    .cloned()
+                    .unwrap_or_else(|| ColumnName::Folded(name.clone())),
             };
             out.push(StarCandidate {
                 column: StarColumn::Listed(entry.column_id),
@@ -1066,7 +1023,7 @@ impl<'src> LowerCtx<'src> {
                 };
                 out.push(StarCandidate {
                     display: ColumnName::Folded(name.clone()),
-                    name: name.clone(),
+                    name: Some(name.clone()),
                     column: StarColumn::Declared {
                         table: source,
                         name: written,
@@ -1090,7 +1047,7 @@ impl<'src> LowerCtx<'src> {
                 };
                 out.push(StarCandidate {
                     display: ColumnName::Folded(name.clone()),
-                    name: name.clone(),
+                    name: Some(name.clone()),
                     column: StarColumn::Declared {
                         table: source,
                         name: written,
@@ -1119,7 +1076,7 @@ impl<'src> LowerCtx<'src> {
                     let key = IdentKey::new_as(&name, NameKind::Column);
                     out.push(StarCandidate {
                         display: ColumnName::Folded(key.clone()),
-                        name: key,
+                        name: Some(key),
                         column: StarColumn::Declared {
                             table: source,
                             name,
@@ -1154,7 +1111,7 @@ impl<'src> LowerCtx<'src> {
         for column in named {
             let name = column.name.name.clone();
             out.push(StarCandidate {
-                name: IdentKey::new_as(&name, NameKind::Column),
+                name: Some(IdentKey::new_as(&name, NameKind::Column)),
                 display: ColumnName::Written(name.clone()),
                 column: StarColumn::Declared {
                     table: source,
@@ -1336,8 +1293,20 @@ impl<'src> LowerCtx<'src> {
             .map(|r| (r.from.clone(), (r.to.clone(), r.to_span)))
             .collect();
 
+        // A modifier that names a column by a name none has may mean one
+        // whose name is not known: whether, and where, the star yields that
+        // one is then not known either.
+        let known: HashSet<&IdentKey> = candidates.iter().filter_map(|c| c.name.as_ref()).collect();
+        let picks_unnamed = star.ilike.is_some()
+            || exclude
+                .iter()
+                .chain(rename.keys())
+                .chain(replacements.columns())
+                .any(|name| !known.contains(name));
+
         let mut items: Vec<ProjectExpr> = Vec::with_capacity(candidates.len());
         let mut places = StarPlaces::default();
+        let mut placing = true;
         for candidate in candidates {
             // A source whose columns the plan knows is enumerated by each
             // of them, whether or not the column becomes an item.
@@ -1351,13 +1320,15 @@ impl<'src> LowerCtx<'src> {
             if candidate.hidden {
                 continue;
             }
-            if exclude.contains(&candidate.name) {
+            placing &= candidate.name.is_some() || !picks_unnamed;
+            let named = candidate.name.as_ref();
+            if named.is_some_and(|name| exclude.contains(name)) {
                 continue;
             }
             // `* ILIKE '<pat>'` keeps the columns whose name matches the
             // pattern, case-insensitively.
             if let Some(pattern) = star.ilike {
-                if !sql_ilike_matches(pattern, candidate.name.as_str()) {
+                if named.is_some_and(|name| !sql_ilike_matches(pattern, name.as_str())) {
                     continue;
                 }
             }
@@ -1368,7 +1339,7 @@ impl<'src> LowerCtx<'src> {
                 (Some(_), StarColumn::Listed(_) | StarColumn::Declared { .. })
                 | (None, StarColumn::Listed(_) | StarColumn::Declared { .. }) => {}
             }
-            let (alias, alias_span) = match rename.get(&candidate.name).cloned() {
+            let (alias, alias_span) = match named.and_then(|name| rename.get(name)).cloned() {
                 Some((to, at)) => (Some(to), Some(at)),
                 None => (None, None),
             };
@@ -1380,7 +1351,10 @@ impl<'src> LowerCtx<'src> {
             // the column's value: the column itself is read only where
             // the expression reads it, so a declared column that is
             // replaced is not registered on its scan.
-            let (expr, output) = match (replacements.entry(&candidate.name), candidate.column) {
+            let (expr, output) = match (
+                named.and_then(|name| replacements.entry(name)),
+                candidate.column,
+            ) {
                 (Some(entry), StarColumn::Listed(_) | StarColumn::Declared { .. }) => {
                     let output = self.alloc_computed_col(producing_node, item_span, display_name);
                     let expr = replacements.take(star.replace, entry, output, item_span);
@@ -1396,8 +1370,8 @@ impl<'src> LowerCtx<'src> {
                     (expr, output)
                 }
                 (None, StarColumn::Declared { table, name }) => {
-                    let column =
-                        self.star_source_column(rows, table, &candidate.name, &name, item_span);
+                    let key = IdentKey::new_as(&name, NameKind::Column);
+                    let column = self.star_source_column(rows, table, &key, &name, item_span);
                     let output = self.alloc_computed_col(producing_node, item_span, display_name);
                     star.listed.push(output);
                     let expr = ScalarExpr::Column {
@@ -1407,10 +1381,10 @@ impl<'src> LowerCtx<'src> {
                     (expr, output)
                 }
             };
-            if candidate.placed && places.placed == items.len() {
+            if placing && candidate.placed && places.placed == items.len() {
                 places.placed += 1;
             }
-            if candidate.placed_whole && places.whole == items.len() {
+            if placing && candidate.placed_whole && places.whole == items.len() {
                 places.whole += 1;
             }
             items.push(ProjectExpr {

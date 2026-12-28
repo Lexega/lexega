@@ -4,9 +4,7 @@
 //! Window functions: their partitions, orders and frames.
 
 use super::*;
-use crate::ast::{
-    AstExpr, AstFrameBoundKind, AstFunctionArg, AstSetQuantifier, AstWindowFrameKind,
-};
+use crate::ast::{AstExpr, AstFrameBoundKind, AstFunctionArg, AstWindowFrameKind};
 use crate::context::node_metadata::IdentKey;
 use crate::error::ExpectInvariant;
 use crate::ir::invalid_input::InvalidInputKind;
@@ -228,13 +226,11 @@ impl<'src> LowerCtx<'src> {
 
         let func = self.called_function(func_name)?;
 
-        let distinct = matches!(quantifier, Some((AstSetQuantifier::Distinct, _)));
-        let is_star_call = args.len() == 1
-            && matches!(
-                args[0].as_ref(),
-                AstFunctionArg::Positional(inner)
-                    if matches!(inner.as_ref(), AstExpr::UnqualifiedStar { .. })
-            );
+        let distinct = quantifier
+            .as_ref()
+            .is_some_and(|(quantifier, _)| quantifier.is_distinct());
+        let name = slice_span(self.source, func_name.span).unwrap_or("");
+        let is_star_call = super::function::counts_rows(name, args);
 
         // Args / PARTITION BY / ORDER BY of an `OVER (...)` clause
         // are lowered under [`Self::enter_window_over_scope`]: the

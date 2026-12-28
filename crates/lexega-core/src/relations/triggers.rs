@@ -84,32 +84,39 @@ pub fn own_row_names(
 ) -> Vec<catalog::RowName> {
     let mut names = Vec::new();
     for stmt in stmts {
-        if let ast::AstStmt::CreateDataMetricFunction(function) = stmt {
-            let arguments = function.params.iter().filter_map(|param| {
-                let name = ir::utils::slice_span(sql, param.name_span?)?;
-                Some(catalog::RowName {
-                    within: function.span,
-                    name: catalog::RowNamed::Written(crate::IdentKey::new_as(
-                        name,
-                        crate::dialect::NameKind::Relation,
-                    )),
-                    written: true,
-                    tables: Vec::new(),
-                })
-            });
-            names.extend(arguments);
+        let Some(routine) = stmt.routine() else {
             continue;
-        }
-        let (table, written, stored) = if let ast::AstStmt::CreateMssqlTrigger(trigger) = stmt {
-            // A database's or the server's trigger reads no table's rows.
-            if trigger.ddl_scope.is_some() {
+        };
+        let (table, written, stored) = match routine.form {
+            ast::AstRoutineForm::MssqlTrigger(trigger) => match trigger.ddl_scope {
+                None => (trigger.target_span, "inserted", "deleted"),
+                // A database's or the server's trigger reads no table's rows.
+                Some(_) => continue,
+            },
+            ast::AstRoutineForm::MysqlTrigger(trigger) => (trigger.target_table_span, "new", "old"),
+            ast::AstRoutineForm::MetricFunction(_) => {
+                let arguments = routine.params.iter().filter_map(|param| {
+                    let name = ir::utils::slice_span(sql, param.name_span?)?;
+                    Some(catalog::RowName {
+                        within: stmt.span(),
+                        name: catalog::RowNamed::Written(crate::IdentKey::new_as(
+                            name,
+                            crate::dialect::NameKind::Relation,
+                        )),
+                        written: true,
+                        tables: Vec::new(),
+                    })
+                });
+                names.extend(arguments);
                 continue;
             }
-            (trigger.target_span, "inserted", "deleted")
-        } else if let ast::AstStmt::CreateMysqlTrigger(trigger) = stmt {
-            (trigger.target_table_span, "new", "old")
-        } else {
-            continue;
+            // PostgreSQL's trigger runs a function, whose `NEW` and `OLD` are
+            // of every table it is on.
+            ast::AstRoutineForm::Procedure(_)
+            | ast::AstRoutineForm::Function(_)
+            | ast::AstRoutineForm::TableFunction(_)
+            | ast::AstRoutineForm::ExternalFunction(_)
+            | ast::AstRoutineForm::LoadableFunction(_) => continue,
         };
         let within = stmt.span();
         let Some(table) = trigger_table(table, sql, &session_at(within.start)) else {
@@ -208,7 +215,7 @@ pub enum LinkRead {
 
 /// What `stmt`, a statement of `sql`, does to the tables whose rows are
 /// rows of another: `CREATE TABLE … PARTITION OF | INHERITS`, `ALTER TABLE
-/// … ATTACH | DETACH PARTITION`, `[NO] INHERIT`. A table whose name is not
+/// … ATTACH | DETACH PARTITION`, `[NO] INHERIT`; a foreign table as a table. A table whose name is not
 /// read is linked to none.
 pub(crate) fn table_links(stmt: &ast::AstStmt, sql: &str) -> Vec<LinkRead> {
     let table = |span| {
@@ -220,185 +227,201 @@ pub(crate) fn table_links(stmt: &ast::AstStmt, sql: &str) -> Vec<LinkRead> {
             )
         })
     };
-    let mut out = Vec::new();
-    if let ast::AstStmt::CreateTable(create) = stmt {
-        let Some(child) = table(create.name.span) else {
-            return out;
+    let made = |name, partition_of: &Option<ast::AstObjectRef>, inherits: &[ast::AstObjectRef]| {
+        let Some(child) = table(name) else {
+            return Vec::new();
         };
-        for (parents, partition) in [
-            (create.partition_of.as_slice(), true),
-            (create.inherits.as_slice(), false),
-        ] {
-            for parent in parents.iter().filter_map(|parent| table(parent.span)) {
-                out.push(LinkRead::Links {
+        let partition_of = partition_of.iter().map(|parent| (parent.span, true));
+        let inherits = inherits.iter().map(|parent| (parent.span, false));
+        partition_of
+            .chain(inherits)
+            .filter_map(|(parent, partition)| {
+                Some(LinkRead::Links {
                     child: child.clone(),
-                    parent,
+                    parent: table(parent)?,
                     partition,
-                });
-            }
+                })
+            })
+            .collect()
+    };
+    let alter = match stmt.table_statement() {
+        Some(ast::AstTableStatement::Create(create)) => {
+            return made(create.name.span, &create.partition_of, &create.inherits);
         }
-    } else if let ast::AstStmt::AlterTable(alter) = stmt {
-        let Some(altered) = table(alter.name.span) else {
-            return out;
-        };
-        for action in &alter.actions {
-            let (kind, other) = match &action.kind {
-                // `ATTACH PARTITION p`: `p`'s rows become rows of the
-                // altered table; `DETACH` ends that.
-                ast::AstAlterTableActionKind::AttachPartition { partition, .. } => {
-                    if let Some(child) = table(partition.span) {
-                        out.push(LinkRead::Links {
-                            child,
-                            parent: altered.clone(),
-                            partition: true,
-                        });
-                    }
-                    continue;
+        Some(ast::AstTableStatement::Foreign(create)) => {
+            return made(create.name.span, &create.partition_of, &create.inherits);
+        }
+        Some(ast::AstTableStatement::Alter(alter)) => alter,
+        // PostgreSQL alone links tables, and has none of these.
+        Some(
+            ast::AstTableStatement::External(_)
+            | ast::AstTableStatement::Snapshot(_)
+            | ast::AstTableStatement::Cache(_),
+        )
+        | None => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    let Some(altered) = table(alter.name.span) else {
+        return out;
+    };
+    for action in &alter.actions {
+        let (kind, other) = match &action.kind {
+            // `ATTACH PARTITION p`: `p`'s rows become rows of the
+            // altered table; `DETACH` ends that.
+            ast::AstAlterTableActionKind::AttachPartition { partition, .. } => {
+                if let Some(child) = table(partition.span) {
+                    out.push(LinkRead::Links {
+                        child,
+                        parent: altered.clone(),
+                        partition: true,
+                    });
                 }
-                ast::AstAlterTableActionKind::DetachPartition { partition, .. } => {
-                    if let Some(child) = table(partition.span) {
-                        out.push(LinkRead::Unlinks {
-                            child,
-                            parent: altered.clone(),
-                        });
-                    }
-                    continue;
-                }
-                ast::AstAlterTableActionKind::NamedAction {
-                    kind,
-                    name_span: Some(parent),
-                    ..
-                } => (kind, *parent),
-                ast::AstAlterTableActionKind::NamedAction {
-                    name_span: None, ..
-                }
-                | ast::AstAlterTableActionKind::TriggerState { .. }
-                | ast::AstAlterTableActionKind::RenameTo { .. }
-                | ast::AstAlterTableActionKind::RenameColumn { .. }
-                | ast::AstAlterTableActionKind::ChangeColumn { .. }
-                | ast::AstAlterTableActionKind::SwapWith { .. }
-                | ast::AstAlterTableActionKind::AddColumn { .. }
-                | ast::AstAlterTableActionKind::DropColumn { .. }
-                | ast::AstAlterTableActionKind::AlterColumn { .. }
-                | ast::AstAlterTableActionKind::AlterColumnList { .. }
-                | ast::AstAlterTableActionKind::AddConstraint { .. }
-                | ast::AstAlterTableActionKind::DropConstraint { .. }
-                | ast::AstAlterTableActionKind::ClusterBy { .. }
-                | ast::AstAlterTableActionKind::DropClusteringKey { .. }
-                | ast::AstAlterTableActionKind::SuspendRecluster { .. }
-                | ast::AstAlterTableActionKind::ResumeRecluster { .. }
-                | ast::AstAlterTableActionKind::Set { .. }
-                | ast::AstAlterTableActionKind::Unset { .. }
-                | ast::AstAlterTableActionKind::AddRowAccessPolicy(_)
-                | ast::AstAlterTableActionKind::DropRowAccessPolicy { .. }
-                | ast::AstAlterTableActionKind::DropAllRowAccessPolicies { .. }
-                | ast::AstAlterTableActionKind::SetRowFilter { .. }
-                | ast::AstAlterTableActionKind::DropRowFilter { .. }
-                | ast::AstAlterTableActionKind::SetAggregationPolicy { .. }
-                | ast::AstAlterTableActionKind::UnsetAggregationPolicy { .. }
-                | ast::AstAlterTableActionKind::SetJoinPolicy { .. }
-                | ast::AstAlterTableActionKind::UnsetJoinPolicy { .. }
-                | ast::AstAlterTableActionKind::SetColumnMaskingPolicy { .. }
-                | ast::AstAlterTableActionKind::UnsetColumnMaskingPolicy { .. }
-                | ast::AstAlterTableActionKind::SetColumnMask { .. }
-                | ast::AstAlterTableActionKind::AddColumnMasked { .. }
-                | ast::AstAlterTableActionKind::DropColumnMask { .. }
-                | ast::AstAlterTableActionKind::SetColumnProjectionPolicy { .. }
-                | ast::AstAlterTableActionKind::UnsetColumnProjectionPolicy { .. }
-                | ast::AstAlterTableActionKind::SetTag { .. }
-                | ast::AstAlterTableActionKind::UnsetTag { .. }
-                | ast::AstAlterTableActionKind::SetColumnTag { .. }
-                | ast::AstAlterTableActionKind::UnsetColumnTag { .. }
-                | ast::AstAlterTableActionKind::AddSearchOptimization { .. }
-                | ast::AstAlterTableActionKind::DropSearchOptimization { .. }
-                | ast::AstAlterTableActionKind::SetDataMetricSchedule { .. }
-                | ast::AstAlterTableActionKind::UnsetDataMetricSchedule { .. }
-                | ast::AstAlterTableActionKind::AddDataMetricFunction { .. }
-                | ast::AstAlterTableActionKind::DropDataMetricFunction { .. }
-                | ast::AstAlterTableActionKind::AddStorageLifecyclePolicy { .. }
-                | ast::AstAlterTableActionKind::DropStorageLifecyclePolicy { .. }
-                | ast::AstAlterTableActionKind::SetOptions { .. }
-                | ast::AstAlterTableActionKind::SetDefaultCollate { .. }
-                | ast::AstAlterTableActionKind::DropPrimaryKey { .. }
-                | ast::AstAlterTableActionKind::AlterColumnSetOptions { .. }
-                | ast::AstAlterTableActionKind::AlterColumnDropNotNull { .. }
-                | ast::AstAlterTableActionKind::AlterColumnSetDataType { .. }
-                | ast::AstAlterTableActionKind::AlterColumnSetDefault { .. }
-                | ast::AstAlterTableActionKind::AlterColumnDropDefault { .. }
-                | ast::AstAlterTableActionKind::SetTblProperties { .. }
-                | ast::AstAlterTableActionKind::UnsetTblProperties { .. }
-                | ast::AstAlterTableActionKind::RowLevelSecurity { .. }
-                | ast::AstAlterTableActionKind::OwnerTo { .. }
-                | ast::AstAlterTableActionKind::SetSchema { .. }
-                | ast::AstAlterTableActionKind::SwitchTo { .. }
-                | ast::AstAlterTableActionKind::GovernanceSpan { .. }
-                | ast::AstAlterTableActionKind::Unknown { .. } => continue,
-            };
-            let Some(parent) = table(other) else {
                 continue;
-            };
-            match kind {
-                ast::AstNamedTableAction::Inherit => out.push(LinkRead::Links {
-                    child: altered.clone(),
-                    parent,
-                    partition: false,
-                }),
-                ast::AstNamedTableAction::NoInherit => out.push(LinkRead::Unlinks {
-                    child: altered.clone(),
-                    parent,
-                }),
-                ast::AstNamedTableAction::DropConstraint
-                | ast::AstNamedTableAction::DropIndex
-                | ast::AstNamedTableAction::DropForeignKey
-                | ast::AstNamedTableAction::DropCheck
-                | ast::AstNamedTableAction::DropPartition
-                | ast::AstNamedTableAction::DropPeriod
-                | ast::AstNamedTableAction::DropSystemVersioning
-                | ast::AstNamedTableAction::DropPrivacyPolicy
-                | ast::AstNamedTableAction::IdentifierFields
-                | ast::AstNamedTableAction::DropSnapshotName
-                | ast::AstNamedTableAction::AddPrimaryKey
-                | ast::AstNamedTableAction::AddUnique
-                | ast::AstNamedTableAction::AddCheck
-                | ast::AstNamedTableAction::AddIndex
-                | ast::AstNamedTableAction::AddPartition
-                | ast::AstNamedTableAction::AddPeriod
-                | ast::AstNamedTableAction::AddDefault
-                | ast::AstNamedTableAction::CheckConstraint
-                | ast::AstNamedTableAction::NocheckConstraint
-                | ast::AstNamedTableAction::EnableTrigger
-                | ast::AstNamedTableAction::DisableTrigger
-                | ast::AstNamedTableAction::ChangeTracking
-                | ast::AstNamedTableAction::FiletableNamespace
-                | ast::AstNamedTableAction::Rebuild
-                | ast::AstNamedTableAction::RenameIndex
-                | ast::AstNamedTableAction::RenameConstraint
-                | ast::AstNamedTableAction::AlterIndex
-                | ast::AstNamedTableAction::AlterConstraint
-                | ast::AstNamedTableAction::ValidateConstraint
-                | ast::AstNamedTableAction::TableOption
-                | ast::AstNamedTableAction::ReplicaIdentity
-                | ast::AstNamedTableAction::Distribution
-                | ast::AstNamedTableAction::PartitionMaintenance
-                | ast::AstNamedTableAction::RuleState
-                | ast::AstNamedTableAction::SearchOptimization
-                | ast::AstNamedTableAction::DropUnique
-                | ast::AstNamedTableAction::ResetOptions
-                | ast::AstNamedTableAction::RowLevelSecurity
-                | ast::AstNamedTableAction::KeysState
-                | ast::AstNamedTableAction::DropFeature { .. }
-                | ast::AstNamedTableAction::SetLocation
-                | ast::AstNamedTableAction::ReplaceColumns
-                | ast::AstNamedTableAction::RefreshSchedule
-                | ast::AstNamedTableAction::RefreshFiles
-                | ast::AstNamedTableAction::Refresh
-                | ast::AstNamedTableAction::SuspendRefresh
-                | ast::AstNamedTableAction::ResumeRefresh
-                | ast::AstNamedTableAction::AddFiles
-                | ast::AstNamedTableAction::RemoveFiles
-                | ast::AstNamedTableAction::PredictiveOptimization
-                | ast::AstNamedTableAction::AppendFrom => {}
             }
+            ast::AstAlterTableActionKind::DetachPartition { partition, .. } => {
+                if let Some(child) = table(partition.span) {
+                    out.push(LinkRead::Unlinks {
+                        child,
+                        parent: altered.clone(),
+                    });
+                }
+                continue;
+            }
+            ast::AstAlterTableActionKind::NamedAction {
+                kind,
+                name_span: Some(parent),
+                ..
+            } => (kind, *parent),
+            ast::AstAlterTableActionKind::NamedAction {
+                name_span: None, ..
+            }
+            | ast::AstAlterTableActionKind::TriggerState { .. }
+            | ast::AstAlterTableActionKind::RenameTo { .. }
+            | ast::AstAlterTableActionKind::RenameColumn { .. }
+            | ast::AstAlterTableActionKind::ChangeColumn { .. }
+            | ast::AstAlterTableActionKind::SwapWith { .. }
+            | ast::AstAlterTableActionKind::AddColumn { .. }
+            | ast::AstAlterTableActionKind::DropColumn { .. }
+            | ast::AstAlterTableActionKind::AlterColumn { .. }
+            | ast::AstAlterTableActionKind::AlterColumnList { .. }
+            | ast::AstAlterTableActionKind::AddConstraint { .. }
+            | ast::AstAlterTableActionKind::DropConstraint { .. }
+            | ast::AstAlterTableActionKind::ClusterBy { .. }
+            | ast::AstAlterTableActionKind::DropClusteringKey { .. }
+            | ast::AstAlterTableActionKind::SuspendRecluster { .. }
+            | ast::AstAlterTableActionKind::ResumeRecluster { .. }
+            | ast::AstAlterTableActionKind::Set { .. }
+            | ast::AstAlterTableActionKind::Unset { .. }
+            | ast::AstAlterTableActionKind::AddRowAccessPolicy(_)
+            | ast::AstAlterTableActionKind::DropRowAccessPolicy { .. }
+            | ast::AstAlterTableActionKind::DropAllRowAccessPolicies { .. }
+            | ast::AstAlterTableActionKind::SetRowFilter { .. }
+            | ast::AstAlterTableActionKind::DropRowFilter { .. }
+            | ast::AstAlterTableActionKind::SetAggregationPolicy { .. }
+            | ast::AstAlterTableActionKind::UnsetAggregationPolicy { .. }
+            | ast::AstAlterTableActionKind::SetJoinPolicy { .. }
+            | ast::AstAlterTableActionKind::UnsetJoinPolicy { .. }
+            | ast::AstAlterTableActionKind::SetColumnMaskingPolicy { .. }
+            | ast::AstAlterTableActionKind::UnsetColumnMaskingPolicy { .. }
+            | ast::AstAlterTableActionKind::SetColumnMask { .. }
+            | ast::AstAlterTableActionKind::AddColumnMasked { .. }
+            | ast::AstAlterTableActionKind::DropColumnMask { .. }
+            | ast::AstAlterTableActionKind::SetColumnProjectionPolicy { .. }
+            | ast::AstAlterTableActionKind::UnsetColumnProjectionPolicy { .. }
+            | ast::AstAlterTableActionKind::SetTag { .. }
+            | ast::AstAlterTableActionKind::UnsetTag { .. }
+            | ast::AstAlterTableActionKind::SetColumnTag { .. }
+            | ast::AstAlterTableActionKind::UnsetColumnTag { .. }
+            | ast::AstAlterTableActionKind::AddSearchOptimization { .. }
+            | ast::AstAlterTableActionKind::DropSearchOptimization { .. }
+            | ast::AstAlterTableActionKind::SetDataMetricSchedule { .. }
+            | ast::AstAlterTableActionKind::UnsetDataMetricSchedule { .. }
+            | ast::AstAlterTableActionKind::AddDataMetricFunction { .. }
+            | ast::AstAlterTableActionKind::DropDataMetricFunction { .. }
+            | ast::AstAlterTableActionKind::AddStorageLifecyclePolicy { .. }
+            | ast::AstAlterTableActionKind::DropStorageLifecyclePolicy { .. }
+            | ast::AstAlterTableActionKind::SetOptions { .. }
+            | ast::AstAlterTableActionKind::SetDefaultCollate { .. }
+            | ast::AstAlterTableActionKind::DropPrimaryKey { .. }
+            | ast::AstAlterTableActionKind::AlterColumnSetOptions { .. }
+            | ast::AstAlterTableActionKind::AlterColumnDropNotNull { .. }
+            | ast::AstAlterTableActionKind::AlterColumnSetDataType { .. }
+            | ast::AstAlterTableActionKind::AlterColumnSetDefault { .. }
+            | ast::AstAlterTableActionKind::AlterColumnDropDefault { .. }
+            | ast::AstAlterTableActionKind::SetTblProperties { .. }
+            | ast::AstAlterTableActionKind::UnsetTblProperties { .. }
+            | ast::AstAlterTableActionKind::RowLevelSecurity { .. }
+            | ast::AstAlterTableActionKind::OwnerTo { .. }
+            | ast::AstAlterTableActionKind::SetSchema { .. }
+            | ast::AstAlterTableActionKind::SwitchTo { .. }
+            | ast::AstAlterTableActionKind::GovernanceSpan { .. }
+            | ast::AstAlterTableActionKind::Unknown { .. } => continue,
+        };
+        let Some(parent) = table(other) else {
+            continue;
+        };
+        match kind {
+            ast::AstNamedTableAction::Inherit => out.push(LinkRead::Links {
+                child: altered.clone(),
+                parent,
+                partition: false,
+            }),
+            ast::AstNamedTableAction::NoInherit => out.push(LinkRead::Unlinks {
+                child: altered.clone(),
+                parent,
+            }),
+            ast::AstNamedTableAction::DropConstraint
+            | ast::AstNamedTableAction::DropIndex
+            | ast::AstNamedTableAction::DropForeignKey
+            | ast::AstNamedTableAction::DropCheck
+            | ast::AstNamedTableAction::DropPartition
+            | ast::AstNamedTableAction::DropPeriod
+            | ast::AstNamedTableAction::DropSystemVersioning
+            | ast::AstNamedTableAction::AddPrivacyPolicy
+            | ast::AstNamedTableAction::DropPrivacyPolicy
+            | ast::AstNamedTableAction::IdentifierFields
+            | ast::AstNamedTableAction::DropSnapshotName
+            | ast::AstNamedTableAction::AddPrimaryKey
+            | ast::AstNamedTableAction::AddUnique
+            | ast::AstNamedTableAction::AddCheck
+            | ast::AstNamedTableAction::AddIndex
+            | ast::AstNamedTableAction::AddPartition
+            | ast::AstNamedTableAction::AddPeriod
+            | ast::AstNamedTableAction::AddDefault
+            | ast::AstNamedTableAction::CheckConstraint
+            | ast::AstNamedTableAction::NocheckConstraint
+            | ast::AstNamedTableAction::EnableTrigger
+            | ast::AstNamedTableAction::DisableTrigger
+            | ast::AstNamedTableAction::ChangeTracking
+            | ast::AstNamedTableAction::FiletableNamespace
+            | ast::AstNamedTableAction::Rebuild
+            | ast::AstNamedTableAction::RenameIndex
+            | ast::AstNamedTableAction::RenameConstraint
+            | ast::AstNamedTableAction::AlterIndex
+            | ast::AstNamedTableAction::AlterConstraint
+            | ast::AstNamedTableAction::ValidateConstraint
+            | ast::AstNamedTableAction::TableOption
+            | ast::AstNamedTableAction::ReplicaIdentity
+            | ast::AstNamedTableAction::Distribution
+            | ast::AstNamedTableAction::PartitionMaintenance
+            | ast::AstNamedTableAction::RuleState
+            | ast::AstNamedTableAction::SearchOptimization
+            | ast::AstNamedTableAction::DropUnique
+            | ast::AstNamedTableAction::ResetOptions
+            | ast::AstNamedTableAction::RowLevelSecurity
+            | ast::AstNamedTableAction::KeysState
+            | ast::AstNamedTableAction::DropFeature { .. }
+            | ast::AstNamedTableAction::SetLocation
+            | ast::AstNamedTableAction::ReplaceColumns
+            | ast::AstNamedTableAction::RefreshSchedule
+            | ast::AstNamedTableAction::RefreshFiles
+            | ast::AstNamedTableAction::Refresh
+            | ast::AstNamedTableAction::SuspendRefresh
+            | ast::AstNamedTableAction::ResumeRefresh
+            | ast::AstNamedTableAction::AddFiles
+            | ast::AstNamedTableAction::RemoveFiles
+            | ast::AstNamedTableAction::PredictiveOptimization
+            | ast::AstNamedTableAction::AppendFrom => {}
         }
     }
     out

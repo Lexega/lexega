@@ -1129,10 +1129,8 @@ impl StatementFacts {
             }
         };
         // A load's target is the table its query writes.
-        if let (StatementKind::CopyIntoTable, Some(ddl), Some(query)) =
-            (self.kind, self.ddl.as_mut(), self.query.as_ref())
-        {
-            if ddl.target.is_none() {
+        if let (Some(ddl), Some(query)) = (self.ddl.as_mut(), self.query.as_ref()) {
+            if ddl.target.is_none() && ddl.action.loads() {
                 ddl.target = query.writes_table.first().map(|write| {
                     super::ObjectRef::new(super::ObjectKind::Table, write.table.clone())
                 });

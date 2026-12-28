@@ -147,53 +147,6 @@ impl CreateViewOptions {
     }
 }
 
-/// The entries of a view's option list, `option [= value], …`, whose tokens
-/// run from `first` to the `)` at `close`: PostgreSQL's `WITH ( … )` and
-/// `ALTER VIEW … SET ( … )`. A value runs to the next comma outside
-/// parentheses.
-pub(crate) fn view_option_entries(
-    parser: &Parser<'_>,
-    first: usize,
-    close: usize,
-) -> Vec<AstObjectProperty> {
-    use crate::lexer::{Operator, Punctuation};
-    let mut entries = Vec::new();
-    let mut i = first;
-    while i < close {
-        if parser.tokens[i].kind == TokenKind::Punctuation(Punctuation::Comma) {
-            i += 1;
-            continue;
-        }
-        let name_span = parser.tokens[i].span;
-        i += 1;
-        let mut value_span = None;
-        if i < close && parser.tokens[i].kind == TokenKind::Operator(Operator::Eq) {
-            i += 1;
-            let value_start = i;
-            let mut depth: usize = 0;
-            while i < close {
-                let kind = &parser.tokens[i].kind;
-                if *kind == TokenKind::Punctuation(Punctuation::LParen) {
-                    depth += 1;
-                } else if *kind == TokenKind::Punctuation(Punctuation::RParen) {
-                    depth = depth.saturating_sub(1);
-                } else if depth == 0 && *kind == TokenKind::Punctuation(Punctuation::Comma) {
-                    break;
-                }
-                i += 1;
-            }
-            value_span = parser.tokens_span(value_start, i);
-        }
-        entries.push(AstObjectProperty {
-            name_span,
-            value_span,
-            properties: Vec::new(),
-            items: Vec::new(),
-        });
-    }
-    entries
-}
-
 /// Helper function to find the matching closing parenthesis starting from current index
 /// Returns the index of the closing paren, or end_idx if not found
 fn find_matching_paren(tokens: &[crate::lexer::Token], start_idx: usize, end_idx: usize) -> usize {
@@ -761,7 +714,8 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
                 {
                     tblproperties.extend(parser.property_list_entries(parser.idx + 1));
                 }
-                let _ = parser.advance();
+                // An `AS` in parentheses is a cast's, not the view's.
+                parser.idx = parser.next_at_statement_level(parser.idx);
             }
         }
     }
@@ -817,9 +771,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
                         | TokenKind::Eof
                         | TokenKind::Punctuation(crate::lexer::Punctuation::Semi) => break,
                         _ if t.lexeme(parser.source).eq_ignore_ascii_case("OPTIONS") => break,
-                        _ => {
-                            parser.advance();
-                        }
+                        _ => parser.idx = parser.next_at_statement_level(parser.idx),
                     }
                 }
                 let part_end = parser.tokens[parser.idx.saturating_sub(1)].span.end;
@@ -955,7 +907,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
                     {
                         tblproperties.extend(parser.property_list_entries(parser.idx + 1));
                     }
-                    parser.advance();
+                    parser.idx = parser.next_at_statement_level(parser.idx);
                 }
             }
         }
@@ -1327,7 +1279,6 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         with_options,
         options_span,
         query: query_result,
-        semicolon_token: None,
         tblproperties,
         // Materialized view extensions
         private_span,
@@ -2496,8 +2447,9 @@ fn parse_create_view_options(
                 )
             {
                 let close_idx = find_matching_paren(parser.tokens, idx + 2, end_idx);
-                with_options.extend(view_option_entries(parser, idx + 2, close_idx));
-                properties.extend(parser.property_list_entries(idx + 1));
+                let entries = parser.property_list_entries(idx + 1);
+                with_options.extend(entries.iter().map(AstObjectProperty::of_entry));
+                properties.extend(entries);
                 let end_tok_idx = close_idx.min(end_idx.saturating_sub(1));
                 with_options_span = Some(Span {
                     start,

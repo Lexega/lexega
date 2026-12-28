@@ -13,7 +13,7 @@ fn test_changes_default_timestamp() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES DEFAULT");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             assert_eq!(select.from.len(), 1, "Expected one table reference");
             let table_ref = &select.from[0];
 
@@ -39,7 +39,7 @@ fn test_changes_append_only_offset() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES APPEND_ONLY");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let changes = select.from[0]
                 .changes
                 .as_ref()
@@ -62,7 +62,7 @@ fn test_changes_statement() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES with STATEMENT");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let changes = select.from[0]
                 .changes
                 .as_ref()
@@ -84,7 +84,7 @@ fn test_changes_stream() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES with STREAM");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let changes = select.from[0]
                 .changes
                 .as_ref()
@@ -106,7 +106,7 @@ fn test_changes_before() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES with BEFORE");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let changes = select.from[0]
                 .changes
                 .as_ref()
@@ -132,7 +132,7 @@ fn test_changes_with_end_timestamp() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES with END TIMESTAMP");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let changes = select.from[0]
                 .changes
                 .as_ref()
@@ -156,7 +156,7 @@ fn test_changes_with_end_offset() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES with END OFFSET");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let changes = select.from[0]
                 .changes
                 .as_ref()
@@ -179,7 +179,7 @@ fn test_changes_with_end_statement() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES with END STATEMENT");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let changes = select.from[0]
                 .changes
                 .as_ref()
@@ -199,7 +199,7 @@ fn test_changes_with_alias() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES with alias");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let table_ref = &select.from[0];
 
             assert!(table_ref.changes.is_some(), "Expected CHANGES clause");
@@ -219,7 +219,7 @@ fn test_changes_with_where() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES with WHERE");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             assert!(select.from[0].changes.is_some(), "Expected CHANGES clause");
             assert!(select.where_clause.is_some(), "Expected WHERE clause");
         }
@@ -236,7 +236,7 @@ fn test_changes_timestamp_expression() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES with timestamp expression");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             assert!(select.from[0].changes.is_some(), "Expected CHANGES clause");
         }
         _ => panic!("Expected SELECT statement"),
@@ -252,7 +252,7 @@ fn test_changes_with_join() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES with JOIN");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             assert_eq!(select.from.len(), 1, "Expected one base table in FROM");
             let table_ref = &select.from[0];
 
@@ -283,7 +283,7 @@ fn test_changes_not_with_time_travel() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let table_ref = &select.from[0];
 
             // Should have CHANGES but not standalone time_travel
@@ -309,7 +309,7 @@ fn test_changes_in_cte() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES in CTE");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let with_clause = select.with_clause.as_ref().expect("Expected WITH clause");
             assert!(!with_clause.ctes.is_empty(), "Expected CTEs");
         }
@@ -327,7 +327,7 @@ fn test_changes_with_variable() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES with variables");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let changes = select.from[0]
                 .changes
                 .as_ref()
@@ -347,7 +347,7 @@ fn test_changes_docs_example_delta() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse docs example");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let changes = select.from[0]
                 .changes
                 .as_ref()
@@ -367,7 +367,7 @@ fn test_changes_docs_example_append_only() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse docs example");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let changes = select.from[0]
                 .changes
                 .as_ref()
@@ -388,7 +388,7 @@ fn test_changes_docs_example_with_end() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse docs example with END");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let changes = select.from[0]
                 .changes
                 .as_ref()
@@ -409,7 +409,7 @@ fn test_changes_at_stream() {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse CHANGES AT STREAM");
 
     match stmt {
-        ast::AstStmt::Select(select) => {
+        ast::AstStmt::Query(ast::AstQuery::Select(select)) => {
             let changes = select.from[0]
                 .changes
                 .as_ref()

@@ -93,7 +93,7 @@ impl<'src> LowerCtx<'src> {
     }
 
     /// Lower a standalone `VALUES (...), (...), ...` statement
-    /// ([`AstStmt::ValuesQuery`]) to [`RelPlan::Values`], optionally
+    /// ([`AstQuery::Values`]) to [`RelPlan::Values`], optionally
     /// wrapped in `Sort` (when ORDER BY is present) and `Limit` (when
     /// LIMIT / OFFSET / FETCH is present). Mirrors the row-lowering +
     /// post-projection wrapping pattern used by `lower_select`.
@@ -101,7 +101,10 @@ impl<'src> LowerCtx<'src> {
         &mut self,
         v: &crate::ast::AstValuesQuery,
     ) -> Result<RelPlan, LowerError> {
-        let plan = self.lower_values_query_body(v)?;
+        let plan = match v.with_clause.as_deref() {
+            Some(with) => self.under_with(with, v.span, |this| this.lower_values_query_body(v))?,
+            None => self.lower_values_query_body(v)?,
+        };
         self.wrap_outer_tail(plan, v.outer_tail.as_deref(), v.node_id)
     }
 
@@ -378,13 +381,9 @@ impl<'src> LowerCtx<'src> {
         &mut self,
         ct: &AstCreateTable,
     ) -> Result<RelPlan, LowerError> {
-        let temp = matches!(
-            ct.persistence,
-            Some(
-                crate::ast::AstTablePersistence::Temporary
-                    | crate::ast::AstTablePersistence::Volatile
-            )
-        );
+        let temp = ct
+            .persistence
+            .is_some_and(crate::ast::AstTablePersistence::is_temporary);
         let archive = match ct.variant {
             AstCreateTableVariant::FromArchive => ct.from_archive.as_ref(),
             AstCreateTableVariant::Plain
@@ -480,7 +479,9 @@ impl<'src> LowerCtx<'src> {
 
         let kind = CreateAsKind::Table {
             select_into: false,
-            transient: ct.persistence == Some(crate::ast::AstTablePersistence::Transient),
+            transient: ct
+                .persistence
+                .is_some_and(crate::ast::AstTablePersistence::is_transient),
             temp,
         };
 
@@ -874,7 +875,7 @@ impl<'src> LowerCtx<'src> {
             returning: None,
             returned_merges: Vec::new(),
             output: None,
-            target_hints: Vec::new(),
+            target_hints: Default::default(),
             node_id: load.node_id,
             span: load.span,
             hints: Vec::new(),

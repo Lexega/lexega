@@ -5,20 +5,26 @@
 //! each policy's body, and policy attachments.
 
 use super::*;
-use crate::ast::{AstExpr, AstLiteral};
+use crate::ast::{AstExpr, AstLiteral, AstWritten};
+use crate::context::node_metadata::IdentKey;
+use crate::dialect::CastOverLength;
 use crate::facts::algebra::AlgebraFacts;
 use crate::facts::catalog::CatalogTag;
 use crate::facts::ddl::{DdlAction, DdlFacts, DdlOptions};
-use crate::facts::expr::{BinaryOp, Expr, FuncCallExpr, ParameterKind};
+use crate::facts::expr::{
+    BinaryOp, BinaryOpExpr, CastExpr, Expr, FuncCallExpr, LogicalChainExpr, LogicalChainOp,
+    NamedArgument, NestedQueries, ParameterKind, ParameterRef, SubqueryExpr, SubqueryKind, UnaryOp,
+    UnaryOpExpr,
+};
 use crate::facts::identity::TextOrigin;
-use crate::facts::identity::{IdentName, ObjectKind, ObjectRef, TableRef, WrittenText};
-use crate::facts::literal::LiteralValue;
+use crate::facts::identity::{ColumnRef, IdentName, ObjectKind, ObjectRef, TableRef, WrittenText};
+use crate::facts::literal::{DataType, DataTypeKind, LiteralValue};
 use crate::facts::policy::{
     AggregationPolicyFacts, AuthenticationPolicyFacts, IpListEntry, JoinPolicyFacts,
     MaskTerminalFlow, MaskingPolicyFacts, NetworkPolicyFacts, PasswordPolicyComplexityClass,
     PasswordPolicyFacts, PasswordPolicyField, PolicyBodySemantics, PolicyCommentChange,
-    PolicyFacts, PolicyKind, PolicyPredicate, PolicyVariantFacts, ProjectionPolicyFacts,
-    RowAccessPolicyFacts, SessionPolicyFacts, SessionPolicyField,
+    PolicyDefaultResult, PolicyFacts, PolicyKind, PolicyPredicate, PolicyVariantFacts,
+    ProjectionPolicyFacts, RowAccessPolicyFacts, SessionPolicyFacts, SessionPolicyField,
 };
 use crate::facts::policy_attachment::{
     PolicyAttachmentFacts, PolicyAttachmentPrincipalKind, PolicyAttachmentTargetKind,
@@ -26,12 +32,16 @@ use crate::facts::policy_attachment::{
 };
 use crate::facts::script_context::ScriptContext;
 use crate::facts::statement::{StatementFacts, StatementKind};
+use crate::ir::catalog::{names_dialects_function_in, ArgumentEvaluation, ChosenArguments};
+use crate::ir::normalize::dialect_in_force;
 use crate::ir::policy_attachment_plan::{
     PolicyAttachmentPlan, PolicyAttachmentPrincipal as IrPolicyAttachmentPrincipal,
     PolicyAttachmentTarget as IrPolicyAttachmentTarget,
     PolicyAttachmentVerb as IrPolicyAttachmentVerb,
 };
-use crate::ir::span_extract::{literal_value_or_name, literal_value_or_text, string_literal_value};
+use crate::ir::span_extract::{
+    literal_value_or_name, literal_value_or_text, string_literal_text, string_literal_value,
+};
 use crate::ir::{
     AggregationPolicyShape, AuthenticationPolicyShape, MaskingPolicyShape, NetworkPolicyShape,
     PasswordPolicyFieldIr, PasswordPolicyShape, PgPolicyCommandIr, PgPolicyPermissivenessIr,
@@ -503,14 +513,14 @@ pub(super) fn project_policy_variant(
         PolicyPlanVariant::Authentication(shape) => {
             PolicyVariantFacts::Authentication(project_auth_shape(shape, source))
         }
-        PolicyPlanVariant::Aggregation(shape) => {
-            PolicyVariantFacts::Aggregation(project_aggregation_shape(shape))
-        }
-        PolicyPlanVariant::Projection(shape) => {
-            PolicyVariantFacts::Projection(project_projection_shape(shape))
-        }
+        PolicyPlanVariant::Aggregation(shape) => PolicyVariantFacts::Aggregation(
+            project_aggregation_shape(shape, plan.node_id, expressions),
+        ),
+        PolicyPlanVariant::Projection(shape) => PolicyVariantFacts::Projection(
+            project_projection_shape(shape, plan.node_id, expressions),
+        ),
         PolicyPlanVariant::JoinPolicy(shape) => {
-            PolicyVariantFacts::JoinPolicy(project_join_shape(shape))
+            PolicyVariantFacts::JoinPolicy(project_join_shape(shape, plan.node_id, expressions))
         }
         PolicyPlanVariant::Masking(shape) => {
             PolicyVariantFacts::Masking(project_masking_shape(shape, plan.node_id, expressions))
@@ -543,32 +553,98 @@ pub(super) fn project_policy_variant(
     }
 }
 
-pub(super) fn project_aggregation_shape(s: &AggregationPolicyShape) -> AggregationPolicyFacts {
+pub(super) fn project_aggregation_shape(
+    s: &AggregationPolicyShape,
+    node: crate::ast::NodeId,
+    expressions: &ExpressionReader<'_>,
+) -> AggregationPolicyFacts {
+    let results = constraint_results(s.body.as_deref(), node, expressions, |name, settings| {
+        if is_named(name, "NO_AGGREGATION_CONSTRAINT") {
+            Says::only(PolicyDefaultResult::Permits)
+        } else if is_named(name, "AGGREGATION_CONSTRAINT") {
+            Says {
+                group_size: group_size(written_setting(settings, "MIN_GROUP_SIZE")),
+                ..Says::only(PolicyDefaultResult::Restricts)
+            }
+        } else {
+            Says::only(PolicyDefaultResult::NotKnown)
+        }
+    });
     AggregationPolicyFacts {
         arguments: Vec::new(),
-        min_group_size: s.min_group_size,
-        has_no_aggregation_constraint: s.has_no_aggregation_constraint,
-        has_conditional_body: s.has_conditional_body,
+        min_group_size: results
+            .iter()
+            .filter_map(|result| result.says.group_size)
+            .min(),
+        default_result: default_result(&results),
+        has_no_aggregation_constraint: permits_by_default(&results),
+        has_conditional_body: is_conditional(&results),
         had_body_change: s.had_body_change,
     }
 }
 
-pub(super) fn project_projection_shape(s: &ProjectionPolicyShape) -> ProjectionPolicyFacts {
+pub(super) fn project_projection_shape(
+    s: &ProjectionPolicyShape,
+    node: crate::ast::NodeId,
+    expressions: &ExpressionReader<'_>,
+) -> ProjectionPolicyFacts {
+    let results = constraint_results(s.body.as_deref(), node, expressions, |name, settings| {
+        if !is_named(name, "PROJECTION_CONSTRAINT") {
+            return Says::only(PolicyDefaultResult::NotKnown);
+        }
+        let enforcement = match written_setting(settings, "ENFORCEMENT") {
+            WrittenValue::Text(text) => Some(!text.trim().eq_ignore_ascii_case("NONE")),
+            WrittenValue::Truth(_)
+            | WrittenValue::Whole(_)
+            | WrittenValue::Null
+            | WrittenValue::Another
+            | WrittenValue::NotKnown => None,
+        };
+        let allow = truth_setting(settings, "ALLOW");
+        let does = match (allow, enforcement) {
+            (Some(true), _) | (_, Some(false)) => PolicyDefaultResult::Permits,
+            (Some(false), Some(true) | None) => PolicyDefaultResult::Restricts,
+            (None, Some(true) | None) => PolicyDefaultResult::NotKnown,
+        };
+        Says {
+            allows: allow == Some(true),
+            enforces: enforcement == Some(true),
+            ..Says::only(does)
+        }
+    });
     ProjectionPolicyFacts {
         arguments: Vec::new(),
-        has_allow_list: s.has_allow_list,
-        has_enforcement_disabled: s.has_enforcement_disabled,
-        has_enforcement_enabled: s.has_enforcement_enabled,
-        has_conditional_body: s.has_conditional_body,
+        has_allow_list: results.iter().any(|result| result.says.allows),
+        default_result: default_result(&results),
+        has_enforcement_disabled: permits_by_default(&results),
+        has_enforcement_enabled: results.iter().any(|result| result.says.enforces),
+        has_conditional_body: is_conditional(&results),
         had_body_change: s.had_body_change,
     }
 }
 
-pub(super) fn project_join_shape(s: &crate::ir::JoinPolicyShape) -> JoinPolicyFacts {
+pub(super) fn project_join_shape(
+    s: &crate::ir::JoinPolicyShape,
+    node: crate::ast::NodeId,
+    expressions: &ExpressionReader<'_>,
+) -> JoinPolicyFacts {
+    let results = constraint_results(s.body.as_deref(), node, expressions, |name, settings| {
+        let required = is_named(name, "JOIN_CONSTRAINT")
+            .then(|| truth_setting(settings, "JOIN_REQUIRED"))
+            .flatten();
+        Says::only(match required {
+            Some(true) => PolicyDefaultResult::Restricts,
+            Some(false) => PolicyDefaultResult::Permits,
+            None => PolicyDefaultResult::NotKnown,
+        })
+    });
     JoinPolicyFacts {
-        has_join_required: s.has_join_required,
-        has_join_not_required: s.has_join_not_required,
-        has_conditional_body: s.has_conditional_body,
+        has_join_required: results
+            .iter()
+            .any(|result| result.says.does == PolicyDefaultResult::Restricts),
+        default_result: default_result(&results),
+        has_join_not_required: permits_by_default(&results),
+        has_conditional_body: is_conditional(&results),
         had_body_change: s.had_body_change,
     }
 }
@@ -598,15 +674,8 @@ pub(super) fn project_masking_shape(
         table: None,
     };
     let body = s.body.as_deref().map(|body| expressions.value(body, of));
-    let body_terminal_returns = body
-        .as_ref()
-        .map(project_terminal_returns)
-        .unwrap_or_default();
-    let arg_count = arguments.len() as u32;
-    let body_terminal_flows = body_terminal_returns
-        .iter()
-        .map(|t| classify_mask_terminal_flow(t, arg_count))
-        .collect();
+    let (body_terminal_returns, body_terminal_flows) =
+        returned_values(body.as_ref(), &arguments, expressions);
     MaskingPolicyFacts {
         arguments,
         exempt_other_policies: s.exempt_other_policies,
@@ -615,143 +684,6 @@ pub(super) fn project_masking_shape(
         body_terminal_flows,
         ..MaskingPolicyFacts::default()
     }
-}
-
-/// Classify a masking-body terminal return by its information flow from the
-/// policy's input arguments: `Identity { arg_position }` when the return is
-/// provably that argument's value unchanged, else `Altered`. RECOGNITION
-/// only — the no-op-masking verdict stays in YAML (`MASK-ALLOW-ALL`).
-pub(super) fn classify_mask_terminal_flow(expr: &Expr, arg_count: u32) -> MaskTerminalFlow {
-    for position in 0..arg_count {
-        if expr_is_identity_on(expr, position) {
-            return MaskTerminalFlow::Identity {
-                arg_position: position,
-            };
-        }
-    }
-    MaskTerminalFlow::Altered
-}
-
-/// `true` iff `expr` provably evaluates, for ALL inputs, to the value of the
-/// proc-argument at `position` unchanged. Recurses through information-
-/// preserving shapes so it composes (`SUBSTR(val || '', 1, LENGTH(val))`
-/// resolves to identity). Conservative: any shape not provably an identity
-/// (a hash, a partial slice, a constant) is not identity.
-pub(super) fn expr_is_identity_on(expr: &Expr, position: u32) -> bool {
-    if let Expr::Parameter { parameter } = expr {
-        return parameter.kind == ParameterKind::ProcArg && parameter.position == Some(position);
-    }
-    // A cast strips for the purposes of "what value flows" (mirrors the
-    // cast see-through already applied when collecting terminal returns).
-    if let Expr::Cast { cast } = expr {
-        return expr_is_identity_on(&cast.expr, position);
-    }
-    // `x || ''` / `'' || x`: concat with an empty-string literal yields x.
-    if let Expr::BinaryOp { binary_op } = expr {
-        if binary_op.op == BinaryOp::Concat {
-            return (is_empty_string_literal(&binary_op.right)
-                && expr_is_identity_on(&binary_op.left, position))
-                || (is_empty_string_literal(&binary_op.left)
-                    && expr_is_identity_on(&binary_op.right, position));
-        }
-        return false;
-    }
-    if let Expr::FuncCall { func_call } = expr {
-        return func_is_identity_on(func_call, position);
-    }
-    false
-}
-
-/// Identity recognition for the function-call wrappers a no-op mask reaches
-/// for. Names matched case-insensitively (the normalized form folds
-/// per-dialect).
-pub(super) fn func_is_identity_on(fc: &FuncCallExpr, position: u32) -> bool {
-    let fname = |n: &str| fc.name.normalized.eq_ignore_ascii_case(n);
-
-    // CONCAT(…): identity iff exactly one argument is identity-on-position
-    // and every other argument is an empty-string literal.
-    if fname("concat") {
-        let mut saw_identity = false;
-        for a in &fc.args {
-            if is_empty_string_literal(a) {
-                continue;
-            }
-            if !saw_identity && expr_is_identity_on(a, position) {
-                saw_identity = true;
-            } else {
-                return false;
-            }
-        }
-        return saw_identity;
-    }
-
-    // COALESCE/NVL/IFNULL/ISNULL(…): identity iff every argument is identity
-    // on the same position — the result is that input regardless of NULLs.
-    if fname("coalesce") || fname("nvl") || fname("ifnull") || fname("isnull") {
-        return !fc.args.is_empty() && fc.args.iter().all(|a| expr_is_identity_on(a, position));
-    }
-
-    // SUBSTR/SUBSTRING(x, 1) / SUBSTR(x, 1, LENGTH(x)): a full-length slice
-    // from position 1 returns x unchanged.
-    if fname("substr") || fname("substring") {
-        let Some(arg0) = fc.args.first() else {
-            return false;
-        };
-        if !expr_is_identity_on(arg0, position) {
-            return false;
-        }
-        if !matches!(fc.args.get(1), Some(e) if is_integer_literal(e, 1)) {
-            return false;
-        }
-        return match fc.args.len() {
-            2 => true,
-            3 => is_full_length_of(&fc.args[2], position),
-            _ => false,
-        };
-    }
-
-    false
-}
-
-/// `true` iff `expr` is a length builtin (`LENGTH`/`LEN`/`CHAR_LENGTH`/
-/// `CHARACTER_LENGTH`/`DATALENGTH`) over a single argument that is itself
-/// identity-on-`position` — i.e. it computes the full length of that input.
-pub(super) fn is_full_length_of(expr: &Expr, position: u32) -> bool {
-    let Expr::FuncCall { func_call } = expr else {
-        return false;
-    };
-    let is_len_builtin = [
-        "length",
-        "len",
-        "char_length",
-        "character_length",
-        "datalength",
-    ]
-    .iter()
-    .any(|f| func_call.name.normalized.eq_ignore_ascii_case(f));
-    is_len_builtin && func_call.args.len() == 1 && expr_is_identity_on(&func_call.args[0], position)
-}
-
-/// `true` iff `expr` is the literal empty string `''`.
-pub(super) fn is_empty_string_literal(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Literal {
-            literal: LiteralValue::String { value },
-            ..
-        } if value.is_empty()
-    )
-}
-
-/// `true` iff `expr` is the integer literal `n`.
-pub(super) fn is_integer_literal(expr: &Expr, n: i64) -> bool {
-    matches!(
-        expr,
-        Expr::Literal {
-            literal: LiteralValue::Integer { value },
-            ..
-        } if *value == n
-    )
 }
 
 pub(super) fn project_row_access_shape(
@@ -791,18 +723,15 @@ pub(super) fn project_row_access_shape(
         .body
         .as_deref()
         .map(|body| expressions.condition(body, of));
-    let body_terminal_returns = body
-        .as_ref()
-        .map(project_terminal_returns)
-        .unwrap_or_default();
+    let (body_terminal_returns, _) = returned_values(body.as_ref(), &arguments, expressions);
     let using_predicate = s
         .using
         .as_deref()
-        .map(|using| project_pg_policy_predicate(expressions.condition(using, of)));
+        .map(|using| project_pg_policy_predicate(expressions.condition(using, of), expressions));
     let check_predicate = s
         .check
         .as_deref()
-        .map(|check| project_pg_policy_predicate(expressions.condition(check, of)));
+        .map(|check| project_pg_policy_predicate(expressions.condition(check, of), expressions));
     let permissiveness = s.permissiveness.map(project_pg_permissiveness_to_facts);
     let command = s.command.map(project_pg_command_to_facts);
     let applies_to = s
@@ -825,8 +754,11 @@ pub(super) fn project_row_access_shape(
 }
 
 /// A `USING` or `WITH CHECK` whose condition is `body`.
-pub(super) fn project_pg_policy_predicate(body: Expr) -> PolicyPredicate {
-    let body_terminal_returns = project_terminal_returns(&body);
+pub(super) fn project_pg_policy_predicate(
+    body: Expr,
+    expressions: &ExpressionReader<'_>,
+) -> PolicyPredicate {
+    let (body_terminal_returns, _) = returned_values(Some(&body), &[], expressions);
     PolicyPredicate {
         body,
         // `body_semantics` is retained for schema compatibility but
@@ -863,38 +795,1042 @@ pub(super) fn project_pg_command_to_facts(
     }
 }
 
-/// Walk a public [`Expr`] tree and produce the set of expressions that
-/// every code path can yield as a final value. Transparent through
-/// `Cast` (every cast strips for the purposes of "what does this
-/// return"), and fans out the result of each `Case` branch and `else`.
-/// All other shapes are themselves a terminal return.
-pub(super) fn project_terminal_returns(expr: &Expr) -> Vec<Expr> {
-    let mut out = Vec::new();
-    collect_terminal_returns(expr, &mut out);
-    out
+// ---------------------------------------------------------------------------
+// The values a policy's body, or a function's, returns.
+// ---------------------------------------------------------------------------
+
+/// When a body returns a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReturnedWhen {
+    /// Where a condition of the body holds.
+    Condition,
+    /// Where none does: what everyone its conditions do not name receives.
+    Default,
+    /// By how the body's values compare, or which of them is NULL.
+    NotTold,
 }
 
-pub(super) fn collect_terminal_returns(expr: &Expr, out: &mut Vec<Expr>) {
-    match expr {
-        Expr::Cast { cast } => collect_terminal_returns(&cast.expr, out),
-        Expr::Case { case } => {
-            for b in &case.branches {
-                collect_terminal_returns(&b.result, out);
+impl ReturnedWhen {
+    /// Of a value returned `inner` within a value returned `self`.
+    fn then(self, inner: Self) -> Self {
+        match (self, inner) {
+            (Self::Condition, _) | (_, Self::Condition) => Self::Condition,
+            (Self::NotTold, _) | (_, Self::NotTold) => Self::NotTold,
+            (Self::Default, Self::Default) => Self::Default,
+        }
+    }
+
+    /// Whether only those a condition names receive the value.
+    fn needs_condition(self) -> bool {
+        match self {
+            Self::Condition => true,
+            Self::Default | Self::NotTold => false,
+        }
+    }
+}
+
+/// A value a body can return.
+#[derive(Debug, Clone)]
+pub(super) struct Returned<'e> {
+    /// `None`: NULL, which nothing in the body writes.
+    value: Option<&'e Expr>,
+    pub(super) when: ReturnedWhen,
+    /// The casts the value passes, the innermost last.
+    casts: Vec<&'e CastExpr>,
+    /// The parameter that is NULL wherever the value is returned.
+    null_parameter: Option<u32>,
+}
+
+impl<'e> Returned<'e> {
+    /// The value alone, as the facts list it.
+    fn expr(&self) -> Expr {
+        match self.value {
+            Some(value) => value.clone(),
+            // Which no literal writes.
+            None => Expr::Literal {
+                literal: LiteralValue::Null,
+                origin: TextOrigin::Plain,
+            },
+        }
+    }
+
+    /// The same place, giving `value` where `when` says.
+    fn giving(&self, value: Option<&'e Expr>, when: ReturnedWhen) -> Self {
+        Self {
+            value,
+            when: self.when.then(when),
+            ..self.clone()
+        }
+    }
+
+    fn null_where(mut self, parameter: Option<u32>) -> Self {
+        self.null_parameter = self.null_parameter.or(parameter);
+        self
+    }
+}
+
+/// What a value is beside the parameters of the body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// The parameter at this position, unchanged.
+    Parameter(u32),
+    /// Another value than any parameter: a constant, or what an operator or
+    /// a function of the database's own makes of one.
+    Other,
+    /// Not known: a user's function gives it, or a query of a table.
+    NotKnown,
+}
+
+/// Tells the values a body returns, and which are its parameters.
+pub(super) struct BodyReader<'r> {
+    pub(super) functions: &'r crate::ir::FunctionCatalog,
+    /// The queries the expressions read hold.
+    pub(super) nested: &'r NestedQueries,
+    pub(super) arguments: &'r [crate::facts::policy::PolicyArgument],
+    pub(super) cast_over_length: CastOverLength,
+}
+
+impl<'r> BodyReader<'r> {
+    /// Every value `body` can return, in the order written.
+    pub(super) fn returned<'e>(&'e self, body: &'e Expr) -> Vec<Returned<'e>> {
+        let mut out = Vec::new();
+        let at = Returned {
+            value: Some(body),
+            when: ReturnedWhen::Default,
+            casts: Vec::new(),
+            null_parameter: None,
+        };
+        self.collect(body, at, &mut out);
+        out
+    }
+
+    /// [`BodyReader::returned`] of `expr`, returned as `at` says.
+    fn collect<'e>(&'e self, expr: &'e Expr, at: Returned<'e>, out: &mut Vec<Returned<'e>>) {
+        match expr {
+            Expr::Cast { cast } => {
+                let mut at = at;
+                at.casts.push(cast);
+                self.collect(&cast.expr, at, out);
             }
-            match &case.else_branch {
-                Some(else_b) => collect_terminal_returns(else_b, out),
-                // `CASE WHEN … END` with no ELSE returns NULL on the
-                // fall-through path. Surface that as a terminal return
-                // so a rule predicating "every terminal is X" correctly
-                // sees the NULL as a counter-example.
-                // The NULL a CASE with no ELSE returns, which no literal writes.
-                None => out.push(Expr::Literal {
-                    literal: LiteralValue::Null,
-                    origin: TextOrigin::Plain,
-                }),
+            Expr::Case { case } => {
+                let mut rest = at;
+                for branch in &case.branches {
+                    // `CASE x WHEN y`: a comparison of the two.
+                    let condition = case.operand.is_none().then_some(&branch.condition);
+                    let Some(left) = self.collect_branch(condition, &branch.result, rest, out)
+                    else {
+                        return;
+                    };
+                    rest = left;
+                }
+                match &case.else_branch {
+                    Some(other) => self.collect(other, rest, out),
+                    None => out.push(rest.giving(None, ReturnedWhen::Default)),
+                }
+            }
+            Expr::FuncCall { func_call } => match self.evaluation(func_call) {
+                Some(evaluation) => self.collect_chosen(evaluation, expr, func_call, at, out),
+                None => out.push(at.giving(Some(expr), ReturnedWhen::Default)),
+            },
+            Expr::Subquery { subquery } => match self.one_value(subquery) {
+                Some(value) => self.collect(value, at, out),
+                None => out.push(at.giving(Some(expr), ReturnedWhen::Default)),
+            },
+            // A value of its own.
+            Expr::Column { .. }
+            | Expr::Literal { .. }
+            | Expr::BinaryOp { .. }
+            | Expr::LogicalChain { .. }
+            | Expr::OperatorChain { .. }
+            | Expr::UnaryOp { .. }
+            | Expr::Tuple { .. }
+            | Expr::InList { .. }
+            | Expr::QuantifiedCmp { .. }
+            | Expr::Star { .. }
+            | Expr::Collection { .. }
+            | Expr::OuterColumn { .. }
+            | Expr::Parameter { .. }
+            | Expr::Window { .. }
+            | Expr::FieldAccess { .. }
+            | Expr::IndexAccess { .. }
+            | Expr::SliceAccess { .. }
+            | Expr::FullTextSearch { .. }
+            | Expr::Opaque { .. } => out.push(at.giving(Some(expr), ReturnedWhen::Default)),
+        }
+    }
+
+    /// Adds what `result` returns where `condition` holds (`None`: one that
+    /// is not written as a condition), and gives where the values after it
+    /// stand: `None` where it always holds, so that none is reached.
+    fn collect_branch<'e>(
+        &'e self,
+        condition: Option<&'e Expr>,
+        result: &'e Expr,
+        rest: Returned<'e>,
+        out: &mut Vec<Returned<'e>>,
+    ) -> Option<Returned<'e>> {
+        match condition.and_then(written_truth) {
+            Some(true) => {
+                self.collect(result, rest, out);
+                None
+            }
+            Some(false) => Some(rest),
+            None => {
+                let null = |holds| condition.and_then(|condition| null_parameter(condition, holds));
+                let met = rest
+                    .giving(rest.value, ReturnedWhen::Condition)
+                    .null_where(null(true));
+                self.collect(result, met, out);
+                Some(rest.null_where(null(false)))
             }
         }
-        other => out.push(other.clone()),
+    }
+
+    /// Adds what `call`, written as `expr`, returns: a function whose value
+    /// is one of its arguments, as `evaluation` says.
+    fn collect_chosen<'e>(
+        &'e self,
+        evaluation: ArgumentEvaluation,
+        expr: &'e Expr,
+        call: &'e FuncCallExpr,
+        at: Returned<'e>,
+        out: &mut Vec<Returned<'e>>,
+    ) {
+        let leaf = |at: Returned<'e>| at.giving(Some(expr), ReturnedWhen::Default);
+        let not_told = |at: &Returned<'e>| at.giving(at.value, ReturnedWhen::NotTold);
+        let conditional = |at: &Returned<'e>| at.giving(at.value, ReturnedWhen::Condition);
+        match evaluation.chooses {
+            ChosenArguments::FirstNotNull => {
+                let mut reached: Vec<&Expr> = Vec::new();
+                for argument in call.args.iter().filter(|one| !is_null_literal(one)) {
+                    reached.push(argument);
+                    // No argument after it is reached.
+                    if is_literal(argument) {
+                        break;
+                    }
+                }
+                match reached.as_slice() {
+                    [] => out.push(at.giving(None, ReturnedWhen::Default)),
+                    [one] => self.collect(one, at, out),
+                    [_, _, ..] => {
+                        let mut each = not_told(&at);
+                        for argument in reached {
+                            self.collect(argument, each.clone(), out);
+                            each = each.null_where(written_parameter(argument));
+                        }
+                    }
+                }
+            }
+            ChosenArguments::ByValue => {
+                for argument in &call.args {
+                    self.collect(argument, not_told(&at), out);
+                }
+            }
+            ChosenArguments::ByCondition => match call.args.as_slice() {
+                [condition, result, other] => {
+                    if let Some(rest) = self.collect_branch(Some(condition), result, at, out) {
+                        self.collect(other, rest, out);
+                    }
+                }
+                [] | [_] | [_, _] | [_, _, _, _, ..] => out.push(leaf(at)),
+            },
+            ChosenArguments::ByNotNull => match call.args.as_slice() {
+                [tested, _, other] if is_null_literal(tested) => self.collect(other, at, out),
+                [tested, result, _] if is_literal(tested) => self.collect(result, at, out),
+                [tested, result, other] => {
+                    self.collect(result, conditional(&at), out);
+                    self.collect(other, at.null_where(written_parameter(tested)), out);
+                }
+                [] | [_] | [_, _] | [_, _, _, _, ..] => out.push(leaf(at)),
+            },
+            ChosenArguments::ByPlace => {
+                for argument in call.args.iter().skip(1) {
+                    self.collect(argument, conditional(&at), out);
+                }
+                out.push(at.giving(None, ReturnedWhen::Default));
+            }
+            ChosenArguments::FirstOrNull => {
+                for argument in call.args.iter().take(1) {
+                    self.collect(argument, not_told(&at), out);
+                }
+                out.push(at.giving(None, ReturnedWhen::NotTold));
+            }
+            ChosenArguments::Results => {
+                let arguments = call.args.iter().map(Some).collect();
+                let Some(mut results) = evaluation.chosen(arguments) else {
+                    return out.push(leaf(at));
+                };
+                // `DECODE(expr, search, result, …, default)`.
+                let default = match call.args.len().is_multiple_of(2) {
+                    true => results.pop(),
+                    false => None,
+                };
+                for result in results {
+                    self.collect(result, conditional(&at), out);
+                }
+                match default {
+                    Some(default) => self.collect(default, at, out),
+                    None => out.push(at.giving(None, ReturnedWhen::Default)),
+                }
+            }
+        }
+    }
+
+    /// How a call evaluates its arguments, where its value is one of them.
+    fn evaluation(&self, call: &FuncCallExpr) -> Option<ArgumentEvaluation> {
+        let by_position =
+            call.schema.is_none() && call.named_args.is_empty() && call.stages.is_empty();
+        let name = IdentKey::new_as(&call.name.raw, crate::dialect::NameKind::Routine);
+        self.functions
+            .evaluation(&name)
+            .filter(|evaluation| by_position && call.args.len() >= evaluation.least)
+    }
+
+    /// The value of a query that reads nothing: `(SELECT x)` is `x`.
+    fn one_value(&self, subquery: &SubqueryExpr) -> Option<&Expr> {
+        match subquery.kind {
+            SubqueryKind::Scalar => self.nested.one_value_of(subquery.inner_facts),
+            SubqueryKind::Exists
+            | SubqueryKind::NotExists
+            | SubqueryKind::InSubquery
+            | SubqueryKind::NotInSubquery
+            | SubqueryKind::Lateral
+            | SubqueryKind::Any
+            | SubqueryKind::All
+            | SubqueryKind::FunctionInput => None,
+        }
+    }
+
+    /// Whether `returned` is a parameter of the body, unchanged. Of a value
+    /// that is one parameter and is returned only where another is NULL, what
+    /// it is for the earlier: a mask's first is the column masked.
+    pub(super) fn flow(&self, returned: &Returned<'_>) -> MaskTerminalFlow {
+        let for_null = returned.null_parameter;
+        match (self.kept_value(returned), for_null) {
+            (Kept::Parameter(kept), Some(null)) if null < kept => {
+                MaskTerminalFlow::ForNull { arg_position: null }
+            }
+            (Kept::Parameter(arg_position), _) => MaskTerminalFlow::Identity { arg_position },
+            (Kept::Other | Kept::NotKnown, Some(arg_position)) => {
+                MaskTerminalFlow::ForNull { arg_position }
+            }
+            (Kept::Other, None) => MaskTerminalFlow::Altered,
+            (Kept::NotKnown, None) => MaskTerminalFlow::NotKnown,
+        }
+    }
+
+    fn kept_value(&self, returned: &Returned<'_>) -> Kept {
+        let value = returned
+            .value
+            .map_or(Kept::Other, |value| self.kept_leaf(value));
+        let inner_first = returned.casts.iter().rev();
+        inner_first.fold(value, |kept, cast| match kept {
+            Kept::Parameter(position) => self.kept_through(cast, position),
+            Kept::Other | Kept::NotKnown => kept,
+        })
+    }
+
+    /// What `expr`, a part of a value, is: that of the values it can give
+    /// where they are all alike.
+    fn kept(&self, expr: &Expr) -> Kept {
+        let returned = self.returned(expr);
+        let mut each = returned.iter().map(|one| self.kept_value(one));
+        let first = each.next().unwrap_or(Kept::NotKnown);
+        match each.all(|one| one == first) {
+            true => first,
+            false => Kept::NotKnown,
+        }
+    }
+
+    /// What a value [`BodyReader::returned`] gives is, before its casts.
+    fn kept_leaf(&self, value: &Expr) -> Kept {
+        match value {
+            Expr::Parameter { parameter } => match (parameter.kind, parameter.position) {
+                (ParameterKind::ProcArg, Some(position)) => Kept::Parameter(position),
+                (ParameterKind::ProcArg, None) => Kept::NotKnown,
+                (ParameterKind::Bind | ParameterKind::Variable | ParameterKind::SessionVar, _) => {
+                    Kept::Other
+                }
+            },
+            Expr::Literal { .. } => Kept::Other,
+            Expr::BinaryOp { binary_op } => match binary_op.op.joins_text() {
+                true => self.kept_joined([binary_op.left.as_ref(), binary_op.right.as_ref()]),
+                false => Kept::Other,
+            },
+            Expr::OperatorChain { operator_chain } => {
+                match operator_chain.operators.iter().all(BinaryOp::joins_text) {
+                    true => self.kept_joined(&operator_chain.operands),
+                    false => Kept::Other,
+                }
+            }
+            Expr::UnaryOp { unary_op } => match unary_op.op {
+                UnaryOp::Plus => self.kept(&unary_op.operand),
+                UnaryOp::Not
+                | UnaryOp::Negate
+                | UnaryOp::IsNull
+                | UnaryOp::IsNotNull
+                | UnaryOp::IsTrue
+                | UnaryOp::IsFalse
+                | UnaryOp::IsUnknown
+                | UnaryOp::IsNotUnknown => Kept::Other,
+                // The parent row's value.
+                UnaryOp::Prior => Kept::NotKnown,
+            },
+            Expr::FuncCall { func_call } => self.kept_call(func_call),
+            // True or false.
+            Expr::LogicalChain { .. }
+            | Expr::InList { .. }
+            | Expr::QuantifiedCmp { .. }
+            | Expr::FullTextSearch { .. } => Kept::Other,
+            // A part of a value, or values put together.
+            Expr::FieldAccess { .. }
+            | Expr::IndexAccess { .. }
+            | Expr::SliceAccess { .. }
+            | Expr::Tuple { .. }
+            | Expr::Collection { .. } => Kept::Other,
+            Expr::Subquery { subquery } => match subquery.kind {
+                SubqueryKind::Exists
+                | SubqueryKind::NotExists
+                | SubqueryKind::InSubquery
+                | SubqueryKind::NotInSubquery
+                | SubqueryKind::Any
+                | SubqueryKind::All => Kept::Other,
+                SubqueryKind::Scalar | SubqueryKind::Lateral | SubqueryKind::FunctionInput => {
+                    Kept::NotKnown
+                }
+            },
+            // A name that is no parameter the statement declares, a value of
+            // other rows, and text that is not read.
+            Expr::Column { .. }
+            | Expr::OuterColumn { .. }
+            | Expr::Star { .. }
+            | Expr::Window { .. }
+            | Expr::Opaque { .. } => Kept::NotKnown,
+            // Read as the values they give.
+            Expr::Case { .. } | Expr::Cast { .. } => Kept::NotKnown,
+        }
+    }
+
+    /// What `operands`, written one after another, are.
+    fn kept_joined<'e>(&self, operands: impl IntoIterator<Item = &'e Expr>) -> Kept {
+        let written: Vec<&Expr> = operands
+            .into_iter()
+            .filter(|operand| !is_empty_string_literal(operand))
+            .collect();
+        match written.as_slice() {
+            [] => Kept::Other,
+            [one] => self.kept(one),
+            [_, _, ..] if written.iter().any(|operand| is_literal(operand)) => Kept::Other,
+            [_, _, ..] => {
+                match written
+                    .iter()
+                    .all(|operand| self.kept(operand) == Kept::Other)
+                {
+                    true => Kept::Other,
+                    false => Kept::NotKnown,
+                }
+            }
+        }
+    }
+
+    /// What a call is that gives none of its arguments as they are, unless
+    /// it is written so that it does.
+    fn kept_call(&self, call: &FuncCallExpr) -> Kept {
+        let named = |names: &[&str]| {
+            call.schema.is_none()
+                && names
+                    .iter()
+                    .any(|name| call.name.normalized.eq_ignore_ascii_case(name))
+        };
+        if named(&["concat"]) {
+            return self.kept_joined(&call.args);
+        }
+        // A slice as long as the value.
+        if named(&["substr", "substring"]) {
+            if let [text, from, length @ ..] = call.args.as_slice() {
+                let kept = self.kept(text);
+                let whole = is_integer_literal(from, 1)
+                    && match length {
+                        [] => true,
+                        [length] => self.is_length_of(length, kept),
+                        [_, _, ..] => false,
+                    };
+                if whole {
+                    return kept;
+                }
+            }
+        }
+        if named(&["left", "right"]) {
+            if let [text, length] = call.args.as_slice() {
+                let kept = self.kept(text);
+                if self.is_length_of(length, kept) {
+                    return kept;
+                }
+            }
+        }
+        // The value as text, as a cast to text gives it.
+        if named(&["to_varchar", "to_char"]) {
+            if let [value] = call.args.as_slice() {
+                return self.kept(value);
+            }
+        }
+        let path = [IdentKey::new_as(
+            &call.name.raw,
+            crate::dialect::NameKind::Routine,
+        )];
+        let own = call.catalog_resolved
+            || (call.schema.is_none()
+                && names_dialects_function_in(&path, dialect_in_force().as_ref(), self.functions));
+        // A user's function given nothing gives no parameter back.
+        match own || (call.args.is_empty() && call.named_args.is_empty()) {
+            true => Kept::Other,
+            false => Kept::NotKnown,
+        }
+    }
+
+    /// Whether `expr` is the length of the parameter `of`.
+    fn is_length_of(&self, expr: &Expr, of: Kept) -> bool {
+        let call = match shape(expr) {
+            Shape::Call(call) => call,
+            Shape::Literal(_)
+            | Shape::Parameter(_)
+            | Shape::Column(_)
+            | Shape::Cast(_)
+            | Shape::Binary(_)
+            | Shape::Unary(_)
+            | Shape::Chain(_)
+            | Shape::Other => return false,
+        };
+        let measures = [
+            "length",
+            "len",
+            "char_length",
+            "character_length",
+            "datalength",
+        ]
+        .iter()
+        .any(|name| call.name.normalized.eq_ignore_ascii_case(name));
+        match (of, call.args.as_slice()) {
+            (Kept::Parameter(_), [text]) => measures && self.kept(text) == of,
+            (Kept::Parameter(_) | Kept::Other | Kept::NotKnown, _) => false,
+        }
+    }
+
+    /// What `cast` makes of the parameter at `position`.
+    fn kept_through(&self, cast: &CastExpr, position: u32) -> Kept {
+        let dialect = dialect_in_force();
+        let key = |of: &DataType| crate::routines::type_key(&of.raw, dialect.as_ref());
+        let from = usize::try_from(position)
+            .ok()
+            .and_then(|at| self.arguments.get(at))
+            .map(|argument| &argument.data_type);
+        let to = &cast.target_type;
+        let to_key = key(to);
+        let same = Kept::Parameter(position);
+        if from.is_some_and(|from| key(from) == to_key) {
+            return same;
+        }
+        let to_numbers = crate::routines::type_key_numbers(&to_key);
+        let from_numbers = from.and_then(|from| crate::routines::type_key_numbers(&key(from)));
+        match (from.map(type_family), type_family(to)) {
+            (from_family, TypeFamily::Text) => {
+                let to_length = to_numbers.as_deref().and_then(<[u64]>::first).copied();
+                let from_length = from_numbers.as_deref().and_then(<[u64]>::first).copied();
+                let holds_all = match (to_length, from_length) {
+                    (Some(u64::MAX), _) => true,
+                    (Some(to), Some(from)) => from_family == Some(TypeFamily::Text) && to >= from,
+                    (Some(_), None) | (None, _) => false,
+                };
+                match (self.cast_over_length, to_length) {
+                    _ if holds_all => same,
+                    (CastOverLength::Refused, _) => same,
+                    (CastOverLength::CutWithoutLengthToo, None) => Kept::NotKnown,
+                    (CastOverLength::Cut | CastOverLength::NotStated, None) => same,
+                    (CastOverLength::Cut | CastOverLength::CutWithoutLengthToo, Some(_)) => {
+                        Kept::Other
+                    }
+                    (CastOverLength::NotStated, Some(_)) => Kept::NotKnown,
+                }
+            }
+            // A number with fewer digits after the point is rounded; one with
+            // too many before it fails.
+            (Some(TypeFamily::Exact), TypeFamily::Exact) => {
+                match (from_numbers.as_deref(), to_numbers.as_deref()) {
+                    (Some([_, from]), Some([_, to])) if to >= from => same,
+                    (Some([_, _]), Some([_, _])) => Kept::Other,
+                    (_, _) => Kept::NotKnown,
+                }
+            }
+            (_, TypeFamily::Any) => same,
+            (_, TypeFamily::Exact | TypeFamily::Other) => Kept::NotKnown,
+        }
+    }
+}
+
+/// Every value `body` can return, and beside each whether it is one of
+/// `arguments`, its parameters, unchanged.
+pub(super) fn returned_values(
+    body: Option<&Expr>,
+    arguments: &[crate::facts::policy::PolicyArgument],
+    expressions: &ExpressionReader<'_>,
+) -> (Vec<Expr>, Vec<MaskTerminalFlow>) {
+    let Some(body) = body else {
+        return (Vec::new(), Vec::new());
+    };
+    expressions.with_body(arguments, |reader| {
+        reader
+            .returned(body)
+            .iter()
+            .map(|returned| (returned.expr(), reader.flow(returned)))
+            .unzip()
+    })
+}
+
+/// The types of a family hold the same values but for their size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypeFamily {
+    Text,
+    /// A number that is not rounded to a power of two.
+    Exact,
+    /// A value of any type.
+    Any,
+    /// One of its own.
+    Other,
+}
+
+fn type_family(of: &DataType) -> TypeFamily {
+    match &of.kind {
+        DataTypeKind::Char
+        | DataTypeKind::Varchar
+        | DataTypeKind::Text
+        | DataTypeKind::NChar
+        | DataTypeKind::NVarchar
+        | DataTypeKind::Clob => TypeFamily::Text,
+        DataTypeKind::TinyInt
+        | DataTypeKind::SmallInt
+        | DataTypeKind::Integer
+        | DataTypeKind::BigInt
+        | DataTypeKind::Numeric
+        | DataTypeKind::Decimal => TypeFamily::Exact,
+        DataTypeKind::Variant => TypeFamily::Any,
+        DataTypeKind::Boolean
+        | DataTypeKind::Real
+        | DataTypeKind::Double
+        | DataTypeKind::Binary
+        | DataTypeKind::Varbinary
+        | DataTypeKind::Blob
+        | DataTypeKind::Bytes
+        | DataTypeKind::Date
+        | DataTypeKind::Time
+        | DataTypeKind::Timestamp
+        | DataTypeKind::TimestampTz
+        | DataTypeKind::TimestampLtz
+        | DataTypeKind::TimestampNtz
+        | DataTypeKind::Interval
+        | DataTypeKind::Array
+        | DataTypeKind::Map
+        | DataTypeKind::Object
+        | DataTypeKind::Struct
+        | DataTypeKind::Json
+        | DataTypeKind::Jsonb
+        | DataTypeKind::Uuid
+        | DataTypeKind::Geography
+        | DataTypeKind::Geometry
+        | DataTypeKind::Vector
+        | DataTypeKind::Xml
+        | DataTypeKind::Inet
+        | DataTypeKind::Cidr
+        | DataTypeKind::MacAddr
+        | DataTypeKind::Other(_) => TypeFamily::Other,
+    }
+}
+
+/// An expression by the shapes a setting, a condition and a constraint are
+/// written in.
+enum Shape<'e> {
+    Literal(&'e LiteralValue),
+    Parameter(&'e ParameterRef),
+    Column(&'e ColumnRef),
+    Cast(&'e CastExpr),
+    Call(&'e FuncCallExpr),
+    Binary(&'e BinaryOpExpr),
+    Unary(&'e UnaryOpExpr),
+    Chain(&'e LogicalChainExpr),
+    /// Another.
+    Other,
+}
+
+fn shape(expr: &Expr) -> Shape<'_> {
+    match expr {
+        Expr::Literal { literal, .. } => Shape::Literal(literal),
+        Expr::Parameter { parameter } => Shape::Parameter(parameter),
+        Expr::Column { column } => Shape::Column(column),
+        Expr::Cast { cast } => Shape::Cast(cast),
+        Expr::FuncCall { func_call } => Shape::Call(func_call),
+        Expr::BinaryOp { binary_op } => Shape::Binary(binary_op),
+        Expr::UnaryOp { unary_op } => Shape::Unary(unary_op),
+        Expr::LogicalChain { logical_chain } => Shape::Chain(logical_chain),
+        Expr::OperatorChain { .. }
+        | Expr::Case { .. }
+        | Expr::Tuple { .. }
+        | Expr::InList { .. }
+        | Expr::Subquery { .. }
+        | Expr::QuantifiedCmp { .. }
+        | Expr::Star { .. }
+        | Expr::Collection { .. }
+        | Expr::OuterColumn { .. }
+        | Expr::Window { .. }
+        | Expr::FieldAccess { .. }
+        | Expr::IndexAccess { .. }
+        | Expr::SliceAccess { .. }
+        | Expr::FullTextSearch { .. }
+        | Expr::Opaque { .. } => Shape::Other,
+    }
+}
+
+/// What a setting or a condition written as a literal says.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WrittenValue<'e> {
+    Truth(bool),
+    Whole(i64),
+    Text(&'e str),
+    Null,
+    /// A literal of another type.
+    Another,
+    /// No literal.
+    NotKnown,
+}
+
+fn written_value(expr: &Expr) -> WrittenValue<'_> {
+    let literal = match shape(expr) {
+        Shape::Literal(literal) => literal,
+        Shape::Parameter(_)
+        | Shape::Column(_)
+        | Shape::Cast(_)
+        | Shape::Call(_)
+        | Shape::Binary(_)
+        | Shape::Unary(_)
+        | Shape::Chain(_)
+        | Shape::Other => return WrittenValue::NotKnown,
+    };
+    match literal {
+        LiteralValue::Bool { value } => WrittenValue::Truth(*value),
+        LiteralValue::Integer { value } => WrittenValue::Whole(*value),
+        LiteralValue::String { value } => WrittenValue::Text(value),
+        LiteralValue::Null => WrittenValue::Null,
+        LiteralValue::Default
+        | LiteralValue::Decimal { .. }
+        | LiteralValue::Float { .. }
+        | LiteralValue::Date { .. }
+        | LiteralValue::Time { .. }
+        | LiteralValue::Timestamp { .. }
+        | LiteralValue::Interval(_)
+        | LiteralValue::Bytes { .. }
+        | LiteralValue::Array { .. }
+        | LiteralValue::Object { .. }
+        | LiteralValue::Other { .. } => WrittenValue::Another,
+    }
+}
+
+/// Whether a condition written as a constant is met.
+fn written_truth(condition: &Expr) -> Option<bool> {
+    match written_value(condition) {
+        WrittenValue::Truth(met) => Some(met),
+        WrittenValue::Null => Some(false),
+        WrittenValue::Whole(_)
+        | WrittenValue::Text(_)
+        | WrittenValue::Another
+        | WrittenValue::NotKnown => None,
+    }
+}
+
+/// Whether `expr` is a literal that is not NULL.
+fn is_literal(expr: &Expr) -> bool {
+    match written_value(expr) {
+        WrittenValue::Truth(_)
+        | WrittenValue::Whole(_)
+        | WrittenValue::Text(_)
+        | WrittenValue::Another => true,
+        WrittenValue::Null | WrittenValue::NotKnown => false,
+    }
+}
+
+fn is_null_literal(expr: &Expr) -> bool {
+    written_value(expr) == WrittenValue::Null
+}
+
+/// `true` iff `expr` is the literal empty string `''`.
+fn is_empty_string_literal(expr: &Expr) -> bool {
+    written_value(expr) == WrittenValue::Text("")
+}
+
+/// `true` iff `expr` is the integer literal `n`.
+fn is_integer_literal(expr: &Expr, n: i64) -> bool {
+    written_value(expr) == WrittenValue::Whole(n)
+}
+
+/// The parameter `expr` names, or casts: NULL where the parameter is, and
+/// nowhere else.
+fn written_parameter(expr: &Expr) -> Option<u32> {
+    match shape(expr) {
+        Shape::Parameter(parameter) => match parameter.kind {
+            ParameterKind::ProcArg => parameter.position,
+            ParameterKind::Bind | ParameterKind::Variable | ParameterKind::SessionVar => None,
+        },
+        Shape::Cast(cast) => match cast.cast_kind.null_on_failure() {
+            true => None,
+            false => written_parameter(&cast.expr),
+        },
+        Shape::Literal(_)
+        | Shape::Column(_)
+        | Shape::Call(_)
+        | Shape::Binary(_)
+        | Shape::Unary(_)
+        | Shape::Chain(_)
+        | Shape::Other => None,
+    }
+}
+
+/// The parameter that is NULL wherever `condition` is met, by `met`, or is
+/// not.
+fn null_parameter(condition: &Expr, met: bool) -> Option<u32> {
+    match shape(condition) {
+        Shape::Unary(unary) => match unary.op {
+            UnaryOp::IsNull => met.then(|| written_parameter(&unary.operand)).flatten(),
+            UnaryOp::IsNotNull => (!met).then(|| written_parameter(&unary.operand)).flatten(),
+            // `NOT x` that is not met can be NULL, as `x` is.
+            UnaryOp::Not => (met || is_never_null(&unary.operand))
+                .then(|| null_parameter(&unary.operand, !met))
+                .flatten(),
+            UnaryOp::Negate
+            | UnaryOp::Plus
+            | UnaryOp::IsTrue
+            | UnaryOp::IsFalse
+            | UnaryOp::IsUnknown
+            | UnaryOp::IsNotUnknown
+            | UnaryOp::Prior => None,
+        },
+        // Every operand of an `AND` that is met is, and none of an `OR` that
+        // is not.
+        Shape::Chain(chain) => {
+            let each = match chain.op {
+                LogicalChainOp::And => met,
+                LogicalChainOp::Or => !met,
+            };
+            each.then(|| {
+                let mut operands = chain.operands.iter();
+                operands.find_map(|operand| null_parameter(operand, met))
+            })
+            .flatten()
+        }
+        Shape::Literal(_)
+        | Shape::Parameter(_)
+        | Shape::Column(_)
+        | Shape::Cast(_)
+        | Shape::Call(_)
+        | Shape::Binary(_)
+        | Shape::Other => None,
+    }
+}
+
+/// Whether a condition is true or false whatever its values are.
+fn is_never_null(condition: &Expr) -> bool {
+    match shape(condition) {
+        Shape::Unary(unary) => match unary.op {
+            UnaryOp::IsNull
+            | UnaryOp::IsNotNull
+            | UnaryOp::IsTrue
+            | UnaryOp::IsFalse
+            | UnaryOp::IsUnknown
+            | UnaryOp::IsNotUnknown => true,
+            UnaryOp::Not => is_never_null(&unary.operand),
+            UnaryOp::Negate | UnaryOp::Plus | UnaryOp::Prior => false,
+        },
+        Shape::Chain(chain) => chain.operands.iter().all(is_never_null),
+        Shape::Literal(_)
+        | Shape::Parameter(_)
+        | Shape::Column(_)
+        | Shape::Cast(_)
+        | Shape::Call(_)
+        | Shape::Binary(_)
+        | Shape::Other => false,
+    }
+}
+
+/// What a value of an aggregation, projection or join policy's body writes.
+enum WrittenConstraint<'e> {
+    /// `AGGREGATION_CONSTRAINT(MIN_GROUP_SIZE => 5)`, and a name alone.
+    Call {
+        name: &'e IdentName,
+        settings: &'e [NamedArgument],
+    },
+    /// `MIN_GROUP_SIZE = 5`.
+    GroupSize(&'e Expr),
+    Null,
+    /// Another expression.
+    NotKnown,
+}
+
+fn written_constraint<'e>(returned: &Returned<'e>) -> WrittenConstraint<'e> {
+    let Some(value) = returned.value else {
+        return WrittenConstraint::Null;
+    };
+    match shape(value) {
+        Shape::Call(call) => WrittenConstraint::Call {
+            name: &call.name,
+            settings: &call.named_args,
+        },
+        Shape::Column(column) => WrittenConstraint::Call {
+            name: &column.name,
+            settings: &[],
+        },
+        // Only `=` writes a setting.
+        Shape::Binary(binary) => match shape(&binary.left) {
+            Shape::Column(column)
+                if binary.op == BinaryOp::Eq && is_named(&column.name, "MIN_GROUP_SIZE") =>
+            {
+                WrittenConstraint::GroupSize(&binary.right)
+            }
+            Shape::Column(_)
+            | Shape::Literal(_)
+            | Shape::Parameter(_)
+            | Shape::Cast(_)
+            | Shape::Call(_)
+            | Shape::Binary(_)
+            | Shape::Unary(_)
+            | Shape::Chain(_)
+            | Shape::Other => WrittenConstraint::NotKnown,
+        },
+        Shape::Literal(_) if is_null_literal(value) => WrittenConstraint::Null,
+        Shape::Literal(_)
+        | Shape::Parameter(_)
+        | Shape::Cast(_)
+        | Shape::Unary(_)
+        | Shape::Chain(_)
+        | Shape::Other => WrittenConstraint::NotKnown,
+    }
+}
+
+fn is_named(name: &IdentName, word: &str) -> bool {
+    name.normalized.eq_ignore_ascii_case(word)
+}
+
+/// What the setting `name` of a constraint is written as.
+fn written_setting<'e>(settings: &'e [NamedArgument], name: &str) -> WrittenValue<'e> {
+    settings
+        .iter()
+        .find(|setting| is_named(&setting.name, name))
+        .map_or(WrittenValue::NotKnown, |setting| {
+            written_value(&setting.value)
+        })
+}
+
+/// A value a constraint policy's body can return.
+struct ConstraintResult {
+    when: ReturnedWhen,
+    says: Says,
+}
+
+/// What a value of a constraint policy's body says.
+struct Says {
+    does: PolicyDefaultResult,
+    /// `MIN_GROUP_SIZE`.
+    group_size: Option<u32>,
+    /// `ALLOW => TRUE`.
+    allows: bool,
+    /// An `ENFORCEMENT` other than `NONE`.
+    enforces: bool,
+}
+
+impl Says {
+    fn only(does: PolicyDefaultResult) -> Self {
+        Self {
+            does,
+            group_size: None,
+            allows: false,
+            enforces: false,
+        }
+    }
+}
+
+/// What the default result of a body giving `results` does; `None` where the
+/// statement gives no body.
+fn default_result(results: &[ConstraintResult]) -> Option<PolicyDefaultResult> {
+    let mut defaults = results
+        .iter()
+        .filter(|result| !result.when.needs_condition())
+        .map(|result| result.says.does);
+    let first = defaults.next()?;
+    Some(match defaults.all(|one| one == first) {
+        true => first,
+        false => PolicyDefaultResult::NotKnown,
+    })
+}
+
+/// Whether the default result is no constraint, or NULL.
+fn permits_by_default(results: &[ConstraintResult]) -> bool {
+    match default_result(results) {
+        Some(PolicyDefaultResult::Permits | PolicyDefaultResult::IsNull) => true,
+        Some(PolicyDefaultResult::Restricts | PolicyDefaultResult::NotKnown) | None => false,
+    }
+}
+
+fn is_conditional(results: &[ConstraintResult]) -> bool {
+    results.iter().any(|result| result.when.needs_condition())
+}
+
+/// Whether the setting `name` is written `TRUE` or `FALSE`.
+fn truth_setting(settings: &[NamedArgument], name: &str) -> Option<bool> {
+    match written_setting(settings, name) {
+        WrittenValue::Truth(truth) => Some(truth),
+        WrittenValue::Whole(_)
+        | WrittenValue::Text(_)
+        | WrittenValue::Null
+        | WrittenValue::Another
+        | WrittenValue::NotKnown => None,
+    }
+}
+
+/// What each value of `body`, a constraint policy's, says: `of_call` reads
+/// the call of a constraint function, by its name and its settings.
+fn constraint_results(
+    body: Option<&AstExpr>,
+    node: crate::ast::NodeId,
+    expressions: &ExpressionReader<'_>,
+    of_call: impl Fn(&IdentName, &[NamedArgument]) -> Says,
+) -> Vec<ConstraintResult> {
+    let Some(body) = body else {
+        return Vec::new();
+    };
+    let body = expressions.value(body, Of::statement(node));
+    expressions.with_body(&[], |reader| {
+        reader
+            .returned(&body)
+            .iter()
+            .map(|returned| ConstraintResult {
+                when: returned.when,
+                says: match written_constraint(returned) {
+                    WrittenConstraint::Call { name, settings } => of_call(name, settings),
+                    WrittenConstraint::GroupSize(size) => Says {
+                        group_size: group_size(written_value(size)),
+                        ..Says::only(PolicyDefaultResult::Restricts)
+                    },
+                    WrittenConstraint::Null => Says::only(PolicyDefaultResult::IsNull),
+                    WrittenConstraint::NotKnown => Says::only(PolicyDefaultResult::NotKnown),
+                },
+            })
+            .collect()
+    })
+}
+
+fn group_size(written: WrittenValue<'_>) -> Option<u32> {
+    match written {
+        WrittenValue::Whole(size) => u32::try_from(size).ok(),
+        WrittenValue::Truth(_)
+        | WrittenValue::Text(_)
+        | WrittenValue::Null
+        | WrittenValue::Another
+        | WrittenValue::NotKnown => None,
     }
 }
 
@@ -1121,27 +2057,20 @@ pub(crate) fn value_shape(
     Option<f64>,
 ) {
     use crate::facts::ddl::ValueKind;
-    match expr {
-        AstExpr::Literal {
-            literal: AstLiteral::String { span },
-            ..
-        } => {
-            let raw = source
-                .get(span.start as usize..span.end as usize)
-                .unwrap_or("");
-            (
-                ValueKind::StringLiteral,
-                Some(crate::facts::identity::WrittenText::at(
-                    literal_value_or_text(raw).to_ascii_lowercase(),
-                    *span,
-                )),
-                None,
-            )
+    let literal = match expr.written() {
+        Some(AstWritten::Literal(literal)) => literal,
+        Some(AstWritten::Name(_) | AstWritten::Variable) => {
+            return (ValueKind::Variable, None, None)
         }
-        AstExpr::Literal {
-            literal: AstLiteral::Number { span },
-            ..
-        } => (
+        None => return (ValueKind::Other, None, None),
+    };
+    match literal {
+        AstLiteral::String { .. } | AstLiteral::Adjacent { .. } => {
+            let text = string_literal_text(literal, source)
+                .map(|text| WrittenText::at(text.to_ascii_lowercase(), literal.span()));
+            (ValueKind::StringLiteral, text, None)
+        }
+        AstLiteral::Number { span } => (
             ValueKind::Number,
             None,
             source
@@ -1149,16 +2078,13 @@ pub(crate) fn value_shape(
                 .and_then(|raw| raw.trim().parse::<f64>().ok())
                 .filter(|number| number.is_finite()),
         ),
-        AstExpr::Literal {
-            literal: AstLiteral::Money { .. },
-            ..
-        } => (ValueKind::Number, None, None),
-        AstExpr::Literal {
-            literal: AstLiteral::Null { .. },
-            ..
-        } => (ValueKind::Null, None, None),
-        AstExpr::Ident { .. } | AstExpr::Placeholder { .. } => (ValueKind::Variable, None, None),
-        _ => (ValueKind::Other, None, None),
+        AstLiteral::Money { .. } => (ValueKind::Number, None, None),
+        AstLiteral::Null { .. } => (ValueKind::Null, None, None),
+        // A text that is not all written, a truth value and a length of time
+        // are none of the kinds.
+        AstLiteral::StringWithJinja { .. }
+        | AstLiteral::Boolean { .. }
+        | AstLiteral::Interval { .. } => (ValueKind::Other, None, None),
     }
 }
 

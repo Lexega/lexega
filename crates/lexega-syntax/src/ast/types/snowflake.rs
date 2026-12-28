@@ -309,6 +309,28 @@ pub enum AstAlterTaskActionKind {
     Unknown { text: UnreadText },
 }
 
+impl AstAlterTaskActionKind {
+    /// The condition it gives, where that is read.
+    pub fn condition(&self) -> Option<&AstExpr> {
+        match self {
+            Self::ModifyWhen { condition, .. } => condition.as_deref().ok(),
+            Self::Resume { .. }
+            | Self::Suspend { .. }
+            | Self::AddAfter { .. }
+            | Self::RemoveAfter { .. }
+            | Self::Set { .. }
+            | Self::SetTag { .. }
+            | Self::SetFinalize { .. }
+            | Self::Unset { .. }
+            | Self::UnsetTag { .. }
+            | Self::UnsetFinalize { .. }
+            | Self::ModifyAs { .. }
+            | Self::RemoveWhen { .. }
+            | Self::Unknown { .. } => None,
+        }
+    }
+}
+
 // ============================================================================
 // END ALTER TASK
 // ============================================================================
@@ -1000,6 +1022,15 @@ pub enum AstUnloadSource {
     /// `FROM (<query>)` or `UNLOAD ('<query>')` — the query's projected
     /// columns are unloaded.
     Subquery(Box<AstStmt>),
+}
+
+impl AstUnloadSource {
+    /// The query whose rows are unloaded.
+    pub fn query(&self) -> &AstStmt {
+        match self {
+            Self::Table { query, .. } | Self::Subquery(query) => query,
+        }
+    }
 }
 
 /// The columns a `COPY INTO <table>` writes and what it reads.

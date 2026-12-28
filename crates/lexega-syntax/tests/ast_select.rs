@@ -3,7 +3,7 @@
 
 use lexega_syntax::ast::{
     AstColumnRef, AstFrameBoundKind, AstGroupByVariant, AstJoinKind, AstLiteral, AstProjectionKind,
-    AstSelectItem, AstSetBranch, AstSetModifier, AstSetOpKind, AstSetQuantifier, AstStmt,
+    AstQuery, AstSelectItem, AstSetBranch, AstSetModifier, AstSetOpKind, AstSetQuantifier, AstStmt,
     AstWindowFrameKind, ProjectionItemKind,
 };
 use lexega_syntax::syntax::SyntaxArena;
@@ -47,7 +47,7 @@ fn ast_select_where_exists_subquery() {
             assert!(!negated, "EXISTS without NOT should have negated=false");
             // EXISTS syntax validation moved to syntax layer
             // Inner subquery should be a simple SELECT 1 FROM t2.
-            if let AstStmt::Select(select) = &**subquery {
+            if let AstStmt::Query(AstQuery::Select(select)) = &**subquery {
                 assert_eq!(select.from.len(), 1);
             } else {
                 panic!("expected SELECT statement in EXISTS subquery");
@@ -76,7 +76,7 @@ fn ast_select_where_not_exists_subquery() {
         } => {
             assert!(*negated, "NOT EXISTS should have negated=true");
             // NOT EXISTS syntax validation moved to syntax layer
-            if let AstStmt::Select(select) = &**subquery {
+            if let AstStmt::Query(AstQuery::Select(select)) = &**subquery {
                 assert_eq!(select.from.len(), 1);
             } else {
                 panic!("expected SELECT statement in NOT EXISTS subquery");
@@ -90,7 +90,7 @@ fn ast_select_where_not_exists_subquery() {
 fn ast_select_qualify_with_case_expression() {
     let src = "SELECT a FROM t QUALIFY a = 1";
     let script = parse_sql(src).expect("Failed to parse");
-    let ast = if let AstStmt::Select(select) = &script.stmts[0] {
+    let ast = if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
         select
     } else {
         panic!("Expected SELECT statement");
@@ -141,7 +141,7 @@ fn ast_select_qualify_with_case_expression() {
 fn ast_select_qualify_with_window_predicate() {
     let src = "SELECT ROW_NUMBER() OVER (PARTITION BY dept ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn FROM t QUALIFY ROW_NUMBER() OVER (PARTITION BY dept ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) = 1";
     let script = parse_sql(src).expect("Failed to parse");
-    let ast = if let AstStmt::Select(select) = &script.stmts[0] {
+    let ast = if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
         select
     } else {
         panic!("Expected SELECT statement");
@@ -182,7 +182,7 @@ fn ast_select_qualify_with_window_predicate() {
 fn ast_select_qualify_with_alias_predicate() {
     let src = "SELECT ROW_NUMBER() OVER (PARTITION BY dept ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn FROM t QUALIFY rn = 1";
     let script = parse_sql(src).expect("Failed to parse");
-    let ast = if let AstStmt::Select(select) = &script.stmts[0] {
+    let ast = if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
         select
     } else {
         panic!("Expected SELECT statement");
@@ -405,7 +405,7 @@ fn ast_select_where_with_case_expression() {
 fn ast_select_where_logical_and_or_not() {
     let src = "SELECT 1 FROM t WHERE NOT (col = 1) AND col > 0 OR col < 0";
     let script = parse_sql(src).expect("parse script");
-    let ast = if let AstStmt::Select(select) = &script.stmts[0] {
+    let ast = if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
         select
     } else {
         panic!("Expected SELECT statement");
@@ -645,7 +645,7 @@ fn ast_select_where_in_subquery_predicate() {
             }
 
             // Subquery should be a simple SELECT x FROM t2
-            if let AstStmt::Select(select) = &**subquery {
+            if let AstStmt::Query(AstQuery::Select(select)) = &**subquery {
                 assert_eq!(select.from.len(), 1);
             } else {
                 panic!("expected SELECT statement in IN subquery");
@@ -694,7 +694,7 @@ fn ast_select_where_not_in_subquery_predicate() {
                 _ => panic!("expected identifier 'col' on left side of NOT IN(subquery)"),
             }
 
-            if let AstStmt::Select(select) = &**subquery {
+            if let AstStmt::Query(AstQuery::Select(select)) = &**subquery {
                 assert_eq!(select.from.len(), 1);
             } else {
                 panic!("expected SELECT statement in NOT IN subquery");
@@ -1147,7 +1147,7 @@ fn ast_select_from_simple_subquery() {
     // Subquery should be attached and have projection `1 AS x`
     let sub = tbl.source.subquery().expect("expected subquery AST");
     let sub_select = match sub {
-        AstStmt::Select(sel) => sel,
+        AstStmt::Query(AstQuery::Select(sel)) => sel,
         _ => panic!("expected subquery to be a SELECT statement"),
     };
     match &sub_select.projection.kind {
@@ -1179,7 +1179,7 @@ fn ast_select_from_simple_subquery() {
 fn ast_select_where_binary_comparison() {
     let src = "SELECT TOP 5 col FROM t WHERE col = 10 AND col != 20 AND col <> 30 AND col < 40 AND col <= 50 AND col > 60 AND col >= 70";
     let script = parse_sql(src).expect("parse script");
-    let ast = if let AstStmt::Select(select) = &script.stmts[0] {
+    let ast = if let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] {
         select
     } else {
         panic!("Expected SELECT statement");
@@ -1782,13 +1782,13 @@ fn ast_set_select_union_basic() {
 
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
-        AstStmt::SetSelect(set) => {
+        AstStmt::Query(AstQuery::Set(set)) => {
             assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
             assert!(matches!(set.rest[0].modifier, AstSetModifier::None));
 
             // Left SELECT: SELECT 1
             let left_sel = match &*set.first {
-                AstStmt::Select(sel) => sel,
+                AstQuery::Select(sel) => sel,
                 _ => panic!("expected left operand to be SELECT"),
             };
             assert!(left_sel.from.is_empty());
@@ -1811,7 +1811,7 @@ fn ast_set_select_union_basic() {
 
             // Right SELECT: SELECT 2
             let right_sel = match &set.rest[0].query {
-                AstStmt::Select(sel) => sel,
+                AstQuery::Select(sel) => sel,
                 _ => panic!("expected right operand to be SELECT"),
             };
             assert!(right_sel.from.is_empty());
@@ -1832,7 +1832,7 @@ fn ast_set_select_union_basic() {
                 _ => panic!("expected columns projection in right SELECT"),
             }
         }
-        _ => panic!("expected AstStmt::SetSelect for UNION"),
+        _ => panic!("expected AstQuery::Set for UNION"),
     }
 }
 
@@ -1843,13 +1843,13 @@ fn ast_set_select_union_all_basic() {
 
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
-        AstStmt::SetSelect(set) => {
+        AstStmt::Query(AstQuery::Set(set)) => {
             assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
             assert!(matches!(set.rest[0].modifier, AstSetModifier::All));
 
             // Left SELECT: SELECT 1
             let left_sel = match &*set.first {
-                AstStmt::Select(sel) => sel,
+                AstQuery::Select(sel) => sel,
                 _ => panic!("expected left operand to be SELECT"),
             };
             assert!(left_sel.from.is_empty());
@@ -1872,7 +1872,7 @@ fn ast_set_select_union_all_basic() {
 
             // Right SELECT: SELECT 2
             let right_sel = match &set.rest[0].query {
-                AstStmt::Select(sel) => sel,
+                AstQuery::Select(sel) => sel,
                 _ => panic!("expected right operand to be SELECT"),
             };
             assert!(right_sel.from.is_empty());
@@ -1893,7 +1893,7 @@ fn ast_set_select_union_all_basic() {
                 _ => panic!("expected columns projection in right SELECT"),
             }
         }
-        _ => panic!("expected AstStmt::SetSelect for UNION ALL"),
+        _ => panic!("expected AstQuery::Set for UNION ALL"),
     }
 }
 
@@ -1904,7 +1904,7 @@ fn ast_set_select_union_chain_basic() {
 
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
-        AstStmt::SetSelect(outer) => {
+        AstStmt::Query(AstQuery::Set(outer)) => {
             // SELECT 1, then UNION SELECT 2, then UNION SELECT 3
             assert_eq!(outer.rest.len(), 2);
             assert!(matches!(outer.rest[1].op, AstSetOpKind::Union));
@@ -1912,7 +1912,7 @@ fn ast_set_select_union_chain_basic() {
 
             // The last query: SELECT 3
             let right_sel = match &outer.rest[1].query {
-                AstStmt::Select(sel) => sel,
+                AstQuery::Select(sel) => sel,
                 _ => panic!("expected right operand of outer to be SELECT"),
             };
             assert!(right_sel.from.is_empty());
@@ -1937,11 +1937,11 @@ fn ast_set_select_union_chain_basic() {
             assert!(matches!(outer.rest[0].op, AstSetOpKind::Union));
             assert!(matches!(outer.rest[0].modifier, AstSetModifier::None));
             let inner_left_sel = match &*outer.first {
-                AstStmt::Select(sel) => sel,
+                AstQuery::Select(sel) => sel,
                 _ => panic!("expected inner left to be SELECT"),
             };
             let inner_right_sel = match &outer.rest[0].query {
-                AstStmt::Select(sel) => sel,
+                AstQuery::Select(sel) => sel,
                 _ => panic!("expected inner right to be SELECT"),
             };
 
@@ -1983,7 +1983,7 @@ fn ast_set_select_union_chain_basic() {
                 _ => panic!("expected columns projection in middle SELECT"),
             }
         }
-        _ => panic!("expected AstStmt::SetSelect for chained UNION"),
+        _ => panic!("expected AstQuery::Set for chained UNION"),
     }
 }
 
@@ -2268,13 +2268,13 @@ fn ast_set_select_intersect_basic() {
 
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
-        AstStmt::SetSelect(set) => {
+        AstStmt::Query(AstQuery::Set(set)) => {
             assert!(matches!(set.rest[0].op, AstSetOpKind::Intersect));
             assert!(matches!(set.rest[0].modifier, AstSetModifier::None));
 
             // Left SELECT: SELECT 1
             let left_sel = match &*set.first {
-                AstStmt::Select(sel) => sel,
+                AstQuery::Select(sel) => sel,
                 _ => panic!("expected left operand to be SELECT"),
             };
             assert!(left_sel.from.is_empty());
@@ -2297,7 +2297,7 @@ fn ast_set_select_intersect_basic() {
 
             // Right SELECT: SELECT 1
             let right_sel = match &set.rest[0].query {
-                AstStmt::Select(sel) => sel,
+                AstQuery::Select(sel) => sel,
                 _ => panic!("expected right operand to be SELECT"),
             };
             assert!(right_sel.from.is_empty());
@@ -2318,7 +2318,7 @@ fn ast_set_select_intersect_basic() {
                 _ => panic!("expected columns projection in right SELECT"),
             }
         }
-        _ => panic!("expected AstStmt::SetSelect for INTERSECT"),
+        _ => panic!("expected AstQuery::Set for INTERSECT"),
     }
 }
 
@@ -2329,13 +2329,13 @@ fn ast_set_select_except_basic() {
 
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
-        AstStmt::SetSelect(set) => {
+        AstStmt::Query(AstQuery::Set(set)) => {
             assert!(matches!(set.rest[0].op, AstSetOpKind::Except));
             assert!(matches!(set.rest[0].modifier, AstSetModifier::None));
 
             // Left SELECT: SELECT 1
             let left_sel = match &*set.first {
-                AstStmt::Select(sel) => sel,
+                AstQuery::Select(sel) => sel,
                 _ => panic!("expected left operand to be SELECT"),
             };
             assert!(left_sel.from.is_empty());
@@ -2358,7 +2358,7 @@ fn ast_set_select_except_basic() {
 
             // Right SELECT: SELECT 2
             let right_sel = match &set.rest[0].query {
-                AstStmt::Select(sel) => sel,
+                AstQuery::Select(sel) => sel,
                 _ => panic!("expected right operand to be SELECT"),
             };
             assert!(right_sel.from.is_empty());
@@ -2379,7 +2379,7 @@ fn ast_set_select_except_basic() {
                 _ => panic!("expected columns projection in right SELECT"),
             }
         }
-        _ => panic!("expected AstStmt::SetSelect for EXCEPT"),
+        _ => panic!("expected AstQuery::Set for EXCEPT"),
     }
 }
 
@@ -2391,18 +2391,18 @@ fn ast_set_select_parenthesized_left() {
 
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
-        AstStmt::SetSelect(outer) => {
+        AstStmt::Query(AstQuery::Set(outer)) => {
             // Outer operation should be EXCEPT
             assert!(matches!(outer.rest[0].op, AstSetOpKind::Except));
             assert!(matches!(outer.rest[0].modifier, AstSetModifier::None));
 
             // Left should be a nested SetSelect (UNION)
             match &*outer.first {
-                AstStmt::SetSelect(inner) => {
+                AstQuery::Set(inner) => {
                     assert!(matches!(inner.rest[0].op, AstSetOpKind::Union));
                     // Verify inner contains SELECT 1 and SELECT 2
                     match (&*inner.first, &inner.rest[0].query) {
-                        (AstStmt::Select(_), AstStmt::Select(_)) => { /* OK */ }
+                        (AstQuery::Select(_), AstQuery::Select(_)) => { /* OK */ }
                         _ => panic!("expected inner UNION to have two SELECTs"),
                     }
                 }
@@ -2411,11 +2411,11 @@ fn ast_set_select_parenthesized_left() {
 
             // Right should be SELECT 3
             match &outer.rest[0].query {
-                AstStmt::Select(_) => { /* OK */ }
+                AstQuery::Select(_) => { /* OK */ }
                 _ => panic!("expected right operand to be SELECT"),
             }
         }
-        _ => panic!("expected AstStmt::SetSelect for parenthesized statement"),
+        _ => panic!("expected AstQuery::Set for parenthesized statement"),
     }
 }
 
@@ -2427,31 +2427,31 @@ fn ast_set_select_parenthesized_right() {
 
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
-        AstStmt::SetSelect(outer) => {
+        AstStmt::Query(AstQuery::Set(outer)) => {
             // Outer operation should be INTERSECT
             assert!(matches!(outer.rest[0].op, AstSetOpKind::Intersect));
             assert!(matches!(outer.rest[0].modifier, AstSetModifier::None));
 
             // Left should be SELECT 1
             match &*outer.first {
-                AstStmt::Select(_) => { /* OK */ }
+                AstQuery::Select(_) => { /* OK */ }
                 _ => panic!("expected left operand to be SELECT"),
             }
 
             // Right should be a nested SetSelect (EXCEPT)
             match &outer.rest[0].query {
-                AstStmt::SetSelect(inner) => {
+                AstQuery::Set(inner) => {
                     assert!(matches!(inner.rest[0].op, AstSetOpKind::Except));
                     // Verify inner contains SELECT 2 and SELECT 3
                     match (&*inner.first, &inner.rest[0].query) {
-                        (AstStmt::Select(_), AstStmt::Select(_)) => { /* OK */ }
+                        (AstQuery::Select(_), AstQuery::Select(_)) => { /* OK */ }
                         _ => panic!("expected inner EXCEPT to have two SELECTs"),
                     }
                 }
                 _ => panic!("expected right operand to be nested SetSelect"),
             }
         }
-        _ => panic!("expected AstStmt::SetSelect for parenthesized statement"),
+        _ => panic!("expected AstQuery::Set for parenthesized statement"),
     }
 }
 
@@ -2463,14 +2463,14 @@ fn ast_set_select_parenthesized_both() {
 
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
-        AstStmt::SetSelect(outer) => {
+        AstStmt::Query(AstQuery::Set(outer)) => {
             // Outer operation should be INTERSECT
             assert!(matches!(outer.rest[0].op, AstSetOpKind::Intersect));
             assert!(matches!(outer.rest[0].modifier, AstSetModifier::None));
 
             // Left should be a nested SetSelect (UNION)
             match &*outer.first {
-                AstStmt::SetSelect(inner) => {
+                AstQuery::Set(inner) => {
                     assert!(matches!(inner.rest[0].op, AstSetOpKind::Union));
                 }
                 _ => panic!("expected left operand to be nested SetSelect"),
@@ -2478,13 +2478,13 @@ fn ast_set_select_parenthesized_both() {
 
             // Right should be a nested SetSelect (EXCEPT)
             match &outer.rest[0].query {
-                AstStmt::SetSelect(inner) => {
+                AstQuery::Set(inner) => {
                     assert!(matches!(inner.rest[0].op, AstSetOpKind::Except));
                 }
                 _ => panic!("expected right operand to be nested SetSelect"),
             }
         }
-        _ => panic!("expected AstStmt::SetSelect for parenthesized statement"),
+        _ => panic!("expected AstQuery::Set for parenthesized statement"),
     }
 }
 
@@ -2496,18 +2496,18 @@ fn ast_set_select_deeply_nested_parens() {
 
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
-        AstStmt::SetSelect(outer) => {
+        AstStmt::Query(AstQuery::Set(outer)) => {
             // Outer operation should be EXCEPT
             assert!(matches!(outer.rest[0].op, AstSetOpKind::Except));
 
             // Left should be a nested SetSelect (INTERSECT)
             match &*outer.first {
-                AstStmt::SetSelect(middle) => {
+                AstQuery::Set(middle) => {
                     assert!(matches!(middle.rest[0].op, AstSetOpKind::Intersect));
 
                     // Left of middle should be another nested SetSelect (UNION)
                     match &*middle.first {
-                        AstStmt::SetSelect(inner) => {
+                        AstQuery::Set(inner) => {
                             assert!(matches!(inner.rest[0].op, AstSetOpKind::Union));
                         }
                         _ => panic!("expected deeply nested UNION"),
@@ -2516,7 +2516,7 @@ fn ast_set_select_deeply_nested_parens() {
                 _ => panic!("expected left operand to be nested SetSelect"),
             }
         }
-        _ => panic!("expected AstStmt::SetSelect for deeply nested statement"),
+        _ => panic!("expected AstQuery::Set for deeply nested statement"),
     }
 }
 
@@ -2529,17 +2529,17 @@ fn ast_set_select_parenthesized_simple() {
 
     let stmt = parse_stmt(src, &tokens).expect("stmt");
     match stmt {
-        AstStmt::SetSelect(set) => {
+        AstStmt::Query(AstQuery::Set(set)) => {
             assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
             assert!(matches!(set.rest[0].modifier, AstSetModifier::None));
 
             // Both operands should be SELECT
             match (&*set.first, &set.rest[0].query) {
-                (AstStmt::Select(_), AstStmt::Select(_)) => { /* OK */ }
+                (AstQuery::Select(_), AstQuery::Select(_)) => { /* OK */ }
                 _ => panic!("expected both operands to be SELECT"),
             }
         }
-        _ => panic!("expected AstStmt::SetSelect"),
+        _ => panic!("expected AstQuery::Set"),
     }
 }
 
@@ -2656,7 +2656,7 @@ fn a_clause_after_a_stage_is_the_table_references() {
         ),
     ] {
         let script = parse_sql(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
-        let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+        let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
             panic!("{src}: expected one SELECT, got {:?}", script.stmts);
         };
         let table = &select.from[0];
@@ -2693,24 +2693,22 @@ fn set_operator_text(branch: &AstSetBranch) -> &'static str {
 
 /// A set operation written out with each operation in parentheses and each
 /// operand as its source text.
-fn set_shape(src: &str, stmt: &AstStmt) -> String {
-    if let AstStmt::SetSelect(set) = stmt {
-        return set
-            .rest
-            .iter()
-            .fold(set_shape(src, &set.first), |before, branch| {
-                let query = set_shape(src, &branch.query);
-                format!("({before} {} {query})", set_operator_text(branch))
-            });
-    }
-    if let AstStmt::ValuesQuery(values) = stmt {
-        let span = values.values.span;
-        return src[span.start as usize..span.end as usize].to_string();
-    }
-    let AstStmt::Select(select) = stmt else {
-        panic!("{src}: a set operand is a SELECT or VALUES: {stmt:?}");
+fn set_shape(src: &str, query: &AstQuery) -> String {
+    let span = match query {
+        AstQuery::Set(set) => {
+            return set
+                .rest
+                .iter()
+                .fold(set_shape(src, &set.first), |before, branch| {
+                    let query = set_shape(src, &branch.query);
+                    format!("({before} {} {query})", set_operator_text(branch))
+                })
+        }
+        AstQuery::Values(values) => values.values.span,
+        AstQuery::Select(select) => select.span,
+        AstQuery::Pipe(pipe) => pipe.span,
     };
-    src[select.span.start as usize..select.span.end as usize].to_string()
+    src[span.start as usize..span.end as usize].to_string()
 }
 
 fn set_shape_in_every_dialect(src: &str) -> String {
@@ -2736,10 +2734,10 @@ fn set_shape_in(src: &str, dialects: Vec<lexega_syntax::dialect::DialectRef>) ->
     let mut shapes = Vec::new();
     for dialect in dialects {
         let script = parse_sql_with_dialect(src, dialect.as_ref()).expect("should parse");
-        let [stmt] = script.stmts.as_slice() else {
-            panic!("{src}: expected one statement, got {:?}", script.stmts);
+        let [AstStmt::Query(query)] = script.stmts.as_slice() else {
+            panic!("{src}: expected one query, got {:?}", script.stmts);
         };
-        shapes.push(set_shape(src, stmt));
+        shapes.push(set_shape(src, query));
     }
     assert!(
         shapes.windows(2).all(|pair| pair[0] == pair[1]),
@@ -2857,15 +2855,15 @@ fn ast_set_select_intersect_precedence_after_values() {
 fn ast_set_select_trailing_clauses_belong_to_the_whole_chain() {
     let src = "SELECT 1 UNION SELECT 2 INTERSECT SELECT 3 ORDER BY 1 LIMIT 2";
     let tokens = tokenize(src).tokens;
-    let AstStmt::SetSelect(set) = parse_stmt(src, &tokens).expect("stmt") else {
+    let AstStmt::Query(AstQuery::Set(set)) = parse_stmt(src, &tokens).expect("stmt") else {
         panic!("expected a set operation");
     };
     assert!(set.order_by.is_some() && set.limit.is_some());
     assert!(matches!(set.rest[0].op, AstSetOpKind::Union));
-    let AstStmt::SetSelect(inner) = &set.rest[0].query else {
+    let AstQuery::Set(inner) = &set.rest[0].query else {
         panic!("expected the INTERSECT on the right");
     };
-    let AstStmt::Select(last) = &inner.rest[0].query else {
+    let AstQuery::Select(last) = &inner.rest[0].query else {
         panic!("expected a SELECT operand");
     };
     assert!(last.order_by.is_none() && last.limit.is_none());
@@ -2898,7 +2896,7 @@ fn only_statement(src: &str, dialect: &str) -> AstStmt {
 
 /// The expressions of the select list of `src`, read in `dialect`.
 fn select_items(src: &str, dialect: &str) -> Vec<AstExpr> {
-    let AstStmt::Select(select) = only_statement(src, dialect) else {
+    let AstStmt::Query(AstQuery::Select(select)) = only_statement(src, dialect) else {
         panic!("not a SELECT: {src}");
     };
     let AstProjectionKind::Columns(items) = &select.projection.kind else {
@@ -2913,7 +2911,7 @@ fn select_items(src: &str, dialect: &str) -> Vec<AstExpr> {
 #[test]
 fn a_query_in_parentheses_is_a_subquery_wherever_one_starts() {
     let where_of = |src: &str| {
-        let AstStmt::Select(select) = only_statement(src, "postgresql") else {
+        let AstStmt::Query(AstQuery::Select(select)) = only_statement(src, "postgresql") else {
             panic!("not a SELECT: {src}");
         };
         select.where_clause.expect("a WHERE").expr
@@ -3060,21 +3058,23 @@ fn a_tail_after_a_parenthesised_query_is_the_whole_querys() {
             "{src}: and ends after the tail"
         );
         let tail = match &stmt {
-            AstStmt::Select(s) => {
+            AstStmt::Query(AstQuery::Select(s)) => {
                 assert_eq!(s.limit.is_some(), inner_limit, "{src}");
                 s.outer_tail.as_deref()
             }
-            AstStmt::SetSelect(s) => {
+            AstStmt::Query(AstQuery::Set(s)) => {
                 assert!(s.order_by.is_none() && s.limit.is_none(), "{src}");
                 s.outer_tail.as_deref()
             }
-            AstStmt::ValuesQuery(v) => v.outer_tail.as_deref(),
+            AstStmt::Query(AstQuery::Values(v)) => v.outer_tail.as_deref(),
             other => panic!("{src}: {other:?}"),
         };
         assert!(tail.is_some(), "{src}");
     }
     // Without parentheses the clauses are the query's own.
-    let AstStmt::Select(s) = only_statement("SELECT id FROM a ORDER BY 1", "postgresql") else {
+    let AstStmt::Query(AstQuery::Select(s)) =
+        only_statement("SELECT id FROM a ORDER BY 1", "postgresql")
+    else {
         panic!("a SELECT");
     };
     assert!(s.outer_tail.is_none() && s.order_by.is_some());
@@ -3107,14 +3107,14 @@ fn a_tail_after_a_parenthesised_query_is_written_as_it_was() {
 
 #[test]
 fn a_column_definition_list_ordinality_and_a_merge_using_list_are_read() {
-    use lexega_syntax::ast::{AstStmt, AstTableFunctionColumnKind};
+    use lexega_syntax::ast::{AstQuery, AstStmt, AstTableFunctionColumnKind};
     let pg = lexega_syntax::dialect::postgres();
     let text = |sql: &str, span: lexega_syntax::lexer::Span| {
         sql[span.start as usize..span.end as usize].to_string()
     };
     let first_from = |sql: &str| {
         let script = lexega_syntax::parse_sql_with_dialect(sql, &*pg).expect("parses");
-        let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+        let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
             panic!("{sql}: {:?}", script.stmts);
         };
         select.from[0].clone()
@@ -3189,14 +3189,14 @@ fn a_column_definition_list_ordinality_and_a_merge_using_list_are_read() {
 
 #[test]
 fn fetch_with_ties_is_read_wherever_fetch_is() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     let pg = lexega_syntax::dialect::postgres();
     let text = |sql: &str, span: lexega_syntax::lexer::Span| {
         sql[span.start as usize..span.end as usize].to_string()
     };
     let sql = "SELECT id FROM u ORDER BY id FETCH FIRST 5 ROWS WITH TIES";
     let script = lexega_syntax::parse_sql_with_dialect(sql, &*pg).expect("parses");
-    let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+    let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
         panic!("{:?}", script.stmts);
     };
     assert_eq!(
@@ -3209,7 +3209,7 @@ fn fetch_with_ties_is_read_wherever_fetch_is() {
     );
     let only = "SELECT id FROM u ORDER BY id OFFSET 1 ROWS FETCH NEXT 5 ROWS ONLY";
     let script = lexega_syntax::parse_sql_with_dialect(only, &*pg).expect("parses");
-    let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+    let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
         panic!("{:?}", script.stmts);
     };
     assert!(select.fetch_with_ties_span.is_none());
@@ -3229,14 +3229,14 @@ fn fetch_with_ties_is_read_wherever_fetch_is() {
 
 #[test]
 fn a_non_reserved_keyword_qualifies_a_name_where_postgresql_writes_it_as_one() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     let pg = lexega_syntax::dialect::postgres();
     for sql in [
         "SELECT insert.id FROM u insert WHERE insert.id = 1",
         "SELECT r.id FROM u replace JOIN v r ON replace.id = r.id",
     ] {
         let script = lexega_syntax::parse_sql_with_dialect(sql, &*pg).expect("parses");
-        let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+        let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
             panic!("{sql}: {:?}", script.stmts);
         };
         assert!(
@@ -3247,7 +3247,10 @@ fn a_non_reserved_keyword_qualifies_a_name_where_postgresql_writes_it_as_one() {
     // A call stays a call.
     let script = lexega_syntax::parse_sql_with_dialect("SELECT replace(a, 'x', 'y') FROM t", &*pg)
         .expect("parses");
-    assert!(matches!(script.stmts.as_slice(), [AstStmt::Select(_)]));
+    assert!(matches!(
+        script.stmts.as_slice(),
+        [AstStmt::Query(AstQuery::Select(_))]
+    ));
 }
 
 #[test]

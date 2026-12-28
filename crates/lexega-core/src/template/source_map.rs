@@ -31,7 +31,7 @@ impl LineSource {
     pub fn macro_name(&self) -> Option<&str> {
         match self {
             LineSource::Generated { macro_name, .. } => macro_name.as_deref(),
-            _ => None,
+            LineSource::Literal { .. } | LineSource::Unknown => None,
         }
     }
 }

@@ -20,7 +20,7 @@ fn as_select_item(item: &ProjectionItem) -> &AstSelectItem {
 fn parse_select(sql: &str) -> AstSelect {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse");
     match stmt {
-        AstStmt::Select(select) => select.as_ref().clone(),
+        AstStmt::Query(AstQuery::Select(select)) => select.as_ref().clone(),
         _ => panic!("Expected SELECT statement"),
     }
 }

@@ -87,7 +87,6 @@ pub(crate) fn parse_grant(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         },
         keyword_span,
         shape,
-        semicolon_token: None,
     })))
 }
 
@@ -138,7 +137,6 @@ pub(crate) fn parse_revoke(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         option_for,
         shape,
         cascade_mode,
-        semicolon_token: None,
     })))
 }
 
@@ -871,32 +869,78 @@ fn classify_privilege(lexemes: &[String]) -> AstPrivilegeKind {
 // ---------------------------------------------------------------------------
 
 /// `ON <object> [, <name> …]`: a named object may be followed by more names
-/// of its kind (`ON TABLE a, b`, `ON a, b`, `ON FUNCTION f(int), g(text)`).
+/// of its kind (`ON TABLE a, b`, `ON a, b`, `ON FUNCTION f(int), g(text)`),
+/// and the scope of every object of a kind by more scopes (`ON ALL TABLES IN
+/// SCHEMA a, b`).
 fn parse_grant_object_list(p: &mut Parser<'_>) -> ParseResult<Vec<AstGrantObject>> {
     let first = parse_grant_object(p)?;
-    let AstGrantObject::Single { object_kind, .. } = &first else {
-        return Ok(vec![first]);
-    };
-    let object_kind = object_kind.clone();
-    let mut objects = vec![first];
+    let mut later = Vec::new();
     while peek_token_kind(p, TokenKind::Punctuation(Punctuation::Comma)) {
-        consume_one(p)?; // comma
-        let name_span = p.parse_qualified_name_span()?;
-        let function_signature = if peek_token_kind(p, TokenKind::Punctuation(Punctuation::LParen))
-        {
-            Some(parse_function_signature(p)?)
-        } else {
-            None
-        };
-        objects.push(AstGrantObject::Single {
-            object_kind: object_kind.clone(),
-            kind_span: None,
-            name_span,
-            function_signature,
-            class: None,
+        later.push(match &first {
+            AstGrantObject::Single { object_kind, .. } => {
+                consume_one(p)?; // comma
+                let name_span = p.parse_qualified_name_span()?;
+                let signature = peek_token_kind(p, TokenKind::Punctuation(Punctuation::LParen))
+                    .then(|| parse_function_signature(p))
+                    .transpose()?;
+                AstGrantObject::Single {
+                    object_kind: object_kind.clone(),
+                    kind_span: None,
+                    name_span,
+                    function_signature: signature,
+                    class: None,
+                }
+            }
+            AstGrantObject::AllInScope {
+                kind,
+                kind_span,
+                scope,
+            } => AstGrantObject::AllInScope {
+                kind: kind.clone(),
+                kind_span: *kind_span,
+                scope: parse_later_scope(p, scope)?,
+            },
+            AstGrantObject::FutureInScope {
+                kind,
+                kind_span,
+                scope,
+            } => AstGrantObject::FutureInScope {
+                kind: kind.clone(),
+                kind_span: *kind_span,
+                scope: parse_later_scope(p, scope)?,
+            },
+            // One object, no list of them.
+            AstGrantObject::Account { .. }
+            | AstGrantObject::Metastore { .. }
+            | AstGrantObject::Nameless { .. }
+            | AstGrantObject::DatabaseLevel { .. }
+            | AstGrantObject::All { .. }
+            | AstGrantObject::Default { .. } => break,
         });
     }
+    let mut objects = vec![first];
+    objects.append(&mut later);
     Ok(objects)
+}
+
+/// `, <name>` after the scope `first`: another of its kind.
+fn parse_later_scope(p: &mut Parser<'_>, first: &AstObjectScope) -> ParseResult<AstObjectScope> {
+    consume_one(p)?; // comma
+    let name_span = p.parse_qualified_name_span()?;
+    Ok(match *first {
+        AstObjectScope::Database { keyword_span, .. } => AstObjectScope::Database {
+            name_span,
+            keyword_span,
+        },
+        AstObjectScope::Schema { keyword_span, .. } => AstObjectScope::Schema {
+            name_span,
+            keyword_span,
+        },
+        AstObjectScope::Catalog { keyword_span, .. } => AstObjectScope::Catalog {
+            name_span,
+            keyword_span,
+        },
+    })
 }
 
 fn parse_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGrantObject> {

@@ -37,14 +37,25 @@ use super::column::ColumnId;
 use super::plan::{
     AggregateCall, AssignedValue, Assignment, ChangesClause, CteBinding, CteBody, FilterKind,
     FrameBound, GroupKey, GroupingSpec, Hint, MergeAction, MergeBranch, PartitionedInput,
-    ProjectItem, ProjectStar, RelPlan, SampleSize, ScanModifier, SortKey, StarQualifier,
-    StarReplace, TableSample, TimeTravel, WindowCall, WindowFrame,
+    ProjectItem, ProjectStar, RelPlan, ResolvedFunc, SampleSize, ScanModifier, SortKey,
+    StarQualifier, StarReplace, TableSample, TimeTravel, WindowCall, WindowFrame,
 };
 use super::scalar::{FieldStep, QuantifiedRhs, ScalarExpr};
 
 // ────────────────────────────────────────────────────────────────────────
 // Read-only traits
 // ────────────────────────────────────────────────────────────────────────
+
+/// What a function called in a plan computes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallOver {
+    /// Its arguments: a scalar call, a table function.
+    Arguments,
+    /// The rows of a group: an aggregate.
+    Group,
+    /// The rows of a window.
+    Window,
+}
 
 /// Immutable plan traversal.
 ///
@@ -60,6 +71,12 @@ pub trait RelPlanVisitor<'a>: Sized {
     /// Called for every scalar expression encountered in the plan tree.
     fn visit_scalar_expr(&mut self, expr: &'a ScalarExpr) {
         walk_scalar_expr(self, expr);
+    }
+
+    /// Called for every function call encountered in the plan tree, before
+    /// its arguments.
+    fn visit_call(&mut self, func: &'a ResolvedFunc, over: CallOver, span: crate::lexer::Span) {
+        let _ = (func, over, span);
     }
 
     /// Called when entering a subquery plan reached from a scalar
@@ -506,6 +523,7 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
         RelPlan::Pivot {
             input,
             aggregates,
+            items,
             pivot_values,
             default_on_null,
             ..
@@ -513,6 +531,9 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
             v.visit_rel_plan(input);
             for a in aggregates {
                 walk_aggregate_call(v, a);
+            }
+            for value in items.iter().filter_map(|item| item.value.as_ref()) {
+                v.visit_scalar_expr(value);
             }
             walk_pivot_values(v, pivot_values);
             if let Some(d) = default_on_null {
@@ -524,8 +545,8 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
 
         RelPlan::MatchRecognize { input, body, .. } => {
             v.visit_rel_plan(input);
-            for e in &body.partition_by {
-                v.visit_scalar_expr(e);
+            for key in &body.partition_by {
+                v.visit_scalar_expr(&key.expr);
             }
             for k in &body.order_by {
                 walk_sort_key(v, k);
@@ -604,8 +625,13 @@ pub fn walk_scalar_expr<'a, V: RelPlanVisitor<'a>>(v: &mut V, expr: &'a ScalarEx
             }
         }
         ScalarExpr::FuncCall {
-            args, named_args, ..
+            func,
+            args,
+            named_args,
+            span,
+            ..
         } => {
+            v.visit_call(func, CallOver::Arguments, *span);
             for a in args {
                 v.visit_scalar_expr(a);
             }
@@ -1019,6 +1045,7 @@ fn walk_group_key<'a, V: RelPlanVisitor<'a>>(v: &mut V, k: &'a GroupKey) {
 }
 
 fn walk_aggregate_call<'a, V: RelPlanVisitor<'a>>(v: &mut V, a: &'a AggregateCall) {
+    v.visit_call(&a.func, CallOver::Group, a.span);
     for arg in &a.args {
         v.visit_scalar_expr(arg);
     }
@@ -1040,6 +1067,7 @@ fn walk_aggregate_call<'a, V: RelPlanVisitor<'a>>(v: &mut V, a: &'a AggregateCal
 }
 
 fn walk_window_call<'a, V: RelPlanVisitor<'a>>(v: &mut V, w: &'a WindowCall) {
+    v.visit_call(&w.func, CallOver::Window, w.span);
     for arg in &w.args {
         v.visit_scalar_expr(arg);
     }
@@ -1569,6 +1597,7 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
         RelPlan::Pivot {
             input,
             aggregates,
+            items,
             pivot_values,
             default_on_null,
             ..
@@ -1576,6 +1605,9 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
             m.visit_rel_plan_mut(input);
             for a in aggregates {
                 walk_aggregate_call_mut(m, a);
+            }
+            for value in items.iter_mut().filter_map(|item| item.value.as_mut()) {
+                m.visit_scalar_expr_mut(value);
             }
             walk_pivot_values_mut(m, pivot_values);
             if let Some(d) = default_on_null {
@@ -1587,8 +1619,8 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
 
         RelPlan::MatchRecognize { input, body, .. } => {
             m.visit_rel_plan_mut(input);
-            for e in &mut body.partition_by {
-                m.visit_scalar_expr_mut(e);
+            for key in &mut body.partition_by {
+                m.visit_scalar_expr_mut(&mut key.expr);
             }
             for k in &mut body.order_by {
                 walk_sort_key_mut(m, k);

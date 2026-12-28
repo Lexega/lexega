@@ -394,7 +394,7 @@ fn relplan_insert_span() {
         returning: None,
         returned_merges: Vec::new(),
         output: None,
-        target_hints: Vec::new(),
+        target_hints: Default::default(),
         node_id: nid(),
         span: s,
         hints: Vec::new(),
@@ -430,7 +430,7 @@ fn relplan_update_span() {
         node_id: nid(),
         span: s,
         hints: Vec::new(),
-        target_hints: Vec::new(),
+        target_hints: Default::default(),
     };
     assert_eq!(plan.span(), s);
 }
@@ -456,7 +456,7 @@ fn relplan_delete_span() {
         node_id: nid(),
         span: s,
         hints: Vec::new(),
-        target_hints: Vec::new(),
+        target_hints: Default::default(),
     };
     assert_eq!(plan.span(), s);
 }
@@ -487,7 +487,7 @@ fn relplan_merge_span() {
         node_id: nid(),
         span: s,
         hints: Vec::new(),
-        target_hints: Vec::new(),
+        target_hints: Default::default(),
     };
     assert_eq!(plan.span(), s);
 }
@@ -613,9 +613,15 @@ fn relplan_pivot_span() {
     let plan = RelPlan::Pivot {
         input: Box::new(scan(&mut alloc, 1, span(0, 0))),
         aggregates: vec![aggregate_call(out)],
-        pivot_column: pivot_col,
+        items: vec![crate::ir::PivotItem {
+            calls: 0..1,
+            span: s,
+            value: None,
+        }],
+        pivot_columns: vec![pivot_col],
         pivot_values: crate::ir::PivotValues::ValueList(vec![lit_int(1)]),
         output_columns: vec![out],
+        unnamed_reads: Vec::new(),
         default_on_null: None,
         node_id: nid(),
         span: s,
@@ -663,6 +669,7 @@ fn relplan_match_recognize_span() {
             pattern: PatternExpr::Empty,
             define: vec![],
             symbols: SymbolTable::default(),
+            unnamed_reads: Vec::new(),
             raw_span: span(0, 0),
         },
         output_columns: vec![alloc.fresh_test()],
@@ -717,9 +724,12 @@ fn relplan_match_recognize_typed_body_full_shape() {
     };
 
     let body = MatchRecognizeBody {
-        partition_by: vec![ScalarExpr::Column {
-            column: partition_col,
-            span: span(11, 18),
+        partition_by: vec![crate::ir::MatchPartitionKey {
+            expr: ScalarExpr::Column {
+                column: partition_col,
+                span: span(11, 18),
+            },
+            output: partition_col,
         }],
         order_by: vec![SortKey {
             expr: ScalarExpr::Column {
@@ -754,6 +764,7 @@ fn relplan_match_recognize_typed_body_full_shape() {
             span: span(40, 50),
         }],
         symbols,
+        unnamed_reads: Vec::new(),
         raw_span: span(0, 60),
     };
 
@@ -1504,7 +1515,7 @@ fn field_path_empty_is_prefix_of_everything() {
     // Sanity on segment types.
     match &nonempty.segments()[0] {
         FieldPathSegment::Field(k) => {
-            assert_eq!(k, &IdentKey::new("a"));
+            assert_eq!(k.as_str(), "a");
         }
         FieldPathSegment::Index(_) | FieldPathSegment::Dynamic => panic!("wrong segment"),
     }
@@ -1515,16 +1526,19 @@ fn field_path_empty_is_prefix_of_everything() {
 }
 
 #[test]
-fn field_path_field_segment_normalizes_case() {
-    let _folding = crate::ir::normalize::default_folding();
+fn field_path_field_segment_compares_as_the_dialect_compares_an_element() {
     use crate::ir::scalar::FieldPath;
 
-    // Unquoted identifiers fold case via `IdentKey::new`.
-    let lower = FieldPath::from_field_steps(&[FieldStep::Field("payload".into())]);
-    let upper = FieldPath::from_field_steps(&[FieldStep::Field("PAYLOAD".into())]);
-    assert_eq!(lower, upper);
-    assert!(lower.is_prefix_of(&upper));
-    assert!(upper.is_prefix_of(&lower));
+    // A struct's field compares without case, an element of a Snowflake
+    // value as written.
+    for (dialect, one) in [("bigquery", true), ("snowflake", false)] {
+        let _folding = crate::ir::normalize::set_normalization_dialect(dialect);
+        let lower = FieldPath::from_field_steps(&[FieldStep::Field("payload".into())]);
+        let upper = FieldPath::from_field_steps(&[FieldStep::Field("PAYLOAD".into())]);
+        assert_eq!(lower == upper, one, "{dialect}");
+        assert_eq!(lower.is_prefix_of(&upper), one, "{dialect}");
+        assert_eq!(upper.is_prefix_of(&lower), one, "{dialect}");
+    }
 }
 
 #[test]

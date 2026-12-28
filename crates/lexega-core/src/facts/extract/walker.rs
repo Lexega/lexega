@@ -28,6 +28,7 @@ use crate::facts::query::{
 };
 use crate::facts::reasoning::{IdentityHop, ReadAt, ReadSite};
 use crate::ir::column::{BindingTable, ColumnId, ColumnKey};
+use crate::ir::correlation::collect_reads;
 use crate::ir::derived_facts::{derive_facts_from_plan, DerivedFacts};
 use crate::ir::made_from::{DrawnColumn, Origins};
 use crate::ir::plan::{
@@ -35,8 +36,19 @@ use crate::ir::plan::{
     ProjectItem, RelPlan, ResolvedFunc, SortKey, StarQualifier, WindowCall,
     WindowFrame as IrWindowFrame,
 };
-use crate::ir::scalar::{Lit, QuantifiedRhs, ScalarExpr};
+use crate::ir::predicate_atom::{Claim, ColumnComparison, Constant, Parts};
+use crate::ir::scalar::{ComparisonOp, Lit, LogicalOp, QuantifiedRhs, ScalarExpr};
 use crate::lexer::token::Span;
+
+/// Two columns an `ON` states equal, each with where it is read.
+struct EquatedColumns {
+    left: ColumnId,
+    right: ColumnId,
+    left_span: Span,
+    right_span: Span,
+    /// [`JoinColumnPair::matches_nulls`].
+    matches_nulls: bool,
+}
 
 /// Walker state for [`project_query_facts`]. The `scopes` vec grows as
 /// the walk descends through scope boundaries (CTE bodies, derived
@@ -577,7 +589,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             RelPlan::Pivot {
                 input,
                 aggregates,
-                pivot_column,
+                pivot_columns,
                 pivot_values,
                 default_on_null,
                 span,
@@ -588,7 +600,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                 self.emit_aggregate_calls(current, context, aggregates);
                 let event = self.project_pivot(
                     aggregates,
-                    *pivot_column,
+                    pivot_columns,
                     pivot_values,
                     default_on_null,
                     *span,
@@ -1721,7 +1733,9 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
         let on_predicate = on.as_ref().map(|e| {
             self.project_scalar_expr_at(e, context, crate::facts::SubqueryPosition::JoinOn)
         });
-        let filters_join = on.as_ref().map(predicate_filters_join).unwrap_or(false);
+        let filters_join = on
+            .as_ref()
+            .is_some_and(|on| crate::ir::queries::conditions_one_table(on, left, right));
         if let (Some(predicate_expr), Some(projected)) = (on, on_predicate.clone()) {
             let public_kind = project_join_kind(*kind, *lateral, *natural);
             self.scope_mut(current)
@@ -1834,10 +1848,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                 source_span: Some(*clause_span),
                 filters_join,
                 implicit: matches!(origin, crate::ir::JoinOrigin::Comma),
-                keeps_unmatched_left: matches!(
-                    kind,
-                    crate::ir::plan::JoinKind::LeftOuter | crate::ir::plan::JoinKind::FullOuter
-                ),
+                keeps_unmatched_left: kind.pads_unmatched_left(),
                 directed,
                 read_first: written.and_then(|w| w.read_first).map(|side| match side {
                     crate::ir::plan::JoinSide::Left => crate::facts::query::JoinSideFact::Left,
@@ -2339,13 +2350,12 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                             value,
                             default: false,
                         };
-                        self.publish_written_column(
-                            target,
-                            *written,
-                            read,
-                            ValueSource::Known,
-                            shape,
-                        );
+                        // Of a source row's column at a place not known.
+                        let source = match value {
+                            Some(_) => ValueSource::Known,
+                            None => ValueSource::PartlyUnknown,
+                        };
+                        self.publish_written_column(target, *written, read, source, shape);
                     }
                 }
                 MergeAction::Update { assignments } => {
@@ -2655,6 +2665,17 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                         }
                         None => PublicIdentName::of_key(a, crate::dialect::NameKind::Column),
                     });
+                    // Any other item with no alias is a column of its name.
+                    let named = match (&alias, own) {
+                        (Some(_), _) | (None, ScalarExpr::Column { .. }) => None,
+                        (None, _) => self.bindings.get(p.output),
+                    };
+                    let implied_name = named
+                        .filter(|column| column.name_text_at.is_none())
+                        .filter(|column| !column.display_name.key().as_str().is_empty())
+                        .map(|column| {
+                            PublicIdentName::column(&column.display_name, TextOrigin::Plain)
+                        });
                     let kind = classify_projection_expr(written, &synthesized);
                     // Where analysis has no answer, a column the query's own
                     // filter keeps only where it is not NULL is not NULL.
@@ -2683,6 +2704,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                     self.scope_mut(current).projections.push(ProjectionEvent {
                         expr: projected,
                         alias,
+                        implied_name,
                         kind,
                         nullability_from,
                         nullability,
@@ -2708,6 +2730,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                     self.scope_mut(current).projections.push(ProjectionEvent {
                         expr: projected,
                         alias: None,
+                        implied_name: None,
                         kind: classify_projection_expr(call, &synthesized),
                         nullability: Nullability::Unknown,
                         nullability_from: None,
@@ -2844,6 +2867,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                     self.scope_mut(current).projections.push(ProjectionEvent {
                         expr: star_expr,
                         alias: None,
+                        implied_name: None,
                         kind: proj_kind,
                         nullability: Nullability::Unknown,
                         nullability_from: None,
@@ -2897,22 +2921,15 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                 .map(|a| self.project_scalar_expr_at(a, site, position))
                 .collect::<Vec<_>>();
             // An aggregate runs on a nullable argument when either
-            //   - an arg is the literal NULL, or
-            //   - an arg references a column that may be NULL because
-            //     the catalog declares a column it reads nullable.
+            //   - an arg is a constant NULL, or
+            //   - an arg is a column the catalog declares nullable, in
+            //     whatever form its value is given.
             // The catalog-aware branch drives `Q-NULL-COUNT-CENH`
             // (`COUNT(nullable_col)` silently excludes NULL rows).
             let on_nullable_argument = call.args.iter().any(|a| {
-                if let ScalarExpr::Lit {
-                    value: Lit::Null, ..
-                } = a
-                {
-                    return true;
-                }
-                if let ScalarExpr::Column { column, .. } = a {
-                    return self.column_is_known_nullable(site, *column);
-                }
-                false
+                Constant::of(a, None) == Some(Constant::Null)
+                    || a.null_with()
+                        .is_some_and(|column| self.column_is_known_nullable(site, column))
             });
             // Aggregate is non-deterministic iff any IR-side scalar
             // argument (or the optional FILTER predicate) directly
@@ -3241,7 +3258,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
     fn project_pivot(
         &mut self,
         aggregates: &[AggregateCall],
-        pivot_column: ColumnId,
+        pivot_columns: &[ColumnId],
         values: &crate::ir::plan::PivotValues,
         default_on_null: &Option<ScalarExpr>,
         span: Span,
@@ -3269,12 +3286,20 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             PivotValues::Subquery(_) => (&[][..], false, true),
             PivotValues::Opaque { .. } => (&[][..], false, false),
         };
+        let column = |column: &ColumnId| ScalarExpr::Column {
+            column: *column,
+            span,
+        };
+        let taken = match pivot_columns {
+            [only] => column(only),
+            [] | [_, _, ..] => ScalarExpr::Row {
+                elements: pivot_columns.iter().map(column).collect(),
+                span,
+            },
+        };
         crate::facts::query::PivotEvent {
             aggregates,
-            for_column: self.project_scalar_expr(&ScalarExpr::Column {
-                column: pivot_column,
-                span,
-            }),
+            for_column: self.project_scalar_expr(&taken),
             values: listed.iter().map(|v| self.project_scalar_expr(v)).collect(),
             values_any,
             values_query,
@@ -3295,7 +3320,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             partition_by: body
                 .partition_by
                 .iter()
-                .map(|e| self.project_scalar_expr(e))
+                .map(|key| self.project_scalar_expr(&key.expr))
                 .collect(),
             order_by: body
                 .order_by
@@ -3471,8 +3496,9 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
         self.project_scalar_expr(expr)
     }
 
-    /// As [`Self::project_value`], `expr` a condition: `TRUE` where it, or an
-    /// arm of a `CASE` it is, holds for every row whatever the values are.
+    /// As [`Self::project_value`], `expr` a condition: `TRUE` where it, or a
+    /// value a `CASE` or a call of a choosing function (`IFF`) gives in it,
+    /// holds for every row whatever the values are.
     pub(super) fn project_condition(&mut self, expr: &ScalarExpr) -> Expr {
         let source = self.ctx.source;
         if crate::ir::always_true::is_always_true(expr, source, None, self.bindings, None) {
@@ -3482,30 +3508,117 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                 origin: TextOrigin::Plain,
             };
         }
-        let ScalarExpr::Case {
-            operand,
-            branches,
-            else_,
-            ..
-        } = expr
-        else {
-            return self.project_scalar_expr(expr);
-        };
-        Expr::Case {
-            case: CaseExpr {
-                operand: operand
-                    .as_ref()
-                    .map(|operand| Box::new(self.project_condition(operand))),
-                branches: branches
+        match expr {
+            ScalarExpr::Case {
+                operand,
+                branches,
+                else_,
+                ..
+            } => Expr::Case {
+                case: CaseExpr {
+                    operand: operand
+                        .as_ref()
+                        .map(|operand| Box::new(self.project_condition(operand))),
+                    branches: branches
+                        .iter()
+                        .map(|(condition, result)| CaseBranch {
+                            condition: self.project_condition(condition),
+                            result: self.project_condition(result),
+                        })
+                        .collect(),
+                    else_branch: else_
+                        .as_ref()
+                        .map(|other| Box::new(self.project_condition(other))),
+                },
+            },
+            ScalarExpr::FuncCall {
+                func,
+                args,
+                named_args,
+                non_values,
+                span,
+                ..
+            } if self.ctx.function_catalog.evaluation_of(func).is_some() => {
+                let args = args.iter().map(|a| self.project_condition(a)).collect();
+                self.project_call(func, args, named_args, non_values, *span)
+            }
+            ScalarExpr::Cast {
+                expr,
+                target_type,
+                kind,
+                ..
+            } => Expr::Cast {
+                cast: CastExpr {
+                    expr: Box::new(self.project_condition(expr)),
+                    target_type: target_type.data_type.as_ref().clone(),
+                    cast_kind: *kind,
+                },
+            },
+            // A value of its own.
+            ScalarExpr::Lit { .. }
+            | ScalarExpr::Column { .. }
+            | ScalarExpr::OuterRef { .. }
+            | ScalarExpr::BinOp { .. }
+            | ScalarExpr::LogicalChain { .. }
+            | ScalarExpr::OperatorChain { .. }
+            | ScalarExpr::UnaryOp { .. }
+            | ScalarExpr::FuncCall { .. }
+            | ScalarExpr::Row { .. }
+            | ScalarExpr::InList { .. }
+            | ScalarExpr::Between { .. }
+            | ScalarExpr::Like { .. }
+            | ScalarExpr::Exists { .. }
+            | ScalarExpr::ScalarSubquery { .. }
+            | ScalarExpr::QuantifiedCmp { .. }
+            | ScalarExpr::RowCmp { .. }
+            | ScalarExpr::WindowFn { .. }
+            | ScalarExpr::FieldAccess { .. }
+            | ScalarExpr::Lambda { .. }
+            | ScalarExpr::PatternVarRef { .. }
+            | ScalarExpr::Opaque { .. } => self.project_scalar_expr(expr),
+        }
+    }
+
+    /// The call of `func` at `span` with `args`, its arguments by position.
+    fn project_call(
+        &mut self,
+        func: &ResolvedFunc,
+        args: Vec<Expr>,
+        named_args: &[(crate::context::node_metadata::IdentKey, ScalarExpr)],
+        non_values: &[crate::ir::scalar::NonValueArg],
+        span: Span,
+    ) -> Expr {
+        let (is_temporal, is_deterministic, is_aggregate, is_window) =
+            classify_resolved_func(func, self.ctx.function_catalog);
+        let (name, schema) =
+            resolved_func_name_and_schema(func, self.ctx.function_catalog, self.ctx.source);
+        Expr::FuncCall {
+            func_call: FuncCallExpr {
+                name,
+                schema,
+                args,
+                named_args: named_args
                     .iter()
-                    .map(|(condition, result)| CaseBranch {
-                        condition: self.project_condition(condition),
-                        result: self.project_condition(result),
+                    .map(|(name, value)| NamedArgument {
+                        // A named argument's name is written as an identifier.
+                        name: PublicIdentName::from_parts(
+                            name.as_str(),
+                            name.as_str(),
+                            TextOrigin::Plain,
+                        ),
+                        value: self.project_scalar_expr(value),
                     })
                     .collect(),
-                else_branch: else_
-                    .as_ref()
-                    .map(|other| Box::new(self.project_condition(other))),
+                stages: stage_arguments(non_values),
+                is_temporal,
+                is_deterministic,
+                is_aggregate,
+                is_window,
+                catalog_resolved: match func {
+                    ResolvedFunc::Resolved { .. } => true,
+                    ResolvedFunc::Unresolved { .. } => false,
+                },
+                source_span: Some(span),
             },
         }
     }
@@ -3729,36 +3842,8 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                 span,
                 ..
             } => {
-                let (is_temporal, is_deterministic, is_aggregate, is_window) =
-                    classify_resolved_func(func, self.ctx.function_catalog);
-                let (name, schema) =
-                    resolved_func_name_and_schema(func, self.ctx.function_catalog, self.ctx.source);
-                Expr::FuncCall {
-                    func_call: FuncCallExpr {
-                        name,
-                        schema,
-                        args: args.iter().map(|a| self.project_scalar_expr(a)).collect(),
-                        named_args: named_args
-                            .iter()
-                            .map(|(name, value)| NamedArgument {
-                                // A named argument's name is written as an identifier.
-                                name: PublicIdentName::from_parts(
-                                    name.as_str(),
-                                    name.as_str(),
-                                    TextOrigin::Plain,
-                                ),
-                                value: self.project_scalar_expr(value),
-                            })
-                            .collect(),
-                        stages: stage_arguments(non_values),
-                        is_temporal,
-                        is_deterministic,
-                        is_aggregate,
-                        is_window,
-                        catalog_resolved: matches!(func, ResolvedFunc::Resolved { .. }),
-                        source_span: Some(*span),
-                    },
-                }
+                let args = args.iter().map(|a| self.project_scalar_expr(a)).collect();
+                self.project_call(func, args, named_args, non_values, *span)
             }
             ScalarExpr::Case {
                 operand,
@@ -4189,7 +4274,9 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             }
         }
 
-        let place = self.nested.hold(inner_facts);
+        let place = self
+            .nested
+            .hold(inner_facts, subquery.one_value().is_some());
         SubqueryExpr {
             kind,
             correlated,
@@ -4204,7 +4291,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
     /// an operator makes it is not. Used by aggregate emission to
     /// populate [`AggregateEvent::on_nullable_argument`].
     fn column_is_known_nullable(&self, site: ReadSite<'_>, col: ColumnId) -> bool {
-        matches!(self.nullability_at(site, col), Nullability::CatalogNullable)
+        self.nullability_at(site, col).declared_nullable()
     }
 
     /// True iff any partition-by key reaches a column the IR
@@ -4701,11 +4788,17 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
         expr: &ScalarExpr,
         site: ReadSite<'_>,
     ) -> Vec<JoinColumnPair> {
-        let mut raw_pairs: Vec<(ColumnId, ColumnId, Span, Span)> = Vec::new();
-        Self::collect_raw_join_pairs(expr, &mut raw_pairs);
+        let mut raw_pairs: Vec<EquatedColumns> = Vec::new();
+        Self::collect_raw_join_pairs(Claim::of(expr), &mut raw_pairs);
+        // A key holds its rows apart but for NULLs: where the pair joins
+        // them, a column that may be NULL does not say which row is meant.
         let on: Vec<ColumnId> = raw_pairs
             .iter()
-            .flat_map(|(lcol, rcol, _, _)| [*lcol, *rcol])
+            .flat_map(|pair| [(pair.left, pair), (pair.right, pair)])
+            .filter(|(column, pair)| {
+                !(pair.matches_nulls && self.nullability_at(site, *column).known_nullable())
+            })
+            .map(|(column, _)| column)
             .collect();
 
         // Resolve lineage origins for each pair ONCE; the pool is
@@ -4715,12 +4808,12 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
         let catalog = self.ctx.catalog;
         let resolved: Vec<(ColumnOrigins, ColumnOrigins)> = raw_pairs
             .iter()
-            .map(|(lcol, rcol, _, _)| {
+            .map(|pair| {
                 let l = catalog
-                    .map(|c| resolve_column_origins(*lcol, c, self.reasoning))
+                    .map(|c| resolve_column_origins(pair.left, c, self.reasoning))
                     .unwrap_or_default();
                 let r = catalog
-                    .map(|c| resolve_column_origins(*rcol, c, self.reasoning))
+                    .map(|c| resolve_column_origins(pair.right, c, self.reasoning))
                     .unwrap_or_default();
                 (l, r)
             })
@@ -4738,9 +4831,10 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
         raw_pairs
             .into_iter()
             .zip(resolved)
-            .map(|((lcol, rcol, lspan, rspan), (l_origins, r_origins))| {
-                let left_ref = self.column_ref_at(site, lcol, Some(lspan));
-                let right_ref = self.column_ref_at(site, rcol, Some(rspan));
+            .map(|(pair, (l_origins, r_origins))| {
+                let (lcol, rcol) = (pair.left, pair.right);
+                let left_ref = self.column_ref_at(site, lcol, Some(pair.left_span));
+                let right_ref = self.column_ref_at(site, rcol, Some(pair.right_span));
                 let type_compatibility =
                     compare_data_types(&left_ref.data_type, &right_ref.data_type);
                 let fk_relationship = compare_fk_relationship(
@@ -4778,6 +4872,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                 JoinColumnPair {
                     left: left_ref,
                     right: right_ref,
+                    matches_nulls: pair.matches_nulls,
                     type_compatibility,
                     fk_relationship,
                     unique_key_backed,
@@ -4787,69 +4882,40 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             .collect()
     }
 
-    fn collect_raw_join_pairs(expr: &ScalarExpr, out: &mut Vec<(ColumnId, ColumnId, Span, Span)>) {
-        match expr {
-            ScalarExpr::BinOp {
-                op, left, right, ..
-            } => {
-                let op_upper = op.as_sql_str();
-                if op_upper == "AND" {
-                    Self::collect_raw_join_pairs(left, out);
-                    Self::collect_raw_join_pairs(right, out);
+    /// The column pairs the claim states equal: none of an `OR`, whose
+    /// operands need not hold.
+    fn collect_raw_join_pairs(claim: Claim<'_>, out: &mut Vec<EquatedColumns>) {
+        match claim.parts() {
+            Parts::Joined(LogicalOp::And, claims) => {
+                for claim in claims {
+                    Self::collect_raw_join_pairs(claim, out);
+                }
+            }
+            Parts::Joined(LogicalOp::Or, _) => {}
+            Parts::One(claim) => {
+                let Some((left, by, right)) = claim.compared_columns() else {
                     return;
-                }
-                if op_upper == "=" {
-                    if let (
-                        ScalarExpr::Column {
-                            column: lcol,
-                            span: lspan,
-                        },
-                        ScalarExpr::Column {
-                            column: rcol,
-                            span: rspan,
-                        },
-                    ) = (left.as_ref(), right.as_ref())
-                    {
-                        out.push((*lcol, *rcol, *lspan, *rspan));
-                    }
-                }
+                };
+                let matches_nulls = match by {
+                    ColumnComparison::Operator(ComparisonOp::Eq) => false,
+                    ColumnComparison::NullSafe { equal: true } => true,
+                    ColumnComparison::NullSafe { equal: false }
+                    | ColumnComparison::Operator(
+                        ComparisonOp::NotEq
+                        | ComparisonOp::Lt
+                        | ComparisonOp::LtEq
+                        | ComparisonOp::Gt
+                        | ComparisonOp::GtEq,
+                    ) => return,
+                };
+                out.push(EquatedColumns {
+                    left: left.column,
+                    right: right.column,
+                    left_span: left.span,
+                    right_span: right.span,
+                    matches_nulls,
+                });
             }
-            // N-ary spelling of the `AND` recursion above: every
-            // conjunct of a chained ON predicate can carry a join
-            // pair. `OR` is not a conjunction of join keys, so it
-            // contributes nothing — as the `BinOp` arm's silence on
-            // non-`AND` / non-`=` operators already implies.
-            ScalarExpr::LogicalChain { op, operands, .. } => {
-                if matches!(op, crate::ir::scalar::LogicalOp::And) {
-                    for operand in operands {
-                        Self::collect_raw_join_pairs(operand, out);
-                    }
-                }
-            }
-            // Other shapes are not Column = Column join keys; they
-            // do not contribute a pair. The exhaustive arm avoids
-            // a `_ =>` catch-all on the closed `ScalarExpr` enum.
-            ScalarExpr::Column { .. }
-            | ScalarExpr::OperatorChain { .. }
-            | ScalarExpr::OuterRef { .. }
-            | ScalarExpr::Lit { .. }
-            | ScalarExpr::UnaryOp { .. }
-            | ScalarExpr::FuncCall { .. }
-            | ScalarExpr::Row { .. }
-            | ScalarExpr::Case { .. }
-            | ScalarExpr::Cast { .. }
-            | ScalarExpr::InList { .. }
-            | ScalarExpr::Between { .. }
-            | ScalarExpr::Like { .. }
-            | ScalarExpr::Exists { .. }
-            | ScalarExpr::ScalarSubquery { .. }
-            | ScalarExpr::QuantifiedCmp { .. }
-            | ScalarExpr::RowCmp { .. }
-            | ScalarExpr::WindowFn { .. }
-            | ScalarExpr::FieldAccess { .. }
-            | ScalarExpr::Lambda { .. }
-            | ScalarExpr::PatternVarRef { .. }
-            | ScalarExpr::Opaque { .. } => {}
         }
     }
 
@@ -4964,20 +5030,12 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
 
     /// Whether the catalog says `column` is a view's.
     fn is_a_views(&self, column: ColumnId) -> bool {
-        use crate::ir::IrTableKind;
-        let table = self
-            .ctx
-            .scan_index
-            .and_then(|index| index.table_of(column, self.bindings));
-        let kind = self
-            .ctx
-            .catalog
-            .zip(table)
-            .and_then(|(catalog, table)| catalog.table_kind(table));
-        matches!(
-            kind,
-            Some(IrTableKind::View | IrTableKind::MaterializedView)
-        )
+        let index = self.ctx.scan_index;
+        let table = index.and_then(|index| index.table_of(column, self.bindings));
+        let catalog = self.ctx.catalog.zip(table);
+        catalog
+            .and_then(|(catalog, table)| catalog.table_kind(table))
+            .is_some_and(|kind| kind.is_view())
     }
 
     /// The columns the value of `id` is drawn from, as reasoning follows it,
@@ -5271,15 +5329,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             .scopes
             .iter()
             .flat_map(|scope| scope.tables.iter())
-            .filter(|event| {
-                matches!(
-                    event.access_kind,
-                    TableAccessKind::InsertedInto
-                        | TableAccessKind::Updated
-                        | TableAccessKind::DeletedFrom
-                        | TableAccessKind::ReadAndWritten
-                )
-            })
+            .filter(|event| event.access_kind.writes_rows())
             .map(|event| (event.table.canonical.to_string(), event))
             .collect();
         let writes_table: Vec<TableEvent> = derived_facts
@@ -5373,22 +5423,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                 .chain(output_into.iter()),
         );
 
-        let merge = match plan {
-            RelPlan::Merge {
-                with_schema_evolution,
-                remove_duplicates,
-                branches,
-                ..
-            } => Some(crate::facts::query::MergeFacts {
-                with_schema_evolution: *with_schema_evolution,
-                remove_duplicates: *remove_duplicates,
-                branches: branches
-                    .iter()
-                    .map(|branch| project_merge_branch(branch, self.ctx.source))
-                    .collect(),
-            }),
-            _ => None,
-        };
+        let merge = project_merge(plan, self.ctx.source);
 
         let table_hints = project_table_hints(plan, self.ctx.source);
         let mut target_rows = project_target_rows(plan, self.ctx.source, self.bindings);

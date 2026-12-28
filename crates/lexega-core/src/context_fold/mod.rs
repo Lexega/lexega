@@ -113,21 +113,12 @@ impl<'a> StatementOrder<'a> {
     /// The innermost loop that holds both the statement at `a` and the one at
     /// `b`.
     pub(super) fn loop_around(&self, a: u32, b: u32) -> Option<usize> {
-        use facts::script_context::ControlFlowKind;
         let around: Vec<usize> = self.holders(b).collect();
         self.holders(a)
             .filter(|at| around.contains(at))
             .find(
                 |&at| match self.statements.get(at).and_then(|held| held.body.as_ref()) {
-                    Some(facts::EnclosingKind::ControlFlow { flow_kind }) => match flow_kind {
-                        ControlFlowKind::While
-                        | ControlFlowKind::For
-                        | ControlFlowKind::Loop
-                        | ControlFlowKind::Repeat => true,
-                        ControlFlowKind::If | ControlFlowKind::Case | ControlFlowKind::TryCatch => {
-                            false
-                        }
-                    },
+                    Some(facts::EnclosingKind::ControlFlow { flow_kind }) => flow_kind.is_loop(),
                     Some(
                         facts::EnclosingKind::Procedure { .. }
                         | facts::EnclosingKind::Function { .. }

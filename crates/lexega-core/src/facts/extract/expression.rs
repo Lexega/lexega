@@ -5,6 +5,7 @@
 //! condition, a `CHECK`, a default, a function's value): each read into facts
 //! as the one value of a row is.
 
+use super::policy::BodyReader;
 use super::{slice_span_text, CatalogCtx, QueryWalker};
 use crate::ast::{AstExpr, NodeId};
 use crate::catalog::CatalogIndex;
@@ -12,6 +13,7 @@ use crate::context::node_metadata::IdentKey;
 use crate::dialect::NameKind;
 use crate::facts::expr::{Expr, NestedQueries, OpaqueExpr, OpaqueExprReason};
 use crate::facts::identity::TextOrigin;
+use crate::facts::policy::PolicyArgument;
 use crate::facts::query::QueryFacts;
 use crate::facts::reasoning::{QueryInputs, Reasoning};
 use crate::ir::expression_fact::build_scan_index;
@@ -174,6 +176,21 @@ impl<'a> ExpressionReader<'a> {
                 origin: TextOrigin::Value(expr.span()),
             },
         }
+    }
+
+    /// Hands `read` what tells the values that an expression read here, the
+    /// body of a policy or a function with the parameters `arguments`, gives.
+    pub(super) fn with_body<R>(
+        &self,
+        arguments: &[PolicyArgument],
+        read: impl FnOnce(&BodyReader<'_>) -> R,
+    ) -> R {
+        read(&BodyReader {
+            functions: self.functions,
+            nested: &self.nested.borrow(),
+            arguments,
+            cast_over_length: self.around.meaning.cast_over_length,
+        })
     }
 
     /// The facts of the queries nested in the expressions read, in the order

@@ -5,15 +5,12 @@
 //! columns, and a query tail over them.
 
 use super::*;
-use crate::ast::{
-    AstSetBranch, AstSetModifier, AstSetOpKind, AstSetSelect, AstStmt, AstWithClause,
-};
+use crate::ast::{AstQuery, AstSetBranch, AstSetModifier, AstSetOpKind, AstSetSelect};
 use crate::context::node_metadata::IdentKey;
 use crate::ir::column::{ColumnId, ColumnName};
 use crate::ir::normalize::NameKind;
 use crate::ir::plan::{
-    CreateAsKind, CteBinding, LimitKind, RelPlan, SetColumn, SetColumnMode, SetOpKind,
-    SetPairingKind, SortKey,
+    CreateAsKind, LimitKind, RelPlan, SetColumn, SetColumnMode, SetOpKind, SetPairingKind, SortKey,
 };
 use crate::ir::schema::{ColumnPositions, Position, Unplaced};
 use crate::ir::strict::OpaqueReason;
@@ -25,43 +22,17 @@ use std::rc::Rc;
 // Helpers
 // ────────────────────────────────────────────────────────────────────────
 
-/// The `WITH` clause the first query of `set` carries, with `set` without
-/// it; `None` where it carries none. The parser attaches a `WITH` to the
-/// first query, and it applies to every one: the lowerer lifts it
-/// ([`LowerCtx::lower_set_select_with_lifted_ctes`]).
-pub(super) fn strip_leftmost_with_clause(
-    set: &AstSetSelect,
-) -> Option<(AstWithClause, AstSetSelect)> {
-    // A first query nested deeper than the stack lets the analyzer walk
-    // lifts nothing.
-    let _frame = enter_nested()?;
-    let (with, first) = if let AstStmt::Select(select) = &*set.first {
-        select.with_clause.as_ref()?;
-        let mut select = select.clone();
-        let with = select.with_clause.take()?;
-        (*with, AstStmt::Select(select))
-    } else if let AstStmt::SetSelect(inner) = &*set.first {
-        let (with, inner) = strip_leftmost_with_clause(inner)?;
-        (with, AstStmt::SetSelect(inner))
-    } else {
-        return None;
-    };
-    let mut set = set.clone();
-    set.first = Box::new(first);
-    Some((with, set))
-}
-
 /// The operators of `set` before its last, each with its query.
 fn ops_before_last(set: &AstSetSelect) -> &[AstSetBranch] {
     set.rest.split_last().map_or(&[], |(_, before)| before)
 }
 
 /// `set` without its last operator and query: the queries before them.
-pub(super) fn before_last(set: &AstSetSelect) -> std::borrow::Cow<'_, AstStmt> {
+pub(super) fn before_last(set: &AstSetSelect) -> std::borrow::Cow<'_, AstQuery> {
     use std::borrow::Cow;
     match ops_before_last(set) {
         [] => Cow::Borrowed(&set.first),
-        before => Cow::Owned(AstStmt::SetSelect(AstSetSelect::new(
+        before => Cow::Owned(AstQuery::Set(AstSetSelect::new(
             (*set.first).clone(),
             before.to_vec(),
         ))),
@@ -69,7 +40,7 @@ pub(super) fn before_last(set: &AstSetSelect) -> std::borrow::Cow<'_, AstStmt> {
 }
 
 /// The span of `rest` applied to `first`.
-fn chain_span(first: &AstStmt, rest: &[AstSetBranch]) -> Span {
+fn chain_span(first: &AstQuery, rest: &[AstSetBranch]) -> Span {
     let last = rest.last().map_or(first, |branch| &branch.query);
     merge_spans(first.span(), last.span())
 }
@@ -81,29 +52,15 @@ fn chain_span(first: &AstStmt, rest: &[AstSetBranch]) -> Span {
 /// into the `Distinct` kinds. `AstSetOpKind::Minus` is Snowflake's
 /// synonym for `EXCEPT` and maps identically.
 pub(super) fn make_set_op_kind(op: &AstSetOpKind, modifier: AstSetModifier) -> SetOpKind {
-    let is_all = matches!(modifier, AstSetModifier::All);
-    match op {
-        AstSetOpKind::Union => {
-            if is_all {
-                SetOpKind::UnionAll
-            } else {
-                SetOpKind::UnionDistinct
-            }
-        }
-        AstSetOpKind::Intersect => {
-            if is_all {
-                SetOpKind::IntersectAll
-            } else {
-                SetOpKind::IntersectDistinct
-            }
-        }
-        AstSetOpKind::Except | AstSetOpKind::Minus => {
-            if is_all {
-                SetOpKind::ExceptAll
-            } else {
-                SetOpKind::ExceptDistinct
-            }
-        }
+    use AstSetModifier as M;
+    use AstSetOpKind as O;
+    match (op, modifier) {
+        (O::Union, M::All) => SetOpKind::UnionAll,
+        (O::Union, M::Distinct | M::None) => SetOpKind::UnionDistinct,
+        (O::Intersect, M::All) => SetOpKind::IntersectAll,
+        (O::Intersect, M::Distinct | M::None) => SetOpKind::IntersectDistinct,
+        (O::Except | O::Minus, M::All) => SetOpKind::ExceptAll,
+        (O::Except | O::Minus, M::Distinct | M::None) => SetOpKind::ExceptDistinct,
     }
 }
 
@@ -149,17 +106,22 @@ impl<'src> LowerCtx<'src> {
     /// Each `SetOp.output_columns` slot gets a fresh [`ColumnId`].
     /// Arity is the first branch's that places all of its columns.
     pub(super) fn lower_set_select(&mut self, set: &AstSetSelect) -> Result<RelPlan, LowerError> {
-        // SQL semantic: a `WITH` clause in front of a set-op applies
-        // to every branch, not just the first. The parser attaches it to
-        // the first query's `AstSelect.with_clause`; lift it out before
-        // flattening so each branch resolves CTE refs through
-        // `cte_scopes`. Without this lift, branches after the first
-        // would resolve a CTE name as a base-table `Scan`, breaking
-        // any analysis that depends on the CteRef binding (lineage,
-        // Q-PROP-CONTRA constraint propagation, etc.).
-        if let Some((with_clause, stripped_set)) = strip_leftmost_with_clause(set) {
-            return self.lower_set_select_with_lifted_ctes(&stripped_set, &with_clause);
-        }
+        let Some(with) = set.with_clause.as_deref() else {
+            return self.lower_set_body(set);
+        };
+        // The table an `INTO t` makes is made of the query with its `WITH`.
+        let mut makes = None;
+        let span = chain_span(&set.first, ops_before_last(set));
+        let scope = self.under_with(with, span, |this| {
+            let mut body = this.lower_set_body(set)?;
+            makes = take_select_into(&mut body);
+            Ok(body)
+        })?;
+        Ok(made_into(makes, scope))
+    }
+
+    /// `set` but for its `WITH`.
+    fn lower_set_body(&mut self, set: &AstSetSelect) -> Result<RelPlan, LowerError> {
         let (set_op, output_columns, makes) = self.lower_set_chain(&set.first, &set.rest)?;
         let plan = self.wrap_set_tails(set, set_op, &output_columns)?;
         Ok(made_into(makes, plan))
@@ -169,7 +131,7 @@ impl<'src> LowerCtx<'src> {
     /// the table an `INTO t` its first query writes makes of every row.
     fn lower_set_chain(
         &mut self,
-        first: &AstStmt,
+        first: &AstQuery,
         rest: &[AstSetBranch],
     ) -> Result<(RelPlan, Vec<ColumnId>, Option<RelPlan>), LowerError> {
         let span = chain_span(first, rest);
@@ -182,7 +144,7 @@ impl<'src> LowerCtx<'src> {
             ));
         };
         let Some(last) = rest.last() else {
-            let plan = self.lower_stmt(first)?;
+            let plan = self.lower_query(first)?;
             let columns = plan.output_schema();
             return Ok((plan, columns, None));
         };
@@ -383,48 +345,6 @@ impl<'src> LowerCtx<'src> {
         )
     }
 
-    /// Lower a set-op statement whose leftmost-spine `AstSelect`
-    /// carried a `WITH` clause. The CTE bindings must be visible to
-    /// EVERY set-op branch (SQL semantic), not just the leftmost.
-    /// Mirrors [`Self::lower_select_with_ctes`] except the body is
-    /// the result of recursively lowering the stripped set-op (which
-    /// no longer carries a `with_clause` anywhere in its leftmost
-    /// spine) and the whole thing is wrapped in a single
-    /// [`RelPlan::WithScope`].
-    pub(super) fn lower_set_select_with_lifted_ctes(
-        &mut self,
-        stripped_set: &AstSetSelect,
-        with_clause: &AstWithClause,
-    ) -> Result<RelPlan, LowerError> {
-        let recursive = with_clause.recursive_span.is_some();
-        self.cte_scopes.push(HashMap::new());
-
-        let result: Result<RelPlan, LowerError> = (|| {
-            let mut ctes: Vec<CteBinding> = Vec::with_capacity(with_clause.ctes.len());
-            self.register_ctes(with_clause, &mut ctes)?;
-            // Lower the stripped SetSelect with CTE bindings now
-            // visible on `self.cte_scopes`. Branches that reference
-            // any of the registered CTE names will resolve to
-            // `RelPlan::CteRef`, not base-table `Scan`.
-            let mut body = self.lower_set_select(stripped_set)?;
-            let makes = take_select_into(&mut body);
-            let span = chain_span(&stripped_set.first, ops_before_last(stripped_set));
-            let scope = RelPlan::WithScope {
-                ctes,
-                body: Box::new(body),
-                recursive,
-                xml_namespaces: self.xml_namespaces_of(with_clause),
-                node_id: with_clause.node_id,
-                span,
-                hints: Vec::new(),
-            };
-            Ok(made_into(makes, scope))
-        })();
-
-        self.cte_scopes.pop();
-        result
-    }
-
     /// The output columns of a set operation whose `branches` pair their
     /// columns by position: one column per position, as many as the first
     /// branch that lists all of its columns has, else as many as any
@@ -510,10 +430,12 @@ impl<'src> LowerCtx<'src> {
         // A `BY NAME` (or `STRICT CORRESPONDING`, which pairs as it does)
         // with no mode takes the dialect's.
         let plain_by_name = mode.is_none()
-            && matches!(
-                names,
-                AstSetNames::ByName { .. } | AstSetNames::Corresponding { strict: true, .. }
-            );
+            && match names {
+                AstSetNames::ByName { .. } => true,
+                AstSetNames::Corresponding { strict, .. } => *strict,
+                // The columns listed are those paired.
+                AstSetNames::ByNameOn { .. } | AstSetNames::CorrespondingBy { .. } => false,
+            };
         let mode = match plain_by_name {
             true => match crate::ir::normalize::dialect_in_force().set_by_name_mode() {
                 SetByNameMode::Full => Some(AstSetModeKind::Full),
@@ -611,7 +533,7 @@ impl<'src> LowerCtx<'src> {
     #[allow(clippy::vec_box)] // fills `RelPlan::SetOp::inputs`, a `Vec<Box<RelPlan>>`
     fn collect_chain_branches(
         &mut self,
-        first: &AstStmt,
+        first: &AstQuery,
         rest: &[AstSetBranch],
         op: SetOpKind,
         pairing: &SetPairing,
@@ -638,31 +560,31 @@ impl<'src> LowerCtx<'src> {
         Ok(())
     }
 
-    /// The branches `stmt`, a query of an operation `op` that pairs its
-    /// columns as `pairing`, gives it: those of a set operation that combines
-    /// its own alike and has no clause over the whole of it, else one.
+    /// The branches `query`, one of an operation `op` that pairs its columns
+    /// as `pairing`, gives it: those of a set operation that combines its own
+    /// alike and has no clause over the whole of it, else one.
     #[allow(clippy::vec_box)] // fills `RelPlan::SetOp::inputs`, a `Vec<Box<RelPlan>>`
     pub(super) fn collect_set_branches(
         &mut self,
-        stmt: &AstStmt,
+        query: &AstQuery,
         op: SetOpKind,
         pairing: &SetPairing,
         inputs: &mut Vec<Box<RelPlan>>,
     ) -> Result<(), LowerError> {
         let Some(_frame) = enter_nested() else {
             return Err(LowerError::opaque(
-                stmt.span(),
+                query.span(),
                 OpaqueReason::NestingTooDeep {
                     depth: nested_depth(),
                 },
             ));
         };
-        if let AstStmt::SetSelect(inner) = stmt {
+        if let AstQuery::Set(inner) = query {
             let alike = inner.rest.last().is_some_and(|last| {
                 make_set_op_kind(&last.op, last.modifier) == op
                     && self.set_pairing(last.pairing.as_deref()) == *pairing
             });
-            if alike && !inner.has_tail() {
+            if alike && inner.with_clause.is_none() && !inner.has_tail() {
                 return self.collect_chain_branches(&inner.first, &inner.rest, op, pairing, inputs);
             }
         }
@@ -670,7 +592,7 @@ impl<'src> LowerCtx<'src> {
         // leaves none behind for the next branch or for the set
         // operation's `ORDER BY`. It is no subquery of the set
         // operation, so it adds no correlation depth.
-        let plan = self.lower_stmt_with_own_names(stmt)?;
+        let plan = self.lower_query_with_own_names(query)?;
         inputs.push(Box::new(plan));
         Ok(())
     }

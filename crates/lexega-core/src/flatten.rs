@@ -51,36 +51,13 @@ fn writing_ctes<'a>(with: Option<&'a ast::AstWithClause>, held: &mut Vec<&'a ast
     for item in with.into_iter().flat_map(|with| &with.ctes) {
         match item {
             ast::CteItem::Cte(cte) => {
-                if matches!(
-                    cte.query.as_ref(),
-                    ast::AstStmt::Insert(_)
-                        | ast::AstStmt::Update(_)
-                        | ast::AstStmt::Delete(_)
-                        | ast::AstStmt::Merge(_)
-                ) {
+                if cte.query.write().is_some() {
                     held.push(&cte.query);
                 }
             }
             // A template block's CTEs are read once it is rendered.
             ast::CteItem::JinjaBlock(_) => {}
         }
-    }
-}
-
-/// The `WITH` clause a query or a write starts with.
-fn with_clause_of(stmt: &ast::AstStmt) -> Option<&ast::AstWithClause> {
-    if let ast::AstStmt::Select(s) = stmt {
-        s.with_clause.as_deref()
-    } else if let ast::AstStmt::Insert(s) = stmt {
-        s.with_clause.as_ref()
-    } else if let ast::AstStmt::Update(s) = stmt {
-        s.with_clause.as_ref()
-    } else if let ast::AstStmt::Delete(s) = stmt {
-        s.with_clause.as_ref()
-    } else if let ast::AstStmt::Merge(s) = stmt {
-        s.with_clause.as_ref()
-    } else {
-        None
     }
 }
 
@@ -101,7 +78,7 @@ pub(crate) fn ctes_around<'a>(
     let mut around: Vec<Option<CtesAround<'a>>> = Vec::with_capacity(tree.len());
     for &(stmt, holder) in tree {
         let read = holder.and_then(|holder| {
-            let clause = with_clause_of(tree.get(holder)?.0)?;
+            let clause = tree.get(holder)?.0.with_clause()?;
             let at = clause.ctes.iter().position(|item| match item {
                 ast::CteItem::Cte(cte) => std::ptr::eq(cte.query.as_ref(), stmt),
                 ast::CteItem::JinjaBlock(_) => false,
@@ -137,36 +114,22 @@ pub(crate) fn with_ctes_around(
     if around.ctes.is_empty() {
         return None;
     }
-    let mut write = write.clone();
-    let with = if let ast::AstStmt::Insert(s) = &mut write {
-        &mut s.with_clause
-    } else if let ast::AstStmt::Update(s) = &mut write {
-        &mut s.with_clause
-    } else if let ast::AstStmt::Delete(s) = &mut write {
-        &mut s.with_clause
-    } else if let ast::AstStmt::Merge(s) = &mut write {
-        &mut s.with_clause
-    } else {
-        return None;
-    };
+    let write = write.write()?;
     let mut ctes: Vec<ast::CteItem> = around.ctes.iter().map(|&item| item.clone()).collect();
-    *with = Some(match with.take() {
+    write.led_by(match write.with_clause() {
         // Its own CTEs come last: a name they define hides an outer one.
-        Some(mut own) => {
-            ctes.append(&mut own.ctes);
-            own.ctes = ctes;
-            own
+        Some(own) => {
+            ctes.extend(own.ctes.iter().cloned());
+            ast::AstWithClause {
+                ctes,
+                ..own.clone()
+            }
         }
         None => ast::AstWithClause {
-            node_id: around.clause.node_id,
-            with_span: around.clause.with_span,
-            recursive_span: around.clause.recursive_span,
-            xml_namespaces: around.clause.xml_namespaces.clone(),
             ctes,
-            span: around.clause.span,
+            ..around.clause.clone()
         },
-    });
-    Some(write)
+    })
 }
 
 /// [`flatten_stmts_for_rules`], each statement with the index in `out` of
@@ -182,14 +145,20 @@ pub fn flatten_statement_tree<'a>(
     let Some(_frame) = ir::lower::enter_nested() else {
         return;
     };
+    for part in statements_in(stmt) {
+        flatten_statement_tree(part, me, out);
+    }
+}
+
+/// The statements directly in `stmt` that are read as statements of their own,
+/// in order: those of its bodies, then those it holds beside them.
+pub(crate) fn statements_in(stmt: &ast::AstStmt) -> Vec<&ast::AstStmt> {
+    let mut parts: Vec<&ast::AstStmt> = Vec::new();
     for body in stmt.bodies() {
-        for s in body.stmts {
-            flatten_statement_tree(s, me, out);
-        }
+        parts.extend(body.stmts);
     }
-    for held in held_statements(stmt) {
-        flatten_statement_tree(held, me, out);
-    }
+    parts.extend(held_statements(stmt));
+    parts
 }
 
 /// The statements `stmt` holds beside its bodies, each a statement of its
@@ -260,11 +229,11 @@ pub(crate) fn held_statements(stmt: &ast::AstStmt) -> Vec<&ast::AstStmt> {
         // A data-modifying CTE (PostgreSQL `WITH d AS (DELETE … RETURNING
         // *) SELECT …`) runs its write whatever the statement around it
         // reads: the write is a statement of its own.
-        ast::AstStmt::Select(s) => writing_ctes(s.with_clause.as_deref(), &mut held),
-        ast::AstStmt::Insert(s) => writing_ctes(s.with_clause.as_ref(), &mut held),
-        ast::AstStmt::Update(s) => writing_ctes(s.with_clause.as_ref(), &mut held),
-        ast::AstStmt::Delete(s) => writing_ctes(s.with_clause.as_ref(), &mut held),
-        ast::AstStmt::Merge(s) => writing_ctes(s.with_clause.as_ref(), &mut held),
+        ast::AstStmt::Query(_)
+        | ast::AstStmt::Insert(_)
+        | ast::AstStmt::Update(_)
+        | ast::AstStmt::Delete(_)
+        | ast::AstStmt::Merge(_) => writing_ctes(stmt.with_clause(), &mut held),
         // No statement held beside the bodies read above.
         ast::AstStmt::Block(_)
         | ast::AstStmt::DeclareHandler(_)
@@ -287,9 +256,6 @@ pub(crate) fn held_statements(stmt: &ast::AstStmt) -> Vec<&ast::AstStmt> {
         | ast::AstStmt::CreateTask(_)
         | ast::AstStmt::CreateMssqlTrigger(_)
         | ast::AstStmt::Perform(_)
-        | ast::AstStmt::SetSelect(_)
-        | ast::AstStmt::ValuesQuery(_)
-        | ast::AstStmt::PipeQuery(_)
         | ast::AstStmt::ReplaceInto(_)
         | ast::AstStmt::MultiInsert(_)
         | ast::AstStmt::Explain(_)

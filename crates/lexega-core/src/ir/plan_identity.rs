@@ -268,14 +268,11 @@ impl<'p> RelPlanVisitor<'p> for Record<'p> {
     }
 
     fn visit_scalar_expr(&mut self, expr: &'p ScalarExpr) {
-        if let ScalarExpr::Column { column, .. }
-        | ScalarExpr::OuterRef { column, .. }
-        | ScalarExpr::PatternVarRef { column, .. } = expr
-        {
+        if let Some(column) = expr.named_column() {
             // A lambda binds its parameters: no node yields one.
-            let bound = self.parameters.contains(column);
+            let bound = self.parameters.contains(&column);
             if let (false, Some(&reader)) = (bound, self.open.last()) {
-                self.reads.insert((reader, *column));
+                self.reads.insert((reader, column));
             }
         }
         let outside = self.parameters.len();
@@ -397,16 +394,7 @@ impl Record<'_> {
                 continue;
             };
             let listed = listed.entry(producer).or_insert_with(|| {
-                let writes = nodes.iter().any(|node| {
-                    matches!(
-                        node,
-                        RelPlan::Insert { .. }
-                            | RelPlan::Update { .. }
-                            | RelPlan::Delete { .. }
-                            | RelPlan::Merge { .. }
-                            | RelPlan::MultiInsert { .. }
-                    )
-                });
+                let writes = nodes.iter().any(|node| node.write().is_some());
                 (!writes).then(|| nodes.iter().flat_map(|node| node.output_schema()).collect())
             });
             if listed
@@ -622,23 +610,7 @@ fn star_sources(nodes: &[NodeRecord<'_>], violations: &mut Vec<IdentityViolation
         })
         .collect();
     for (index, node) in nodes.iter().enumerate() {
-        if let RelPlan::Insert {
-            returning: Some(returning),
-            ..
-        }
-        | RelPlan::Update {
-            returning: Some(returning),
-            ..
-        }
-        | RelPlan::Delete {
-            returning: Some(returning),
-            ..
-        }
-        | RelPlan::Merge {
-            returning: Some(returning),
-            ..
-        } = node.plan
-        {
+        if let Some(returning) = node.plan.returning() {
             for (at, item) in returning.items.iter().enumerate() {
                 let ReturningItem::Star(star) = item else {
                     continue;

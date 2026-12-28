@@ -432,7 +432,26 @@ impl JinjaBinaryOp {
     /// Most operators are left-associative (a op b op c = (a op b) op c).
     /// Power (`**`) is right-associative (a ** b ** c = a ** (b ** c)).
     pub fn is_left_associative(self) -> bool {
-        !matches!(self, Self::Pow)
+        match self {
+            Self::Pow => false,
+            Self::Or
+            | Self::And
+            | Self::Eq
+            | Self::Ne
+            | Self::Lt
+            | Self::Le
+            | Self::Gt
+            | Self::Ge
+            | Self::In
+            | Self::NotIn
+            | Self::Concat
+            | Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::Div
+            | Self::FloorDiv
+            | Self::Mod => true,
+        }
     }
 }
 

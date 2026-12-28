@@ -34,6 +34,24 @@ pub enum ContextKind {
     Included,
 }
 
+impl ContextKind {
+    /// Whether the body is a block of the text that writes it, run as a part
+    /// of it: no call, write or `EXECUTE` runs it, and it has no text of its
+    /// own.
+    pub fn runs_where_written(self) -> bool {
+        match self {
+            Self::Anonymous => true,
+            Self::Definition
+            | Self::Call
+            | Self::Trigger
+            | Self::Rule
+            | Self::Dynamic
+            | Self::Prepared
+            | Self::Included => false,
+        }
+    }
+}
+
 /// The statements a context runs, with the text their spans index.
 #[derive(Debug)]
 pub struct OwnBody {
@@ -217,21 +235,20 @@ fn visit_statement_run<'s>(
         return;
     };
     // A conditional with an `ELSE` body, written or not, runs exactly one.
-    let alternative =
-        |role: ast::BodyRole| matches!(role, ast::BodyRole::Branch | ast::BodyRole::Else);
-    let alternatives = (bodies.iter().all(|body| alternative(body.role))
-        && bodies
-            .iter()
-            .any(|body| matches!(body.role, ast::BodyRole::Else)))
-    .then_some(bodies.len());
+    let roles: Option<Vec<Alternative>> = bodies
+        .iter()
+        .map(|body| Alternative::of(body.role))
+        .collect();
+    let alternatives = roles
+        .is_some_and(|roles| roles.contains(&Alternative::Else))
+        .then_some(bodies.len());
     let absent = absence_guard(stmt, sql);
-    for body in &bodies {
+    for (at, body) in bodies.iter().enumerate() {
         // A routine's body runs when the routine is called; a DO block
         // runs where it is written.
-        let until = if is_routine_body(body.role) && !matches!(stmt, ast::AstStmt::DoBlock(_)) {
-            until.min(stmt.span().end)
-        } else {
-            until
+        let until = match only_defined(stmt, body.role) {
+            true => until.min(stmt.span().end),
+            false => until,
         };
         let range = match (body.stmts.first(), body.stmts.last()) {
             (Some(first), Some(last)) => Some(first.span().start..last.span().end),
@@ -243,9 +260,9 @@ fn visit_statement_run<'s>(
                     range,
                     owner: stmt.span(),
                     alternatives,
-                    absent: absent
-                        .clone()
-                        .filter(|_| matches!(body.role, ast::BodyRole::Branch)),
+                    absent: absent.clone().filter(|_| {
+                        at == 0 && Alternative::of(body.role) == Some(Alternative::When)
+                    }),
                 });
                 true
             }
@@ -275,18 +292,48 @@ fn visit_statement_run<'s>(
     }
 }
 
-/// The table the first branch of `stmt` runs only where it is absent, its
-/// parts as written, each normalized: a T-SQL `IF OBJECT_ID('t'[, type]) IS
-/// NULL`, or an `IF NOT EXISTS (SELECT … FROM sys.tables | sys.objects |
-/// INFORMATION_SCHEMA.TABLES WHERE …)` naming the table by its name, and
-/// its schema where one is written, or by `object_id = OBJECT_ID('t')`;
-/// such a test that is one operand of an `AND` too ([`table_guards`]).
-/// `None` for any other statement.
+/// Which body of a conditional one is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Alternative {
+    /// It runs where its condition holds.
+    When,
+    Else,
+}
+
+impl Alternative {
+    /// That of a body in `role`; `None` where it is none of a conditional.
+    fn of(role: ast::BodyRole) -> Option<Self> {
+        match role {
+            ast::BodyRole::Branch => Some(Alternative::When),
+            ast::BodyRole::Else => Some(Alternative::Else),
+            ast::BodyRole::Declarations
+            | ast::BodyRole::Block
+            | ast::BodyRole::Pipe
+            | ast::BodyRole::Loop
+            | ast::BodyRole::LoopQuery
+            | ast::BodyRole::Catch
+            | ast::BodyRole::ExceptionHandler
+            | ast::BodyRole::HandlerAction
+            | ast::BodyRole::Routine
+            | ast::BodyRole::InsertExec
+            | ast::BodyRole::Query => None,
+        }
+    }
+}
+
+/// The table the first branch of `stmt`, an `IF`, runs only where it is absent,
+/// its parts as written, each normalized: where its condition is such a test
+/// ([`existence_test`]), or an `AND` with one ([`table_guards`]). `None` for
+/// any other statement.
 pub fn absence_guard(stmt: &ast::AstStmt, sql: &str) -> Option<facts::reasoning::TableIdentity> {
-    let ast::AstStmt::MssqlIf(branch) = stmt else {
+    let condition = if let ast::AstStmt::MssqlIf(branch) = stmt {
+        &*branch.condition
+    } else if let ast::AstStmt::If(conditional) = stmt {
+        &conditional.branches.first()?.condition
+    } else {
         return None;
     };
-    table_guards(&branch.condition, sql)
+    table_guards(condition, sql)
         .into_iter()
         .find(|guard| guard.holds == Presence::Absent)
         .map(|guard| guard.table)
@@ -319,8 +366,19 @@ pub struct ExistenceTest {
     /// The column of `object` the condition tests, where it tests one
     /// ([`Catalogued::Column`]).
     pub column: Option<IdentKey>,
-    /// Whether the condition holds where the object is absent.
-    pub absent: bool,
+    /// What the condition tells of it where it holds, and where it fails.
+    pub holds: Presence,
+    pub fails: Presence,
+}
+
+impl ExistenceTest {
+    /// What the condition tells of the object where it `holds` or fails.
+    pub fn told(&self, holds: bool) -> Presence {
+        match holds {
+            true => self.holds,
+            false => self.fails,
+        }
+    }
 }
 
 /// The object `condition` tests the existence of: a T-SQL `OBJECT_ID('o'[,
@@ -334,13 +392,17 @@ pub fn existence_test(condition: &ast::AstExpr, sql: &str) -> Option<ExistenceTe
         return existence_test(expr, sql);
     }
     if let ast::AstExpr::IsNull { expr, not_span, .. } = condition {
-        let absent = not_span.is_none();
+        let (holds, fails) = match not_span {
+            None => (Presence::Absent, Presence::Present),
+            Some(_) => (Presence::Present, Presence::Absent),
+        };
         if let Some(object) = object_id_of(expr, sql) {
             return Some(ExistenceTest {
                 object,
                 catalogued: Catalogued::Object,
                 column: None,
-                absent,
+                holds,
+                fails,
             });
         }
         let (object, column) = column_length_of(expr, sql)?;
@@ -348,19 +410,31 @@ pub fn existence_test(condition: &ast::AstExpr, sql: &str) -> Option<ExistenceTe
             object,
             catalogued: Catalogued::Column,
             column: Some(column),
-            absent,
+            holds,
+            fails,
         });
     }
     if let ast::AstExpr::ExistsSubquery {
         subquery, negated, ..
     } = condition
     {
-        let (object, catalogued, column) = listed_object(subquery, sql)?;
+        let listed = listed_object(subquery, sql)?;
+        // One the query lists is there; one it does not list may be left out by
+        // another condition.
+        let none_listed = match listed.narrowed {
+            true => Presence::NotKnown,
+            false => Presence::Absent,
+        };
+        let (holds, fails) = match negated {
+            true => (none_listed, Presence::Present),
+            false => (Presence::Present, none_listed),
+        };
         return Some(ExistenceTest {
-            object,
-            catalogued,
-            column,
-            absent: *negated,
+            object: listed.object,
+            catalogued: listed.catalogued,
+            column: listed.column,
+            holds,
+            fails,
         });
     }
     None
@@ -410,18 +484,14 @@ pub struct TableGuard {
 /// test on both edges; where it is an `AND`, each operand's where it holds.
 /// A test of any object (`OBJECT_ID`) is one of the table of its name.
 pub fn table_guards(condition: &ast::AstExpr, sql: &str) -> Vec<TableGuard> {
-    let presence = |test: &ExistenceTest, holds: bool| match test.absent == holds {
-        true => Presence::Absent,
-        false => Presence::Present,
-    };
     let of_tables = |test: &ExistenceTest| match test.catalogued {
         Catalogued::Object | Catalogued::Table => true,
         Catalogued::Routine | Catalogued::Trigger | Catalogued::Column => false,
     };
     if let Some(test) = existence_test(condition, sql).filter(of_tables) {
         return vec![TableGuard {
-            holds: presence(&test, true),
-            fails: presence(&test, false),
+            holds: test.holds,
+            fails: test.fails,
             table: test.object,
         }];
     }
@@ -430,7 +500,7 @@ pub fn table_guards(condition: &ast::AstExpr, sql: &str) -> Vec<TableGuard> {
     held.into_iter()
         .filter(of_tables)
         .map(|test| TableGuard {
-            holds: presence(&test, true),
+            holds: test.holds,
             fails: Presence::NotKnown,
             table: test.object,
         })
@@ -539,20 +609,22 @@ fn table_written_in(expr: &ast::AstExpr, sql: &str) -> Option<facts::reasoning::
     ))
 }
 
+/// What a query of a catalogue view lists ([`listed_object`]).
+struct Listed {
+    object: facts::reasoning::TableIdentity,
+    catalogued: Catalogued,
+    column: Option<IdentKey>,
+    /// Whether a condition beside those that name the object may leave it out.
+    narrowed: bool,
+}
+
 /// The object `query`, a query of one catalogue view ([`Catalogued`]),
 /// lists where its filter names it: by the view's name column and schema
 /// column equal to string literals, or by `object_id = OBJECT_ID('o')`;
 /// with what the view lists, and for a view of columns, the column its
 /// column-name column equals.
-fn listed_object(
-    query: &ast::AstStmt,
-    sql: &str,
-) -> Option<(
-    facts::reasoning::TableIdentity,
-    Catalogued,
-    Option<IdentKey>,
-)> {
-    let ast::AstStmt::Select(select) = query else {
+fn listed_object(query: &ast::AstStmt, sql: &str) -> Option<Listed> {
+    let ast::AstStmt::Query(ast::AstQuery::Select(select)) = query else {
         return None;
     };
     let [from] = select.from.as_slice() else {
@@ -611,30 +683,28 @@ fn listed_object(
     let mut column = None;
     let is_column =
         |written: &str, named: Option<&str>| named.is_some_and(|named| is(Some(written), named));
+    let mut narrowed = false;
     for conjunct in conjuncts {
-        let ast::AstExpr::BinaryOp {
-            operator: ast::BinaryOperator::Equal,
-            left,
-            right,
-            ..
-        } = conjunct
-        else {
+        let Some((written, value)) = column_equals(conjunct, sql) else {
+            narrowed |= !tells_the_kind(conjunct, sql);
             continue;
         };
-        let ast::AstExpr::Ident { column_ref, .. } = &**left else {
-            continue;
-        };
-        let written = ir::utils::slice_span(sql, column_ref.name.span)?;
         if is(Some(written), "object_id") {
-            if object.is_none() {
-                object = object_id_of(right, sql);
+            match object_id_of(value, sql) {
+                Some(named) if object.is_none() => object = Some(named),
+                Some(_) | None => narrowed = true,
             }
         } else if is_column(written, name_column) {
-            name = table_written_in(right, sql).map(|table| table.name);
+            name = table_written_in(value, sql).map(|table| table.name);
+            narrowed |= name.is_none();
         } else if is_column(written, schema_column) {
-            schema = table_written_in(right, sql).map(|table| table.name);
+            schema = table_written_in(value, sql).map(|table| table.name);
+            narrowed |= schema.is_none();
         } else if is_column(written, column_column) {
-            column = column_written_in(right, sql);
+            column = column_written_in(value, sql);
+            narrowed |= column.is_none();
+        } else {
+            narrowed |= !tells_the_kind(conjunct, sql);
         }
     }
     let object = match object {
@@ -645,11 +715,89 @@ fn listed_object(
             name: name?,
         },
     };
-    match catalogued {
-        Catalogued::Column => Some((object, catalogued, Some(column?))),
-        Catalogued::Object | Catalogued::Table | Catalogued::Routine | Catalogued::Trigger => {
-            Some((object, catalogued, None))
-        }
+    let column = match catalogued {
+        Catalogued::Column => Some(column?),
+        Catalogued::Object | Catalogued::Table | Catalogued::Routine | Catalogued::Trigger => None,
+    };
+    Some(Listed {
+        object,
+        catalogued,
+        column,
+        narrowed,
+    })
+}
+
+/// The column `condition` compares with `=`, as written, and what it is to
+/// equal, whichever side each is on.
+fn column_equals<'e>(
+    condition: &'e ast::AstExpr,
+    sql: &'e str,
+) -> Option<(&'e str, &'e ast::AstExpr)> {
+    let ast::AstExpr::BinaryOp {
+        operator: ast::BinaryOperator::Equal,
+        left,
+        right,
+        ..
+    } = ir::dynamic_sql::unparenthesized(condition)
+    else {
+        return None;
+    };
+    let column = |expr: &ast::AstExpr| {
+        let ast::AstExpr::Ident { column_ref, .. } = expr else {
+            return None;
+        };
+        ir::utils::slice_span(sql, column_ref.name.span)
+    };
+    match (column(left), column(right)) {
+        (Some(written), None) => Some((written, right)),
+        (None, Some(written)) => Some((written, left)),
+        (Some(_), Some(_)) | (None, None) => None,
+    }
+}
+
+/// Whether `condition` only says which kind of object is meant, or which
+/// database's (`type IN (N'U')`, `TABLE_TYPE = 'BASE TABLE'`,
+/// `OBJECTPROPERTY(id, 'IsUserTable') = 1`): it leaves out none of the name
+/// that is one.
+fn tells_the_kind(condition: &ast::AstExpr, sql: &str) -> bool {
+    const KIND: [&str; 9] = [
+        "type",
+        "type_desc",
+        "xtype",
+        "table_type",
+        "routine_type",
+        "is_ms_shipped",
+        "table_catalog",
+        "routine_catalog",
+        "specific_catalog",
+    ];
+    let condition = ir::dynamic_sql::unparenthesized(condition);
+    let of_kind = |expr: &ast::AstExpr| {
+        let ast::AstExpr::Ident { column_ref, .. } = ir::dynamic_sql::unparenthesized(expr) else {
+            return called(expr, sql, "objectproperty").is_some();
+        };
+        let written = ir::utils::slice_span(sql, column_ref.name.span).unwrap_or_default();
+        let name = IdentKey::new_as(written, crate::dialect::NameKind::Relation);
+        KIND.iter()
+            .any(|one| name.as_str().eq_ignore_ascii_case(one))
+    };
+    if let ast::AstExpr::BinaryOp {
+        operator: ast::BinaryOperator::Equal,
+        left,
+        right,
+        ..
+    } = condition
+    {
+        of_kind(left) || of_kind(right)
+    } else if let ast::AstExpr::InList {
+        expr,
+        negated: false,
+        ..
+    } = condition
+    {
+        of_kind(expr)
+    } else {
+        false
     }
 }
 
@@ -696,7 +844,7 @@ pub fn is_routine_body(role: ast::BodyRole) -> bool {
 
 /// [`flatten_stmts_for_rules`](crate::flatten_stmts_for_rules) of `stmt`, less the statements of a
 /// routine's body that runs where the routine is called rather than where
-/// it is written ([`is_routine_body`], [`routine_context`]): the statements
+/// it is written ([`only_defined`]): the statements
 /// that run where `stmt` runs.
 pub fn statements_run_in_place<'a>(stmt: &'a ast::AstStmt, out: &mut Vec<&'a ast::AstStmt>) {
     let mut tree = Vec::new();
@@ -706,22 +854,13 @@ pub fn statements_run_in_place<'a>(stmt: &'a ast::AstStmt, out: &mut Vec<&'a ast
         let here = match parent.and_then(|parent| Some((tree.get(parent)?.0, parent))) {
             None => parent.is_none(),
             Some((holder, parent)) => {
-                let defined = match routine_context(holder) {
-                    ContextKind::Definition => holder.bodies().iter().any(|body| {
-                        is_routine_body(body.role)
-                            && body
-                                .stmts
-                                .iter()
-                                .any(|body_stmt| std::ptr::eq(body_stmt, *held))
-                    }),
-                    ContextKind::Anonymous
-                    | ContextKind::Call
-                    | ContextKind::Trigger
-                    | ContextKind::Rule
-                    | ContextKind::Dynamic
-                    | ContextKind::Prepared
-                    | ContextKind::Included => false,
-                };
+                let defined = holder.bodies().iter().any(|body| {
+                    only_defined(holder, body.role)
+                        && body
+                            .stmts
+                            .iter()
+                            .any(|body_stmt| std::ptr::eq(body_stmt, *held))
+                });
                 in_place.get(parent).copied().unwrap_or(false) && !defined
             }
         };
@@ -730,6 +869,23 @@ pub fn statements_run_in_place<'a>(stmt: &'a ast::AstStmt, out: &mut Vec<&'a ast
             out.push(held);
         }
     }
+}
+
+/// Whether a body of `stmt` in this role is one the script defines there and
+/// that runs elsewhere: where the routine is called, or an event or a
+/// schedule runs it.
+pub fn only_defined(stmt: &ast::AstStmt, role: ast::BodyRole) -> bool {
+    is_routine_body(role)
+        && match routine_context(stmt) {
+            ContextKind::Definition => true,
+            ContextKind::Anonymous
+            | ContextKind::Call
+            | ContextKind::Trigger
+            | ContextKind::Rule
+            | ContextKind::Dynamic
+            | ContextKind::Prepared
+            | ContextKind::Included => false,
+        }
 }
 
 /// The context the routine body of `stmt` opens where it is written: a

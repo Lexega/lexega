@@ -49,15 +49,9 @@ pub(crate) fn try_take_query(p: &mut Parser<'_>) -> Option<AstStmt> {
         return None;
     }
     p.try_read(|p| {
-        p.parse_statement().ok().filter(|stmt| {
-            matches!(
-                stmt,
-                AstStmt::Select(_)
-                    | AstStmt::ValuesQuery(_)
-                    | AstStmt::SetSelect(_)
-                    | AstStmt::PipeQuery(_)
-            )
-        })
+        p.parse_statement()
+            .ok()
+            .filter(|stmt| stmt.as_query().is_some())
     })
 }
 
@@ -105,7 +99,7 @@ pub(crate) fn in_subquery(p: &mut Parser<'_>) -> crate::error::ParseResult<Optio
         )
     });
     if values {
-        p.try_parse_values_query_stmt().map(Some)
+        read_query(p).map(|query| Some(AstStmt::Query(query)))
     } else if select {
         try_parse_set_or_select_stmt(p).map(Some)
     } else {
@@ -119,7 +113,7 @@ pub(crate) fn in_subquery(p: &mut Parser<'_>) -> crate::error::ParseResult<Optio
 /// - A parenthesized set operation: (SELECT ... UNION SELECT ...)
 ///
 /// Per Snowflake grammar: [ ( ] <query> [ ) ]
-pub(crate) fn try_parse_set_operand(p: &mut Parser<'_>) -> crate::error::ParseResult<AstStmt> {
+pub(crate) fn try_parse_set_operand(p: &mut Parser<'_>) -> crate::error::ParseResult<AstQuery> {
     use crate::error::ParseError;
     let _depth = p.track_depth("set_operand")?;
 
@@ -137,7 +131,7 @@ pub(crate) fn try_parse_set_operand(p: &mut Parser<'_>) -> crate::error::ParseRe
             let _ = p.advance();
 
             // Recursively parse the parenthesized statement (which could itself be a set operation)
-            let mut inner_stmt = try_parse_set_or_select_stmt(p)?;
+            let mut inner = read_query(p)?;
 
             // Consume the closing paren
             let closing = p.peek().ok_or_else(|| {
@@ -169,56 +163,21 @@ pub(crate) fn try_parse_set_operand(p: &mut Parser<'_>) -> crate::error::ParseRe
                 end: rparen_end,
             };
 
-            let select_span = inner_stmt.span();
-
+            let select_span = inner.span();
             // Parentheses already around the query (`((SELECT 1))`) are
             // written inside these.
-            let inner = if let AstStmt::Select(select) = &inner_stmt {
-                select.paren_syntax_id
-            } else if let AstStmt::SetSelect(set_select) = &inner_stmt {
-                set_select.paren_syntax_id
-            } else if let AstStmt::ValuesQuery(vq) = &inner_stmt {
-                vq.paren_syntax_id
-            } else if let AstStmt::PipeQuery(pipe) = &inner_stmt {
-                pipe.paren_syntax_id
-            } else {
-                None
-            };
-
+            let parens = inner.parens_mut();
             let syntax_subquery = crate::syntax::SyntaxSubquery {
                 l_paren: lparen_token_id,
                 select_span,
                 r_paren: rparen_token_id,
                 span: paren_span,
-                inner,
+                inner: *parens.syntax_id,
             };
+            *parens.syntax_id = Some(p.syntax_arena.alloc_subquery(syntax_subquery));
+            *parens.span = Some(paren_span);
 
-            let syntax_id = p.syntax_arena.alloc_subquery(syntax_subquery);
-
-            // Attach syntax ID to the inner statement
-            match &mut inner_stmt {
-                AstStmt::Select(ref mut select) => {
-                    select.paren_syntax_id = Some(syntax_id);
-                    select.paren_span = Some(paren_span);
-                }
-                AstStmt::SetSelect(ref mut set_select) => {
-                    // SetSelect also needs paren tracking when wrapped in parentheses
-                    // Example: ((SELECT a) UNION (SELECT b)) - outer parens wrap SetSelect
-                    set_select.paren_syntax_id = Some(syntax_id);
-                    set_select.paren_span = Some(paren_span);
-                }
-                AstStmt::ValuesQuery(ref mut vq) => {
-                    vq.paren_syntax_id = Some(syntax_id);
-                    vq.paren_span = Some(paren_span);
-                }
-                AstStmt::PipeQuery(ref mut pipe) => {
-                    pipe.paren_syntax_id = Some(syntax_id);
-                    pipe.paren_span = Some(paren_span);
-                }
-                _ => {}
-            }
-
-            return Ok(inner_stmt);
+            return Ok(inner);
         }
     }
 
@@ -245,18 +204,17 @@ pub(crate) fn try_parse_set_operand(p: &mut Parser<'_>) -> crate::error::ParseRe
     }
 
     // No parenthesis and not VALUES, parse a plain SELECT
-    let select = p.try_parse_select_in_mode_boxed()?;
-    Ok(AstStmt::Select(select))
+    Ok(AstQuery::Select(p.try_parse_select_in_mode_boxed()?))
 }
 
 /// Parse a `TABLE tbl [ORDER BY col] [LIMIT n [OFFSET m]]` statement
 /// into the equivalent `AstSelect` (synthetic `*` projection over the single
-/// table), tagged with `table_syntax_span`. Returning an `AstStmt::Select`
+/// table), tagged with `table_syntax_span`. Returning an `AstQuery::Select`
 /// means everything that understands a SELECT applies unchanged, and every
 /// query context (set-op, subquery, INSERT source, CTAS body) composes with
 /// no extra plumbing.
 #[inline(never)]
-fn parse_table_query_operand(p: &mut Parser<'_>) -> crate::error::ParseResult<AstStmt> {
+fn parse_table_query_operand(p: &mut Parser<'_>) -> crate::error::ParseResult<AstQuery> {
     use crate::error::{ParseError, ParseErrorKind, ParseResultExt};
 
     let table_tok = p
@@ -318,14 +276,13 @@ fn parse_table_query_operand(p: &mut Parser<'_>) -> crate::error::ParseResult<As
         limit_offset.fetch_clause_span,
         limit_offset.offset_keyword_span,
         None, // for_update
-        None, // semicolon_token
         None, // window_clause
     );
     select.table_syntax_span = Some(table_kw_span);
     select.limit_offset_comma_span = limit_offset.limit_comma_span;
     select.limit_all_span = limit_offset.limit_all_span;
     select.fetch_with_ties_span = limit_offset.fetch_with_ties_span;
-    Ok(AstStmt::Select(Box::new(select)))
+    Ok(AstQuery::Select(Box::new(select)))
 }
 
 /// The select list and FROM of `SELECT * FROM table`: a `*` over the one
@@ -363,7 +320,7 @@ pub(crate) fn star_over_table(
 /// `try_parse_set_operand` is called recursively per nesting level in deeply nested
 /// subqueries, so its frame size is critical — every extra byte is multiplied by depth.
 #[inline(never)]
-fn parse_values_operand(p: &mut Parser<'_>) -> crate::error::ParseResult<AstStmt> {
+fn parse_values_operand(p: &mut Parser<'_>) -> crate::error::ParseResult<AstQuery> {
     use crate::error::ParseError;
 
     let values = p.parse_values().ok_or_else(|| {
@@ -406,6 +363,7 @@ fn parse_values_operand(p: &mut Parser<'_>) -> crate::error::ParseResult<AstStmt
 
     let vq = crate::ast::AstValuesQuery {
         node_id: p.id_gen.next(),
+        with_clause: None,
         span: crate::lexer::Span {
             start: values.span.start,
             end: span_end,
@@ -424,133 +382,94 @@ fn parse_values_operand(p: &mut Parser<'_>) -> crate::error::ParseResult<AstStmt
         outer_tail: None,
     };
 
-    Ok(AstStmt::ValuesQuery(Box::new(vq)))
+    Ok(AstQuery::Values(Box::new(vq)))
 }
 
-/// Parse a SELECT statement with Result-based error handling and specified expression mode.
-/// This is a wrapper that calls the parser method and wraps the result in AstStmt.
-pub(crate) fn try_parse_select_stmt_with_parser(
-    p: &mut Parser<'_>,
-) -> crate::error::ParseResult<AstStmt> {
-    let select = p.try_parse_select_in_mode_boxed()?;
-    Ok(AstStmt::Select(select))
-}
-
-/// Parse a query: a SELECT statement or set operation (UNION/INTERSECT/
-/// EXCEPT), and the pipe operators written after it where the dialect reads
-/// pipe queries; or a pipe query written from its FROM list.
+/// A query, or the write a `WITH` leads (`WITH … DELETE …`).
 pub(crate) fn try_parse_set_or_select_stmt(
     p: &mut Parser<'_>,
 ) -> crate::error::ParseResult<AstStmt> {
-    if p.dialect.supports_pipe_syntax()
-        && p.peek()
-            .is_some_and(|tok| tok.kind == TokenKind::Keyword(Keyword::From))
-    {
+    if !p.at_keyword(Keyword::With) {
+        return read_query(p).map(AstStmt::Query);
+    }
+    let with = try_parse_with_clause(p)?;
+    match write_led_by(p, with)? {
+        Ok(write) => Ok(write),
+        Err(with) => query_led_by(p, with).map(AstStmt::Query),
+    }
+}
+
+/// The write at the current token with `with`, written before it; `with`
+/// back where no write starts here.
+#[inline(never)]
+fn write_led_by(
+    p: &mut Parser<'_>,
+    with: AstWithClause,
+) -> crate::error::ParseResult<Result<AstStmt, AstWithClause>> {
+    use super::sql_stmt;
+
+    let start = with.span.start;
+    let Some(kind) = p.peek_non_trivia().map(|tok| tok.kind.clone()) else {
+        return Ok(Err(with));
+    };
+    let mut write = match kind {
+        TokenKind::Keyword(Keyword::Insert) => sql_stmt::try_parse_insert_stmt_with_parser(p)?,
+        TokenKind::Keyword(Keyword::Update) => sql_stmt::try_parse_update_dml(p)?,
+        TokenKind::Keyword(Keyword::Delete) => sql_stmt::try_parse_delete_stmt_with_parser(p)?,
+        TokenKind::Keyword(Keyword::Merge) => sql_stmt::try_parse_merge_stmt_with_parser(p)?,
+        _ => return Ok(Err(with)),
+    };
+    let (slot, span) = match &mut write {
+        AstStmt::Insert(s) => (&mut s.with_clause, &mut s.span),
+        AstStmt::Update(s) => (&mut s.with_clause, &mut s.span),
+        AstStmt::Delete(s) => (&mut s.with_clause, &mut s.span),
+        AstStmt::Merge(s) => (&mut s.with_clause, &mut s.span),
+        // `INSERT ALL`, `INSERT … SELECT` read as another statement: none
+        // takes a `WITH` before it.
+        other => {
+            return Err(crate::error::ParseError::new(
+                other.span(),
+                crate::error::ParseErrorKind::InvalidStatement {
+                    message: "This statement takes no WITH before it".to_string(),
+                },
+            ))
+        }
+    };
+    *slot = Some(with);
+    span.start = start;
+    Ok(Ok(write))
+}
+
+/// The query at the current token, with its own `WITH`, its set operations
+/// and the pipe operators after it.
+pub(crate) fn read_query(p: &mut Parser<'_>) -> crate::error::ParseResult<AstQuery> {
+    if p.at_keyword(Keyword::With) {
+        let with = try_parse_with_clause(p)?;
+        return query_led_by(p, with);
+    }
+    let query = query_after_with(p)?;
+    p.continue_pipe_query(None, query)
+}
+
+/// The query at the current token with `with`, written before it. Pipe
+/// operators after the query read the tables `with` names too, so it leads
+/// the whole of them.
+fn query_led_by(p: &mut Parser<'_>, with: AstWithClause) -> crate::error::ParseResult<AstQuery> {
+    let query = query_after_with(p)?;
+    p.continue_pipe_query(Some(with), query)
+}
+
+/// The query at the current token but for a `WITH` before it and the pipe
+/// operators after it: a pipe query's `FROM` list, or an operand and the set
+/// operations after it.
+fn query_after_with(p: &mut Parser<'_>) -> crate::error::ParseResult<AstQuery> {
+    if p.dialect.supports_pipe_syntax() && p.at_keyword(Keyword::From) {
         if let Some(pipe) = p.try_parse_pipe_from_query()? {
             return Ok(pipe);
         }
     }
-    let query = set_or_select_stmt(p)?;
-    p.continue_pipe_query(query)
-}
-
-/// A SELECT statement or set operation (UNION/INTERSECT/EXCEPT), without
-/// the pipe operators written after it.
-pub(crate) fn set_or_select_stmt(p: &mut Parser<'_>) -> crate::error::ParseResult<AstStmt> {
-    // Optional: Parse WITH clause first (CTEs)
-    // WITH [RECURSIVE] cte_name1 [(col_list)] AS (SELECT ...) [, cte_name2 ...] SELECT ...
-    let with_clause = if let Some(tok) = p.peek() {
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::With)) {
-            Some(try_parse_with_clause(p)?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    // If we just parsed a WITH clause, check if it's followed by DML (writable CTEs)
-    // PostgreSQL supports: WITH ... INSERT/UPDATE/DELETE/MERGE
-    if let Some(ref with) = with_clause {
-        if let Some(tok) = p.peek_non_trivia() {
-            match &tok.kind {
-                TokenKind::Keyword(Keyword::Insert) => {
-                    let mut stmt = super::sql_stmt::try_parse_insert_stmt_with_parser(p)?;
-                    if let AstStmt::Insert(ref mut insert) = &mut stmt {
-                        let with_start = with.span.start;
-                        insert.with_clause = Some(with.clone());
-                        insert.span = crate::lexer::Span {
-                            start: with_start,
-                            end: insert.span.end,
-                        };
-                    }
-                    return Ok(stmt);
-                }
-                TokenKind::Keyword(Keyword::Update) => {
-                    let mut stmt = super::sql_stmt::try_parse_update_dml(p)?;
-                    if let AstStmt::Update(ref mut update) = &mut stmt {
-                        let with_start = with.span.start;
-                        update.with_clause = Some(with.clone());
-                        update.span = crate::lexer::Span {
-                            start: with_start,
-                            end: update.span.end,
-                        };
-                    }
-                    return Ok(stmt);
-                }
-                TokenKind::Keyword(Keyword::Delete) => {
-                    let mut stmt = super::sql_stmt::try_parse_delete_stmt_with_parser(p)?;
-                    if let AstStmt::Delete(ref mut delete) = &mut stmt {
-                        let with_start = with.span.start;
-                        delete.with_clause = Some(with.clone());
-                        delete.span = crate::lexer::Span {
-                            start: with_start,
-                            end: delete.span.end,
-                        };
-                    }
-                    return Ok(stmt);
-                }
-                TokenKind::Keyword(Keyword::Merge) => {
-                    // MERGE with CTEs: dispatch to MERGE parser and attach WITH clause.
-                    let mut stmt = super::sql_stmt::try_parse_merge_stmt_with_parser(p)?;
-                    if let AstStmt::Merge(ref mut merge) = &mut stmt {
-                        let with_start = with.span.start;
-                        merge.with_clause = Some(with.clone());
-                        merge.span = crate::lexer::Span {
-                            start: with_start,
-                            end: merge.span.end,
-                        };
-                    }
-                    return Ok(stmt);
-                }
-                TokenKind::Keyword(Keyword::Select)
-                | TokenKind::Keyword(Keyword::Values)
-                | TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => {
-                    // Valid SELECT/VALUES — continue to normal path below
-                }
-                _ => {
-                    // Allow parsing to continue and fail naturally with a more specific error
-                }
-            }
-        }
-    }
-
-    // Parse the first operand (could be SELECT or parenthesized statement)
-    let mut left_stmt = try_parse_set_operand(p)?;
-
-    // Attach WITH clause to the SELECT if present
-    if let Some(with) = with_clause {
-        if let AstStmt::Select(ref mut select) = &mut left_stmt {
-            select.with_clause = Some(Box::new(with.clone()));
-            // Update SELECT span to include WITH clause
-            select.span = crate::lexer::Span {
-                start: with.span.start,
-                end: select.span.end,
-            };
-        }
-    }
-
-    try_parse_set_operations_after(p, left_stmt)
+    let first = try_parse_set_operand(p)?;
+    try_parse_set_operations_after(p, first)
 }
 
 /// Parse the set operations (UNION/INTERSECT/EXCEPT/MINUS) that follow the
@@ -562,8 +481,8 @@ pub(crate) fn set_or_select_stmt(p: &mut Parser<'_>) -> crate::error::ParseResul
 #[inline(always)]
 pub(crate) fn try_parse_set_operations_after(
     p: &mut Parser<'_>,
-    mut first: AstStmt,
-) -> crate::error::ParseResult<AstStmt> {
+    mut first: AstQuery,
+) -> crate::error::ParseResult<AstQuery> {
     let mut rest: Vec<crate::ast::AstSetBranch> = Vec::new();
 
     // A set operator (UNION/INTERSECT/EXCEPT), after its mode.
@@ -587,13 +506,13 @@ pub(crate) fn try_parse_set_operations_after(
                     crate::ast::AstSetOpKind::Intersect,
                     operator,
                     operand,
-                )?);
+                ));
             }
             if !bound.is_empty() {
-                query = AstStmt::SetSelect(AstSetSelect::new(query, bound));
+                query = AstQuery::Set(AstSetSelect::new(query, bound));
             }
         }
-        rest.push(set_branch(p, op, operator, query)?);
+        rest.push(set_branch(p, op, operator, query));
     }
 
     // A trailing ORDER BY / LIMIT after the chain belongs to the whole set
@@ -605,7 +524,7 @@ pub(crate) fn try_parse_set_operations_after(
     }
     let mut set = AstSetSelect::new(first, rest);
     attach_set_query_tail(p, &mut set)?;
-    Ok(AstStmt::SetSelect(set))
+    Ok(AstQuery::Set(set))
 }
 
 /// Consume the set operator keyword at the cursor, its optional `ALL` /
@@ -670,8 +589,7 @@ pub(crate) fn parse_set_operator(
 }
 
 /// The operator `op`, as [`parse_set_operator`] read it, with `query` after
-/// it: a SELECT, a set operation (parenthesised, or an `INTERSECT` chain) or
-/// a VALUES query.
+/// it.
 #[inline(never)]
 fn set_branch(
     p: &mut Parser<'_>,
@@ -681,30 +599,16 @@ fn set_branch(
         crate::syntax::SyntaxSetOperatorId,
         Option<Box<crate::ast::AstSetPairing>>,
     ),
-    query: AstStmt,
-) -> crate::error::ParseResult<crate::ast::AstSetBranch> {
-    use crate::error::ParseError;
-
-    let node_id = p.id_gen.next();
-    if !matches!(
-        query,
-        AstStmt::Select(_) | AstStmt::SetSelect(_) | AstStmt::ValuesQuery(_)
-    ) {
-        return Err(ParseError::new(
-            p.current_span(),
-            crate::error::ParseErrorKind::InvalidStatement {
-                message: format!("Unexpected statement type after {:?} operator", op),
-            },
-        ));
-    }
-    Ok(crate::ast::AstSetBranch {
-        node_id,
+    query: AstQuery,
+) -> crate::ast::AstSetBranch {
+    crate::ast::AstSetBranch {
+        node_id: p.id_gen.next(),
         op,
         modifier,
         query,
         pairing,
         set_op_syntax_id: Some(set_op_syntax_id),
-    })
+    }
 }
 
 /// The `ORDER BY` / `LIMIT` / `OFFSET` / `FETCH` written after the `)` of a
@@ -712,22 +616,15 @@ fn set_branch(
 /// as its [`AstQueryTail`]. Nothing is read after a query written without
 /// parentheses, whose own clauses hold its tail.
 #[inline(never)]
-fn attach_outer_tail(p: &mut Parser<'_>, stmt: &mut AstStmt) -> crate::error::ParseResult<()> {
-    let start = stmt.span().start;
-    let (paren, slot) = if let AstStmt::Select(s) = stmt {
-        (s.paren_syntax_id, &mut s.outer_tail)
-    } else if let AstStmt::SetSelect(s) = stmt {
-        (s.paren_syntax_id, &mut s.outer_tail)
-    } else if let AstStmt::ValuesQuery(v) = stmt {
-        (v.paren_syntax_id, &mut v.outer_tail)
-    } else {
-        return Ok(());
-    };
+fn attach_outer_tail(p: &mut Parser<'_>, query: &mut AstQuery) -> crate::error::ParseResult<()> {
+    let start = query.span().start;
+    let parens = query.parens_mut();
     // One tail a query: a second, after more parentheses
     // (`((SELECT 1) LIMIT 1) LIMIT 2`), is left unread.
-    let (Some(paren), None) = (paren, slot.as_ref()) else {
+    let (Some(paren), None) = (*parens.syntax_id, parens.tail.as_ref()) else {
         return Ok(());
     };
+    let slot = parens.tail;
     let order_by = if matches!(
         p.peek().map(|t| &t.kind),
         Some(TokenKind::Keyword(Keyword::Order))
@@ -814,8 +711,14 @@ pub(crate) fn attach_set_query_tail(
 
     // (b) hoist a tail the bare last operand absorbed: the last operand of an
     // unparenthesized `INTERSECT` chain on the right is the one that holds it.
-    let AstSetSelect {
-        rest,
+    let absorbed = set
+        .rest
+        .last_mut()
+        .and_then(|last| take_absorbed_tail(p, &mut last.query));
+    let Some(tail) = absorbed else {
+        return Ok(());
+    };
+    let AstQueryTail {
         order_by,
         limit,
         offset,
@@ -824,44 +727,81 @@ pub(crate) fn attach_set_query_tail(
         fetch_with_ties_span,
         offset_keyword_span,
         limit_offset_comma_span,
-        ..
-    } = set;
-    let Some(last) = rest.last_mut() else {
-        return Ok(());
-    };
-    let mut last_operand = &mut last.query;
-    while let AstStmt::SetSelect(inner) = last_operand {
-        if inner.paren_syntax_id.is_some() {
-            return Ok(());
-        }
-        let Some(last) = inner.rest.last_mut() else {
-            return Ok(());
-        };
-        last_operand = &mut last.query;
-    }
-    if let AstStmt::Select(sel) = last_operand {
-        // A parenthesized operand legitimately owns its inner tail.
-        if sel.paren_syntax_id.is_some() {
-            return Ok(());
-        }
-        let Some(tail) = absorbed_tail(sel) else {
-            return Ok(());
-        };
-        *order_by = sel.order_by.take();
-        *limit = sel.limit.take();
-        *offset = sel.offset.take();
-        *limit_keyword_span = sel.limit_keyword_span.take();
-        *fetch_clause_span = sel.fetch_clause_span.take();
-        *fetch_with_ties_span = sel.fetch_with_ties_span.take();
-        *offset_keyword_span = sel.offset_keyword_span.take();
-        *limit_offset_comma_span = sel.limit_offset_comma_span.take();
-        // The operand ends at the token before the tail.
-        let before = p.tokens.partition_point(|t| t.span.start < tail.start);
-        if let Some(last) = before.checked_sub(1).and_then(|at| p.tokens.get(at)) {
-            sel.span.end = last.span.end;
-        }
-    }
+        limit_all_span,
+        query_span: _, // the operand's, up to here
+    } = tail;
+    set.order_by = order_by;
+    set.limit = limit;
+    set.offset = offset;
+    set.limit_keyword_span = limit_keyword_span;
+    set.fetch_clause_span = fetch_clause_span;
+    set.fetch_with_ties_span = fetch_with_ties_span;
+    set.offset_keyword_span = offset_keyword_span;
+    set.limit_offset_comma_span = limit_offset_comma_span;
+    set.limit_all_span = limit_all_span;
     Ok(())
+}
+
+/// The `ORDER BY` / `LIMIT` / `OFFSET` / `FETCH` that `query`, the last
+/// operand of a set operation, read as its own, taken off it: it then ends
+/// before them. `None` where it read none, or holds them by right, inside
+/// parentheses.
+fn take_absorbed_tail(p: &Parser<'_>, query: &mut AstQuery) -> Option<AstQueryTail> {
+    if query.parens_mut().syntax_id.is_some() {
+        return None;
+    }
+    let (tail, span) = match query {
+        AstQuery::Select(select) => {
+            let at = absorbed_tail(select)?;
+            let tail = AstQueryTail {
+                order_by: select.order_by.take(),
+                limit: select.limit.take(),
+                offset: select.offset.take(),
+                limit_keyword_span: select.limit_keyword_span.take(),
+                fetch_clause_span: select.fetch_clause_span.take(),
+                fetch_with_ties_span: select.fetch_with_ties_span.take(),
+                offset_keyword_span: select.offset_keyword_span.take(),
+                limit_offset_comma_span: select.limit_offset_comma_span.take(),
+                limit_all_span: select.limit_all_span.take(),
+                query_span: at,
+            };
+            (tail, &mut select.span)
+        }
+        AstQuery::Values(values) => {
+            // A tail is all it reads after its rows.
+            let at = crate::lexer::Span {
+                start: values.values.span.end,
+                end: values.span.end,
+            };
+            if at.start == at.end {
+                return None;
+            }
+            values.span.end = values.values.span.end;
+            return Some(AstQueryTail {
+                order_by: values.order_by.take(),
+                limit: values.limit.take(),
+                offset: values.offset.take(),
+                limit_keyword_span: values.limit_keyword_span.take(),
+                fetch_clause_span: values.fetch_clause_span.take(),
+                fetch_with_ties_span: values.fetch_with_ties_span.take(),
+                offset_keyword_span: values.offset_keyword_span.take(),
+                limit_offset_comma_span: None,
+                limit_all_span: values.limit_all_span.take(),
+                query_span: at,
+            });
+        }
+        AstQuery::Set(set) => return take_absorbed_tail(p, &mut set.rest.last_mut()?.query),
+        // Its operators read their own clauses.
+        AstQuery::Pipe(_) => return None,
+    };
+    // The operand ends at the token before the tail.
+    let before = p
+        .tokens
+        .partition_point(|t| t.span.start < tail.query_span.start);
+    if let Some(last) = before.checked_sub(1).and_then(|at| p.tokens.get(at)) {
+        span.end = last.span.end;
+    }
+    Some(tail)
 }
 
 /// The span from the first to the last of the `ORDER BY`, `LIMIT`,

@@ -63,7 +63,7 @@ pub(super) fn project_stage_statement(plan: &StagePlan, source: &str) -> Stateme
         set_tag: plan.set_tag,
         unset_tag: plan.unset_tag,
         set_storage_integration: plan.set_storage_integration,
-        unbounded_export: plan.unbounded_export,
+        unbounded_export: plan.unread_export_unfiltered,
         has_unknown_clauses: plan.has_unknown_clauses,
         copy_options: project_copy_options(&plan.copy_options, source),
         // Populated by the COPY INTO <location> dispatch, which has the

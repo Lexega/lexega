@@ -1068,17 +1068,53 @@ fn leading_cluster_by(table: &AstCreateTable) -> bool {
         .is_some_and(|(cluster_by, columns)| cluster_by.start < columns.start)
 }
 
-/// Emit table options (CLUSTER BY, COPY GRANTS, TAG, etc.) as one span,
-/// from the first option to the last, so the trivia between them is
-/// written once. Returns true if any options were emitted.
+/// The clause a `CREATE TABLE` takes its table from, whole: options stand
+/// before it and after it.
+fn table_source_clause(table: &AstCreateTable) -> Option<Span> {
+    match table.variant {
+        // BigQuery's `LIKE source` may have a query after it.
+        AstCreateTableVariant::Like | AstCreateTableVariant::Ctas => table.like_source_span,
+        AstCreateTableVariant::Clone => [
+            table.clone_kind_span,
+            table.clone_source_span,
+            table
+                .time_travel
+                .as_ref()
+                .map(|time_travel| match time_travel.as_ref() {
+                    crate::ast::AstTimeTravelClause::SnowflakeAtBefore(tt) => tt.span,
+                    crate::ast::AstTimeTravelClause::ForSystemTime(fst) => fst.span,
+                    crate::ast::AstTimeTravelClause::DatabricksAsOf(dbx) => dbx.span,
+                    crate::ast::AstTimeTravelClause::AsOfTimestamp(as_of) => as_of.span,
+                }),
+            table.clone_temporal_span,
+            table.clone_tblproperties_span,
+            table.clone_location_span,
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(cover),
+        AstCreateTableVariant::UsingTemplate => table.using_template_span,
+        AstCreateTableVariant::FromArchive => table.from_archive_span,
+        AstCreateTableVariant::FromSnapshotSet => table.from_snapshot_set_span,
+        AstCreateTableVariant::Plain | AstCreateTableVariant::Copy => None,
+    }
+}
+
+fn cover(a: Span, b: Span) -> Span {
+    Span {
+        start: a.start.min(b.start),
+        end: a.end.max(b.end),
+    }
+}
+
+/// Emit the table options (CLUSTER BY, COPY GRANTS, TAG, etc.) written
+/// within `within` as one span, from the first option to the last, so the
+/// trivia between them is written once. Returns true if any were emitted.
 fn emit_table_options(
     printer: &mut Printer,
     table: &AstCreateTable,
+    within: Span,
 ) -> Result<bool, FormatterError> {
-    let cover = |a: Span, b: Span| Span {
-        start: a.start.min(b.start),
-        end: a.end.max(b.end),
-    };
     let individual = [
         table.cluster_by_span.filter(|_| !leading_cluster_by(table)),
         table.partition_by_span,
@@ -1100,54 +1136,13 @@ fn emit_table_options(
     ]
     .into_iter()
     .flatten()
+    .filter(|option| within.start <= option.start && option.end <= within.end)
     .reduce(cover);
 
     // The whole options region, which holds clauses no option span holds
-    // (`LOCATION '…'`, `TBLPROPERTIES (…)`, `USING …`, `COPY source`). Under
-    // LIKE and CLONE it also covers the source the variant writes: there it
-    // is written from the first token past what the variant wrote.
-    let written = match table.variant {
-        AstCreateTableVariant::Like => table.like_source_span.map(|span| span.end),
-        AstCreateTableVariant::Clone => [
-            table.clone_source_span,
-            table
-                .time_travel
-                .as_ref()
-                .map(|time_travel| match time_travel.as_ref() {
-                    crate::ast::AstTimeTravelClause::SnowflakeAtBefore(tt) => tt.span,
-                    crate::ast::AstTimeTravelClause::ForSystemTime(fst) => fst.span,
-                    crate::ast::AstTimeTravelClause::DatabricksAsOf(dbx) => dbx.span,
-                    crate::ast::AstTimeTravelClause::AsOfTimestamp(as_of) => as_of.span,
-                }),
-            table.clone_temporal_span,
-            table.clone_tblproperties_span,
-            table.clone_location_span,
-        ]
-        .into_iter()
-        .flatten()
-        .map(|span| span.end)
-        .max(),
-        AstCreateTableVariant::Plain
-        | AstCreateTableVariant::Copy
-        | AstCreateTableVariant::Ctas
-        | AstCreateTableVariant::UsingTemplate
-        | AstCreateTableVariant::FromArchive
-        | AstCreateTableVariant::FromSnapshotSet => None,
-    };
+    // (`LOCATION '…'`, `TBLPROPERTIES (…)`, `USING …`, `COPY source`).
     let region = table.table_options_span.and_then(|region| {
-        let Some(written) = written else {
-            return Some(region);
-        };
-        let from = region.start.max(written);
-        let rest = printer
-            .source()
-            .get(from as usize..region.end as usize)
-            .unwrap_or_default();
-        let start = from + (rest.len() - rest.trim_start().len()) as u32;
-        (start < region.end).then_some(Span {
-            start,
-            end: region.end,
-        })
+        printer.tokens_span_within(region.start.max(within.start), region.end.min(within.end))
     });
 
     let Some(combined_span) = [individual, region].into_iter().flatten().reduce(cover) else {
@@ -1262,6 +1257,23 @@ pub fn format_create_table(
         printer.space();
         printer.push_span(cluster_by);
     }
+
+    let source = table_source_clause(table);
+    if let Some(source) = source {
+        emit_table_options(
+            printer,
+            table,
+            Span {
+                start: table.span.start,
+                end: source.start,
+            },
+        )?;
+    }
+
+    let past_source = Span {
+        start: source.map_or(table.span.start, |source| source.end),
+        end: table.span.end,
+    };
 
     // Handle different CREATE TABLE variants
     match table.variant {
@@ -1402,7 +1414,7 @@ pub fn format_create_table(
 
             // Emit table options BEFORE the AS keyword for CTAS
             // (e.g., CLUSTER BY, COPY GRANTS, etc.)
-            emit_table_options(printer, table)?;
+            emit_table_options(printer, table, past_source)?;
 
             // The `AS` the statement writes, also where the query is missing.
             if let Some(as_span) = table.as_span {
@@ -1439,12 +1451,7 @@ pub fn format_create_table(
                 printer.push_keywords_span(data_span);
             }
 
-            // Skip the table options emission at the end (already done above)
-            // by setting a flag - actually we need to restructure this
-            // For now, emit semicolon if present and return early
-            if let Some(semi_id) = table.semicolon_token {
-                printer.push_token_id(semi_id);
-            }
+            // The table options are printed above.
             return Ok(());
         }
         AstCreateTableVariant::UsingTemplate => {
@@ -1472,18 +1479,13 @@ pub fn format_create_table(
 
     // Table options - use shared helper
     // (CTAS variant handles this separately and returns early)
-    emit_table_options(printer, table)?;
+    emit_table_options(printer, table, past_source)?;
 
     // Databricks: a streaming table's change flow, as written.
     if let Some(flow) = &table.flow {
         printer.emit_comments_before(flow.span.start);
         printer.newline();
         printer.push_span(flow.span);
-    }
-
-    // Emit semicolon if present (scripting context)
-    if let Some(semi_id) = table.semicolon_token {
-        printer.push_token_id(semi_id);
     }
 
     Ok(())
@@ -2119,11 +2121,6 @@ pub fn format_create_view(
     if let Some(check_span) = view.with_check_option_span {
         printer.newline();
         printer.push_span(check_span);
-    }
-
-    // Emit semicolon if present (scripting/Jinja context)
-    if let Some(semi_id) = view.semicolon_token {
-        printer.push_token_id(semi_id);
     }
 
     Ok(())

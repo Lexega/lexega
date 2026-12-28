@@ -1,6 +1,6 @@
 # Lexega rule corpus
 
-The built-in rules of [Lexega](https://lexega.com): 1040 predicates over the
+The built-in rules of [Lexega](https://lexega.com): 1045 predicates over the
 facts [`lexega-core`](../crates/lexega-core) extracts from a SQL statement,
 written as data in [`builtin_rules.yaml`](builtin_rules.yaml).
 
@@ -142,7 +142,7 @@ text stays unrendered. A team that wants them reported replaces
 
 ## What is in it
 
-By severity: 103 critical, 100 high, 323 medium, 204 low, 310 info.
+By severity: 103 critical, 100 high, 324 medium, 204 low, 314 info.
 
 An identifier starts with what the rule looks at: a platform (`SNW-`
 Snowflake, `MSSQL-`, `PG-` PostgreSQL, `DBX-` Databricks, `BQ-` BigQuery,
@@ -156,19 +156,21 @@ a catalog snapshot (`--catalog`).
 Every rule is evaluated. What a rule can see depends on the facts the engine
 fills.
 
-- 70 rules read a fact that needs analysis across scopes, statements or
+- 74 rules read a fact that needs analysis across scopes, statements or
   scripts, such as the columns of a table an earlier statement creates or
   what a call runs. `lexega-core` on its own fills those facts only from the
   statement and the catalog, so these rules stay silent or report less
   precisely, and every report says how many rules that affects. They are
   listed below.
-- 93 rules (`DIFF-*`) predicate on `diff` facts: what changed between two
+- 98 rules (`DIFF-*`) predicate on `diff` facts: what changed between two
   versions of a script. Nothing in `lexega-core` or `lexega-cli` produces
   those facts, so these rules do not fire there.
 
 <details>
-<summary>The 70 rules that read a fact needing analysis</summary>
+<summary>The 74 rules that read a fact needing analysis</summary>
 
+- `BQ-EXPORT-UNBOUNDED`
+- `BQ-MODEL-UNBOUNDED`
 - `CAT-COL-AMBIGUOUS`
 - `CAT-COL-UNKNOWN`
 - `CAT-TBL-UNKNOWN`
@@ -234,7 +236,9 @@ fills.
 - `Q-WIN-NOPART`
 - `Q-WIN-NOPART-CENH`
 - `RS-UNLOAD-CLASSIFIED`
+- `RS-UNLOAD-UNBOUNDED`
 - `SNW-EXPORT-CLASSIFIED`
+- `SNW-EXPORT-UNBOUNDED`
 - `SNW-NETRULE-INGRESS-ANY`
 - `TBL-DROP`
 - `TBL-TRUNCATE`

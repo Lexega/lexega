@@ -231,11 +231,13 @@ fn test_values_many_rows() {
 /// token, parentheses included.
 #[test]
 fn test_values_rows_without_parentheses() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     let dialect = lexega_syntax::dialect::databricks();
     let rows_of = |stmt: &AstStmt| -> Vec<usize> {
         match stmt {
-            AstStmt::ValuesQuery(query) => query.values.rows.iter().map(Vec::len).collect(),
+            AstStmt::Query(AstQuery::Values(query)) => {
+                query.values.rows.iter().map(Vec::len).collect()
+            }
             AstStmt::Insert(insert) => insert.values_rows.iter().map(Vec::len).collect(),
             other => panic!("a VALUES query or an INSERT: {other:?}"),
         }
@@ -265,7 +267,7 @@ fn test_values_rows_without_parentheses() {
     assert!(
         script.map_or(true, |script| !matches!(
             script.stmts.first(),
-            Some(AstStmt::ValuesQuery(_))
+            Some(AstStmt::Query(AstQuery::Values(_)))
         )),
         "Snowflake reads no bare row"
     );

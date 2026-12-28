@@ -149,14 +149,15 @@ pub struct MaskingPolicyFacts {
     /// actions that don't carry a body (rename / tag / comment) and for DROP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<Expr>,
-    /// All expressions the body can yield on any code path, after fanning
-    /// out CASE branches and stripping no-op casts. Empty when `body` is absent.
+    /// Every value the body can return: each result of a `CASE`, and of a
+    /// call that returns one of its arguments (`IFF`, `DECODE`,
+    /// `COALESCE`), without its casts. Empty when `body` is absent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_terminal_returns: Vec<Expr>,
     /// For each value the masking body can return, whether that value is one
     /// of the policy's input arguments returned unchanged. Aligned by position
-    /// with `body_terminal_returns`. A policy whose every return is an
-    /// unchanged input applies no masking.
+    /// with `body_terminal_returns`. A policy that returns an input unchanged,
+    /// and another value only where that input is NULL, applies no masking.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_terminal_flows: Vec<MaskTerminalFlow>,
 }
@@ -170,9 +171,35 @@ pub enum MaskTerminalFlow {
     /// Returns the input argument at `arg_position` unchanged: the original
     /// value is exposed without masking.
     Identity { arg_position: u32 },
-    /// Returns a transformed value, a constant, or some other value rather
-    /// than an unchanged input argument.
+    /// Returned only where the input argument at `arg_position` is NULL
+    /// (`COALESCE(val, '***')`): it hides nothing of that argument.
+    ForNull { arg_position: u32 },
+    /// Returns a constant, or what an operator or a function of the
+    /// database's own makes of an input, rather than an unchanged input
+    /// argument.
     Altered,
+    /// Whether it is an unchanged input is not known: a user's function gives
+    /// it, or a query of a table.
+    NotKnown,
+}
+
+/// What the default result of an aggregation, projection or join policy's
+/// body does: the result every role that no condition of the body names
+/// receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyDefaultResult {
+    /// It sets a constraint.
+    Restricts,
+    /// It sets none: `NO_AGGREGATION_CONSTRAINT()`, `ALLOW => TRUE`,
+    /// `ENFORCEMENT => 'NONE'`, `JOIN_REQUIRED => FALSE`.
+    Permits,
+    /// It is NULL: `ELSE NULL`, or a `CASE` with no `ELSE`.
+    IsNull,
+    /// Which of these is not known: a setting that is no constant, a query,
+    /// a user's function.
+    NotKnown,
 }
 
 impl Default for MaskingPolicyFacts {
@@ -215,8 +242,9 @@ pub struct RowAccessPolicyFacts {
     /// SET BODY -> …`. Absent for ALTER actions without a body and for DROP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<Expr>,
-    /// All expressions the body can yield on any code path, after fanning
-    /// out CASE branches and stripping no-op casts. Empty when `body` is absent.
+    /// Every value the body can return: each result of a `CASE`, and of a
+    /// call that returns one of its arguments (`IFF`, `DECODE`,
+    /// `COALESCE`), without its casts. Empty when `body` is absent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_terminal_returns: Vec<Expr>,
     /// PostgreSQL `CREATE/ALTER POLICY ... USING (<expr>)` boolean
@@ -289,8 +317,9 @@ pub struct PolicyPredicate {
     /// Body semantics classification. `AllowAll` for provable tautologies
     /// (`true`, `1=1`, …); other arms describe the remaining predicate shapes.
     pub body_semantics: PolicyBodySemantics,
-    /// Set of expressions this predicate can yield on any code path
-    /// after fanning out CASE branches and stripping no-op casts.
+    /// Every value this predicate can give: each result of a `CASE`, and of
+    /// a call that returns one of its arguments (`COALESCE`), without its
+    /// casts.
     /// Empty when the predicate body could not be reduced to terminal
     /// returns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -506,13 +535,19 @@ pub struct AggregationPolicyFacts {
     /// Smallest `MIN_GROUP_SIZE` literal observed in the policy body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_group_size: Option<u32>,
+    /// What the body's default result does. Absent where the statement gives
+    /// no body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_result: Option<PolicyDefaultResult>,
     /// The body's default result is `NO_AGGREGATION_CONSTRAINT`: a bare body,
     /// or the `ELSE` of a `CASE`, which every role no `WHEN` names receives.
-    /// A `CASE` with no `ELSE` defaults to NULL and sets it. A `WHEN` that
-    /// exempts an authorised role does not.
+    /// A default of NULL, as of a `CASE` with no `ELSE`, sets it too. A `WHEN`
+    /// that exempts an authorised role does not. `false` where the default
+    /// result is not known (`default_result`).
     #[serde(default)]
     pub has_no_aggregation_constraint: bool,
-    /// Body is a `CASE WHEN … THEN … ELSE … END` expression.
+    /// The body gives different results by condition: a `CASE`, an `IFF` or a
+    /// `DECODE`.
     #[serde(default)]
     pub has_conditional_body: bool,
     /// `ALTER … SET BODY -> …` action present.
@@ -526,22 +561,28 @@ pub struct AggregationPolicyFacts {
 pub struct ProjectionPolicyFacts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arguments: Vec<PolicyArgument>,
-    /// Body uses (or branches via CASE to) `PROJECTION_CONSTRAINT(ALLOW => TRUE)`.
+    /// The body can give `PROJECTION_CONSTRAINT(ALLOW => TRUE)`.
     #[serde(default)]
     pub has_allow_list: bool,
+    /// What the body's default result does. Absent where the statement gives
+    /// no body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_result: Option<PolicyDefaultResult>,
     /// The body's default result blocks nothing: it allows projection
     /// (`ALLOW => TRUE`) or states `ENFORCEMENT => 'NONE'`, in a bare body
     /// or in the `ELSE` of a `CASE`, which every role no `WHEN` names
-    /// receives. A `CASE` with no `ELSE` defaults to NULL and sets it. A
-    /// `WHEN` that exempts an authorised role does not. `ENFORCEMENT =>
-    /// 'NULLIFY'` returns NULL in place of the data and does not set it.
+    /// receives. A default of NULL, as of a `CASE` with no `ELSE`, sets it
+    /// too. A `WHEN` that exempts an authorised role does not. `ENFORCEMENT
+    /// => 'NULLIFY'` returns NULL in place of the data and does not set it.
+    /// `false` where the default result is not known (`default_result`).
     #[serde(default)]
     pub has_enforcement_disabled: bool,
     /// Body specifies `ENFORCEMENT => …` with a value other than `NONE`
     /// (`FAIL`, `NULLIFY`).
     #[serde(default)]
     pub has_enforcement_enabled: bool,
-    /// Body is a `CASE WHEN … THEN … ELSE … END` expression.
+    /// The body gives different results by condition: a `CASE`, an `IFF` or a
+    /// `DECODE`.
     #[serde(default)]
     pub has_conditional_body: bool,
     /// `ALTER … SET BODY -> …` action present.
@@ -556,16 +597,22 @@ pub struct ProjectionPolicyFacts {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct JoinPolicyFacts {
-    /// Body uses (or branches via CASE to) `JOIN_CONSTRAINT(JOIN_REQUIRED => TRUE)`.
+    /// The body can give `JOIN_CONSTRAINT(JOIN_REQUIRED => TRUE)`.
     #[serde(default)]
     pub has_join_required: bool,
+    /// What the body's default result does. Absent where the statement gives
+    /// no body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_result: Option<PolicyDefaultResult>,
     /// The body's default result is `JOIN_CONSTRAINT(JOIN_REQUIRED => FALSE)`
     /// — the policy imposes no join restriction for the roles no `WHEN`
-    /// names. A `CASE` with no `ELSE` defaults to NULL and sets it. A `WHEN`
-    /// that exempts an authorised role does not.
+    /// names. A default of NULL, as of a `CASE` with no `ELSE`, sets it too.
+    /// A `WHEN` that exempts an authorised role does not. `false` where the
+    /// default result is not known (`default_result`).
     #[serde(default)]
     pub has_join_not_required: bool,
-    /// Body is a `CASE WHEN … THEN … ELSE … END` expression.
+    /// The body gives different results by condition: a `CASE`, an `IFF` or a
+    /// `DECODE`.
     #[serde(default)]
     pub has_conditional_body: bool,
     /// `ALTER … SET BODY -> …` action present.

@@ -22,6 +22,17 @@ pub enum VariableScope {
     Block(u32),
 }
 
+impl VariableScope {
+    /// Whether every statement of the session reads the variable, those of a
+    /// body or a text another one runs included.
+    pub fn is_the_sessions(self) -> bool {
+        match self {
+            Self::Session => true,
+            Self::Batch(_) | Self::Routine(_) | Self::Block(_) => false,
+        }
+    }
+}
+
 /// The key the parameter marker written `written` at `at` of a text is read
 /// under, among the variables of the text: `$2` and `:2` by their number,
 /// each `?` by where it is written, as each is another value. A sign written

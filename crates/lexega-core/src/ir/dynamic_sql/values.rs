@@ -6,12 +6,12 @@
 
 use super::{
     call_evaluation, call_name, cuts_text, dialect_catalog, is_code_page_type, positional_argument,
-    text_pieces_with, type_written, unparenthesized, writes_digits, HoleQuoting, Narrowed, Reading,
-    TextFill, TextPiece,
+    text_pieces_with, type_written, unparenthesized, writes_digits, HoleQuoting, Makes, Narrowed,
+    Reading, TextFill, TextPiece,
 };
 use crate::ast::{
-    AstExpr, AstFunctionArg, AstLiteral, AstProjectionKind, AstResultFormatKind, AstResultMode,
-    AstSelect, AstStmt, BinaryOperator, ProjectionItemKind,
+    AstExpr, AstFunctionArg, AstLiteral, AstProjectionKind, AstQuery, AstResultFormatKind,
+    AstResultMode, AstSelect, AstStmt, AstWritten, BinaryOperator, ProjectionItemKind,
 };
 use crate::dialect::{Dialect, WrittenClause};
 use crate::ir::catalog::{Determinism, FunctionCatalog, FunctionKind};
@@ -44,7 +44,7 @@ pub enum ValueOf {
     Digits { pieces: Vec<TextPiece>, cuts: bool },
     /// The column `name` names, whatever it holds, or, where `cut`, maybe only
     /// its start; `narrowed` where a character of it may be another
-    /// ([`Conversion::narrows`]).
+    /// (`Conversion::narrows`).
     Column {
         name: Span,
         cut: bool,
@@ -57,13 +57,13 @@ pub enum ValueOf {
     Plain,
     /// The text of `pieces`, written as the value's [`HoleQuoting`] says:
     /// `quote_literal(a || b)`; `narrowed` where what is written is converted
-    /// after it ([`Conversion::narrows`]).
+    /// after it (`Conversion::narrows`).
     Quoted {
         pieces: Vec<TextPiece>,
         narrowed: bool,
     },
     /// The text of `pieces`, converted so that a character of it may be another
-    /// ([`Conversion::narrows`]).
+    /// (`Conversion::narrows`).
     Narrowed { pieces: Vec<TextPiece> },
 }
 
@@ -79,6 +79,21 @@ pub enum CallText {
 }
 
 impl ValueOf {
+    /// Whether it is made of something, and no column's value as it is.
+    pub(super) fn is_computed(&self) -> bool {
+        match self {
+            ValueOf::Column { .. } => false,
+            ValueOf::Cut { .. }
+            | ValueOf::Rows { .. }
+            | ValueOf::Call { .. }
+            | ValueOf::Digits { .. }
+            | ValueOf::Clause(_)
+            | ValueOf::Quoted { .. }
+            | ValueOf::Narrowed { .. }
+            | ValueOf::Plain => true,
+        }
+    }
+
     /// The start of the text written at `at`, which this says what it is
     /// computed from, as much of it as a short type keeps: that of a plain
     /// value is one.
@@ -110,7 +125,7 @@ impl ValueOf {
 
 impl ValueOf {
     /// What this says of the text written at `at`, where that is converted so
-    /// that a character of it may be another ([`Conversion::narrows`]).
+    /// that a character of it may be another (`Conversion::narrows`).
     pub(super) fn narrowed(self, at: Span) -> Self {
         match self {
             ValueOf::Plain => self,
@@ -303,8 +318,16 @@ pub fn with_plain_values(
             ..
         } = piece
         {
-            if known(name) == Some(KnownText::CodePage) {
-                return of_a_code_page(piece);
+            match known(name) {
+                Some(KnownText::CodePage) => return of_a_code_page(piece),
+                Some(
+                    KnownText::Plain
+                    | KnownText::Word
+                    | KnownText::Literals(_)
+                    | KnownText::Name
+                    | KnownText::Clause(_),
+                )
+                | None => {}
             }
         }
         let named = if let TextPiece::Variable {
@@ -316,7 +339,7 @@ pub fn with_plain_values(
             narrowed,
         } = &piece
         {
-            Some((*name, *at, *cut, *narrowed == Narrowed::Written))
+            Some((*name, *at, *cut, narrowed.as_written()))
         } else if let TextPiece::Value {
             at, of: Some(of), ..
         } = &piece
@@ -727,6 +750,14 @@ pub(super) fn value_of(expr: &AstExpr, source: &str, reading: &Reading<'_>) -> O
             .chain(for_len.as_deref())
             .collect();
         reader.call("SUBSTRING", &args)
+    } else if let AstExpr::Trim {
+        source: text,
+        chars,
+        ..
+    } = expr
+    {
+        let args: Vec<&AstExpr> = std::iter::once(&**text).chain(chars.as_deref()).collect();
+        reader.call("TRIM", &args)
     } else if let AstExpr::ScalarSubquery { subquery, .. } = expr {
         reader.rows(subquery)
     } else if let AstExpr::MethodCall {
@@ -762,24 +793,137 @@ pub(super) fn gives_plain_text(expr: &AstExpr, source: &str, dialect: &dyn Diale
             .get(name.start as usize..name.end as usize)
             .and_then(call_name)
     };
-    if let AstExpr::FunctionCall {
-        func_name, args, ..
-    } = expr
-    {
-        named(func_name.span).is_some_and(|name| {
+    match expr {
+        AstExpr::FunctionCall {
+            func_name, args, ..
+        } => named(func_name.span).is_some_and(|name| {
             function_gives_plain_value(name.as_str(), dialect)
                 || is_plain_property(name.as_str(), args, source, dialect)
-        })
-    } else if let AstExpr::WindowFn { func_name, .. } = expr {
-        named(func_name.span).is_some_and(|name| function_gives_plain_value(name.as_str(), dialect))
-    } else if let AstExpr::BinaryOp {
-        operator: BinaryOperator::Minus,
-        ..
-    } = expr
-    {
-        dialect.minus_gives_a_plain_value()
-    } else {
-        matches!(expr, AstExpr::Extract { .. } | AstExpr::Position { .. })
+        }),
+        AstExpr::WindowFn { func_name, .. } => named(func_name.span)
+            .is_some_and(|name| function_gives_plain_value(name.as_str(), dialect)),
+        AstExpr::BinaryOp { left, operator, .. } => {
+            // `-a`: no JSON value without a key.
+            let negated = expr.prefix_operation().is_some();
+            operator_gives_plain_text(*operator, dialect)
+                || Makes::of(*operator).is_a_difference()
+                    && (negated || is_a_number(left, source, dialect))
+        }
+        // A run's value is what its last operator makes.
+        AstExpr::OperatorChain {
+            operands,
+            operators,
+            ..
+        } => operators.last().is_some_and(|last| {
+            let differences = || {
+                let mut all = operators.iter();
+                all.all(|operator| Makes::of(operator.operator).is_a_difference())
+            };
+            operator_gives_plain_text(last.operator, dialect)
+                || differences()
+                    && operands
+                        .first()
+                        .is_some_and(|first| is_a_number(first, source, dialect))
+        }),
+        // A truth value.
+        AstExpr::LogicalChain { .. }
+        | AstExpr::ExistsSubquery { .. }
+        | AstExpr::InSubquery { .. }
+        | AstExpr::QuantifiedSubquery { .. }
+        | AstExpr::QuantifiedArray { .. }
+        | AstExpr::MatchAgainst { .. }
+        | AstExpr::FullTextPredicate { .. }
+        | AstExpr::InList { .. }
+        | AstExpr::InUnnest { .. }
+        | AstExpr::Between { .. }
+        | AstExpr::IsNull { .. }
+        | AstExpr::IsPredicate { .. }
+        | AstExpr::IsDistinctFrom { .. }
+        | AstExpr::Like { .. }
+        | AstExpr::SimilarTo { .. } => true,
+        // A number or a moment.
+        AstExpr::Extract { .. }
+        | AstExpr::Position { .. }
+        | AstExpr::NextValueFor { .. }
+        | AstExpr::AtTimeZone { .. } => true,
+        AstExpr::Ident { .. }
+        | AstExpr::Literal { .. }
+        | AstExpr::Placeholder { .. }
+        | AstExpr::JinjaPlaceholder { .. }
+        | AstExpr::DbtRef { .. }
+        | AstExpr::DbtSource { .. }
+        | AstExpr::DbtVar { .. }
+        | AstExpr::DbtConfig { .. }
+        | AstExpr::DbtThis { .. }
+        | AstExpr::PositionRef { .. }
+        | AstExpr::GraphMatch { .. }
+        | AstExpr::IdentifierName { .. }
+        | AstExpr::Case { .. }
+        | AstExpr::Spread { .. }
+        | AstExpr::Array { .. }
+        | AstExpr::Object { .. }
+        | AstExpr::WindowExpr { .. }
+        | AstExpr::TvfWithSchema { .. }
+        | AstExpr::ScriptingVarRef { .. }
+        | AstExpr::SessionVarRef { .. }
+        | AstExpr::QualifiedStar { .. }
+        | AstExpr::UnqualifiedStar { .. }
+        | AstExpr::Prior { .. }
+        | AstExpr::ConnectByRoot { .. }
+        | AstExpr::Cast { .. }
+        | AstExpr::TryCast { .. }
+        | AstExpr::SafeCast { .. }
+        | AstExpr::TypeCast { .. }
+        | AstExpr::Trim { .. }
+        | AstExpr::Substring { .. }
+        | AstExpr::Collate { .. }
+        | AstExpr::ScalarSubquery { .. }
+        | AstExpr::SubqueryArg { .. }
+        | AstExpr::Parenthesized { .. }
+        | AstExpr::RowConstructor { .. }
+        | AstExpr::ArraySubscript { .. }
+        | AstExpr::ArraySlice { .. }
+        | AstExpr::ObjectFieldColon { .. }
+        | AstExpr::ObjectFieldBracket { .. }
+        | AstExpr::ObjectFieldDot { .. }
+        | AstExpr::MethodCall { .. }
+        | AstExpr::StaticMethodCall { .. }
+        | AstExpr::QualifiedStarFromExpr { .. }
+        | AstExpr::JinjaConditional { .. }
+        | AstExpr::TypedStringLiteral { .. }
+        | AstExpr::Error { .. } => false,
+    }
+}
+
+/// Whether every value the operator gives is plain, whatever its operands.
+fn operator_gives_plain_text(operator: BinaryOperator, dialect: &dyn Dialect) -> bool {
+    match Makes::of(operator) {
+        Makes::Plain => true,
+        Makes::Difference => dialect.minus_gives_a_plain_value(),
+        Makes::Text | Makes::TextOrSum | Makes::Operand | Makes::Other => false,
+    }
+}
+
+/// Whether `expr` says it is a number: a literal, or a value
+/// [`gives_plain_text`] says is plain.
+fn is_a_number(expr: &AstExpr, source: &str, dialect: &dyn Dialect) -> bool {
+    // An expression nested deeper than the stack lets the analyzer walk is
+    // not read.
+    let Some(_frame) = crate::ir::lower::enter_nested() else {
+        return false;
+    };
+    match expr.written() {
+        Some(AstWritten::Literal(literal)) => match literal {
+            AstLiteral::Number { .. } | AstLiteral::Money { .. } => true,
+            AstLiteral::String { .. }
+            | AstLiteral::Adjacent { .. }
+            | AstLiteral::StringWithJinja { .. }
+            | AstLiteral::Boolean { .. }
+            | AstLiteral::Null { .. }
+            | AstLiteral::Interval { .. } => false,
+        },
+        Some(AstWritten::Name(_) | AstWritten::Variable) => false,
+        None => gives_plain_text(unparenthesized(expr), source, dialect),
     }
 }
 
@@ -933,11 +1077,18 @@ impl Reader<'_> {
         } else {
             CallText::Other
         };
-        let computes = makes != CallText::Other
-            || signature.is_some_and(|signature| {
-                signature.kind == FunctionKind::Scalar
-                    && signature.determinism == Determinism::Deterministic
-            });
+        let computes = match (makes, signature) {
+            (CallText::OneOfThem | CallText::TheirCharacters, _) => true,
+            (CallText::Other, Some(signature)) => match (signature.kind, signature.determinism) {
+                (FunctionKind::Scalar, Determinism::Deterministic) => true,
+                (FunctionKind::Scalar, Determinism::Stable | Determinism::Volatile)
+                | (
+                    FunctionKind::Aggregate | FunctionKind::Window | FunctionKind::WindowAggregate,
+                    _,
+                ) => false,
+            },
+            (CallText::Other, None) => false,
+        };
         // Any but the first is converted to the first's type.
         let functions = self.dialect.first_argument_typed_functions();
         let typed_by = args.first().filter(|_| is(functions));
@@ -1125,7 +1276,7 @@ impl Reader<'_> {
     /// The rows of the subquery `query`, which reads a table: its one row, or
     /// each that `FOR XML PATH('')` writes after the other.
     fn rows(&self, query: &AstStmt) -> Option<ValueOf> {
-        let AstStmt::Select(select) = query else {
+        let AstStmt::Query(AstQuery::Select(select)) = query else {
             return None;
         };
         if select.from.is_empty() {
@@ -1225,7 +1376,7 @@ impl Reader<'_> {
             } = piece
             {
                 if !self.marked(name) {
-                    let raw = cut || quoting == HoleQuoting::Raw;
+                    let raw = cut || quoting.is_raw();
                     let column = |narrowed: bool| {
                         Box::new(ValueOf::Column {
                             name,
@@ -1237,14 +1388,14 @@ impl Reader<'_> {
                         at,
                         quoting: if cut { HoleQuoting::Raw } else { quoting },
                         of: Some(match raw {
-                            true => column(narrowed != Narrowed::Nowhere),
+                            true => column(narrowed.anywhere()),
                             false => Box::new(ValueOf::Quoted {
                                 pieces: vec![TextPiece::Value {
                                     at: name,
                                     quoting: HoleQuoting::Raw,
-                                    of: Some(column(narrowed == Narrowed::Before)),
+                                    of: Some(column(narrowed.anywhere() && !narrowed.as_written())),
                                 }],
-                                narrowed: narrowed == Narrowed::Written,
+                                narrowed: narrowed.as_written(),
                             }),
                         }),
                     };

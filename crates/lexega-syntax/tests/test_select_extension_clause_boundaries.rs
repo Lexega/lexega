@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 use lexega_syntax::{
-    format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe, AstStmt,
+    format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe, AstQuery, AstStmt,
     BigQueryDialect, DatabricksDialect, Dialect, FormatterConfig, MsSqlDialect, PostgresDialect,
     SnowflakeDialect,
 };
@@ -205,7 +205,7 @@ fn keyword_identifier_matrix_smoke_test() {
 /// The one `SELECT` of `sql`, read with no part left unread.
 fn dbx_select(sql: &str) -> lexega_syntax::ast::AstSelect {
     let script = parse_sql_with_dialect(sql, &DatabricksDialect).expect("should parse");
-    let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+    let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
         panic!("{sql}: {:?}", script.stmts);
     };
     let formatted = format_sql_with_config(sql, &dbx_config()).expect("format should succeed");
@@ -299,7 +299,7 @@ fn a_watermark_is_read_before_the_alias() {
     ] {
         assert_no_opaque_dbx(sql);
         let script = parse_sql_with_dialect(sql, &DatabricksDialect).expect("parses");
-        let AstStmt::Select(select) = &script.stmts[0] else {
+        let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
             panic!("{sql}: {:?}", script.stmts[0]);
         };
         let table = &select.from[0];
@@ -314,7 +314,7 @@ fn a_watermark_is_read_before_the_alias() {
     }
     let sql = "SELECT watermark FROM t watermark;";
     let script = parse_sql_with_dialect(sql, &DatabricksDialect).expect("parses");
-    let AstStmt::Select(select) = &script.stmts[0] else {
+    let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
         panic!("{:?}", script.stmts[0]);
     };
     assert!(select.from[0].watermark.is_none());
@@ -457,7 +457,7 @@ fn pipe_operators_are_read_as_written() {
         };
         for (sql, kinds) in forms {
             let script = parse_sql_with_dialect(sql, dialect).expect("parses");
-            let Some(AstStmt::PipeQuery(pipe)) = script.stmts.first() else {
+            let Some(AstStmt::Query(AstQuery::Pipe(pipe))) = script.stmts.first() else {
                 panic!("{sql}: a pipe query: {:?}", script.stmts);
             };
             let read: Vec<&str> = pipe
@@ -483,7 +483,7 @@ fn pipe_operators_are_read_as_written() {
     // The input's `WITH` is the pipe query's; the input starts after it.
     let sql = "WITH w AS (SELECT 1 AS a) SELECT * FROM w |> WHERE a > 0";
     let script = parse_sql_with_dialect(sql, &BigQueryDialect).expect("parses");
-    let Some(AstStmt::PipeQuery(pipe)) = script.stmts.first() else {
+    let Some(AstStmt::Query(AstQuery::Pipe(pipe))) = script.stmts.first() else {
         panic!("a pipe query");
     };
     assert!(pipe.with_clause.is_some(), "{sql}");
@@ -495,7 +495,7 @@ fn pipe_operators_are_read_as_written() {
     // written.
     let sql = "FROM t |> FULL UNION ALL BY NAME (SELECT * FROM u)";
     let script = parse_sql_with_dialect(sql, &BigQueryDialect).expect("parses");
-    let Some(AstStmt::PipeQuery(pipe)) = script.stmts.first() else {
+    let Some(AstStmt::Query(AstQuery::Pipe(pipe))) = script.stmts.first() else {
         panic!("a pipe query");
     };
     let AstPipeOperatorKind::SetOperation(set) = &pipe.operators[0].kind else {
@@ -594,7 +594,7 @@ fn pipe_forms_of_one_dialect_are_read_and_kept() {
     ];
     for ((dialect, config_dialect), sql, shape) in forms {
         let script = parse_sql_with_dialect(sql, *dialect).expect("parses");
-        let Some(AstStmt::PipeQuery(pipe)) = script.stmts.first() else {
+        let Some(AstStmt::Query(AstQuery::Pipe(pipe))) = script.stmts.first() else {
             panic!("{sql}: a pipe query: {:?}", script.stmts);
         };
         let kind = &pipe.operators[0].kind;
@@ -689,8 +689,12 @@ fn pipe_queries_are_read_and_kept() {
         }
     }
     let piped = |sql: &str, dialect: &dyn Dialect| {
-        parse_sql_with_dialect(sql, dialect)
-            .is_ok_and(|script| matches!(script.stmts.first(), Some(AstStmt::PipeQuery(_))))
+        parse_sql_with_dialect(sql, dialect).is_ok_and(|script| {
+            matches!(
+                script.stmts.first(),
+                Some(AstStmt::Query(AstQuery::Pipe(_)))
+            )
+        })
     };
     // Databricks writes `|` for `|>` before a pipe operator. After an
     // operand, `|` before a word a column may be named, or before a call,
@@ -717,7 +721,7 @@ fn pipe_queries_are_read_and_kept() {
     // pipe query: the operand stays a plain query.
     let sql = "FROM t |> UNION ALL (SELECT * FROM u) |> WHERE x > 0";
     let script = parse_sql_with_dialect(sql, &BigQueryDialect).expect("parses");
-    let Some(AstStmt::PipeQuery(pipe)) = script.stmts.first() else {
+    let Some(AstStmt::Query(AstQuery::Pipe(pipe))) = script.stmts.first() else {
         panic!("a pipe query: {:?}", script.stmts);
     };
     use lexega_syntax::ast::AstPipeOperatorKind;
@@ -728,7 +732,7 @@ fn pipe_queries_are_read_and_kept() {
         panic!("a set operation: {union:?}");
     };
     assert!(
-        matches!(set.queries.as_slice(), [AstStmt::Select(_)]),
+        matches!(set.queries.as_slice(), [AstQuery::Select(_)]),
         "{sql}"
     );
     assert!(
@@ -752,7 +756,7 @@ fn pipe_queries_are_read_and_kept() {
         ),
     ] {
         let script = parse_sql_with_dialect(sql, dialect).expect("parses");
-        let Some(AstStmt::SetSelect(set)) = script.stmts.first() else {
+        let Some(AstStmt::Query(AstQuery::Set(set))) = script.stmts.first() else {
             panic!("a set operation: {:?}", script.stmts);
         };
         assert!(
@@ -803,7 +807,7 @@ fn pipe_queries_are_read_and_kept() {
         ),
     ] {
         let script = parse_sql_with_dialect(sql, &BigQueryDialect).expect("parses");
-        let Some(AstStmt::SetSelect(set)) = script.stmts.first() else {
+        let Some(AstStmt::Query(AstQuery::Set(set))) = script.stmts.first() else {
             panic!("a set operation: {:?}", script.stmts);
         };
         let pairing = set.rest[0].pairing.as_deref().expect("a pairing");

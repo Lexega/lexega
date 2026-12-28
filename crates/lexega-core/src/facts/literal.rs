@@ -300,6 +300,107 @@ pub enum DataTypeKind {
     Other(IdentName),
 }
 
+impl DataTypeKind {
+    /// Whether a value of the type is a date, a time or both.
+    pub fn is_temporal(&self) -> bool {
+        match self {
+            DataTypeKind::Date
+            | DataTypeKind::Time
+            | DataTypeKind::Timestamp
+            | DataTypeKind::TimestampTz
+            | DataTypeKind::TimestampLtz
+            | DataTypeKind::TimestampNtz => true,
+            DataTypeKind::Boolean
+            | DataTypeKind::TinyInt
+            | DataTypeKind::SmallInt
+            | DataTypeKind::Integer
+            | DataTypeKind::BigInt
+            | DataTypeKind::Real
+            | DataTypeKind::Double
+            | DataTypeKind::Numeric
+            | DataTypeKind::Decimal
+            | DataTypeKind::Char
+            | DataTypeKind::Varchar
+            | DataTypeKind::Text
+            | DataTypeKind::NChar
+            | DataTypeKind::NVarchar
+            | DataTypeKind::Clob
+            | DataTypeKind::Binary
+            | DataTypeKind::Varbinary
+            | DataTypeKind::Blob
+            | DataTypeKind::Bytes
+            | DataTypeKind::Interval
+            | DataTypeKind::Array
+            | DataTypeKind::Map
+            | DataTypeKind::Object
+            | DataTypeKind::Struct
+            | DataTypeKind::Variant
+            | DataTypeKind::Json
+            | DataTypeKind::Jsonb
+            | DataTypeKind::Uuid
+            | DataTypeKind::Geography
+            | DataTypeKind::Geometry
+            | DataTypeKind::Vector
+            | DataTypeKind::Xml
+            | DataTypeKind::Inet
+            | DataTypeKind::Cidr
+            | DataTypeKind::MacAddr
+            | DataTypeKind::Other(_) => false,
+        }
+    }
+}
+
+impl DataTypeKind {
+    /// Whether the one number a type of this kind is written with is its
+    /// length, as a character or binary type's is.
+    pub(crate) fn sized_by_length(&self) -> bool {
+        match self {
+            Self::Char
+            | Self::Varchar
+            | Self::Text
+            | Self::NChar
+            | Self::NVarchar
+            | Self::Clob
+            | Self::Binary
+            | Self::Varbinary
+            | Self::Blob
+            | Self::Bytes => true,
+            Self::Boolean
+            | Self::TinyInt
+            | Self::SmallInt
+            | Self::Integer
+            | Self::BigInt
+            | Self::Real
+            | Self::Double
+            | Self::Numeric
+            | Self::Decimal
+            | Self::Date
+            | Self::Time
+            | Self::Timestamp
+            | Self::TimestampTz
+            | Self::TimestampLtz
+            | Self::TimestampNtz
+            | Self::Interval
+            | Self::Array
+            | Self::Map
+            | Self::Object
+            | Self::Struct
+            | Self::Variant
+            | Self::Json
+            | Self::Jsonb
+            | Self::Uuid
+            | Self::Geography
+            | Self::Geometry
+            | Self::Vector
+            | Self::Xml
+            | Self::Inet
+            | Self::Cidr
+            | Self::MacAddr
+            | Self::Other(_) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]

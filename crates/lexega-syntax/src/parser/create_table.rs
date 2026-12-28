@@ -6,7 +6,7 @@
 
 use crate::ast::{
     AstCreateTable, AstCreateTableColumn, AstCreateTableConstraint, AstCreateTableVariant, AstExpr,
-    AstObjectRef, AstStmt,
+    AstObjectRef, AstStmt, AstTableElements,
 };
 use crate::ast::{AstOrClause, AstOrWord};
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
@@ -201,6 +201,15 @@ pub(crate) struct PolicyClause {
     pub(crate) columns: Vec<Span>,
 }
 
+/// An option whose value is a text ([`Parser::option_value`]).
+struct TextOption {
+    /// The whole entry.
+    span: Span,
+    /// The string literal it is; `None` for any other expression, whose text
+    /// is not known.
+    text: Option<Span>,
+}
+
 impl PolicyClause {
     /// The policy and columns of `clause`, empty where none was read.
     pub(crate) fn parts(clause: Option<Self>) -> (Option<AstObjectRef>, Vec<Span>) {
@@ -251,13 +260,13 @@ fn joined(held: Option<Span>, span: Span) -> Span {
 }
 
 /// A `PARTITION OF parent …` clause as read.
-struct PartitionOfClause {
+pub(crate) struct PartitionOfClause {
     /// The index past the clause: its column list and its bound.
-    next: usize,
-    parent: AstObjectRef,
+    pub(crate) next: usize,
+    pub(crate) parent: AstObjectRef,
     /// The `(` of its column list, where one is written.
-    columns_open: Option<usize>,
-    bound: Option<crate::ast::AstPartitionBound>,
+    pub(crate) columns_open: Option<usize>,
+    pub(crate) bound: Option<crate::ast::AstPartitionBound>,
 }
 
 /// The tables the options of a table name as its sources.
@@ -383,7 +392,7 @@ struct TableOptionClauses {
     of_type: Option<AstObjectRef>,
     /// The items of the list after `OF type` or `PARTITION OF parent`:
     /// `column [WITH OPTIONS] constraint …` and table constraints.
-    typed_elements: Option<TableElements>,
+    typed_elements: Option<AstTableElements>,
     policies: TablePolicies,
     sources: TableSources,
 }
@@ -466,14 +475,6 @@ impl TableOptionClauses {
             sources: self.sources.or(other.sources),
         }
     }
-}
-
-/// The items of a table's column list, by kind.
-pub(crate) struct TableElements {
-    pub(crate) columns: Vec<AstCreateTableColumn>,
-    pub(crate) constraints: Vec<AstCreateTableConstraint>,
-    pub(crate) like_elements: Vec<crate::ast::AstTableLikeItem>,
-    pub(crate) periods: Vec<crate::ast::AstTablePeriod>,
 }
 
 impl Parser<'_> {
@@ -668,20 +669,28 @@ impl Parser<'_> {
         }
     }
 
+    /// The column list of a table's definition written in the parentheses that
+    /// open at `open`, and the index past them; `None` where none do.
+    pub(crate) fn table_elements_at(&mut self, open: usize) -> Option<(usize, AstTableElements)> {
+        let past = self.parens_end(open)?;
+        let elements = self.parse_create_table_columns_and_constraints(open + 1, past - 1);
+        Some((past, elements))
+    }
+
     /// Parse column definitions and constraints within CREATE TABLE, and
     /// the tables of its `LIKE table` items.
     pub(crate) fn parse_create_table_columns_and_constraints(
         &mut self,
         start_idx: usize,
         end_idx: usize,
-    ) -> TableElements {
+    ) -> AstTableElements {
         let mut columns = Vec::new();
         let mut constraints = Vec::new();
         let mut like_elements = Vec::new();
         let mut periods = Vec::new();
 
         if end_idx <= start_idx {
-            return TableElements {
+            return AstTableElements {
                 columns,
                 constraints,
                 like_elements,
@@ -732,7 +741,7 @@ impl Parser<'_> {
             );
         }
 
-        TableElements {
+        AstTableElements {
             columns,
             constraints,
             like_elements,
@@ -1198,10 +1207,15 @@ impl Parser<'_> {
         })
     }
 
+    /// The index past Snowflake's `USING TEMPLATE (query)` at `i`.
+    fn template_end(&self, i: usize) -> Option<usize> {
+        self.parens_end(self.words_end(i, &["USING", "TEMPLATE"])?)
+    }
+
     /// The index past Snowflake's `USING TEMPLATE (query)` at `i` and the
     /// options after it.
     fn using_template_end(&mut self, i: usize) -> Option<usize> {
-        let past = self.parens_end(self.words_end(i, &["USING", "TEMPLATE"])?)?;
+        let past = self.template_end(i)?;
         Some(self.created_options_end(past))
     }
 
@@ -1801,29 +1815,44 @@ impl Parser<'_> {
         )
     }
 
-    /// The string of a column's BigQuery `OPTIONS (description = '…')`: its
-    /// comment.
+    /// The comment a column's BigQuery `OPTIONS (description = …)` gives it,
+    /// where it is a string.
     pub(crate) fn options_description(
         &self,
         options: &[crate::ast::AstTableProperty],
     ) -> Option<Span> {
-        options.iter().find_map(|entry| {
-            let named = self
-                .source
+        self.option_value(options, "description")?.text
+    }
+
+    /// The BigQuery option `key` of `options`, whose value is a text.
+    fn option_value(
+        &self,
+        options: &[crate::ast::AstTableProperty],
+        key: &str,
+    ) -> Option<TextOption> {
+        let entry = options.iter().find(|entry| {
+            self.source
                 .get(entry.key_span.start as usize..entry.key_span.end as usize)
-                .is_some_and(|key| key.eq_ignore_ascii_case("description"));
-            if let (
-                true,
-                Some(AstExpr::Literal {
-                    literal: crate::ast::AstLiteral::String { span },
-                    ..
-                }),
-            ) = (named, &entry.value)
-            {
-                Some(*span)
-            } else {
-                None
-            }
+                .is_some_and(|written| written.eq_ignore_ascii_case(key))
+        })?;
+        let value = entry.value.as_ref().and_then(AstExpr::written);
+        let text = value.and_then(|value| match value {
+            crate::ast::AstWritten::Literal(literal) => match literal {
+                crate::ast::AstLiteral::String { span } => Some(*span),
+                // No text, or one that is not written as one string.
+                crate::ast::AstLiteral::Number { .. }
+                | crate::ast::AstLiteral::Money { .. }
+                | crate::ast::AstLiteral::Adjacent { .. }
+                | crate::ast::AstLiteral::StringWithJinja { .. }
+                | crate::ast::AstLiteral::Boolean { .. }
+                | crate::ast::AstLiteral::Null { .. }
+                | crate::ast::AstLiteral::Interval { .. } => None,
+            },
+            crate::ast::AstWritten::Name(_) | crate::ast::AstWritten::Variable => None,
+        });
+        Some(TextOption {
+            span: entry.span,
+            text,
         })
     }
 
@@ -2005,7 +2034,7 @@ impl Parser<'_> {
     /// at `i`. The bound is read through its parentheses (`IN (…)`,
     /// `FROM (…) TO (…)`, `WITH (…)`); one that is not written that way ends
     /// the clause where it was last read.
-    fn partition_of_at(&self, i: usize) -> Option<PartitionOfClause> {
+    pub(crate) fn partition_of_at(&self, i: usize) -> Option<PartitionOfClause> {
         let name_at = self.words_end(i, &["PARTITION", "OF"])?;
         let (mut next, parent) = self.object_ref_at(name_at, self.id_gen.next())?;
         let columns_open = self.parens_end(next).map(|_| next);
@@ -2090,15 +2119,7 @@ impl Parser<'_> {
     ) -> (Result<Box<AstStmt>, crate::ast::UnreadText>, u32) {
         let query_start_idx = self.idx;
         match self.parse_statement() {
-            Ok(stmt)
-                if matches!(
-                    stmt,
-                    AstStmt::Select(_)
-                        | AstStmt::ValuesQuery(_)
-                        | AstStmt::SetSelect(_)
-                        | AstStmt::PipeQuery(_)
-                ) =>
-            {
+            Ok(stmt) if stmt.as_query().is_some() => {
                 let end = stmt.span().end;
                 return (Ok(Box::new(stmt)), end);
             }
@@ -3326,22 +3347,27 @@ impl Parser<'_> {
             variant = AstCreateTableVariant::Copy;
         }
 
-        // Scan for post-variant COPY GRANTS/TAGS (e.g., CREATE TABLE t LIKE s COPY GRANTS)
-        // Only applies to LIKE/CLONE variants where options can follow the source table.
-        if matches!(
-            variant,
-            AstCreateTableVariant::Like | AstCreateTableVariant::Clone
-        ) {
-            // The options a LIKE clause's text runs over are the table's: they
-            // are read from just past the source's name.
-            let post_variant_start_idx = like_source
-                .as_ref()
-                .filter(|_| variant == AstCreateTableVariant::Like)
-                .map_or(self.idx, |source| {
+        // The table's options after its source (`CREATE TABLE t LIKE s COPY
+        // GRANTS`).
+        if variant.takes_options_after_its_source() {
+            // The text of a LIKE clause, and of a template, runs over the
+            // options after it: they are read from just past the source.
+            let past_source = match variant {
+                AstCreateTableVariant::Like => like_source.as_ref().map(|source| {
                     self.tokens
                         .partition_point(|t| t.span.end <= source.span.end)
-                        .min(self.idx)
-                });
+                }),
+                AstCreateTableVariant::UsingTemplate => using_template_span.and_then(|clause| {
+                    self.template_end(self.tokens.partition_point(|t| t.span.start < clause.start))
+                }),
+                AstCreateTableVariant::Clone
+                | AstCreateTableVariant::Plain
+                | AstCreateTableVariant::Copy
+                | AstCreateTableVariant::Ctas
+                | AstCreateTableVariant::FromArchive
+                | AstCreateTableVariant::FromSnapshotSet => None,
+            };
+            let post_variant_start_idx = past_source.map_or(self.idx, |past| past.min(self.idx));
             let post_variant_end_idx = self.created_options_end(post_variant_start_idx);
             let text_read = post_variant_end_idx < self.table_text_read_to;
             while let Some(tok) = self.peek() {
@@ -3494,36 +3520,15 @@ impl Parser<'_> {
         let source_options = match data_source {
             Some(_) => source_options,
             None => {
-                let option_string = |key: &str| {
-                    source_options.iter().find_map(|entry| {
-                        let named = self
-                            .source
-                            .get(entry.key_span.start as usize..entry.key_span.end as usize)
-                            .is_some_and(|written| written.eq_ignore_ascii_case(key));
-                        if let (
-                            true,
-                            Some(AstExpr::Literal {
-                                literal: crate::ast::AstLiteral::String { span },
-                                ..
-                            }),
-                        ) = (named, &entry.value)
-                        {
-                            Some((entry.span, *span))
-                        } else {
-                            None
-                        }
-                    })
-                };
                 if comment.is_none() {
-                    comment = option_string("description").map(|(span, text)| {
-                        crate::ast::AstTableComment {
-                            span,
-                            text: Some(text),
-                        }
-                    });
+                    comment = self.option_value(&source_options, "description").map(
+                        |TextOption { span, text }| crate::ast::AstTableComment { span, text },
+                    );
                 }
                 if location.is_none() {
-                    location = option_string("storage_uri").map(|(_, text)| text);
+                    location = self
+                        .option_value(&source_options, "storage_uri")
+                        .and_then(|option| option.text);
                 }
                 properties.extend(source_options);
                 Vec::new()
@@ -3564,7 +3569,6 @@ impl Parser<'_> {
             if_not_exists_span,
             name,
             columns_span,
-            semicolon_token: None,
             lparen_span,
             rparen_span,
             variant,

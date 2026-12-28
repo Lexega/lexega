@@ -297,9 +297,9 @@ pub struct AstDoBlock {
 pub struct AstPerform {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
-    /// The query: an `AstStmt::Select` whose `select_span` is the `PERFORM`
-    /// word, or an `AstStmt::SetSelect` whose first operand is that select.
-    pub query: Box<AstStmt>,
+    /// The query: an `AstQuery::Select` whose `select_span` is the `PERFORM`
+    /// word, or an `AstQuery::Set` whose first operand is that select.
+    pub query: Box<AstQuery>,
     /// The `;` that ends the statement.
     pub semicolon_token: crate::cst::TokenId,
 }
@@ -395,6 +395,9 @@ pub struct AstCreateType {
     /// T-SQL `FROM <base type> [NULL | NOT NULL]`: the type is an alias of
     /// a base type. `None` for every other form.
     pub alias: Option<AstTypeAlias>,
+    /// What a T-SQL table type (`AS TABLE (…)`) lists; `None` for every other
+    /// form.
+    pub elements: Option<AstTableElements>,
     /// The settings of a PostgreSQL base type (`CREATE TYPE t (INPUT =
     /// t_in, OUTPUT = t_out)`), in order; empty for every other form.
     pub properties: Vec<AstTableProperty>,

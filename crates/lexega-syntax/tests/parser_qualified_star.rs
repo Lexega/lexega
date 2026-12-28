@@ -14,7 +14,7 @@ fn as_select_item(item: &ast::ProjectionItem) -> &ast::AstSelectItem {
 /// Helper function to parse and extract SELECT statement
 fn parse_select(sql: &str) -> ast::AstSelect {
     match parse_stmt_from_str(sql) {
-        Some(ast::AstStmt::Select(select)) => select.as_ref().clone(),
+        Some(ast::AstStmt::Query(ast::AstQuery::Select(select))) => select.as_ref().clone(),
         _ => panic!("Failed to parse as SELECT: {}", sql),
     }
 }
@@ -276,7 +276,7 @@ fn test_qualified_star_in_subquery() {
     if let Some(table_ref) = select.from.first() {
         if let Some(subquery) = table_ref.source.subquery() {
             // Pattern-match to extract AstSelect from the AstStmt enum
-            if let ast::AstStmt::Select(subquery_select) = subquery {
+            if let ast::AstStmt::Query(ast::AstQuery::Select(subquery_select)) = subquery {
                 // In subquery, single qualified star is parsed as Star projection
                 match &subquery_select.projection.kind {
                     ast::AstProjectionKind::Star(star) => {

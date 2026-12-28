@@ -89,7 +89,6 @@ pub(crate) fn parse_grant_mssql(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         },
         keyword_span,
         shape,
-        semicolon_token: None,
     })))
 }
 
@@ -241,7 +240,11 @@ pub(crate) fn parse_mssql_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGra
         (kind, class_span, securable_class(p, at, past))
     } else {
         // No class qualifier — MSSQL defaults to OBJECT class.
-        (AstObjectKind::SchemaObject, None, None)
+        (
+            AstObjectKind::SchemaObject,
+            None,
+            Some(AstSecurableClass::Object),
+        )
     };
 
     // `USER::u` and `ROLE::r` name principals.
@@ -262,8 +265,8 @@ pub(crate) fn parse_mssql_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGra
     })
 }
 
-/// The classes of securable SQL Server's `class::` forms write that no
-/// kind types, by their words ("Securables").
+/// The classes of securable SQL Server's `class::` forms write, by their
+/// words ("Securables").
 const SECURABLE_CLASSES: &[(&[&str], AstSecurableClass)] = &[
     (&["APPLICATION", "ROLE"], AstSecurableClass::ApplicationRole),
     (&["ASSEMBLY"], AstSecurableClass::Assembly),
@@ -274,11 +277,17 @@ const SECURABLE_CLASSES: &[(&[&str], AstSecurableClass)] = &[
     ),
     (&["CERTIFICATE"], AstSecurableClass::Certificate),
     (&["CONTRACT"], AstSecurableClass::Contract),
+    (&["DATABASE"], AstSecurableClass::Database),
     (
         &["DATABASE", "SCOPED", "CREDENTIAL"],
         AstSecurableClass::DatabaseScopedCredential,
     ),
     (&["ENDPOINT"], AstSecurableClass::Endpoint),
+    (
+        &["EXTERNAL", "LANGUAGE"],
+        AstSecurableClass::ExternalLanguage,
+    ),
+    (&["EXTERNAL", "LIBRARY"], AstSecurableClass::ExternalLibrary),
     (&["FULLTEXT", "CATALOG"], AstSecurableClass::FulltextCatalog),
     (
         &["FULLTEXT", "STOPLIST"],
@@ -286,11 +295,14 @@ const SECURABLE_CLASSES: &[(&[&str], AstSecurableClass)] = &[
     ),
     (&["LOGIN"], AstSecurableClass::Login),
     (&["MESSAGE", "TYPE"], AstSecurableClass::MessageType),
+    (&["OBJECT"], AstSecurableClass::Object),
     (
         &["REMOTE", "SERVICE", "BINDING"],
         AstSecurableClass::RemoteServiceBinding,
     ),
+    (&["ROLE"], AstSecurableClass::Role),
     (&["ROUTE"], AstSecurableClass::Route),
+    (&["SCHEMA"], AstSecurableClass::Schema),
     (
         &["SEARCH", "PROPERTY", "LIST"],
         AstSecurableClass::SearchPropertyList,
@@ -299,6 +311,7 @@ const SECURABLE_CLASSES: &[(&[&str], AstSecurableClass)] = &[
     (&["SERVICE"], AstSecurableClass::Service),
     (&["SYMMETRIC", "KEY"], AstSecurableClass::SymmetricKey),
     (&["TYPE"], AstSecurableClass::Type),
+    (&["USER"], AstSecurableClass::User),
     (
         &["XML", "SCHEMA", "COLLECTION"],
         AstSecurableClass::XmlSchemaCollection,

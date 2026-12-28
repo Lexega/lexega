@@ -51,6 +51,29 @@ impl<'src> LowerCtx<'src> {
         });
     }
 
+    /// Reads, with `read`, the column list of a write into `target`, whose
+    /// entries may be qualified by its name or `alias`.
+    pub(super) fn in_column_list_of<T>(
+        &mut self,
+        target: &TableRef,
+        alias: Option<IdentKey>,
+        target_node: crate::ast::NodeId,
+        read: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.dml_targets.push(DmlTarget {
+            node: target_node,
+            table: target.clone(),
+            alias,
+            name: IdentKey::new_as(&target.name, crate::dialect::NameKind::TableAlias),
+            one_name: false,
+            level: self.outer_alias_frames.len(),
+            sources: TargetSources::BesideTarget,
+        });
+        let read = read(self);
+        self.dml_targets.pop();
+        read
+    }
+
     /// The source `qualifier` names and the number of subquery
     /// boundaries out it is, 0 in the current block: a source of the
     /// block, else the DML target named in it, else the same of each
@@ -666,7 +689,7 @@ impl<'src> LowerCtx<'src> {
         if self.columns_known(catalog_table) {
             for (column, name) in written {
                 let declared = self.declares(catalog_table, &name) == Some(true);
-                self.catalog_ctx.insert_column_in_catalog(column, declared);
+                self.record_column_presence(column, &name, declared);
             }
         }
         self.seed_catalog_ctx_from_scan(target_node, target, columns);
@@ -754,6 +777,7 @@ impl<'src> LowerCtx<'src> {
         let bodies: Vec<&mut ScalarExpr> = match &mut facts {
             PolicyStatementFacts::RowAccess(fact) => fact.body.iter_mut().collect(),
             PolicyStatementFacts::Masking(fact) => fact.body.iter_mut().collect(),
+            PolicyStatementFacts::Projection(fact) => fact.body.iter_mut().collect(),
             PolicyStatementFacts::PgPolicy(fact) => fact
                 .using
                 .iter_mut()
@@ -764,7 +788,6 @@ impl<'src> LowerCtx<'src> {
             | PolicyStatementFacts::Authentication(_)
             | PolicyStatementFacts::Network(_)
             | PolicyStatementFacts::Aggregation(_)
-            | PolicyStatementFacts::Projection(_)
             | PolicyStatementFacts::ApiIntegration(_) => Vec::new(),
         };
         let mut held = Held { ctx: self };

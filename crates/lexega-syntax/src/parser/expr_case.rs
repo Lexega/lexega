@@ -73,150 +73,135 @@ impl<'a> Parser<'a> {
                 }
                 // Handle Jinja control blocks ({% for %}, {% if %}) that wrap WHEN clauses
                 TokenKind::JinjaStmtOpen => {
-                    if let Some(kind) = self.peek_jinja_block_kind() {
-                        match kind {
-                            crate::ast::JinjaBlockKind::For | crate::ast::JinjaBlockKind::If => {
-                                // Parse the entire Jinja block - preserve delimiters as synthetic WHENs
-                                let closing_kind = match kind {
-                                    crate::ast::JinjaBlockKind::For => {
-                                        crate::ast::JinjaBlockKind::EndFor
-                                    }
-                                    crate::ast::JinjaBlockKind::If => {
-                                        crate::ast::JinjaBlockKind::EndIf
-                                    }
-                                    _ => break,
-                                };
+                    // Parse the entire Jinja block - preserve delimiters as synthetic WHENs
+                    let Some(closing_kind) = self
+                        .peek_jinja_block_kind()
+                        .and_then(|kind| kind.closed_by())
+                    else {
+                        break;
+                    };
 
-                                // Capture opening delimiter span {% for/if ... %}
-                                let opening_start = match self.peek() {
-                                    Some(t) => t.span.start,
-                                    None => return Ok(None),
-                                };
+                    // Capture opening delimiter span {% for/if ... %}
+                    let opening_start = match self.peek() {
+                        Some(t) => t.span.start,
+                        None => return Ok(None),
+                    };
+                    self.advance(); // {%
+                    let mut opening_end = opening_start;
+                    while let Some(t) = self.peek() {
+                        if matches!(t.kind, TokenKind::JinjaStmtClose) {
+                            opening_end = t.span.end;
+                            self.advance();
+                            break;
+                        }
+                        self.advance();
+                    }
+
+                    // Create synthetic WHEN for opening delimiter
+                    let opening_span = Span {
+                        start: opening_start,
+                        end: opening_end,
+                    };
+                    let opening_placeholder = AstExpr::JinjaPlaceholder {
+                        node_id: self.id_gen.next(),
+                        kind: crate::ast::JinjaKind::Statement,
+                        span: opening_span,
+                        expr: None,
+                        syntax_id: None,
+                    };
+                    whens.push(AstCaseWhen {
+                        node_id: self.id_gen.next(),
+                        prefix_inline_fragments: Vec::new(),
+                        when_span: opening_span,
+                        cond: opening_placeholder.clone(),
+                        then_span: opening_span,
+                        result: opening_placeholder,
+                        suffix_inline_fragments: Vec::new(),
+                    });
+
+                    // Parse WHEN clauses inside the block until we hit {% endfor/endif %}
+                    while let Some(inner) = self.peek() {
+                        // Check for closing delimiter
+                        if let Some(inner_kind) = self.peek_jinja_block_kind() {
+                            if inner_kind == closing_kind {
+                                // Capture closing delimiter span {% endfor/endif %}
+                                let closing_start = inner.span.start;
                                 self.advance(); // {%
-                                let mut opening_end = opening_start;
+                                let mut closing_end = closing_start;
                                 while let Some(t) = self.peek() {
                                     if matches!(t.kind, TokenKind::JinjaStmtClose) {
-                                        opening_end = t.span.end;
+                                        closing_end = t.span.end;
                                         self.advance();
                                         break;
                                     }
                                     self.advance();
                                 }
 
-                                // Create synthetic WHEN for opening delimiter
-                                let opening_span = Span {
-                                    start: opening_start,
-                                    end: opening_end,
+                                // Create synthetic WHEN for closing delimiter
+                                let closing_span = Span {
+                                    start: closing_start,
+                                    end: closing_end,
                                 };
-                                let opening_placeholder = AstExpr::JinjaPlaceholder {
+                                let closing_placeholder = AstExpr::JinjaPlaceholder {
                                     node_id: self.id_gen.next(),
                                     kind: crate::ast::JinjaKind::Statement,
-                                    span: opening_span,
+                                    span: closing_span,
                                     expr: None,
                                     syntax_id: None,
                                 };
                                 whens.push(AstCaseWhen {
                                     node_id: self.id_gen.next(),
                                     prefix_inline_fragments: Vec::new(),
-                                    when_span: opening_span,
-                                    cond: opening_placeholder.clone(),
-                                    then_span: opening_span,
-                                    result: opening_placeholder,
+                                    when_span: closing_span,
+                                    cond: closing_placeholder.clone(),
+                                    then_span: closing_span,
+                                    result: closing_placeholder,
                                     suffix_inline_fragments: Vec::new(),
                                 });
-
-                                // Parse WHEN clauses inside the block until we hit {% endfor/endif %}
-                                while let Some(inner) = self.peek() {
-                                    // Check for closing delimiter
-                                    if let Some(inner_kind) = self.peek_jinja_block_kind() {
-                                        if inner_kind == closing_kind {
-                                            // Capture closing delimiter span {% endfor/endif %}
-                                            let closing_start = inner.span.start;
-                                            self.advance(); // {%
-                                            let mut closing_end = closing_start;
-                                            while let Some(t) = self.peek() {
-                                                if matches!(t.kind, TokenKind::JinjaStmtClose) {
-                                                    closing_end = t.span.end;
-                                                    self.advance();
-                                                    break;
-                                                }
-                                                self.advance();
-                                            }
-
-                                            // Create synthetic WHEN for closing delimiter
-                                            let closing_span = Span {
-                                                start: closing_start,
-                                                end: closing_end,
-                                            };
-                                            let closing_placeholder = AstExpr::JinjaPlaceholder {
-                                                node_id: self.id_gen.next(),
-                                                kind: crate::ast::JinjaKind::Statement,
-                                                span: closing_span,
-                                                expr: None,
-                                                syntax_id: None,
-                                            };
-                                            whens.push(AstCaseWhen {
-                                                node_id: self.id_gen.next(),
-                                                prefix_inline_fragments: Vec::new(),
-                                                when_span: closing_span,
-                                                cond: closing_placeholder.clone(),
-                                                then_span: closing_span,
-                                                result: closing_placeholder,
-                                                suffix_inline_fragments: Vec::new(),
-                                            });
-                                            break;
-                                        }
-                                    }
-
-                                    // Parse inner WHEN clause or skip other content
-                                    if matches!(inner.kind, TokenKind::Keyword(Keyword::When)) {
-                                        let when_tok = match self.advance() {
-                                            Some(t) => t,
-                                            None => break,
-                                        };
-                                        let cond = match self.parse_expr_in_mode() {
-                                            Ok(e) => e,
-                                            Err(_) => break,
-                                        };
-                                        let then_tok = match self.advance() {
-                                            Some(t) => t,
-                                            None => break,
-                                        };
-                                        if !matches!(
-                                            then_tok.kind,
-                                            TokenKind::Keyword(Keyword::Then)
-                                        ) {
-                                            break;
-                                        }
-                                        let result = match self.parse_expr_in_mode() {
-                                            Ok(e) => e,
-                                            Err(_) => break,
-                                        };
-                                        whens.push(AstCaseWhen {
-                                            node_id: self.id_gen.next(),
-                                            prefix_inline_fragments: Vec::new(),
-                                            when_span: when_tok.span,
-                                            cond,
-                                            then_span: then_tok.span,
-                                            result,
-                                            suffix_inline_fragments: Vec::new(),
-                                        });
-                                    } else if matches!(
-                                        inner.kind,
-                                        TokenKind::JinjaComment
-                                            | TokenKind::LineComment
-                                            | TokenKind::BlockComment
-                                    ) {
-                                        self.advance();
-                                    } else {
-                                        break;
-                                    }
-                                }
+                                break;
                             }
-                            _ => break,
                         }
-                    } else {
-                        break;
+
+                        // Parse inner WHEN clause or skip other content
+                        if matches!(inner.kind, TokenKind::Keyword(Keyword::When)) {
+                            let when_tok = match self.advance() {
+                                Some(t) => t,
+                                None => break,
+                            };
+                            let cond = match self.parse_expr_in_mode() {
+                                Ok(e) => e,
+                                Err(_) => break,
+                            };
+                            let then_tok = match self.advance() {
+                                Some(t) => t,
+                                None => break,
+                            };
+                            if !matches!(then_tok.kind, TokenKind::Keyword(Keyword::Then)) {
+                                break;
+                            }
+                            let result = match self.parse_expr_in_mode() {
+                                Ok(e) => e,
+                                Err(_) => break,
+                            };
+                            whens.push(AstCaseWhen {
+                                node_id: self.id_gen.next(),
+                                prefix_inline_fragments: Vec::new(),
+                                when_span: when_tok.span,
+                                cond,
+                                then_span: then_tok.span,
+                                result,
+                                suffix_inline_fragments: Vec::new(),
+                            });
+                        } else if matches!(
+                            inner.kind,
+                            TokenKind::JinjaComment
+                                | TokenKind::LineComment
+                                | TokenKind::BlockComment
+                        ) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
                     }
                 }
                 TokenKind::Keyword(Keyword::When) => {

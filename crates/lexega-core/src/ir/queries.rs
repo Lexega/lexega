@@ -37,9 +37,15 @@
 //! the visitor's exhaustive arms — no `_ =>` arms in this file either.
 #![allow(dead_code)]
 
-use super::column::BindingTable;
-use super::plan::{FilterKind, GroupingSpec, JoinKind, LimitKind, RelPlan, SetOpKind};
-use super::scalar::{Lit, ScalarExpr, ScopeId};
+use std::collections::HashSet;
+
+use super::column::{BindingTable, ColumnId};
+use super::plan::{
+    CurrentOf, DmlTop, FilterKind, GroupingSpec, IndexHint, InsertPlacement, InsertSource,
+    JoinKind, LimitKind, RelPlan, ResolvedModel, ScanTableHint, SetOpKind,
+};
+use super::predicate_atom::{Claim, Parts};
+use super::scalar::{Lit, LogicalOp, ScalarExpr, ScopeId};
 use super::visitor::{walk_rel_plan, RelPlanVisitor};
 use crate::ast::NodeId;
 use crate::context::node_metadata::{IdentKey, TableRef};
@@ -216,6 +222,68 @@ impl RelPlan {
         out
     }
 
+    /// Whether a `WHERE` filters the rows the query reads, as
+    /// [`DerivedFacts::has_where`](super::derived_facts::DerivedFacts::has_where)
+    /// states of a statement.
+    pub fn has_where(&self) -> bool {
+        let blocks = self.reading_blocks();
+        !blocks.is_empty() && blocks.iter().all(|block| !block.filters.is_empty())
+    }
+
+    /// The blocks whose rows the query gives, each with every `WHERE` its
+    /// rows pass: one, or, of a set operation, each branch that reads a
+    /// source. One that reads none gives values the query writes.
+    pub fn reading_blocks(&self) -> Vec<ReadingBlock<'_>> {
+        let mut blocks = Vec::new();
+        collect_blocks(self, &[], &[], &mut blocks);
+        if blocks.len() > 1 {
+            blocks.retain(|block| block.reads);
+        }
+        blocks
+    }
+
+    /// Whether this node gives rows of its own to the block that reads it,
+    /// beside values the query writes.
+    fn is_a_source(&self) -> bool {
+        match self {
+            RelPlan::Scan { .. }
+            | RelPlan::CteRef { .. }
+            | RelPlan::ModelRef { .. }
+            | RelPlan::DerivedTable { .. }
+            | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
+            | RelPlan::Unnest { .. }
+            | RelPlan::Insert { .. }
+            | RelPlan::Update { .. }
+            | RelPlan::Delete { .. }
+            | RelPlan::Merge { .. }
+            | RelPlan::MultiInsert { .. }
+            | RelPlan::CreateAsQuery { .. }
+            | RelPlan::CreateTableForm { .. }
+            // What it reads is not known.
+            | RelPlan::InvalidInput { .. }
+            | RelPlan::ParseRecovery { .. }
+            | RelPlan::Opaque { .. } => true,
+            RelPlan::Values { .. }
+            // Each reads its input.
+            | RelPlan::Project { .. }
+            | RelPlan::Filter { .. }
+            | RelPlan::Aggregate { .. }
+            | RelPlan::Window { .. }
+            | RelPlan::Sort { .. }
+            | RelPlan::Limit { .. }
+            | RelPlan::Join { .. }
+            | RelPlan::SetOp { .. }
+            | RelPlan::WithScope { .. }
+            | RelPlan::TableSample { .. }
+            | RelPlan::Pivot { .. }
+            | RelPlan::Unpivot { .. }
+            | RelPlan::MatchRecognize { .. }
+            | RelPlan::ConnectBy { .. }
+            | RelPlan::Explain { .. } => false,
+        }
+    }
+
     /// Whether this is a row of values of no source, as a condition a
     /// statement tests is, that queries of their own read tables for, each
     /// with a `WHERE`.
@@ -227,9 +295,14 @@ impl RelPlan {
         for value in rows.iter().flatten() {
             held.visit_scalar_expr(value);
         }
-        let reads = |plan: &RelPlan| any_anywhere(plan, |p| matches!(p, RelPlan::Scan { .. }));
+        // A CTE's own rows are found where it is defined.
+        let stored = |node: &RelPlan| match node.relation_read() {
+            Some(RelationRead::Table(_) | RelationRead::Model(_)) => true,
+            Some(RelationRead::Cte(_)) | None => false,
+        };
+        let reads = |plan: &RelPlan| any_anywhere(plan, stored);
         let mut reading = held.0.into_iter().filter(|plan| reads(plan)).peekable();
-        reading.peek().is_some() && reading.all(every_branch_has_where)
+        reading.peek().is_some() && reading.all(RelPlan::has_where)
     }
 
     /// True iff a `WHERE`-shaped predicate is present somewhere in the
@@ -259,23 +332,34 @@ impl RelPlan {
     /// Does NOT recurse into subqueries, CTE bodies, or
     /// derived-table bodies — those have their own scopes.
     pub fn some_branch_has_where(&self) -> bool {
-        any_immediate(self, |p| match p {
+        any_immediate(self, RelPlan::states_where)
+    }
+
+    /// Whether this node itself is a WHERE-shaped predicate.
+    fn states_where(&self) -> bool {
+        self.where_stated().is_some()
+    }
+
+    /// The WHERE-shaped predicate this node itself is.
+    fn where_stated(&self) -> Option<&ScalarExpr> {
+        match self {
             RelPlan::Filter {
-                kind: FilterKind::Where,
-                ..
-            } => true,
-            // Filter with non-Where kind: not a WHERE clause.
-            RelPlan::Filter { .. } => false,
+                kind, predicate, ..
+            } => match kind {
+                FilterKind::Where => Some(predicate),
+                FilterKind::Having | FilterKind::Qualify => None,
+            },
             // DML predicate-as-WHERE.
-            RelPlan::Update { predicate, .. } => predicate.is_some(),
-            RelPlan::Delete { predicate, .. } => predicate.is_some(),
+            RelPlan::Update { predicate, .. } | RelPlan::Delete { predicate, .. } => {
+                predicate.as_ref()
+            }
             // MERGE: ON clause bounds the operation.
-            RelPlan::Merge { .. } => true,
+            RelPlan::Merge { on, .. } => Some(on),
             // Sources: no WHERE.
             RelPlan::Scan { .. }
             | RelPlan::Values { .. }
             | RelPlan::CteRef { .. }
-            | RelPlan::ModelRef { .. } => false,
+            | RelPlan::ModelRef { .. } => None,
             // Other unary / binary / wrapper variants: walker continues
             // into their inputs via `for_each_immediate`; the variant
             // itself contributes no WHERE.
@@ -303,8 +387,8 @@ impl RelPlan {
             | RelPlan::CreateTableForm { .. }
             | RelPlan::InvalidInput { .. }
             | RelPlan::ParseRecovery { .. }
-            | RelPlan::Opaque { .. } => false,
-        })
+            | RelPlan::Opaque { .. } => None,
+        }
     }
 
     /// True iff a [`RelPlan::Filter`] with [`FilterKind::Qualify`] is
@@ -338,7 +422,32 @@ impl RelPlan {
                 RelPlan::Explain { body, .. } | RelPlan::WithScope { body, .. } => {
                     cursor = body;
                 }
-                _ => return false,
+                RelPlan::Aggregate { .. }
+                | RelPlan::Join { .. }
+                | RelPlan::SetOp { .. }
+                | RelPlan::CreateAsQuery { .. }
+                | RelPlan::CreateTableForm { .. }
+                | RelPlan::Unnest { .. }
+                | RelPlan::Pivot { .. }
+                | RelPlan::Unpivot { .. }
+                | RelPlan::TableSample { .. }
+                | RelPlan::InvalidInput { .. }
+                | RelPlan::ParseRecovery { .. }
+                | RelPlan::Opaque { .. }
+                | RelPlan::Values { .. }
+                | RelPlan::CteRef { .. }
+                | RelPlan::ModelRef { .. }
+                | RelPlan::TableFunction { .. }
+                | RelPlan::Lockstep { .. }
+                | RelPlan::Insert { .. }
+                | RelPlan::Update { .. }
+                | RelPlan::Delete { .. }
+                | RelPlan::Merge { .. }
+                | RelPlan::MultiInsert { .. }
+                | RelPlan::Scan { .. }
+                | RelPlan::MatchRecognize { .. }
+                | RelPlan::ConnectBy { .. }
+                | RelPlan::DerivedTable { .. } => return false,
             }
         }
     }
@@ -349,7 +458,37 @@ impl RelPlan {
         any_anywhere(self, |p| match p {
             RelPlan::TableSample { .. } => true,
             RelPlan::Scan { modifier, .. } => modifier.sample.is_some(),
-            _ => false,
+            RelPlan::Project { .. }
+            | RelPlan::Filter { .. }
+            | RelPlan::Aggregate { .. }
+            | RelPlan::Window { .. }
+            | RelPlan::Join { .. }
+            | RelPlan::SetOp { .. }
+            | RelPlan::Sort { .. }
+            | RelPlan::Limit { .. }
+            | RelPlan::Explain { .. }
+            | RelPlan::CreateAsQuery { .. }
+            | RelPlan::CreateTableForm { .. }
+            | RelPlan::Unnest { .. }
+            | RelPlan::Pivot { .. }
+            | RelPlan::Unpivot { .. }
+            | RelPlan::InvalidInput { .. }
+            | RelPlan::ParseRecovery { .. }
+            | RelPlan::Opaque { .. }
+            | RelPlan::Values { .. }
+            | RelPlan::CteRef { .. }
+            | RelPlan::ModelRef { .. }
+            | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
+            | RelPlan::Insert { .. }
+            | RelPlan::Update { .. }
+            | RelPlan::Delete { .. }
+            | RelPlan::Merge { .. }
+            | RelPlan::MultiInsert { .. }
+            | RelPlan::MatchRecognize { .. }
+            | RelPlan::ConnectBy { .. }
+            | RelPlan::DerivedTable { .. }
+            | RelPlan::WithScope { .. } => false,
         })
     }
 
@@ -361,19 +500,49 @@ impl RelPlan {
         any_immediate(self, |p| matches!(p, RelPlan::Limit { .. }))
     }
 
-    /// True iff a `Join` with `kind == JoinKind::Cross` and
-    /// `implicit == true` (comma-separated FROM list) appears in the
-    /// immediate scope.
+    /// True iff a comma of the immediate scope's FROM list pairs every row
+    /// before it with every row after it.
     pub fn has_implicit_cross_join(&self) -> bool {
-        any_immediate(self, |p| {
-            matches!(
-                p,
-                RelPlan::Join {
-                    kind: JoinKind::Cross,
-                    origin: crate::ir::JoinOrigin::Comma,
-                    ..
-                }
-            )
+        any_immediate(self, |plan| match plan {
+            RelPlan::Join {
+                kind,
+                origin,
+                left,
+                right,
+                ..
+            } => crate::ir::correlation::is_comma_product(*kind, *origin, left, right),
+            RelPlan::Scan { .. }
+            | RelPlan::Values { .. }
+            | RelPlan::CteRef { .. }
+            | RelPlan::ModelRef { .. }
+            | RelPlan::Project { .. }
+            | RelPlan::Filter { .. }
+            | RelPlan::Aggregate { .. }
+            | RelPlan::Window { .. }
+            | RelPlan::SetOp { .. }
+            | RelPlan::Sort { .. }
+            | RelPlan::Limit { .. }
+            | RelPlan::WithScope { .. }
+            | RelPlan::DerivedTable { .. }
+            | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
+            | RelPlan::TableSample { .. }
+            | RelPlan::Pivot { .. }
+            | RelPlan::Unpivot { .. }
+            | RelPlan::MatchRecognize { .. }
+            | RelPlan::ConnectBy { .. }
+            | RelPlan::Unnest { .. }
+            | RelPlan::Insert { .. }
+            | RelPlan::Update { .. }
+            | RelPlan::Delete { .. }
+            | RelPlan::Merge { .. }
+            | RelPlan::MultiInsert { .. }
+            | RelPlan::Explain { .. }
+            | RelPlan::CreateAsQuery { .. }
+            | RelPlan::CreateTableForm { .. }
+            | RelPlan::InvalidInput { .. }
+            | RelPlan::ParseRecovery { .. }
+            | RelPlan::Opaque { .. } => false,
         })
     }
 }
@@ -447,6 +616,9 @@ impl RowYield {
 pub(crate) struct LeftRows<'p> {
     columns: std::collections::HashSet<super::column::ColumnId>,
     sources: std::collections::HashSet<NodeId>,
+    /// Every condition counts as reading these rows, so none is taken to
+    /// keep a row for each of them or for none.
+    read_by_all: bool,
     bindings: &'p BindingTable,
 }
 
@@ -456,6 +628,17 @@ impl<'p> LeftRows<'p> {
         Self {
             columns: super::correlation::produced_columns(left),
             sources: super::correlation::source_nodes(left),
+            read_by_all: false,
+            bindings,
+        }
+    }
+
+    /// Rows whose columns are not known, any condition taken to read them.
+    fn unknown(bindings: &'p BindingTable) -> Self {
+        Self {
+            columns: std::collections::HashSet::new(),
+            sources: std::collections::HashSet::new(),
+            read_by_all: true,
             bindings,
         }
     }
@@ -478,7 +661,7 @@ impl<'p> LeftRows<'p> {
     /// Whether `column` is a column of these rows: one a node of them
     /// introduces, a column of one of their sources, or an outer
     /// reference to either.
-    fn holds(&self, column: super::column::ColumnId) -> bool {
+    pub(crate) fn holds(&self, column: super::column::ColumnId) -> bool {
         use super::column::ColumnOrigin;
         if self.columns.contains(&column) {
             return true;
@@ -502,20 +685,455 @@ impl<'p> LeftRows<'p> {
 
     /// Whether `expr`, its subqueries included, reads these rows.
     fn read_by(&self, expr: &ScalarExpr) -> bool {
-        super::correlation::expr_referenced_columns(expr)
-            .into_iter()
-            .any(|column| self.holds(column))
+        self.read_by_all
+            || super::correlation::expr_referenced_columns(expr)
+                .into_iter()
+                .any(|column| self.holds(column))
     }
 
     /// Whether `plan`, at any depth, reads these rows.
     fn read_in(&self, plan: &RelPlan) -> bool {
-        super::correlation::plan_referenced_columns(plan)
-            .into_iter()
-            .any(|column| self.holds(column))
+        self.read_by_all
+            || super::correlation::plan_referenced_columns(plan)
+                .into_iter()
+                .any(|column| self.holds(column))
     }
 }
 
+/// Whether the `ON` condition `on` of the join of `left` and `right` holds a
+/// condition on the rows of one table alone, beside those that tie two: a
+/// conjunct that reads one column, or columns of one item of the join and of
+/// nothing else, no other table of the same side and no query around it.
+pub(crate) fn conditions_one_table(on: &ScalarExpr, left: &RelPlan, right: &RelPlan) -> bool {
+    let conjuncts = match Claim::of(on).parts() {
+        Parts::Joined(LogicalOp::And, claims) => claims,
+        Parts::Joined(LogicalOp::Or, _) => vec![Claim::of(on)],
+        Parts::One(claim) => vec![claim],
+    };
+    // Read only for a conjunct of several columns.
+    let mut items: Option<Vec<HashSet<ColumnId>>> = None;
+    conjuncts.iter().any(|claim| {
+        let mut reads = HashSet::new();
+        super::correlation::collect_reads(claim.expr, &mut reads);
+        if reads.len() < 2 {
+            return reads.len() == 1 && !claim.compares_one_value();
+        }
+        let items = items.get_or_insert_with(|| {
+            let joined = left.joined_items().into_iter().chain(right.joined_items());
+            let columns = |item: &RelPlan| item.output_schema().into_iter().collect();
+            joined.map(columns).collect()
+        });
+        items.iter().any(|columns| reads.is_subset(columns))
+    })
+}
+
+/// Which rows a write reaches ([`RelPlan::write`]).
+pub(crate) enum WrittenRows<'p> {
+    /// Those its source gives or matches: no list joins the table it writes.
+    /// `placements` says of each table it inserts into how the source's
+    /// columns are matched to the table's; empty where it gives none.
+    OfItsSource { placements: Vec<InsertPlacement> },
+    /// Rows its table holds: `targets`, one per table written, is the
+    /// source among those of `from` whose rows it writes, `None` where the
+    /// table stands beside the list.
+    Held {
+        from: Option<&'p RelPlan>,
+        targets: Vec<Option<NodeId>>,
+        current_of: Option<CurrentOf>,
+    },
+}
+
+/// A write of a table's rows, by what every kind says of them.
+pub(crate) struct Write<'p> {
+    pub rows: WrittenRows<'p>,
+    pub top: Option<&'p DmlTop>,
+}
+
+/// A relation a node reads by name ([`RelPlan::relation_read`]).
+pub enum RelationRead<'p> {
+    /// A table or a view.
+    Table(&'p TableRef),
+    Cte(&'p IdentKey),
+    /// A dbt model.
+    Model(&'p ResolvedModel),
+}
+
+impl RelationRead<'_> {
+    /// The relation as a table is named.
+    pub fn named(&self) -> TableRef {
+        match self {
+            Self::Table(table) => (*table).clone(),
+            Self::Cte(name) => TableRef::new(name.as_str().to_string()),
+            Self::Model(model) => TableRef::new(model.name.clone()),
+        }
+    }
+}
+
+/// The hints a node gives on the table it reads or writes.
+pub(crate) struct HintedTable<'p> {
+    pub table: &'p TableRef,
+    /// T-SQL `WITH (…)`.
+    pub table_hints: &'p [ScanTableHint],
+    /// MySQL `USE | FORCE | IGNORE INDEX (…)`.
+    pub index_hints: &'p [IndexHint],
+}
+
 impl RelPlan {
+    /// The `RETURNING` or `OUTPUT` list this node writes rows with. An
+    /// `INSERT ALL` has none.
+    pub(crate) fn returning(&self) -> Option<&super::plan::Returning> {
+        match self {
+            RelPlan::Insert { returning, .. }
+            | RelPlan::Update { returning, .. }
+            | RelPlan::Delete { returning, .. }
+            | RelPlan::Merge { returning, .. } => returning.as_ref(),
+            RelPlan::MultiInsert { .. }
+            | RelPlan::Scan { .. }
+            | RelPlan::Values { .. }
+            | RelPlan::CteRef { .. }
+            | RelPlan::ModelRef { .. }
+            | RelPlan::Project { .. }
+            | RelPlan::Filter { .. }
+            | RelPlan::Aggregate { .. }
+            | RelPlan::Window { .. }
+            | RelPlan::Join { .. }
+            | RelPlan::SetOp { .. }
+            | RelPlan::Sort { .. }
+            | RelPlan::Limit { .. }
+            | RelPlan::WithScope { .. }
+            | RelPlan::DerivedTable { .. }
+            | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
+            | RelPlan::TableSample { .. }
+            | RelPlan::Pivot { .. }
+            | RelPlan::Unpivot { .. }
+            | RelPlan::MatchRecognize { .. }
+            | RelPlan::ConnectBy { .. }
+            | RelPlan::Unnest { .. }
+            | RelPlan::Explain { .. }
+            | RelPlan::CreateAsQuery { .. }
+            | RelPlan::CreateTableForm { .. }
+            | RelPlan::InvalidInput { .. }
+            | RelPlan::ParseRecovery { .. }
+            | RelPlan::Opaque { .. } => None,
+        }
+    }
+
+    /// The write this node is; `None` for a node that writes no rows, or
+    /// makes the table it fills.
+    pub(crate) fn write(&self) -> Option<Write<'_>> {
+        match self {
+            RelPlan::Update {
+                from,
+                target_node,
+                target_row,
+                assignments,
+                current_of,
+                top,
+                ..
+            } => {
+                let mut targets = Vec::new();
+                for assignment in assignments {
+                    let row = match assignment.written_node == *target_node {
+                        true => *target_row,
+                        false => Some(assignment.written_node),
+                    };
+                    if !targets.contains(&row) {
+                        targets.push(row);
+                    }
+                }
+                Some(Write {
+                    rows: WrittenRows::Held {
+                        from: from.as_deref(),
+                        targets,
+                        current_of: *current_of,
+                    },
+                    top: top.as_ref(),
+                })
+            }
+            RelPlan::Delete {
+                using,
+                target_row,
+                deleted_sources,
+                current_of,
+                top,
+                ..
+            } => Some(Write {
+                rows: WrittenRows::Held {
+                    from: using.as_deref(),
+                    targets: std::iter::once(*target_row)
+                        .chain(deleted_sources.iter().map(|node| Some(*node)))
+                        .collect(),
+                    current_of: *current_of,
+                },
+                top: top.as_ref(),
+            }),
+            RelPlan::Insert {
+                source,
+                placement,
+                top,
+                ..
+            } => Some(Write {
+                rows: WrittenRows::OfItsSource {
+                    placements: match source {
+                        InsertSource::DefaultValues => Vec::new(),
+                        // The statement names the columns the client sends.
+                        InsertSource::FromClient => vec![InsertPlacement::Listed],
+                        InsertSource::Values(_) | InsertSource::Query(_) => vec![*placement],
+                    },
+                },
+                top: top.as_ref(),
+            }),
+            // Its branches say how each places its columns.
+            RelPlan::Merge { top, .. } => Some(Write {
+                rows: WrittenRows::OfItsSource {
+                    placements: Vec::new(),
+                },
+                top: top.as_ref(),
+            }),
+            RelPlan::MultiInsert {
+                unconditional_clauses,
+                when_clauses,
+                else_clauses,
+                ..
+            } => Some(Write {
+                rows: WrittenRows::OfItsSource {
+                    placements: unconditional_clauses
+                        .iter()
+                        .chain(when_clauses.iter().flat_map(|when| &when.targets))
+                        .chain(else_clauses)
+                        .map(|into| into.placement)
+                        .collect(),
+                },
+                top: None,
+            }),
+            RelPlan::Scan { .. }
+            | RelPlan::Values { .. }
+            | RelPlan::CteRef { .. }
+            | RelPlan::ModelRef { .. }
+            | RelPlan::Project { .. }
+            | RelPlan::Filter { .. }
+            | RelPlan::Aggregate { .. }
+            | RelPlan::Window { .. }
+            | RelPlan::Join { .. }
+            | RelPlan::SetOp { .. }
+            | RelPlan::Sort { .. }
+            | RelPlan::Limit { .. }
+            | RelPlan::CreateAsQuery { .. }
+            | RelPlan::CreateTableForm { .. }
+            | RelPlan::DerivedTable { .. }
+            | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
+            | RelPlan::Unnest { .. }
+            | RelPlan::Pivot { .. }
+            | RelPlan::Unpivot { .. }
+            | RelPlan::MatchRecognize { .. }
+            | RelPlan::ConnectBy { .. }
+            | RelPlan::TableSample { .. }
+            | RelPlan::InvalidInput { .. }
+            | RelPlan::ParseRecovery { .. }
+            | RelPlan::Opaque { .. }
+            | RelPlan::WithScope { .. }
+            | RelPlan::Explain { .. } => None,
+        }
+    }
+
+    /// The relation this node itself reads by name; `None` for a node that
+    /// reads its inputs' rows, a function's or values written out.
+    pub fn relation_read(&self) -> Option<RelationRead<'_>> {
+        match self {
+            RelPlan::Scan { table, .. } => Some(RelationRead::Table(table)),
+            RelPlan::CteRef { name, .. } => Some(RelationRead::Cte(name)),
+            RelPlan::ModelRef { model, .. } => Some(RelationRead::Model(model)),
+            RelPlan::Values { .. }
+            | RelPlan::Project { .. }
+            | RelPlan::Filter { .. }
+            | RelPlan::Aggregate { .. }
+            | RelPlan::Window { .. }
+            | RelPlan::Join { .. }
+            | RelPlan::SetOp { .. }
+            | RelPlan::Sort { .. }
+            | RelPlan::Limit { .. }
+            | RelPlan::Insert { .. }
+            | RelPlan::Update { .. }
+            | RelPlan::Delete { .. }
+            | RelPlan::Merge { .. }
+            | RelPlan::MultiInsert { .. }
+            | RelPlan::CreateAsQuery { .. }
+            | RelPlan::CreateTableForm { .. }
+            | RelPlan::DerivedTable { .. }
+            | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
+            | RelPlan::Unnest { .. }
+            | RelPlan::Pivot { .. }
+            | RelPlan::Unpivot { .. }
+            | RelPlan::MatchRecognize { .. }
+            | RelPlan::ConnectBy { .. }
+            | RelPlan::TableSample { .. }
+            | RelPlan::InvalidInput { .. }
+            | RelPlan::ParseRecovery { .. }
+            | RelPlan::Opaque { .. }
+            | RelPlan::WithScope { .. }
+            | RelPlan::Explain { .. } => None,
+        }
+    }
+
+    /// The hints this node itself gives on a table; `None` for a node that
+    /// can give none.
+    pub(crate) fn hinted_table(&self) -> Option<HintedTable<'_>> {
+        match self {
+            RelPlan::Scan {
+                table, modifier, ..
+            } => Some(HintedTable {
+                table,
+                table_hints: &modifier.table_hints,
+                index_hints: &modifier.index_hints,
+            }),
+            RelPlan::Insert {
+                target,
+                target_hints,
+                ..
+            }
+            | RelPlan::Update {
+                target,
+                target_hints,
+                ..
+            }
+            | RelPlan::Delete {
+                target,
+                target_hints,
+                ..
+            }
+            | RelPlan::Merge {
+                target,
+                target_hints,
+                ..
+            } => Some(HintedTable {
+                table: target,
+                table_hints: &target_hints.table,
+                index_hints: &target_hints.index,
+            }),
+            RelPlan::Values { .. }
+            | RelPlan::CteRef { .. }
+            | RelPlan::ModelRef { .. }
+            | RelPlan::Project { .. }
+            | RelPlan::Filter { .. }
+            | RelPlan::Aggregate { .. }
+            | RelPlan::Window { .. }
+            | RelPlan::Join { .. }
+            | RelPlan::SetOp { .. }
+            | RelPlan::Sort { .. }
+            | RelPlan::Limit { .. }
+            | RelPlan::MultiInsert { .. }
+            | RelPlan::CreateAsQuery { .. }
+            | RelPlan::CreateTableForm { .. }
+            | RelPlan::DerivedTable { .. }
+            | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
+            | RelPlan::Unnest { .. }
+            | RelPlan::Pivot { .. }
+            | RelPlan::Unpivot { .. }
+            | RelPlan::MatchRecognize { .. }
+            | RelPlan::ConnectBy { .. }
+            | RelPlan::TableSample { .. }
+            | RelPlan::InvalidInput { .. }
+            | RelPlan::ParseRecovery { .. }
+            | RelPlan::Opaque { .. }
+            | RelPlan::WithScope { .. }
+            | RelPlan::Explain { .. } => None,
+        }
+    }
+
+    /// The hints on a table this plan gives, at any depth, in the order the
+    /// plan is walked.
+    pub(crate) fn hinted_tables(&self) -> Vec<HintedTable<'_>> {
+        struct Hinted<'p>(Vec<HintedTable<'p>>);
+        impl<'p> super::visitor::RelPlanVisitor<'p> for Hinted<'p> {
+            fn visit_rel_plan(&mut self, plan: &'p RelPlan) {
+                self.0.extend(plan.hinted_table());
+                super::visitor::walk_rel_plan(self, plan);
+            }
+        }
+        let mut hinted = Hinted(Vec::new());
+        super::visitor::RelPlanVisitor::visit_rel_plan(&mut hinted, self);
+        hinted.0
+    }
+
+    /// The statement this plan states inside its `WITH`; this plan where it has
+    /// none.
+    pub(crate) fn inside_with(&self) -> &RelPlan {
+        let mut statement = self;
+        while let RelPlan::WithScope { body, .. } = statement {
+            statement = body;
+        }
+        statement
+    }
+
+    /// The statement this plan states, inside its `WITH` and its `EXPLAIN`;
+    /// this plan where it has neither.
+    pub(crate) fn wrapped_statement(&self) -> &RelPlan {
+        let mut statement = self;
+        loop {
+            statement = match statement {
+                RelPlan::WithScope { body, .. } | RelPlan::Explain { body, .. } => body,
+                RelPlan::Scan { .. }
+                | RelPlan::Values { .. }
+                | RelPlan::CteRef { .. }
+                | RelPlan::ModelRef { .. }
+                | RelPlan::Project { .. }
+                | RelPlan::Filter { .. }
+                | RelPlan::Aggregate { .. }
+                | RelPlan::Window { .. }
+                | RelPlan::Join { .. }
+                | RelPlan::SetOp { .. }
+                | RelPlan::Sort { .. }
+                | RelPlan::Limit { .. }
+                | RelPlan::Insert { .. }
+                | RelPlan::Update { .. }
+                | RelPlan::Delete { .. }
+                | RelPlan::Merge { .. }
+                | RelPlan::MultiInsert { .. }
+                | RelPlan::CreateAsQuery { .. }
+                | RelPlan::CreateTableForm { .. }
+                | RelPlan::DerivedTable { .. }
+                | RelPlan::TableFunction { .. }
+                | RelPlan::Lockstep { .. }
+                | RelPlan::Unnest { .. }
+                | RelPlan::Pivot { .. }
+                | RelPlan::Unpivot { .. }
+                | RelPlan::MatchRecognize { .. }
+                | RelPlan::ConnectBy { .. }
+                | RelPlan::TableSample { .. }
+                | RelPlan::InvalidInput { .. }
+                | RelPlan::ParseRecovery { .. }
+                | RelPlan::Opaque { .. } => return statement,
+            }
+        }
+    }
+
+    /// The value of a query that reads nothing and gives one row of one
+    /// column: `SELECT x` with no `FROM`.
+    pub(crate) fn one_value(&self) -> Option<&ScalarExpr> {
+        let RelPlan::Project { input, items, .. } = self else {
+            return None;
+        };
+        let RelPlan::Values { rows, columns, .. } = input.as_ref() else {
+            return None;
+        };
+        let reads_nothing =
+            columns.is_empty() && matches!(rows.as_slice(), [row] if row.is_empty());
+        match items.as_slice() {
+            [super::plan::ProjectItem::Expr(item)] if reads_nothing => Some(&item.expr),
+            [] | [_] | [_, _, ..] => None,
+        }
+    }
+
+    /// Whether this query gives a row whatever its tables hold, by its
+    /// shape: `SELECT 1`, an aggregate with no grouping and no `HAVING`.
+    pub(crate) fn always_gives_a_row(&self, source: &str, bindings: &BindingTable) -> bool {
+        self.row_yield(&LeftRows::unknown(bindings), source, bindings) == RowYield::AtLeastOne
+    }
+
     /// Whether this query, the right side of a join read once for each row
     /// of `left`, yields a row for each, by its shape: a filter, a join
     /// condition or a cap drops a row to the left only where it reads that
@@ -566,7 +1184,7 @@ impl RelPlan {
                         if count
                             .into_iter()
                             .chain(skips)
-                            .any(|bound| left.read_by(bound)) =>
+                            .any(|bound| !is_literal(bound) && left.read_by(bound)) =>
                     {
                         RowYield::MayBeNone
                     }
@@ -584,11 +1202,14 @@ impl RelPlan {
                 let input = input.row_yield(left, source, bindings);
                 // A `HAVING` judges groups whose rows vary with the row to
                 // the left where its input may be none for some.
-                let having_drops = having.as_ref().is_some_and(|having| {
-                    drops(having) || (filters(having) && input == RowYield::MayBeNone)
-                });
-                if having_drops {
-                    return RowYield::MayBeNone;
+                if let Some(having) = having.as_ref().filter(|having| filters(having)) {
+                    if left.read_by(having) {
+                        return RowYield::MayBeNone;
+                    }
+                    match input {
+                        RowYield::MayBeNone | RowYield::Undecided => return input,
+                        RowYield::AtLeastOne => {}
+                    }
                 }
                 match grouping {
                     // A grand total is a row over no rows.
@@ -683,6 +1304,16 @@ impl RelPlan {
             | RelPlan::ParseRecovery { .. }
             | RelPlan::Opaque { .. } => RowYield::Undecided,
         }
+    }
+
+    /// The FROM items this plan joins; itself where it is no join.
+    pub(crate) fn joined_items(&self) -> Vec<&RelPlan> {
+        if let RelPlan::Join { left, right, .. } = self {
+            let mut items = left.joined_items();
+            items.extend(right.joined_items());
+            return items;
+        }
+        vec![self]
     }
 
     /// The source `node` among the FROM sources this plan joins.
@@ -844,17 +1475,50 @@ fn any_anywhere<F: FnMut(&RelPlan) -> bool>(plan: &RelPlan, mut pred: F) -> bool
     found
 }
 
-/// Whether each branch of `plan` has a `WHERE`, or it has one itself: as
-/// [`DerivedFacts::has_where`](super::derived_facts::DerivedFacts::has_where)
-/// is of a statement.
-fn every_branch_has_where(plan: &RelPlan) -> bool {
-    if let RelPlan::SetOp { inputs, .. } = plan {
-        return inputs.iter().all(|branch| every_branch_has_where(branch));
+/// A block whose rows a query gives ([`RelPlan::reading_blocks`]).
+pub struct ReadingBlock<'a> {
+    /// Each `WHERE` its rows pass, with the node that holds it: its own, those
+    /// around the set operation it is a branch of, and those they pass on
+    /// their way in ([`RelPlan::feeding_filters`]).
+    pub filters: Vec<(&'a ScalarExpr, &'a RelPlan)>,
+    reads: bool,
+}
+
+/// Onto `out`, the blocks whose rows `plan` gives, `ctes` the CTEs in scope,
+/// innermost last, and `around` the filters its rows pass after it.
+fn collect_blocks<'a>(
+    plan: &'a RelPlan,
+    ctes: &[&'a [super::plan::CteBinding]],
+    around: &[(&'a ScalarExpr, &'a RelPlan)],
+    out: &mut Vec<ReadingBlock<'a>>,
+) {
+    let mut filters = around.to_vec();
+    let mut branches = Vec::new();
+    let mut scope = ImmediateObserver {
+        ctes: ctes.to_vec(),
+        observe: |node: &'a RelPlan, ctes: &[&'a [super::plan::CteBinding]]| {
+            // Under the operators that filter, sort or limit its rows, too.
+            if let RelPlan::SetOp { inputs, .. } = node {
+                branches.extend(inputs.iter().map(|branch| (branch, ctes.to_vec())));
+                Below::Skipped
+            } else {
+                filters.extend(node.where_stated().map(|predicate| (predicate, node)));
+                Below::Observed
+            }
+        },
+    };
+    scope.visit_rel_plan(plan);
+    if branches.is_empty() {
+        block_inputs(plan, &mut ctes.to_vec(), &mut filters);
+        out.push(ReadingBlock {
+            filters,
+            reads: any_immediate(plan, RelPlan::is_a_source),
+        });
+        return;
     }
-    if let RelPlan::WithScope { body, .. } = plan {
-        return every_branch_has_where(body);
+    for (branch, ctes) in branches {
+        collect_blocks(branch, &ctes, &filters, out);
     }
-    plan.some_branch_has_where() || !plan.feeding_filters().is_empty()
 }
 
 /// Collects the queries values hold, and none those hold.
@@ -872,23 +1536,70 @@ impl<'a> RelPlanVisitor<'a> for HeldQueries<'a> {
 /// - `visit_rel_plan` is overridden to special-case `WithScope`
 ///   (skip CTE binding bodies, walk only the outer body) and
 ///   `DerivedTable` (skip the inner body entirely).
-struct ImmediateObserver<F: FnMut(&RelPlan)> {
+///
+/// Each node is observed with the CTEs in scope there, innermost last.
+struct ImmediateObserver<'a, F: FnMut(&'a RelPlan, &[&'a [super::plan::CteBinding]]) -> Below> {
+    ctes: Vec<&'a [super::plan::CteBinding]>,
     observe: F,
 }
 
-impl<'a, F: FnMut(&RelPlan)> RelPlanVisitor<'a> for ImmediateObserver<F> {
+/// Whether the nodes below one observed are observed too.
+enum Below {
+    Observed,
+    Skipped,
+}
+
+impl<'a, F> RelPlanVisitor<'a> for ImmediateObserver<'a, F>
+where
+    F: FnMut(&'a RelPlan, &[&'a [super::plan::CteBinding]]) -> Below,
+{
     fn visit_rel_plan(&mut self, plan: &'a RelPlan) {
-        (self.observe)(plan);
+        match (self.observe)(plan, &self.ctes) {
+            Below::Observed => {}
+            Below::Skipped => return,
+        }
         match plan {
-            RelPlan::WithScope { body, .. } => {
+            RelPlan::WithScope { ctes, body, .. } => {
                 // Skip CTE binding bodies; descend only into the
                 // outer body (the immediate-scope query).
+                self.ctes.push(ctes);
                 self.visit_rel_plan(body);
+                self.ctes.pop();
             }
             RelPlan::DerivedTable { .. } => {
                 // Body is a separate scope — do not descend.
             }
-            _ => walk_rel_plan(self, plan),
+            RelPlan::Project { .. }
+            | RelPlan::Filter { .. }
+            | RelPlan::Aggregate { .. }
+            | RelPlan::Window { .. }
+            | RelPlan::Join { .. }
+            | RelPlan::SetOp { .. }
+            | RelPlan::Sort { .. }
+            | RelPlan::Limit { .. }
+            | RelPlan::Explain { .. }
+            | RelPlan::CreateAsQuery { .. }
+            | RelPlan::CreateTableForm { .. }
+            | RelPlan::Unnest { .. }
+            | RelPlan::Pivot { .. }
+            | RelPlan::Unpivot { .. }
+            | RelPlan::TableSample { .. }
+            | RelPlan::InvalidInput { .. }
+            | RelPlan::ParseRecovery { .. }
+            | RelPlan::Opaque { .. }
+            | RelPlan::Values { .. }
+            | RelPlan::CteRef { .. }
+            | RelPlan::ModelRef { .. }
+            | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
+            | RelPlan::Insert { .. }
+            | RelPlan::Update { .. }
+            | RelPlan::Delete { .. }
+            | RelPlan::Merge { .. }
+            | RelPlan::MultiInsert { .. }
+            | RelPlan::Scan { .. }
+            | RelPlan::MatchRecognize { .. }
+            | RelPlan::ConnectBy { .. } => walk_rel_plan(self, plan),
         }
     }
 
@@ -903,8 +1614,14 @@ impl<'a, F: FnMut(&RelPlan)> RelPlanVisitor<'a> for ImmediateObserver<F> {
 }
 
 /// Visit every plan node in the immediate scope only.
-pub fn for_each_immediate<F: FnMut(&RelPlan)>(plan: &RelPlan, observe: F) {
-    let mut v = ImmediateObserver { observe };
+pub fn for_each_immediate<F: FnMut(&RelPlan)>(plan: &RelPlan, mut observe: F) {
+    let mut v = ImmediateObserver {
+        ctes: Vec::new(),
+        observe: |node: &RelPlan, _: &[&[super::plan::CteBinding]]| {
+            observe(node);
+            Below::Observed
+        },
+    };
     v.visit_rel_plan(plan);
 }
 

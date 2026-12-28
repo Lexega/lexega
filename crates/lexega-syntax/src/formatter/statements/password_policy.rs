@@ -8,13 +8,13 @@
 //! - `ALTER PASSWORD POLICY [IF EXISTS] name { RENAME TO | SET | UNSET }`
 //! - `DROP PASSWORD POLICY [IF EXISTS] name`
 
-use crate::ast::AstOrWord;
 use crate::ast::{
-    AstAlterPasswordPolicy, AstAlterPasswordPolicyActionKind, AstCreatePasswordPolicy,
-    AstDropPasswordPolicy, CreatePolicyProperty,
+    AstAlterPasswordPolicy, AstCreatePasswordPolicy, AstDropPasswordPolicy,
+    AstPasswordPolicyChange, CreatePolicyProperty,
 };
 use crate::formatter::printer::Printer;
 use crate::formatter::FormatterError;
+use crate::lexer::Span;
 
 /// Format a list of CREATE policy properties with equals-sign alignment.
 fn format_create_properties(printer: &mut Printer, properties: &[CreatePolicyProperty]) {
@@ -47,23 +47,7 @@ pub fn format_create_password_policy(
         // CREATE keyword
         printer.push_keyword_token_id(s.create_keyword);
 
-        // OR REPLACE (individual keyword tokens)
-        if let Some(or_kw) = s.or_keyword {
-            printer.space();
-            printer.push_keyword_token_id(or_kw);
-            if let Some(replace_kw) = s.replace_keyword {
-                printer.space();
-                printer.push_keyword_token_id(replace_kw);
-            }
-        }
-        // OR ALTER, as written
-        if let Some(or_alter) = stmt
-            .or_clause
-            .filter(|clause| clause.word == AstOrWord::Alter)
-        {
-            printer.space();
-            printer.push_keywords_span(or_alter.span);
-        }
+        printer.push_or_clause(stmt.or_clause);
 
         // PASSWORD (Identifier token)
         printer.space();
@@ -104,13 +88,7 @@ pub fn format_create_password_policy(
 
     // Fallback: span-based
     printer.push_keyword_span(stmt.create_span);
-    if let Some(or_clause) = stmt.or_clause {
-        printer.space();
-        match or_clause.word {
-            AstOrWord::Replace => printer.push_span(or_clause.span),
-            AstOrWord::Alter | AstOrWord::Refresh => printer.push_keywords_span(or_clause.span),
-        }
-    }
+    printer.push_or_clause(stmt.or_clause);
     printer.space();
     printer.push_span(stmt.password_span);
     printer.space();
@@ -168,332 +146,105 @@ pub fn format_alter_password_policy(
     }
 
     // Pre-compute alignment info for SET properties
-    let set_prefix_len = stmt
-        .actions
-        .iter()
-        .find_map(|a| match &a.kind {
-            AstAlterPasswordPolicyActionKind::SetPasswordMinLength {
-                set_span: Some(s), ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMaxLength {
-                set_span: Some(s), ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinUpperCaseChars {
-                set_span: Some(s),
+    let width = |span: Span| (span.end - span.start) as usize;
+    let changes: Vec<AstPasswordPolicyChange<'_>> =
+        stmt.actions.iter().map(|a| a.kind.change()).collect();
+    let mut set_prefix_len = 0;
+    let mut max_set_prop_len = 0;
+    for change in &changes {
+        match change {
+            AstPasswordPolicyChange::Set {
+                set_span,
+                property_span,
                 ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinLowerCaseChars {
-                set_span: Some(s),
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinNumericChars {
-                set_span: Some(s),
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinSpecialChars {
-                set_span: Some(s),
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinAgeDays {
-                set_span: Some(s), ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMaxAgeDays {
-                set_span: Some(s), ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMaxRetries {
-                set_span: Some(s), ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordLockoutTimeMins {
-                set_span: Some(s),
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordHistory {
-                set_span: Some(s), ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetComment {
-                set_span: Some(s), ..
             } => {
-                Some((s.end - s.start) as usize + 1) // "SET" + 1 space
+                if let (Some(set_span), 0) = (set_span, set_prefix_len) {
+                    set_prefix_len = width(*set_span) + 1; // "SET" + 1 space
+                }
+                max_set_prop_len = max_set_prop_len.max(property_span.map_or(0, width));
             }
-            _ => None,
-        })
-        .unwrap_or(0);
-
-    let max_set_prop_len = stmt
-        .actions
-        .iter()
-        .filter_map(|a| match &a.kind {
-            AstAlterPasswordPolicyActionKind::SetPasswordMinLength { property_span, .. }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMaxLength { property_span, .. }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinUpperCaseChars {
-                property_span,
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinLowerCaseChars {
-                property_span,
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinNumericChars {
-                property_span, ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinSpecialChars {
-                property_span, ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinAgeDays { property_span, .. }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMaxAgeDays { property_span, .. }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMaxRetries { property_span, .. }
-            | AstAlterPasswordPolicyActionKind::SetPasswordLockoutTimeMins {
-                property_span, ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordHistory { property_span, .. } => {
-                Some((property_span.end - property_span.start) as usize)
-            }
-            AstAlterPasswordPolicyActionKind::SetComment {
-                comment_span: Some(s),
-                ..
-            } => Some((s.end - s.start) as usize),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
+            AstPasswordPolicyChange::Rename { .. }
+            | AstPasswordPolicyChange::Unset { .. }
+            | AstPasswordPolicyChange::SetTag { .. }
+            | AstPasswordPolicyChange::UnsetTag { .. } => {}
+        }
+    }
 
     // Format actions
     if !stmt.actions.is_empty() {
         printer.newline();
         printer.indent_up();
     }
-    for (index, action) in stmt.actions.iter().enumerate() {
+    // A word and the space after it.
+    let push_word = |printer: &mut Printer, word: Option<Span>| {
+        if let Some(word) = word {
+            printer.push_span(word);
+            printer.space();
+        }
+    };
+    for (index, change) in changes.into_iter().enumerate() {
         if index > 0 {
             printer.newline();
         }
 
-        match &action.kind {
-            AstAlterPasswordPolicyActionKind::RenameTo {
+        match change {
+            AstPasswordPolicyChange::Rename {
                 rename_span,
                 to_span,
                 new_name_span,
             } => {
-                if let Some(rename_span) = rename_span {
-                    printer.push_span(*rename_span);
-                    printer.space();
-                }
-                if let Some(to_span) = to_span {
-                    printer.push_span(*to_span);
-                    printer.space();
-                }
-                printer.push_identifier_span_v2(*new_name_span);
+                push_word(printer, rename_span);
+                push_word(printer, to_span);
+                printer.push_identifier_span_v2(new_name_span);
             }
-            // SET property = value actions (all have same field layout)
-            AstAlterPasswordPolicyActionKind::SetPasswordMinLength {
+            AstPasswordPolicyChange::Set {
                 set_span,
                 property_span,
                 eq_span,
                 value_span,
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMaxLength {
-                set_span,
-                property_span,
-                eq_span,
-                value_span,
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinUpperCaseChars {
-                set_span,
-                property_span,
-                eq_span,
-                value_span,
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinLowerCaseChars {
-                set_span,
-                property_span,
-                eq_span,
-                value_span,
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinNumericChars {
-                set_span,
-                property_span,
-                eq_span,
-                value_span,
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinSpecialChars {
-                set_span,
-                property_span,
-                eq_span,
-                value_span,
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMinAgeDays {
-                set_span,
-                property_span,
-                eq_span,
-                value_span,
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMaxAgeDays {
-                set_span,
-                property_span,
-                eq_span,
-                value_span,
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordMaxRetries {
-                set_span,
-                property_span,
-                eq_span,
-                value_span,
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordLockoutTimeMins {
-                set_span,
-                property_span,
-                eq_span,
-                value_span,
-                ..
-            }
-            | AstAlterPasswordPolicyActionKind::SetPasswordHistory {
-                set_span,
-                property_span,
-                eq_span,
-                value_span,
-                ..
             } => {
-                if let Some(set_span) = set_span {
-                    printer.push_span(*set_span);
-                    printer.space();
-                } else if set_prefix_len > 0 {
+                push_word(printer, set_span);
+                if set_span.is_none() && set_prefix_len > 0 {
                     printer.push_alignment_padding(set_prefix_len);
                 }
-                printer.push_span(*property_span);
-                let name_len = (property_span.end - property_span.start) as usize;
-                printer.push_alignment_padding(max_set_prop_len + 1 - name_len);
+                if let Some(property_span) = property_span {
+                    printer.push_span(property_span);
+                    printer.push_alignment_padding(max_set_prop_len + 1 - width(property_span));
+                }
                 if let Some(eq_span) = eq_span {
-                    printer.push_span(*eq_span);
+                    printer.push_span(eq_span);
                 }
                 printer.space();
-                printer.push_span(*value_span);
+                printer.push_span(value_span);
             }
-            AstAlterPasswordPolicyActionKind::SetComment {
-                set_span,
-                comment_span,
-                eq_span,
-                comment_value_span,
-                ..
+            AstPasswordPolicyChange::Unset {
+                unset_span,
+                property_span,
             } => {
-                if let Some(set_span) = set_span {
-                    printer.push_span(*set_span);
-                    printer.space();
-                } else if set_prefix_len > 0 {
-                    printer.push_alignment_padding(set_prefix_len);
+                push_word(printer, unset_span);
+                if let Some(property_span) = property_span {
+                    printer.push_span(property_span);
                 }
-                if let Some(comment_span) = comment_span {
-                    let name_len = (comment_span.end - comment_span.start) as usize;
-                    printer.push_span(*comment_span);
-                    printer.push_alignment_padding(max_set_prop_len + 1 - name_len);
-                }
-                if let Some(eq_span) = eq_span {
-                    printer.push_span(*eq_span);
-                }
-                printer.space();
-                printer.push_span(*comment_value_span);
             }
-            AstAlterPasswordPolicyActionKind::SetTag {
+            AstPasswordPolicyChange::SetTag {
                 set_span,
                 tag_span,
                 assignments_span,
-                ..
+                tags: _, // printed from the assignments as written
             } => {
-                if let Some(set_span) = set_span {
-                    printer.push_span(*set_span);
-                    printer.space();
-                }
-                if let Some(tag_span) = tag_span {
-                    printer.push_span(*tag_span);
-                    printer.space();
-                }
-                printer.push_span(*assignments_span);
+                push_word(printer, set_span);
+                push_word(printer, tag_span);
+                printer.push_span(assignments_span);
             }
-            // UNSET property actions
-            AstAlterPasswordPolicyActionKind::UnsetPasswordMinLength {
-                unset_span,
-                property_span,
-            }
-            | AstAlterPasswordPolicyActionKind::UnsetPasswordMaxLength {
-                unset_span,
-                property_span,
-            }
-            | AstAlterPasswordPolicyActionKind::UnsetPasswordMinUpperCaseChars {
-                unset_span,
-                property_span,
-            }
-            | AstAlterPasswordPolicyActionKind::UnsetPasswordMinLowerCaseChars {
-                unset_span,
-                property_span,
-            }
-            | AstAlterPasswordPolicyActionKind::UnsetPasswordMinNumericChars {
-                unset_span,
-                property_span,
-            }
-            | AstAlterPasswordPolicyActionKind::UnsetPasswordMinSpecialChars {
-                unset_span,
-                property_span,
-            }
-            | AstAlterPasswordPolicyActionKind::UnsetPasswordMinAgeDays {
-                unset_span,
-                property_span,
-            }
-            | AstAlterPasswordPolicyActionKind::UnsetPasswordMaxAgeDays {
-                unset_span,
-                property_span,
-            }
-            | AstAlterPasswordPolicyActionKind::UnsetPasswordMaxRetries {
-                unset_span,
-                property_span,
-            }
-            | AstAlterPasswordPolicyActionKind::UnsetPasswordLockoutTimeMins {
-                unset_span,
-                property_span,
-            }
-            | AstAlterPasswordPolicyActionKind::UnsetPasswordHistory {
-                unset_span,
-                property_span,
-            } => {
-                if let Some(unset_span) = unset_span {
-                    printer.push_span(*unset_span);
-                    printer.space();
-                }
-                printer.push_span(*property_span);
-            }
-            AstAlterPasswordPolicyActionKind::UnsetComment {
-                unset_span,
-                comment_span,
-            } => {
-                if let Some(unset_span) = unset_span {
-                    printer.push_span(*unset_span);
-                    printer.space();
-                }
-                if let Some(comment_span) = comment_span {
-                    printer.push_span(*comment_span);
-                }
-            }
-            AstAlterPasswordPolicyActionKind::UnsetTag {
+            AstPasswordPolicyChange::UnsetTag {
                 unset_span,
                 tag_span,
                 tags_span,
-                ..
+                tags: _, // printed as written
             } => {
-                if let Some(unset_span) = unset_span {
-                    printer.push_span(*unset_span);
-                    printer.space();
-                }
-                if let Some(tag_span) = tag_span {
-                    printer.push_span(*tag_span);
-                    printer.space();
-                }
-                printer.push_span(*tags_span);
+                push_word(printer, unset_span);
+                push_word(printer, tag_span);
+                printer.push_span(tags_span);
             }
         }
     }

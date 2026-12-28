@@ -253,10 +253,10 @@ const CONVERSION_FORMS: [(&str, &str); 5] = [
 /// `value <text>` for any other.
 fn conversion_arguments(sql: &str, dialect: &str) -> Vec<String> {
     use lexega_syntax::ast::{AstFunctionArg, AstProjectionKind, ProjectionItemKind};
-    use lexega_syntax::{AstExpr, AstStmt};
+    use lexega_syntax::{AstExpr, AstQuery, AstStmt};
     let dialect = lexega_syntax::dialect_from_name(dialect).expect("dialect");
     let script = lexega_syntax::parse_sql_with_dialect(sql, dialect.as_ref()).expect("parses");
-    let Some(AstStmt::Select(select)) = script.stmts.first() else {
+    let Some(AstStmt::Query(AstQuery::Select(select))) = script.stmts.first() else {
         panic!("not a SELECT: {sql}");
     };
     let AstProjectionKind::Columns(items) = &select.projection.kind else {
@@ -517,10 +517,10 @@ fn a_date_part_or_keyword_argument_is_read_as_no_value() {
 /// The expression of the first select item of `sql`, read in `dialect`.
 fn first_item(sql: &str, dialect: &str) -> lexega_syntax::AstExpr {
     use lexega_syntax::ast::{AstProjectionKind, ProjectionItemKind};
-    use lexega_syntax::AstStmt;
+    use lexega_syntax::{AstQuery, AstStmt};
     let dialect = lexega_syntax::dialect_from_name(dialect).expect("dialect");
     let script = lexega_syntax::parse_sql_with_dialect(sql, dialect.as_ref()).expect("parses");
-    let Some(AstStmt::Select(select)) = script.stmts.first() else {
+    let Some(AstStmt::Query(AstQuery::Select(select))) = script.stmts.first() else {
         panic!("not a SELECT: {sql}: {:?}", script.stmts.first());
     };
     let AstProjectionKind::Columns(items) = &select.projection.kind else {
@@ -891,7 +891,7 @@ fn an_odbc_extract_or_position_keeps_its_braces() {
 // formatting keeps every token.
 #[test]
 fn test_type_arguments_may_be_parameter_markers() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     let dialect = lexega_syntax::dialect::databricks();
     for sql in [
         "SELECT CAST(1 AS DECIMAL(?, ?));",
@@ -900,7 +900,10 @@ fn test_type_arguments_may_be_parameter_markers() {
     ] {
         let script = lexega_syntax::parse_sql_with_dialect(sql, &*dialect).expect("parses");
         assert!(
-            matches!(script.stmts.as_slice(), [AstStmt::Select(_)]),
+            matches!(
+                script.stmts.as_slice(),
+                [AstStmt::Query(AstQuery::Select(_))]
+            ),
             "{sql}: {:?}",
             script.stmts
         );

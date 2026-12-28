@@ -73,14 +73,15 @@ impl<'src> LowerCtx<'src> {
         if let (Some(into), Some(target)) = (&o.into, &output.into_target) {
             let node = into.target.node_id;
             let listed = self.declared_insert_columns(&into.columns, into.columns_span, None);
-            let names = self.declared_column_names(&listed);
-            let columns = match names.is_empty() {
-                false => {
-                    let columns =
-                        self.bind_declared_target_columns(&listed, &names, statement, into.span);
-                    self.note_declared_of_target(&listed, &columns, node);
-                    columns
-                }
+            let listed = self.in_column_list_of(target, None, node, |ctx| {
+                let names = ctx.declared_column_names(&listed);
+                let columns =
+                    ctx.bind_declared_target_columns(&listed, &names, statement, into.span);
+                ctx.note_declared_of_target(&listed, &columns, node);
+                columns
+            });
+            let columns = match listed.is_empty() {
+                false => listed,
                 true => {
                     let width = width_of(&output.positional_columns());
                     self.catalogued_written_columns(target, node, statement, into.span, width)
@@ -125,8 +126,14 @@ impl<'src> LowerCtx<'src> {
         tref: &TableRef,
         scope: crate::ir::ddl_plan::NameScope,
     ) -> Option<&'static str> {
+        use crate::ir::ddl_plan::NameScope;
         let schema = temporaries_schema()?;
-        (matches!(scope, crate::ir::ddl_plan::NameScope::Catalog)
+        let of_the_path = match scope {
+            NameScope::Catalog => true,
+            // Found in a place of its own, whatever the path.
+            NameScope::Session | NameScope::Temporary => false,
+        };
+        (of_the_path
             && tref.db.is_none()
             && tref.schema.is_none()
             && self.relations.temporary(tref, &self.session))
@@ -392,10 +399,9 @@ impl<'src> LowerCtx<'src> {
         // Where the dialect runs them in lockstep, every
         // set-returning call of an item is taken as a generator
         // where it is lowered.
-        let lockstep = matches!(
-            crate::ir::normalize::dialect_in_force().select_list_generators(),
-            SelectListGenerators::RowsFrom
-        );
+        let lockstep = crate::ir::normalize::dialect_in_force()
+            .select_list_generators()
+            .in_lockstep();
         if lockstep {
             self.generator_sinks.push(Vec::new());
         }
@@ -492,7 +498,7 @@ impl<'src> LowerCtx<'src> {
     /// ([`Self::group_by_ordinal`]); `None` for any other key.
     pub(super) fn key_position(&self, key: &AstExpr) -> Result<Option<usize>, LowerError> {
         Ok(self
-            .group_by_ordinal(key)?
+            .group_by_ordinal(&super::group::written_key(key))?
             .map(|(position, _)| position - 1))
     }
 
@@ -629,17 +635,14 @@ impl<'src> LowerCtx<'src> {
         // display_name: user-visible alias if present; else the
         // source text of the projection expression so analyses
         // can recover the original identifier / call shape.
-        let named_by_text = match (alias.as_ref(), &unaliased) {
-            (None, None) => match unaliased_name_at(item.expr) {
-                UnaliasedName::Text(span) => Some(span),
-                UnaliasedName::Identifier(_) => None,
-            },
-            (Some(_), _) | (None, Some(_)) => None,
-        };
-        let display_name = match alias.as_ref() {
-            Some(k) => ColumnName::Folded(k.clone()),
-            None => unaliased
-                .unwrap_or_else(|| ColumnName::Written(unaliased_name(self.source, item.expr))),
+        let (display_name, named_by_text) = match (alias.as_ref(), unaliased) {
+            (Some(alias), _) => (ColumnName::Folded(alias.clone()), None),
+            (None, Some(name)) => (name, None),
+            (None, None) => {
+                let dialect = crate::ir::normalize::dialect_in_force();
+                let name = item_name(item.expr, self.source, dialect.as_ref());
+                (self.unaliased_name(&name), name.text_at())
+            }
         };
         let output = self.allocator.fresh(
             ColumnOrigin::Computed {

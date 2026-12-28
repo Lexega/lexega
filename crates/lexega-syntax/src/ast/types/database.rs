@@ -375,11 +375,11 @@ pub struct AstCreateSchema {
     /// The owner named by `AUTHORIZATION owner` (T-SQL, PostgreSQL), as
     /// written.
     pub authorization: Option<Span>,
-    /// Whether schema elements follow the statement with no terminator
-    /// between (T-SQL): the `CREATE TABLE`, `CREATE VIEW`, `GRANT`,
-    /// `REVOKE` and `DENY` statements after it, each a statement of its
-    /// own, make and name their objects in the new schema.
-    pub elements_follow: bool,
+    /// The schema elements written after the statement with no terminator
+    /// between, from the first to the last: each is a statement of its own
+    /// in the script, and makes and names its objects in the new schema.
+    /// `None` where there are none, and in a statement parsed alone.
+    pub elements: Option<Span>,
     /// Unknown properties/clauses (defensive design)
     pub extras: Vec<AstUnknownClause>,
 }
@@ -559,6 +559,41 @@ pub enum AstAlterSchemaActionKind {
     },
     /// Unknown action (defensive design)
     Unknown(AstUnknownClause),
+}
+
+impl AstAlterSchema {
+    /// The object T-SQL's `TRANSFER [<entity> ::] <object>` moves into the
+    /// schema, with the entity type written.
+    pub fn transferred(&self) -> Option<(Option<AstSchemaTransferEntity>, Span)> {
+        use AstAlterSchemaActionKind as Kind;
+        match &self.action.kind {
+            Kind::Transfer {
+                entity,
+                securable_span,
+                ..
+            } => Some((*entity, *securable_span)),
+            Kind::RenameTo { .. }
+            | Kind::SwapWith { .. }
+            | Kind::SetProperties { .. }
+            | Kind::UnsetProperties { .. }
+            | Kind::SetTag { .. }
+            | Kind::UnsetTag { .. }
+            | Kind::SetComment { .. }
+            | Kind::UnsetComment { .. }
+            | Kind::EnableManagedAccess { .. }
+            | Kind::DisableManagedAccess { .. }
+            | Kind::SetManagedAccess { .. }
+            | Kind::UnsetManagedAccess { .. }
+            | Kind::SetManagedLocation { .. }
+            | Kind::SetDbProperties { .. }
+            | Kind::OwnerTo { .. }
+            | Kind::PredictiveOptimization { .. }
+            | Kind::DefaultCollation { .. }
+            | Kind::SetTags { .. }
+            | Kind::UnsetTags { .. }
+            | Kind::Unknown(_) => None,
+        }
+    }
 }
 
 /// The entity type of a T-SQL `ALTER SCHEMA … TRANSFER`, as written.

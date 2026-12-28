@@ -882,6 +882,18 @@ pub struct AstObjectProperty {
     pub items: Vec<Span>,
 }
 
+impl AstObjectProperty {
+    /// The name and the value of `entry`, an entry of a property list.
+    pub(crate) fn of_entry(entry: &AstTableProperty) -> Self {
+        Self {
+            name_span: entry.key_span,
+            value_span: entry.value_span,
+            properties: Vec::new(),
+            items: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum AstAlterSecurityIntegrationActionKind {
     /// `SET <property> = <value> [, ...]`
@@ -2153,6 +2165,20 @@ pub enum AstAlterAlertActionKind {
         action_span: Span,
         body: Result<Box<AstStmt>, UnreadText>,
     },
+}
+
+impl AstAlterAlertActionKind {
+    /// The condition it gives, where that is read.
+    pub fn condition(&self) -> Option<&AstStmt> {
+        match self {
+            Self::ModifyCondition { condition, .. } => condition.as_deref().ok(),
+            Self::Resume { .. }
+            | Self::Suspend { .. }
+            | Self::Set { .. }
+            | Self::Unset { .. }
+            | Self::ModifyAction { .. } => None,
+        }
+    }
 }
 
 /// CREATE DATA METRIC FUNCTION statement (Snowflake).

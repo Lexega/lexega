@@ -1420,13 +1420,14 @@ impl Serialize for CallArgumentFacts {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ValueKind {
-    /// A string literal (`'x'`, `N'x'`).
+    /// A string literal (`'x'`, `N'x'`), or several the dialect joins into one
+    /// (MySQL `'a' 'b'`).
     StringLiteral,
     /// A numeric literal.
     Number,
     /// The `NULL` literal.
     Null,
-    /// A variable / identifier reference (`@var`, a bare name).
+    /// A variable / identifier reference (`@var`, `:v`, `$v`, a bare name).
     Variable,
     /// Any other expression (function call, arithmetic, templated string).
     Other,
@@ -3331,6 +3332,10 @@ pub struct MysqlLoadDataFacts {
     /// Cloud-storage vendor classified from the path scheme, when recognized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_scheme: Option<CloudVendor>,
+    /// `REPLACE` or `IGNORE` before `INTO TABLE`: what becomes of a row
+    /// loaded that has a unique key's value of a row already there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_rows: Option<crate::facts::query::ConflictHandling>,
 }
 
 /// Whether a scheduled `EVENT` fires once or repeatedly.
@@ -4059,8 +4064,9 @@ pub struct FunctionBodyFacts {
     /// Databricks SQL function, such as a column mask or a row filter).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub returns: Option<crate::facts::expr::Expr>,
-    /// Every value `returns` can yield on some path, after fanning out
-    /// `CASE` and `IF` branches and removing casts that change nothing.
+    /// Every value `returns` can give: each result of a `CASE`, and of a call
+    /// that returns one of its arguments (`IF`, `COALESCE`), without its
+    /// casts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terminal_returns: Vec<crate::facts::expr::Expr>,
     /// For each value of `terminal_returns`, in the same order, whether it
@@ -4869,6 +4875,17 @@ pub struct TableFacts {
     /// `ALTER TABLE … UNSET JOIN POLICY`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub aggregation_policy_removed: bool,
+    /// The policy `ALTER TABLE … ADD PRIVACY POLICY <name>` puts on the table
+    /// (Snowflake differential privacy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_policy_added: Option<TableRef>,
+    /// The policy `ALTER TABLE … DROP PRIVACY POLICY <name>` takes off it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_policy_dropped: Option<TableRef>,
+    /// `ALTER TABLE … DROP STORAGE LIFECYCLE POLICY`: the table's rows are no
+    /// longer archived or expired.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub storage_lifecycle_policy_removed: bool,
     /// `ALTER TABLE … SET TAG …` (table or column level), or a `CREATE
     /// TABLE` that declares a tag on the table or on a column.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -5000,7 +5017,8 @@ pub struct TableFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durability: Option<TableDurability>,
     /// The storage lifecycle policy that expires the table's rows
-    /// (Snowflake `WITH STORAGE LIFECYCLE POLICY name ON (…)`).
+    /// (Snowflake `WITH STORAGE LIFECYCLE POLICY name ON (…)`), or that
+    /// `ALTER TABLE … ADD STORAGE LIFECYCLE POLICY` puts on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_lifecycle_policy: Option<TableRef>,
 }
@@ -5052,7 +5070,7 @@ pub struct TableColumnFacts {
     /// The column's type (`STRING`, `DECIMAL(10, 2)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_type: Option<DataType>,
-    /// The column holds no NULL: declared `NOT NULL`, or, where the dialect implies it, a column of the primary key or an identity column.
+    /// The column holds no NULL: declared `NOT NULL`, kept from it by a constraint (`CHECK (c IS NOT NULL)`), or, where the dialect implies it, a column of the primary key or an identity column.
     #[serde(default, skip_serializing_if = "is_false")]
     pub not_null: bool,
     /// The column has a `DEFAULT`.
@@ -6644,6 +6662,71 @@ pub enum DdlAction {
     Grant,
     Revoke,
     Execute,
+}
+
+/// What a statement does to the object it names ([`DdlAction::effect`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DdlEffect {
+    /// It is there after, as the statement says.
+    Makes,
+    /// It is there again after, as it was: `UNDROP`, `RESTORE DATABASE`.
+    PutsBack,
+    /// It is another after, or under another name.
+    Changes,
+    TakesAway,
+    /// What it is stays, whatever becomes of its rows, its settings or who
+    /// may use it.
+    Uses,
+}
+
+impl DdlAction {
+    /// Whether a statement of this action loads files into a table.
+    pub(crate) fn loads(self) -> bool {
+        match self {
+            Self::BulkLoad => true,
+            Self::Create
+            | Self::Alter
+            | Self::Drop
+            | Self::Rename
+            | Self::Truncate
+            | Self::Comment
+            | Self::Refresh
+            | Self::Maintenance
+            | Self::Configure
+            | Self::Inspect
+            | Self::Lock
+            | Self::ControlFlow
+            | Self::Transaction
+            | Self::Backup
+            | Self::Restore
+            | Self::Grant
+            | Self::Revoke
+            | Self::Execute => false,
+        }
+    }
+
+    pub fn effect(self) -> DdlEffect {
+        match self {
+            Self::Create => DdlEffect::Makes,
+            Self::Restore => DdlEffect::PutsBack,
+            Self::Alter | Self::Rename => DdlEffect::Changes,
+            Self::Drop => DdlEffect::TakesAway,
+            Self::Truncate
+            | Self::Comment
+            | Self::Refresh
+            | Self::Maintenance
+            | Self::Configure
+            | Self::Inspect
+            | Self::Lock
+            | Self::ControlFlow
+            | Self::Transaction
+            | Self::BulkLoad
+            | Self::Backup
+            | Self::Grant
+            | Self::Revoke
+            | Self::Execute => DdlEffect::Uses,
+        }
+    }
 }
 
 impl DdlAction {

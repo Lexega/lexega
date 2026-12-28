@@ -77,7 +77,7 @@ impl Fingerprint for ComparisonOp {
 
 impl Fingerprint for UnaryOpKind {
     fn fingerprint_into(&self, out: &mut String) {
-        out.push_str(self.as_sql_str());
+        out.push_str(&self.as_sql_str());
     }
 }
 

@@ -200,45 +200,24 @@ impl<'src> LowerCtx<'src> {
                 continue;
             };
             let key = binding.display_name.key();
-            // The columns a table has beside those listed carry the tags of
-            // the table alone.
-            if let ColumnOrigin::Table {
-                column: WrittenColumn::Others,
-                ..
-            } = &binding.origin
-            {
-                table_pairs.push((ColumnKey::Others, cid));
-                self.catalog_ctx
-                    .insert_column_origin(cid, table.clone(), ColumnKey::Others);
-                continue;
-            }
-            let position = match &binding.origin {
-                ColumnOrigin::Table {
-                    column: WrittenColumn::Position(index),
-                    ..
-                } => Some(*index),
-                ColumnOrigin::Table {
-                    column: WrittenColumn::Name(_) | WrittenColumn::Others,
-                    ..
-                }
-                | ColumnOrigin::Computed { .. }
-                | ColumnOrigin::Merged { .. }
-                | ColumnOrigin::SetOp { .. }
-                | ColumnOrigin::OuterRef { .. }
-                | ColumnOrigin::RecursiveRef { .. }
-                | ColumnOrigin::Unattributed { .. }
-                | ColumnOrigin::Variable { .. } => None,
-            };
             // Record the authoritative scan origin even when the
             // matched catalog column carries no metadata (so the
             // join-key reverse lookup still resolves a TableRef).
-            let origin_key = match position {
-                Some(index) => ColumnKey::Position(index),
-                None => ColumnKey::Name(key.clone()),
+            let origin_key = match binding.origin.table_column() {
+                Some(WrittenColumn::Position(index)) => ColumnKey::Position(*index),
+                Some(WrittenColumn::Others) => ColumnKey::Others,
+                Some(WrittenColumn::Name(_)) | None => ColumnKey::Name(key.clone()),
             };
             table_pairs.push((origin_key.clone(), cid));
             self.catalog_ctx
-                .insert_column_origin(cid, table.clone(), origin_key);
+                .insert_column_origin(cid, table.clone(), origin_key.clone());
+            let position = match origin_key {
+                ColumnKey::Name(_) => None,
+                ColumnKey::Position(index) => Some(index),
+                // The columns a table has beside those listed carry the tags
+                // of the table alone.
+                ColumnKey::Others => continue,
+            };
             // Record catalog-presence outcome for this column: true
             // when the scan-bound name matched a declared catalog
             // column, false when alloc-on-first-use produced a
@@ -289,9 +268,7 @@ impl<'src> LowerCtx<'src> {
                 continue;
             }
             if columns_known {
-                let catalog_has_column = by_name.contains_key(&key);
-                self.catalog_ctx
-                    .insert_column_in_catalog(cid, catalog_has_column);
+                self.record_column_presence(cid, &key, by_name.contains_key(&key));
             }
             let value = self.relations.column_value(catalog_table, &key);
             if let Some(value) = value {
@@ -492,12 +469,9 @@ impl<'src> LowerCtx<'src> {
             };
             // A column read by no name has none the model's labels are
             // keyed by.
-            if let ColumnOrigin::Table {
-                column: WrittenColumn::Position(_) | WrittenColumn::Others,
-                ..
-            } = &binding.origin
-            {
-                continue;
+            match binding.origin.table_column() {
+                Some(WrittenColumn::Position(_) | WrittenColumn::Others) => continue,
+                Some(WrittenColumn::Name(_)) | None => {}
             }
             let key = binding.display_name.key();
             let Some(labels) = model.taint_labels.get(&key) else {
@@ -666,6 +640,69 @@ impl<'src> LowerCtx<'src> {
         if let Some(column) = position.and_then(|at| self.column_at_position(node, at, span)) {
             return column;
         }
+        match self.unnamed_column_read(node, &key, column_name, span) {
+            Some(column) => column,
+            None => self.unlisted_source_col(node, key, column_name, span),
+        }
+    }
+
+    /// What `name`, written `written` and read at `span` of the FROM item
+    /// `node`, which lists none of the name, reads where the item lists
+    /// columns whose names are not known: the one such column where the item
+    /// has no other, else a column that is one of them, or the item's
+    /// table's of the name where the table may have one. `None` where the
+    /// catalog declares the name on the table, where the item lists no such
+    /// column, and where it has several and is no `PIVOT` or
+    /// `MATCH_RECOGNIZE`, which holds such reads: the name is then asked of
+    /// the item's body.
+    fn unnamed_column_read(
+        &mut self,
+        node: crate::ast::NodeId,
+        name: &IdentKey,
+        written: &str,
+        span: Span,
+    ) -> Option<ColumnId> {
+        let mut alternatives = self.unnamed_columns.get(&node)?.clone();
+        let declared = self
+            .scan_table_refs
+            .get(&node)
+            .and_then(|table| self.catalog_declares(table, name));
+        if declared == Some(true) {
+            return None;
+        }
+        let reads = self.unnamed_reads.get(&node);
+        if let Some((_, read)) = reads.into_iter().flatten().find(|(read, _)| read == name) {
+            return Some(read.column);
+        }
+        let holds_reads = reads.is_some();
+        if declared.is_none() && !self.lists_every_place(node) {
+            alternatives.push(self.unlisted_source_col(node, name.clone(), written, span));
+        }
+        if let [only] = alternatives.as_slice() {
+            return Some(*only);
+        }
+        if !holds_reads {
+            return None;
+        }
+        let column = self.alloc_computed_col(node, span, ColumnName::Written(written.to_string()));
+        let read = MergedRead {
+            column,
+            alternatives,
+        };
+        let reads = self.unnamed_reads.entry(node).or_default();
+        reads.push((name.clone(), read));
+        Some(column)
+    }
+
+    /// As [`Self::alloc_source_col`], of an item that lists each column it is
+    /// known to have by name.
+    fn unlisted_source_col(
+        &mut self,
+        node: crate::ast::NodeId,
+        key: IdentKey,
+        column_name: &str,
+        span: Span,
+    ) -> ColumnId {
         if !self.reference_nodes.contains(&node) {
             return self.alloc_table_col(node, column_name, span);
         }
@@ -1093,6 +1130,21 @@ impl<'src> LowerCtx<'src> {
             },
             display_name,
         )
+    }
+
+    /// Records whether the tables `column`, read or written by `name`, may be of
+    /// have a column of the name; a column no catalog records
+    /// ([`Dialect::is_system_column`](crate::dialect::Dialect::is_system_column))
+    /// is not known to be absent.
+    pub(super) fn record_column_presence(
+        &mut self,
+        column: ColumnId,
+        name: &IdentKey,
+        present: bool,
+    ) {
+        if present || !crate::ir::normalize::dialect_in_force().is_system_column(name.as_str()) {
+            self.catalog_ctx.insert_column_in_catalog(column, present);
+        }
     }
 
     /// Allocate the [`ColumnId`] a join of `kind` at `join` exposes for

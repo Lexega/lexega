@@ -59,7 +59,7 @@ pub fn lower_create_foreign_table_to_plan(
         name_span: s.name_span,
         server: text(s.server_span),
         disposition: CreateDisposition::of(None, s.if_not_exists),
-        is_partition: s.is_partition,
+        is_partition: s.partition_of.is_some(),
         options_present: s.options_present,
         node_id: s.node_id,
         span: s.span,

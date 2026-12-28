@@ -722,25 +722,10 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["TABLE".to_string()])?;
         let mut keyword_end = table_tok.span.end;
 
-        // Skip optional IF NOT EXISTS (comes AFTER SNAPSHOT TABLE per BigQuery syntax)
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(crate::lexer::Keyword::If)) {
-                self.advance(); // consume IF
-                if let Some(not_tok) = self.peek_non_trivia() {
-                    if matches!(not_tok.kind, TokenKind::Keyword(crate::lexer::Keyword::Not)) {
-                        self.advance(); // consume NOT
-                        if let Some(exists_tok) = self.peek_non_trivia() {
-                            if matches!(
-                                exists_tok.kind,
-                                TokenKind::Keyword(crate::lexer::Keyword::Exists)
-                            ) {
-                                keyword_end = exists_tok.span.end;
-                                self.advance(); // consume EXISTS
-                            }
-                        }
-                    }
-                }
-            }
+        // `IF NOT EXISTS` comes after `SNAPSHOT TABLE`.
+        let if_not_exists_span = self.parse_optional_if_not_exists()?;
+        if let Some(clause) = if_not_exists_span {
+            keyword_end = clause.end;
         }
         let keyword_span = Span {
             start,
@@ -805,6 +790,7 @@ impl<'a> Parser<'a> {
                 node_id: self.id_gen.next(),
                 span,
                 keyword_span,
+                if_not_exists_span,
                 snapshot_name_span,
                 name,
                 source_table_span,
@@ -1268,22 +1254,9 @@ impl<'a> Parser<'a> {
         }
         let mut keyword_end = table_tok.span.end;
 
-        // Skip optional IF NOT EXISTS
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::If)) {
-                self.advance(); // consume IF
-                if let Some(not_tok) = self.peek_non_trivia() {
-                    if matches!(not_tok.kind, TokenKind::Keyword(Keyword::Not)) {
-                        self.advance(); // consume NOT
-                        if let Some(exists_tok) = self.peek_non_trivia() {
-                            if matches!(exists_tok.kind, TokenKind::Keyword(Keyword::Exists)) {
-                                let et = self.advance().expect_invariant("EXISTS peeked above"); // consume EXISTS
-                                keyword_end = et.span.end;
-                            }
-                        }
-                    }
-                }
-            }
+        let if_not_exists_span = self.parse_optional_if_not_exists()?;
+        if let Some(clause) = if_not_exists_span {
+            keyword_end = clause.end;
         }
 
         let keyword_span = Span {
@@ -1295,8 +1268,12 @@ impl<'a> Parser<'a> {
         let table_name_span = self.parse_object_name_span()?;
 
         // Optional schema definition: (column_name type, ...)
+        let mut elements = None;
         let schema_span = if let Some(tok) = self.peek_non_trivia() {
             if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+                elements = self
+                    .table_elements_at(self.idx)
+                    .map(|(_, elements)| elements);
                 Some(self.bq_parse_paren_content()?)
             } else {
                 None
@@ -1317,7 +1294,11 @@ impl<'a> Parser<'a> {
         let mut tsql_with_options_span: Option<Span> = None;
         let mut data_source_span: Option<Span> = None;
         let mut as_query: Option<Result<Box<AstStmt>, crate::ast::UnreadText>> = None;
-        let mut as_query_end: Option<u32> = None;
+        let mut partition_columns: Vec<crate::ast::AstCreateTableColumn> = Vec::new();
+        let mut partition_columns_in_paths = false;
+        let mut table_properties: Vec<crate::ast::AstTableProperty> = Vec::new();
+        let mut table_properties_span: Option<Span> = None;
+        let mut unread: Vec<crate::ast::UnreadText> = Vec::new();
         if matches!(
             self.peek_non_trivia().map(|t| &t.kind),
             Some(TokenKind::Keyword(Keyword::With))
@@ -1381,38 +1362,8 @@ impl<'a> Parser<'a> {
         }
 
         // ── T-SQL CETAS: `… WITH (…) AS <query>` ──
-        // Only the PolyBase WITH-bag form takes an `AS <query>` (CETAS), which
-        // writes the query's results out to the external location — a data
-        // egress surface. Parse the query into a sub-statement so it doesn't
-        // fragment off as a phantom second statement and so its reads are
-        // visible as part of this statement. Read-only
-        // external tables (BQ/Snowflake/Redshift) never carry `AS`.
-        if tsql_with_options_span.is_some()
-            && matches!(
-                self.peek_non_trivia().map(|t| &t.kind),
-                Some(TokenKind::Keyword(Keyword::As))
-            )
-        {
-            let as_tok = self
-                .advance()
-                .ok_or_eof(self.current_span(), vec!["AS".to_string()])?;
-            let as_start = as_tok.span.start;
-            let query_start_idx = self.idx;
-            match self.parse_flow_statement() {
-                Ok(query) => {
-                    as_query_end = Some(query.span().end);
-                    as_query = Some(Ok(Box::new(query)));
-                }
-                Err(_) => {
-                    // Unparseable egress body — keep the external-table head
-                    // recognized (mirror `ctas_query`): rewind and capture the
-                    // body as a span up to the depth-0 statement boundary.
-                    self.idx = query_start_idx;
-                    let text = self.consume_to_statement_end(as_start);
-                    as_query_end = Some(text.end);
-                    as_query = Some(Err(crate::ast::UnreadText { span: text }));
-                }
-            }
+        if tsql_with_options_span.is_some() {
+            as_query = self.exported_query()?;
         }
 
         // ── Dialect detection ──
@@ -1542,10 +1493,15 @@ impl<'a> Parser<'a> {
                                     paren_tok.kind,
                                     TokenKind::Punctuation(Punctuation::LParen)
                                 ) {
+                                    partition_columns = self
+                                        .table_elements_at(self.idx)
+                                        .map(|(_, elements)| elements.columns)
+                                        .unwrap_or_default();
                                     let paren_span = self.bq_parse_paren_content()?;
                                     part_end = paren_span.end;
                                 }
                             }
+                            partition_columns_in_paths = partition_columns.is_empty();
                             partition_columns_span = Some(Span {
                                 start: with_start,
                                 end: part_end,
@@ -1565,7 +1521,7 @@ impl<'a> Parser<'a> {
                 if self.is_statement_keyword(tok) {
                     break;
                 }
-                self.advance(); // unknown — consume and continue
+                self.leave_unread(&mut unread);
             }
         } else if tsql_with_options_span.is_none() {
             // ── Snowflake clause loop ──
@@ -1620,6 +1576,12 @@ impl<'a> Parser<'a> {
                             }
                         }
                         continue;
+                    }
+
+                    // Redshift: `… AS <query>`, the last clause.
+                    TokenKind::Keyword(Keyword::As) => {
+                        as_query = self.exported_query()?;
+                        break;
                     }
 
                     TokenKind::Keyword(Keyword::Integration) => {
@@ -1807,6 +1769,27 @@ impl<'a> Parser<'a> {
                     _ => {} // fall through to identifier-based checks below
                 }
 
+                // Redshift: `PARTITIONED BY (column type, …)`.
+                if let Some((past, elements)) = self
+                    .words_end(self.idx, &["PARTITIONED", "BY"])
+                    .and_then(|open| self.table_elements_at(open))
+                {
+                    partition_columns = elements.columns;
+                    partition_columns_span = self.tokens_span(self.idx, past);
+                    self.idx = past;
+                    continue;
+                }
+                // Redshift: `TABLE PROPERTIES ('name' = 'value', …)`.
+                if let Some((open, past)) = self
+                    .words_end(self.idx, &["TABLE", "PROPERTIES"])
+                    .and_then(|open| Some((open, self.parens_end(open)?)))
+                {
+                    table_properties = self.property_list_entries(open);
+                    table_properties_span = self.tokens_span(self.idx, past);
+                    self.idx = past;
+                    continue;
+                }
+
                 // ── Identifier-dispatched clauses ──
                 if self.can_be_identifier_token(tok) {
                     let lex = tok.lexeme(self.source);
@@ -1906,8 +1889,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
 
-                // Unknown token — consume and continue (future-proofing)
-                self.advance();
+                self.leave_unread(&mut unread);
             }
         }
 
@@ -1935,13 +1917,17 @@ impl<'a> Parser<'a> {
             partition_columns_span,
             connection_span,
             schema_span,
+            table_properties_span,
+            unread.last().map(|text| text.span),
+            as_query.as_ref().map(|query| match query {
+                Ok(query) => query.span(),
+                Err(text) => text.span,
+            }),
         ]
         .iter()
         .filter_map(|s| s.map(|sp| sp.end))
         .max()
         .unwrap_or(table_name_span.end);
-        // CETAS `AS <query>` extends the statement past every clause span.
-        let end = as_query_end.map(|e| e.max(end)).unwrap_or(end);
 
         let span = Span { start, end };
         Ok(AstStmt::CreateExternalTable(Box::new(
@@ -1950,11 +1936,15 @@ impl<'a> Parser<'a> {
                 span,
                 or_clause: or_clause.clause(),
                 keyword_span,
+                if_not_exists_span,
                 table_name_span,
                 schema_span,
+                elements,
                 connection_span,
                 options_span,
                 partition_columns_span,
+                partition_columns,
+                partition_columns_in_paths,
                 using_template_span,
                 location_span,
                 integration_span,
@@ -1975,9 +1965,11 @@ impl<'a> Parser<'a> {
                 stored_as_span,
                 row_format_span,
                 redshift_iam_role_span,
+                table_properties,
                 tsql_with_options_span,
                 data_source_span,
                 as_query,
+                unread,
             },
         )))
     }
@@ -2342,9 +2334,50 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// The query of an external table's `AS <query>` at the current token, or,
+    /// where it does not parse, its text to the statement's end; `None` where no
+    /// `AS` is there.
+    fn exported_query(
+        &mut self,
+    ) -> ParseResult<Option<Result<Box<AstStmt>, crate::ast::UnreadText>>> {
+        let as_start = self.current_span().start;
+        let Some(query_at) = self.words_end(self.idx, &["AS"]) else {
+            return Ok(None);
+        };
+        self.idx = query_at;
+        Ok(Some(match self.parse_flow_statement() {
+            Ok(query) => Ok(Box::new(query)),
+            Err(_) => {
+                self.idx = query_at;
+                let span = self.consume_to_statement_end(as_start);
+                Err(crate::ast::UnreadText { span })
+            }
+        }))
+    }
+
+    /// Consumes the current token as text no reader parsed, adding it to the
+    /// last of `unread` where it follows on it.
+    fn leave_unread(&mut self, unread: &mut Vec<crate::ast::UnreadText>) {
+        let before = self.last_consumed_span().map(|span| span.end);
+        self.record_unparsed_secrets(self.idx, self.idx + 1);
+        let Some(token) = self.advance() else {
+            return;
+        };
+        match unread.last_mut() {
+            Some(last) if Some(last.span.end) == before => last.span.end = token.span.end,
+            Some(_) | None => unread.push(crate::ast::UnreadText { span: token.span }),
+        }
+    }
+
     /// Check whether a token represents the start of a new CREATE EXTERNAL TABLE
     /// clause (Snowflake). Used to stop consuming multi-token values like stage paths.
     fn is_ext_table_clause_boundary(&self, tok: &Token) -> bool {
+        if [["PARTITIONED", "BY"], ["TABLE", "PROPERTIES"]]
+            .iter()
+            .any(|words| self.words_end(self.idx, words).is_some())
+        {
+            return true;
+        }
         // Keywords that start clauses
         if matches!(
             tok.kind,

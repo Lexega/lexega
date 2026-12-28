@@ -10,8 +10,8 @@ use crate::error::ExpectInvariant;
 use crate::ir::column::ColumnId;
 use crate::ir::normalize::NameKind;
 use crate::ir::plan::{
-    CteBinding, CteBody, DemandedColumn, ProjectItem, RelPlan, ReturnedStarRange, Returning,
-    ReturningItem, SlotColumn, StarQualifier,
+    CteBinding, CteBody, DemandedColumn, MergedRead, ProjectItem, RelPlan, ReturnedStarRange,
+    Returning, ReturningItem, SlotColumn, StarQualifier,
 };
 use crate::ir::scalar::{ScalarExpr, ScopeId};
 use crate::ir::schema::Position;
@@ -32,6 +32,14 @@ pub(super) struct ListColumns<'c, 'src> {
 }
 
 impl ListColumns<'_, '_> {
+    /// What names the `PIVOT` or `MATCH_RECOGNIZE` over the FROM item at
+    /// `node` gives none of its columns read; of two over one item, the
+    /// outer's, which is met first.
+    fn unnamed_reads(&mut self, node: crate::ast::NodeId) -> impl Iterator<Item = MergedRead> {
+        let reads = self.ctx.unnamed_reads.remove(&node).unwrap_or_default();
+        reads.into_iter().map(|(_, read)| read)
+    }
+
     /// Places the items made for the names demanded through the stars
     /// of `returning`, the list of `statement`: each directly before
     /// its star, at a position the plan does not know. Returns the row
@@ -253,6 +261,14 @@ impl RelPlanMutator for ListColumns<'_, '_> {
                     );
                 }
             }
+            RelPlan::Pivot {
+                unnamed_reads,
+                node_id,
+                ..
+            } => unnamed_reads.extend(self.unnamed_reads(*node_id)),
+            RelPlan::MatchRecognize { body, node_id, .. } => {
+                body.unnamed_reads.extend(self.unnamed_reads(*node_id));
+            }
             RelPlan::Project { .. }
             | RelPlan::Filter { .. }
             | RelPlan::Aggregate { .. }
@@ -266,9 +282,7 @@ impl RelPlanMutator for ListColumns<'_, '_> {
             | RelPlan::CreateAsQuery { .. }
             | RelPlan::CreateTableForm { .. }
             | RelPlan::Unnest { .. }
-            | RelPlan::Pivot { .. }
             | RelPlan::Unpivot { .. }
-            | RelPlan::MatchRecognize { .. }
             | RelPlan::ConnectBy { .. }
             | RelPlan::TableSample { .. }
             | RelPlan::InvalidInput { .. }
@@ -276,18 +290,7 @@ impl RelPlanMutator for ListColumns<'_, '_> {
             | RelPlan::Opaque { .. } => {}
         }
         walk_rel_plan_mut(self, plan);
-        // A traversal passes on the columns its input lists, listed by now,
-        // then the values it makes.
-        if let RelPlan::ConnectBy {
-            input,
-            output_columns,
-            pseudo_columns,
-            ..
-        } = plan
-        {
-            *output_columns = input.output_schema();
-            output_columns.extend(pseudo_columns.iter().copied());
-        }
+        plan.list_passed_columns();
     }
 }
 

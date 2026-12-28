@@ -28,7 +28,7 @@
 
 use crate::context::node_metadata::{
     AggregationPolicyFact, ApiIntegrationFact, AuthenticationPolicyFact, IdentKey,
-    NetworkPolicyFact, PasswordPolicyFact, ProjectionPolicyFact, SessionPolicyFact, TableRef,
+    NetworkPolicyFact, PasswordPolicyFact, SessionPolicyFact, TableRef,
 };
 use crate::lexer::Span;
 
@@ -55,8 +55,9 @@ pub enum PolicyStatementFacts {
     Network(NetworkPolicyFact),
     /// `CREATE/ALTER AGGREGATION POLICY`.
     Aggregation(AggregationPolicyFact),
-    /// `CREATE/ALTER PROJECTION POLICY`.
-    Projection(ProjectionPolicyFact),
+    /// `CREATE/ALTER PROJECTION POLICY`. Carries the lowered body
+    /// expression.
+    Projection(ProjectionPolicyBody),
     /// `CREATE/ALTER API INTEGRATION`.
     ApiIntegration(ApiIntegrationFact),
     /// `CREATE/ALTER ROW ACCESS POLICY` (Snowflake / BigQuery).
@@ -89,12 +90,13 @@ impl PolicyStatementFacts {
         }
     }
 
-    /// The policy's body expressions: a row access or masking policy's
-    /// body, a PostgreSQL policy's `USING` and `WITH CHECK`.
+    /// The policy's body expressions: a row access, masking or projection
+    /// policy's body, a PostgreSQL policy's `USING` and `WITH CHECK`.
     pub(crate) fn bodies(&self) -> Vec<&ScalarExpr> {
         match self {
             PolicyStatementFacts::RowAccess(fact) => fact.body.iter().collect(),
             PolicyStatementFacts::Masking(fact) => fact.body.iter().collect(),
+            PolicyStatementFacts::Projection(fact) => fact.body.iter().collect(),
             PolicyStatementFacts::PgPolicy(fact) => {
                 fact.using.iter().chain(&fact.with_check).collect()
             }
@@ -103,7 +105,6 @@ impl PolicyStatementFacts {
             | PolicyStatementFacts::Authentication(_)
             | PolicyStatementFacts::Network(_)
             | PolicyStatementFacts::Aggregation(_)
-            | PolicyStatementFacts::Projection(_)
             | PolicyStatementFacts::ApiIntegration(_) => Vec::new(),
         }
     }
@@ -167,6 +168,19 @@ pub struct MaskingPolicyFact {
     /// Per-parameter `ColumnId`s allocated during lowering,
     /// position-aligned with the AST signature parameter list.
     pub parameters: Vec<ColumnId>,
+}
+
+/// `CREATE/ALTER PROJECTION POLICY` fact carrier: `CREATE PROJECTION
+/// POLICY p AS () RETURNS PROJECTION_CONSTRAINT -> <body>`.
+#[derive(Debug, Clone)]
+pub struct ProjectionPolicyBody {
+    /// Span covering the entire policy DDL statement.
+    pub span: Span,
+    /// Normalized policy name.
+    pub policy_name: IdentKey,
+    /// Lowered body expression. `None` for an `ALTER` that gives none, and
+    /// where the body is not parsed.
+    pub body: Option<ScalarExpr>,
 }
 
 /// `CREATE/ALTER POLICY ... ON <table>` fact carrier

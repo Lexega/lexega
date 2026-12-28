@@ -10,8 +10,8 @@ use lexega_syntax::ast::{
 };
 use lexega_syntax::dialect;
 use lexega_syntax::{
-    format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe_with_dialect, AstStmt,
-    DialectRef, FormatterConfig, Span,
+    format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe_with_dialect, AstQuery,
+    AstStmt, DialectRef, FormatterConfig, Span,
 };
 
 fn one_statement(sql: &str, dialect: &DialectRef) -> AstStmt {
@@ -67,40 +67,44 @@ fn mssql_create_schema_keeps_the_owner() {
 #[test]
 fn mssql_create_schema_says_whether_schema_elements_follow() {
     let mssql = dialect::mssql();
-    for (sql, statements, follow) in [
+    for (sql, statements, elements) in [
         (
             "CREATE SCHEMA etl AUTHORIZATION dbo CREATE TABLE t (a INT)",
             2,
-            true,
+            Some("CREATE TABLE t (a INT)"),
         ),
-        ("CREATE SCHEMA etl\nCREATE VIEW v AS SELECT 1 AS a", 2, true),
+        (
+            "CREATE SCHEMA etl\nCREATE VIEW v AS SELECT 1 AS a",
+            2,
+            Some("CREATE VIEW v AS SELECT 1 AS a"),
+        ),
         (
             "CREATE SCHEMA etl AUTHORIZATION dbo GRANT SELECT ON SCHEMA::etl TO r",
             2,
-            true,
+            Some("GRANT SELECT ON SCHEMA::etl TO r"),
         ),
         (
             "CREATE SCHEMA etl AUTHORIZATION dbo DENY SELECT ON SCHEMA::etl TO r",
             2,
-            true,
+            Some("DENY SELECT ON SCHEMA::etl TO r"),
         ),
         (
             "CREATE SCHEMA AUTHORIZATION etl_owner CREATE TABLE t (a INT)",
             2,
-            true,
+            Some("CREATE TABLE t (a INT)"),
         ),
         (
             "CREATE SCHEMA etl AUTHORIZATION dbo;\nCREATE TABLE t (a INT)",
             2,
-            false,
+            None,
         ),
         (
             "CREATE SCHEMA etl AUTHORIZATION dbo\nGO\nCREATE TABLE t (a INT)",
             3,
-            false,
+            None,
         ),
-        ("CREATE SCHEMA etl AUTHORIZATION dbo\nSELECT 1", 2, false),
-        ("CREATE SCHEMA etl", 1, false),
+        ("CREATE SCHEMA etl AUTHORIZATION dbo\nSELECT 1", 2, None),
+        ("CREATE SCHEMA etl", 1, None),
     ] {
         let script =
             parse_sql_with_dialect(sql, &*mssql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
@@ -108,17 +112,28 @@ fn mssql_create_schema_says_whether_schema_elements_follow() {
         let Some(AstStmt::CreateSchema(schema)) = script.stmts.first() else {
             panic!("{sql}: {:?}", script.stmts);
         };
-        assert_eq!(schema.elements_follow, follow, "{sql}");
+        let noted = schema
+            .elements
+            .map(|s| &sql[s.start as usize..s.end as usize]);
+        assert_eq!(noted, elements, "{sql}");
         assert!(schema.extras.is_empty(), "{sql}: {:?}", schema.extras);
     }
-    // PostgreSQL ends a statement at its terminator: the elements are the
-    // statement's own text.
+    // In PostgreSQL every statement up to the terminator is an element.
     let pg = dialect::postgres();
     let sql = "CREATE SCHEMA crm AUTHORIZATION app_owner CREATE TABLE t (a int);";
-    let AstStmt::CreateSchema(schema) = one_statement(sql, &pg) else {
-        panic!("{sql}: not CREATE SCHEMA");
+    let script = parse_sql_with_dialect(sql, &*pg).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let [AstStmt::CreateSchema(schema), AstStmt::CreateTable(_)] = script.stmts.as_slice() else {
+        panic!("{sql}: {:?}", script.stmts);
     };
-    assert!(!schema.elements_follow, "{sql}");
+    let noted = schema
+        .elements
+        .map(|s| &sql[s.start as usize..s.end as usize]);
+    assert_eq!(
+        noted.map(|s| s.trim_end_matches(';')),
+        Some("CREATE TABLE t (a int)"),
+        "{sql}"
+    );
+    assert!(schema.extras.is_empty(), "{sql}: {:?}", schema.extras);
 }
 
 /// `ALTER DATABASE name MODIFY NAME = new_name` renames the database: the
@@ -381,7 +396,8 @@ fn mssql_exec_at_leaves_the_next_statement() {
     let ms = dialect::mssql();
     let sql = "EXEC ('SELECT 1') AT lnk_srv\nSELECT 2";
     let script = parse_sql_with_dialect(sql, &*ms).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    let [AstStmt::MssqlExec(exec), AstStmt::Select(_)] = script.stmts.as_slice() else {
+    let [AstStmt::MssqlExec(exec), AstStmt::Query(AstQuery::Select(_))] = script.stmts.as_slice()
+    else {
         panic!("{sql}: {:?}", script.stmts);
     };
     assert_eq!(

@@ -6,7 +6,7 @@
 //! a clone's source.
 
 use super::*;
-use crate::ast::{AstExpr, AstLiteral};
+use crate::ast::{AstExpr, AstWritten};
 use crate::facts::algebra::AlgebraFacts;
 use crate::facts::ddl::{
     BackupMode, CacheOptions, CloneShape, CreateTableKind, DdlAction, DdlFacts, DdlOptions,
@@ -302,8 +302,9 @@ pub(crate) fn command_resources(
     stmt: &crate::ast::AstStmt,
     source: &str,
 ) -> Vec<crate::facts::ddl::LoadedFileFacts> {
-    let crate::ast::AstStmt::DbxCommand(command) = stmt else {
-        return Vec::new();
+    let command = match stmt.command() {
+        Some(crate::ast::AstCommand::Databricks(command)) => command,
+        Some(crate::ast::AstCommand::Refresh(_)) | None => return Vec::new(),
     };
     let crate::ast::AstDbxCommandKind::AddResource { kind, paths } = &command.kind else {
         return Vec::new();
@@ -320,15 +321,24 @@ pub(crate) fn command_resources(
         .collect()
 }
 
-/// The storage locations a Databricks command `stmt` names: each file an
+/// The storage locations a Databricks command `stmt` names: the path a
+/// `REFRESH` reads anew, each file an
 /// `ADD` loads and the path a `LOAD DATA` reads, and the directory an
 /// `INSERT OVERWRITE DIRECTORY` writes (after `DIRECTORY`, or its
 /// `OPTIONS (path …)`); none for any other statement. A `LIST` names
 /// resources the session added, no storage.
 pub(crate) fn command_locations(stmt: &crate::ast::AstStmt, source: &str) -> Vec<NamedLocation> {
     use crate::ast::AstDbxCommandKind as K;
-    let crate::ast::AstStmt::DbxCommand(command) = stmt else {
-        return Vec::new();
+    let command = match stmt.command() {
+        Some(crate::ast::AstCommand::Databricks(command)) => command,
+        // `REFRESH '<path>'` reads the files there anew.
+        Some(crate::ast::AstCommand::Refresh(refresh)) => {
+            let path = refresh.path.into_iter();
+            return path
+                .map(|span| named_location(span, LocationAccess::Read, source))
+                .collect();
+        }
+        None => return Vec::new(),
     };
     let (spans, access): (Vec<Span>, LocationAccess) = match &command.kind {
         K::AddResource { paths, .. } => (paths.clone(), LocationAccess::Read),
@@ -362,14 +372,19 @@ pub(crate) fn command_locations(stmt: &crate::ast::AstStmt, source: &str) -> Vec
     };
     spans
         .into_iter()
-        .map(|span| NamedLocation {
-            text: crate::facts::identity::WrittenText::at(
-                crate::ir::span_extract::literal_value_or_text(slice_span_text(source, span)),
-                span,
-            ),
-            access,
-        })
+        .map(|span| named_location(span, access, source))
         .collect()
+}
+
+/// The storage location the text at `span` names.
+fn named_location(span: Span, access: LocationAccess, source: &str) -> NamedLocation {
+    NamedLocation {
+        text: crate::facts::identity::WrittenText::at(
+            crate::ir::span_extract::literal_value_or_text(slice_span_text(source, span)),
+            span,
+        ),
+        access,
+    }
 }
 
 pub(super) fn loaded_file_kind(
@@ -865,20 +880,25 @@ pub(super) fn option_value<'o>(
         .and_then(|entry| entry.value.as_ref())
 }
 
-/// The text of the string literal `expr` is, without its quotes.
+/// The text the string `expr` writes, without its quotes; `None` for any other
+/// expression.
 pub(super) fn string_value(
     expr: &AstExpr,
     source: &str,
 ) -> Option<crate::facts::identity::WrittenText> {
-    if let AstExpr::Literal {
-        literal: AstLiteral::String { span },
-        ..
-    } = expr
-    {
-        written_string(*span, source)
-    } else {
-        None
-    }
+    let strings = match expr.written()? {
+        AstWritten::Literal(literal) => literal.strings(),
+        AstWritten::Name(_) | AstWritten::Variable => &[],
+    };
+    let [first, .., last] = strings else {
+        return written_string(*strings.first()?, source);
+    };
+    let text = crate::ir::span_extract::joined_string_literal_value(strings, source)?;
+    let at = Span {
+        start: first.start,
+        end: last.end,
+    };
+    Some(crate::facts::identity::WrittenText::at(text, at))
 }
 
 /// Each string of a BigQuery list `['…', …]`.
@@ -886,27 +906,21 @@ pub(super) fn option_strings(
     expr: &AstExpr,
     source: &str,
 ) -> Vec<crate::facts::identity::WrittenText> {
-    if let AstExpr::Array { elements, .. } = expr {
-        elements
-            .iter()
-            .filter_map(|element| string_value(element, source))
-            .collect()
-    } else {
-        Vec::new()
-    }
+    let listed = expr.array_elements().unwrap_or_default().iter();
+    listed
+        .filter_map(|element| string_value(element, source))
+        .collect()
 }
 
-/// Each pair of a BigQuery list `[('key', 'value'), …]`.
+/// Each pair of a BigQuery list `[('key', 'value'), STRUCT('key', 'value'),
+/// …]`.
 pub(super) fn option_pairs(expr: &AstExpr, source: &str) -> Vec<crate::facts::ddl::TagValueFacts> {
-    let AstExpr::Array { elements, .. } = expr else {
-        return Vec::new();
-    };
-    elements
-        .iter()
+    let listed = expr.array_elements().unwrap_or_default().iter();
+    listed
         .filter_map(|element| {
-            let AstExpr::RowConstructor { elements: pair, .. } = element else {
-                return None;
-            };
+            let pair = element
+                .row_elements(source)
+                .or_else(|| element.struct_elements(source))?;
             let [key, value] = pair.as_slice() else {
                 return None;
             };
@@ -1765,6 +1779,17 @@ pub(super) fn project_table_statement(
         masking_policy_added: plan.alter_flags.masking_policy_added,
         masking_policy_removed: plan.alter_flags.masking_policy_removed,
         aggregation_policy_removed: plan.alter_flags.aggregation_policy_removed,
+        privacy_policy_added: plan
+            .alter_flags
+            .privacy_policy_added
+            .as_ref()
+            .map(table_target_to_ref),
+        privacy_policy_dropped: plan
+            .alter_flags
+            .privacy_policy_dropped
+            .as_ref()
+            .map(table_target_to_ref),
+        storage_lifecycle_policy_removed: plan.alter_flags.storage_lifecycle_policy_removed,
         tag_set: plan.alter_flags.tag_set,
         tag_unset: plan.alter_flags.tag_unset,
         drop_all_row_access_policies: matches!(plan.action, TableAction::DropAllRowAccessPolicies),

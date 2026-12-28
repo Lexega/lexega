@@ -108,13 +108,8 @@ impl<'a> Parser<'a> {
         };
         let keyword_span = Span { start, end: kw_end };
 
-        // Name — every object except MASTER KEY carries one.
         let mut end = kw_end;
-        let name_span = if matches!(
-            object,
-            AstMssqlSecurityObjectKind::MasterKey
-                | AstMssqlSecurityObjectKind::DatabaseEncryptionKey
-        ) {
+        let name_span = if !object.is_named() {
             None
         } else {
             let name_tok = self

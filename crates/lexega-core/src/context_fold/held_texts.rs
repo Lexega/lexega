@@ -70,6 +70,7 @@ pub(super) fn executed_variable_literals(
                         literal: *span,
                         within: None,
                         quoting,
+                        marks: ir::dynamic_sql::QuoteMarks::BOTH,
                     }])
                 }
                 ir::dynamic_sql::ExecutedLiteral::Run(parts) => {
@@ -394,7 +395,6 @@ impl CommandReading {
         text: &HeldText,
         written: &[ir::dynamic_sql::TextPiece],
     ) {
-        use ir::dynamic_sql::TextPiece;
         self.written_at.insert(id, at);
         for (place, (piece, written)) in text
             .pieces
@@ -402,10 +402,11 @@ impl CommandReading {
             .zip(ir::dynamic_sql::flattened(written))
             .enumerate()
         {
-            if let (HeldPiece::Break, TextPiece::Variable { .. } | TextPiece::Character { .. }) =
-                (piece, written)
-            {
-                self.lost.insert((id, place), written.clone());
+            match piece {
+                HeldPiece::Break => {
+                    self.lost.insert((id, place), written.clone());
+                }
+                HeldPiece::Literal(_) | HeldPiece::Decoded(_) | HeldPiece::Held { .. } => {}
             }
         }
     }
@@ -517,28 +518,25 @@ impl CommandReading {
             if pieces > Self::PIECES || open.len() > Self::PIECES {
                 return None;
             }
-            let part = match piece {
-                HeldPiece::Literal(part) => CommandPart::Written(*part),
+            let parts = match piece {
+                HeldPiece::Literal(part) => vec![CommandPart::Written(*part)],
                 HeldPiece::Held { id: inner, quoting } => {
                     met.push((*inner, id));
                     let read = match swapped {
                         Some((last, other)) if last == *inner => other,
                         Some(_) | None => *inner,
                     };
-                    if *quoting == HoleQuoting::Raw {
+                    if quoting.copies_text() {
                         open.push((read, 0));
                         continue;
                     }
-                    match held_literal(held, read) {
-                        Some(part) => CommandPart::Written(ir::dynamic_sql::RunPart {
-                            quoting: *quoting,
-                            ..part
-                        }),
-                        None => CommandPart::Unknown(None),
+                    match quoted_parts(held, read, *quoting) {
+                        Some(parts) => parts.into_iter().map(CommandPart::Written).collect(),
+                        None => vec![CommandPart::Unknown(None)],
                     }
                 }
-                HeldPiece::Decoded(_) => CommandPart::Unknown(None),
-                HeldPiece::Break => match self.lost.get(&(id, place)) {
+                HeldPiece::Decoded(_) => vec![CommandPart::Unknown(None)],
+                HeldPiece::Break => vec![match self.lost.get(&(id, place)) {
                     Some(TextPiece::Variable { at, .. }) => CommandPart::Unknown(Some(*at)),
                     Some(TextPiece::Character { character, .. }) => {
                         CommandPart::Character(*character)
@@ -555,16 +553,21 @@ impl CommandReading {
                         | TextPiece::Break,
                     )
                     | None => CommandPart::Unknown(None),
-                },
+                }],
             };
-            if let CommandPart::Written(part) = &part {
-                let source = part.within.unwrap_or(part.literal);
-                bytes += source.end.saturating_sub(source.start) as usize;
-                if bytes > Self::BYTES {
-                    return None;
-                }
+            for part in &parts {
+                bytes += match part {
+                    CommandPart::Written(part) => {
+                        let source = part.within.unwrap_or(part.literal);
+                        source.end.saturating_sub(source.start) as usize
+                    }
+                    CommandPart::Character(_) | CommandPart::Unknown(_) => 0,
+                };
             }
-            out.push(part);
+            if bytes > Self::BYTES {
+                return None;
+            }
+            out.extend(parts);
         }
         Some(out)
     }
@@ -622,8 +625,8 @@ fn push_spliced_runs(
                         <= SPLICED_LITERAL_BYTES
                         || long_spliced.insert((part.literal.start, part.literal.end)))
                     .then(|| vec![RunPart { quoting, ..part }]),
-                    None if quoting == HoleQuoting::Raw => held_parts(held, id),
-                    None => None,
+                    None if quoting.copies_text() => held_parts(held, id),
+                    None => quoted_parts(held, id, quoting),
                 };
                 match parts {
                     Some(parts) => {
@@ -652,6 +655,36 @@ fn held_parts(held: &[HeldText], id: HeldId) -> Option<Vec<ir::dynamic_sql::RunP
         .collect()
 }
 
+/// [`held_parts`] of the text `id` written as `quoting`, which does not copy
+/// it, writes it: each part so quoted, the first writing the mark before the
+/// text and the last the one after it. `None` too where a part is written
+/// quoted already.
+pub fn quoted_parts(
+    held: &[HeldText],
+    id: HeldId,
+    quoting: HoleQuoting,
+) -> Option<Vec<ir::dynamic_sql::RunPart>> {
+    let parts = held_parts(held, id)?;
+    let last = parts.len().checked_sub(1)?;
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(at, part)| {
+            let marks = ir::dynamic_sql::QuoteMarks {
+                opens: at == 0,
+                closes: at == last,
+            };
+            part.quoting
+                .copies_text()
+                .then_some(ir::dynamic_sql::RunPart {
+                    quoting,
+                    marks,
+                    ..part
+                })
+        })
+        .collect()
+}
+
 /// [`held_parts`], with the text decoded from SQL text the script runs
 /// kept in place, its bytes counted.
 pub fn held_written_parts(held: &[HeldText], id: HeldId) -> Option<Vec<WrittenPart>> {
@@ -672,44 +705,35 @@ pub fn held_written_parts(held: &[HeldText], id: HeldId) -> Option<Vec<WrittenPa
         if pieces > SPLICED_TEXT_PIECES {
             return None;
         }
-        let (part, length) = match piece {
-            HeldPiece::Literal(part) => {
-                let source = part.within.unwrap_or(part.literal);
-                (
-                    WrittenPart::Run(*part),
-                    source.end.saturating_sub(source.start),
-                )
+        let written = match piece {
+            HeldPiece::Literal(part) => vec![WrittenPart::Run(*part)],
+            HeldPiece::Decoded(written) => {
+                vec![WrittenPart::Decoded(std::sync::Arc::clone(written))]
             }
-            HeldPiece::Decoded(written) => (
-                WrittenPart::Decoded(std::sync::Arc::clone(written)),
-                u32::try_from(written.len()).unwrap_or(u32::MAX),
-            ),
             HeldPiece::Break => return None,
             // A text holds only texts written before it.
-            HeldPiece::Held {
-                id,
-                quoting: HoleQuoting::Raw,
-            } => {
+            HeldPiece::Held { id, quoting } if quoting.copies_text() => {
                 stack.push(held.get(id.0)?.pieces.iter());
                 continue;
             }
-            HeldPiece::Held { id, quoting } => {
-                let part = ir::dynamic_sql::RunPart {
-                    quoting: *quoting,
-                    ..held_literal(held, *id)?
-                };
-                let source = part.within.unwrap_or(part.literal);
-                (
-                    WrittenPart::Run(part),
-                    source.end.saturating_sub(source.start),
-                )
-            }
+            HeldPiece::Held { id, quoting } => quoted_parts(held, *id, *quoting)?
+                .into_iter()
+                .map(WrittenPart::Run)
+                .collect(),
         };
-        bytes = bytes.saturating_add(length);
-        if bytes > SPLICED_LITERAL_BYTES {
-            return None;
+        for part in written {
+            bytes = bytes.saturating_add(match &part {
+                WrittenPart::Run(part) => {
+                    let source = part.within.unwrap_or(part.literal);
+                    source.end.saturating_sub(source.start)
+                }
+                WrittenPart::Decoded(text) => u32::try_from(text.len()).unwrap_or(u32::MAX),
+            });
+            if bytes > SPLICED_LITERAL_BYTES {
+                return None;
+            }
+            parts.push(part);
         }
-        parts.push(part);
     }
 }
 
@@ -734,7 +758,7 @@ pub enum HeldPiece {
     /// Text not known here: the pieces on its two sides do not join.
     Break,
     /// A variable's text, spliced in by reference, written as `quoting` writes
-    /// it: where that quotes it, its text is one literal written whole.
+    /// it: where that quotes it, its text is known whole ([`quoted_parts`]).
     Held { id: HeldId, quoting: HoleQuoting },
 }
 
@@ -751,7 +775,7 @@ const HELD_LITERAL_LINKS: usize = 16;
 /// `pieces`, written in `scope`, with each variable written in them spliced
 /// in by reference to the text `texts` says it holds (of `held`), marked
 /// quoted where it is written quoted. A variable with no text, or written
-/// quoted where its text is not one literal written whole, is a break.
+/// quoted where its text is not known whole, is a break.
 pub fn splice_variables(
     pieces: Vec<ir::dynamic_sql::TextPiece>,
     scope: VariableScope,
@@ -791,7 +815,7 @@ pub fn splice_variables(
         let found = names
             .variable(scope, name, session)
             .and_then(&texts)
-            .filter(|id| quoting == HoleQuoting::Raw || held_literal(held, *id).is_some());
+            .filter(|id| quoting.copies_text() || quoted_parts(held, *id, quoting).is_some());
         out.pieces.push(match found {
             Some(id) => HeldPiece::Held { id, quoting },
             None => HeldPiece::Break,
@@ -805,7 +829,7 @@ pub fn splice_variables(
 /// ([`held_text_followed`]).
 pub fn held_literal(held: &[HeldText], id: HeldId) -> Option<ir::dynamic_sql::RunPart> {
     match held.get(held_text_followed(held, id)?.0)?.pieces.as_slice() {
-        [HeldPiece::Literal(part)] if part.within.is_none() && part.quoting == HoleQuoting::Raw => {
+        [HeldPiece::Literal(part)] if part.within.is_none() && part.quoting.copies_text() => {
             Some(*part)
         }
         [..] => None,
@@ -817,10 +841,7 @@ pub fn held_literal(held: &[HeldText], id: HeldId) -> Option<ir::dynamic_sql::Ru
 fn held_text_followed(held: &[HeldText], mut id: HeldId) -> Option<HeldId> {
     for _ in 0..HELD_LITERAL_LINKS {
         match held.get(id.0)?.pieces.as_slice() {
-            [HeldPiece::Held {
-                id: inner,
-                quoting: HoleQuoting::Raw,
-            }] => id = *inner,
+            [HeldPiece::Held { id: inner, quoting }] if quoting.copies_text() => id = *inner,
             [..] => return Some(id),
         }
     }

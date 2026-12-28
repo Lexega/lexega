@@ -18,7 +18,9 @@ struct Definition {
     body: String,
 }
 
-/// Each `pub struct` / `pub enum` of `source`, by name.
+/// Each `pub struct` / `pub enum` of `source`, by name. A type with a
+/// lifetime borrows nodes, and a statement, which has none, holds no such
+/// type.
 fn definitions(source: &str) -> BTreeMap<String, Definition> {
     let mut out = BTreeMap::new();
     for (keyword, is_enum) in [("pub struct ", false), ("pub enum ", true)] {
@@ -35,6 +37,9 @@ fn definitions(source: &str) -> BTreeMap<String, Definition> {
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .collect();
+            if rest[name.len()..].starts_with("<'") {
+                continue;
+            }
             let Some(open) = rest.find(['{', '(', ';']) else {
                 continue;
             };

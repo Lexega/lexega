@@ -1026,7 +1026,7 @@ impl<'a> Parser<'a> {
             return None;
         }
         let (past, kind) = self.abac_securable_at(name_at + 2)?;
-        let named = kind == crate::ast::AstAbacSecurableKind::Metastore
+        let named = !kind.is_named()
             || (self.is_word_at(past)
                 && !["USING", "AS", "FOR", "TO", "WITH"]
                     .iter()
@@ -1215,14 +1215,7 @@ impl<'a> Parser<'a> {
             };
             unread.extend(self.unread_between(at, rows_at));
             self.idx = rows_at;
-            let source = if self
-                .peek()
-                .is_some_and(|t| matches!(t.kind, TokenKind::Keyword(Keyword::Values)))
-            {
-                self.try_parse_values_query_stmt()?
-            } else {
-                self.try_parse_set_or_select_stmt()?
-            };
+            let source = self.try_parse_set_or_select_stmt()?;
             (
                 AstDbxCommandKind::InsertDirectory {
                     local,
@@ -1502,16 +1495,16 @@ impl<'a> Parser<'a> {
                 read_to,
             )
         } else if let Some((name_index, head)) = self.abac_policy_head(first) {
-            use crate::ast::{AstAbacSecurable, AstAbacSecurableKind};
+            use crate::ast::AstAbacSecurable;
             let name = self.tokens[name_index].span;
             let (past, securable) = self
                 .abac_securable_at(name_index + 2)
                 .ok_or_else(|| malformed(self, "expected the securable a policy is on"))?;
-            let (at, securable_name) = if securable == AstAbacSecurableKind::Metastore {
-                (past, None)
-            } else {
+            let (at, securable_name) = if securable.is_named() {
                 let (after, named) = name_at(self, past)?;
                 (after, Some(named))
+            } else {
+                (past, None)
             };
             let on = AstAbacSecurable {
                 kind: securable,

@@ -188,7 +188,7 @@ impl<'a> Parser<'a> {
             return None;
         }
         let [query] = <[AstStmt; 1]>::try_from(script.stmts).ok()?;
-        (!matches!(query, AstStmt::OpaqueContent { .. } | AstStmt::Error { .. })).then_some(query)
+        (!query.is_unread()).then_some(query)
     }
 
     /// Parse the authorization / option trailer common to Redshift `COPY` and

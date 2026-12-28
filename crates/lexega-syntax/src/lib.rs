@@ -23,7 +23,7 @@ pub mod secrets;
 pub mod span_utils;
 pub mod syntax;
 
-pub use ast::{AstExpr, AstScript, AstSelect, AstStmt};
+pub use ast::{AstExpr, AstQuery, AstScript, AstSelect, AstStmt};
 pub use context::CopiedSpan;
 pub use cst::{Cst, TokenId};
 pub use dialect::{

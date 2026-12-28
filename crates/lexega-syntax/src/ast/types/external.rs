@@ -211,9 +211,7 @@ pub struct AstAlterUserMapping {
 ///   ( column_defs… | PARTITION OF parent … ) SERVER name [OPTIONS (…)]
 ///
 /// SQL/MED foreign table (PostgreSQL FDW). Exposes a remote relation locally;
-/// queries against it cross the instance boundary to the foreign server. The
-/// column definitions are not governance-relevant and are consumed without
-/// being modelled.
+/// queries against it cross the instance boundary to the foreign server.
 #[derive(Debug, Clone)]
 pub struct AstCreateForeignTable {
     pub node_id: crate::ast::NodeId,
@@ -227,8 +225,16 @@ pub struct AstCreateForeignTable {
     pub name: AstObjectRef,
     /// `IF NOT EXISTS` present.
     pub if_not_exists: bool,
-    /// True for the `PARTITION OF parent` form (no own column list).
-    pub is_partition: bool,
+    /// What its column list holds.
+    pub elements: Option<AstTableElements>,
+    /// The parent `PARTITION OF parent` makes it a partition of.
+    pub partition_of: Option<AstObjectRef>,
+    /// Which of the parent's rows it holds.
+    pub partition_bound: Option<AstPartitionBound>,
+    /// The tables `INHERITS (a, b)` names.
+    pub inherits: Vec<AstObjectRef>,
+    /// The text before `SERVER` that is none of the above.
+    pub unread: Option<UnreadText>,
     /// Span covering the foreign-server name (the `SERVER` operand).
     pub server_span: Span,
     /// `OPTIONS (…)` clause present.
@@ -402,10 +408,14 @@ pub struct AstCreateExternalTable {
     pub or_clause: Option<AstOrClause>,
     /// Span covering 'CREATE [OR REPLACE] EXTERNAL TABLE' keywords (includes optional IF NOT EXISTS)
     pub keyword_span: Span,
+    /// `IF NOT EXISTS`, where written.
+    pub if_not_exists_span: Option<Span>,
     /// Span covering the table name (possibly qualified: project.dataset.table)
     pub table_name_span: Span,
     /// Optional schema/column definitions span (parenthesized column definitions)
     pub schema_span: Option<Span>,
+    /// What those definitions hold.
+    pub elements: Option<AstTableElements>,
 
     // ── BigQuery-specific ──
     /// Optional WITH CONNECTION clause span (BigQuery)
@@ -416,6 +426,12 @@ pub struct AstCreateExternalTable {
     // ── Shared ──
     /// PARTITION BY (Snowflake) or WITH PARTITION COLUMNS (BigQuery)
     pub partition_columns_span: Option<Span>,
+    /// The columns `WITH PARTITION COLUMNS (…)` (BigQuery) or `PARTITIONED BY
+    /// (…)` (Redshift) defines beside the list's.
+    pub partition_columns: Vec<AstCreateTableColumn>,
+    /// `WITH PARTITION COLUMNS` with no list: it has columns its files' paths
+    /// name.
+    pub partition_columns_in_paths: bool,
 
     // ── Snowflake-specific ──
     /// USING TEMPLATE (subquery) — alternative to column definitions
@@ -463,6 +479,8 @@ pub struct AstCreateExternalTable {
     /// role reference (not an inline secret); its literal span is routed through
     /// the bq_options literal harvest for credential/exposure governance.
     pub redshift_iam_role_span: Option<Span>,
+    /// The properties `TABLE PROPERTIES ('name' = 'value', …)` sets.
+    pub table_properties: Vec<AstTableProperty>,
 
     // ── T-SQL / PolyBase-specific ──
     /// Whole `WITH ( LOCATION=, DATA_SOURCE=, FILE_FORMAT=, REJECTED_ROW_LOCATION=, … )`
@@ -474,14 +492,16 @@ pub struct AstCreateExternalTable {
     /// binds to (the PolyBase federated-access discriminator). Identifier value,
     /// so lifted explicitly rather than via the string-literal harvest.
     pub data_source_span: Option<Span>,
-    /// T-SQL CETAS (`CREATE EXTERNAL TABLE … WITH (…) AS <query>`): the inner
-    /// query whose results are written out to the external location — a data
-    /// egress surface. `None` for every read-only external-table form (BQ /
-    /// Snowflake / Redshift / plain PolyBase). On a parseable body, `Some(Ok)`
+    /// The query of `CREATE EXTERNAL TABLE … AS <query>` (T-SQL, Redshift),
+    /// whose results are written out to the external location — a data
+    /// egress surface. `None` for a table over files that are there. On a
+    /// parseable body, `Some(Ok)`
     /// with the full statement; on an
     /// unparseable body, `Some(Err(span))` so the external-table head is still
     /// recognized (mirrors `ctas_query`).
     pub as_query: Option<Result<Box<AstStmt>, UnreadText>>,
+    /// The text of its clauses that is none of the above.
+    pub unread: Vec<UnreadText>,
 }
 
 /// CREATE EXTERNAL SCHEMA (Redshift Spectrum / federated query).

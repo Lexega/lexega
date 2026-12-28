@@ -4,8 +4,8 @@
 //! Regression tests for Databricks/Spark `LATERAL VIEW [OUTER] explode(...)` parsing.
 
 use lexega_syntax::{
-    format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe_with_dialect, AstStmt,
-    DatabricksDialect, FormatterConfig,
+    format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe_with_dialect, AstQuery,
+    AstStmt, DatabricksDialect, FormatterConfig,
 };
 
 fn dbx_config() -> FormatterConfig {
@@ -104,7 +104,7 @@ fn a_lateral_view_after_a_from_item_is_a_lateral_join_to_the_generator() {
     for (sql, expected) in cases {
         let script = parse_sql_with_dialect(sql, &DatabricksDialect).expect("parses");
         assert_eq!(script.stmts.len(), 1, "{sql}: {:?}", script.stmts);
-        let AstStmt::Select(select) = &script.stmts[0] else {
+        let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
             panic!("not a SELECT: {sql}");
         };
         assert_eq!(select.from.len(), 1, "{sql}");
@@ -143,7 +143,7 @@ fn a_lateral_view_after_a_from_item_is_a_lateral_join_to_the_generator() {
     // After a join's condition, the generator joins the joined rows.
     let sql = "SELECT r.id FROM db.t r JOIN db.u u ON u.id = r.id LATERAL VIEW explode(r.c) v AS x";
     let script = parse_sql_with_dialect(sql, &DatabricksDialect).expect("parses");
-    let AstStmt::Select(select) = &script.stmts[0] else {
+    let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
         panic!("not a SELECT");
     };
     let FromItemKind::TableRef(table) = &select.from[0].kind else {
@@ -231,7 +231,7 @@ fn a_select_item_alias_list_is_read_and_kept() {
     use lexega_syntax::ast::{AstProjectionKind, ProjectionItemKind};
     let sql = "SELECT id, posexplode(tags) AS (pos, tag) FROM t;";
     let script = parse_sql_with_dialect(sql, &DatabricksDialect).expect("should parse");
-    let AstStmt::Select(select) = &script.stmts[0] else {
+    let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
         panic!("a SELECT: {:?}", script.stmts[0]);
     };
     let AstProjectionKind::Columns(items) = &select.projection.kind else {

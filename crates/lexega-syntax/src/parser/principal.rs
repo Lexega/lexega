@@ -98,6 +98,7 @@ impl<'a> Parser<'a> {
         // `PASSWORD [=] '<lit>'` / `IDENTIFIED BY '<lit>'` patterns
         // appear at the top level of this options body.
         let body_start = mysql_host.map(|s| s.end).unwrap_or(name_span.end);
+        let options_at = self.idx;
         let (
             trailing_span,
             password_literal,
@@ -118,6 +119,7 @@ impl<'a> Parser<'a> {
             principal_kind,
             server_scope,
             name_span,
+            more_names: self.further_principals(options_at..self.idx),
             if_not_exists,
             or_clause: or_clause.clause(),
             options: CreatePrincipalOptions {
@@ -171,6 +173,7 @@ impl<'a> Parser<'a> {
             .map(|m| m.member_span.end)
             .or(mysql_host.map(|s| s.end))
             .unwrap_or(name_span.end);
+        let options_at = self.idx;
         let (
             trailing_span,
             password_literal,
@@ -180,6 +183,7 @@ impl<'a> Parser<'a> {
             mssql_login,
             password_set,
         ) = self.consume_principal_options_body(body_start);
+        let renamed_to = (options_at..self.idx).find_map(|i| self.principal_rename_at(i));
 
         let end = trailing_span.map(|s| s.end).unwrap_or(body_start);
         let span = Span { start, end };
@@ -190,9 +194,11 @@ impl<'a> Parser<'a> {
             keyword_span,
             principal_kind,
             name_span,
+            more_names: self.further_principals(options_at..self.idx),
             if_exists,
             server_scope,
             membership,
+            renamed_to,
             options: CreatePrincipalOptions {
                 password_literal,
                 password_set,
@@ -405,6 +411,37 @@ impl<'a> Parser<'a> {
         }
 
         Ok((name_span, mysql_host))
+    }
+
+    /// The principals a `CREATE` or an `ALTER` lists after its first, `body`
+    /// the tokens after that one's name: each after a comma, up to the options
+    /// they share.
+    fn further_principals(&self, body: std::ops::Range<usize>) -> Vec<Span> {
+        if !self.dialect.lists_created_principals() {
+            return Vec::new();
+        }
+        let shared = |i: &usize| self.word_at(*i, "DEFAULT") || self.word_at(*i, "REQUIRE");
+        body.take_while(|i| !shared(i))
+            .filter(|i| self.comma_at(*i))
+            .filter_map(|comma| self.principal_span_at(comma + 1))
+            .map(|(_, name)| name)
+            .collect()
+    }
+
+    /// The new name `ALTER {USER | ROLE | LOGIN}` gives the principal at `i`:
+    /// `RENAME TO <name>`, or `NAME = <name>` in T-SQL's `WITH` list.
+    fn principal_rename_at(&self, i: usize) -> Option<Span> {
+        let new_name = match self.words_end(i, &["RENAME", "TO"]) {
+            Some(new_name) => new_name,
+            None => {
+                let before = i.checked_sub(1)?;
+                let in_with_list = self.word_at(before, "WITH") || self.comma_at(before);
+                let value = self.words_end(i, &["NAME"]).filter(|_| in_with_list)?;
+                self.eq_value_end(value)?;
+                value + 1
+            }
+        };
+        self.principal_span_at(new_name).map(|(_, name)| name)
     }
 
     /// Walk forward from the current cursor, consuming tokens until a
@@ -982,6 +1019,18 @@ pub(crate) enum LiteralSpelling {
     /// prefix, closed or running to the end of the text: masked whole, and
     /// no literal value.
     Templated,
+}
+
+impl LiteralSpelling {
+    /// Whether the literal is a text, and not a number.
+    pub(crate) fn is_a_text(self) -> bool {
+        match self {
+            Self::Quoted | Self::DollarQuoted | Self::UnclosedDollarQuoted | Self::Templated => {
+                true
+            }
+            Self::Number => false,
+        }
+    }
 }
 
 /// A literal [`Parser::one_literal_at`] or [`Parser::literal_at`] reads.

@@ -306,13 +306,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Whether the token at `i` is a comma.
-    fn is_comma_at(&self, i: usize) -> bool {
-        self.tokens
-            .get(i)
-            .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Comma)))
-    }
-
     /// The index past the clauses of an audit or audit specification
     /// statement at `i`, in any order: `TO {FILE (…) | target}`, `WITH (…)`,
     /// `WHERE predicate`, `REMOVE WHERE`, `MODIFY NAME = name`, `FOR SERVER

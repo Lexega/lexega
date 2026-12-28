@@ -16,7 +16,7 @@
 //! Dispatched from the `LOAD` arm in `core.rs` when `is_mysql_load_data_at`
 //! sees an `INFILE` marker ahead — otherwise it is BigQuery's LOAD DATA.
 
-use crate::ast::types::{AstMysqlLoadData, AstStmt};
+use crate::ast::types::{AstDuplicateRows, AstLoadAssignment, AstMysqlLoadData, AstStmt};
 use crate::error::{ParseResult, ParseResultExt};
 use crate::lexer::token::Token;
 use crate::lexer::{Keyword, LiteralKind, Operator, Punctuation, Span, TokenKind};
@@ -130,13 +130,15 @@ impl<'a> Parser<'a> {
         self.idx = self
             .words_end(self.idx, &["IN", "PRIMARY", "KEY", "ORDER"])
             .unwrap_or(self.idx);
-        let duplicates = self
+        let past = self
             .any_words_end(self.idx, &[&["REPLACE"], &["IGNORE"]])
             .filter(|&into| self.words_end(into, &["INTO", "TABLE"]).is_some());
-        let replace_span = duplicates
-            .filter(|_| self.word_at(self.idx, "REPLACE"))
-            .and_then(|past| self.tokens_span(self.idx, past));
-        self.idx = duplicates.unwrap_or(self.idx);
+        let written = past.and_then(|past| self.tokens_span(self.idx, past));
+        let duplicates = written.map(|at| match self.word_at(self.idx, "REPLACE") {
+            true => AstDuplicateRows::Replace(at),
+            false => AstDuplicateRows::Ignore(at),
+        });
+        self.idx = past.unwrap_or(self.idx);
         let mut target_table_span: Option<Span> = None;
         if let Some(table) = self.words_end(self.idx, &["INTO", "TABLE"]) {
             self.idx = table;
@@ -145,17 +147,18 @@ impl<'a> Parser<'a> {
 
         // Where the `SET` clause's assignments start: the clause is last.
         let mut set_from: Option<u32> = None;
+        let mut set: Vec<AstLoadAssignment> = Vec::new();
         if target_table_span.is_some() {
             while let Some(past) = self.load_clause_end(self.idx) {
                 self.idx = past;
             }
-            let set = self.words_end(self.idx, &["SET"]);
-            let set_end = set.and_then(|first| self.load_assignments_end(first));
-            if let (Some(first), Some(end)) = (set, set_end) {
-                set_from = self.tokens.get(first).map(|t| t.span.start);
-                self.idx = end;
-                // The value each assignment writes into a column of the table.
-                self.record_column_assignment_secrets(first, end);
+            if let Some(first) = self.words_end(self.idx, &["SET"]) {
+                set = self.load_assignments(first);
+                if !set.is_empty() {
+                    set_from = self.tokens.get(first).map(|t| t.span.start);
+                    // The value each assignment writes into a column of the table.
+                    self.record_column_assignment_secrets(first, self.idx);
+                }
             }
         }
         let end = self
@@ -168,47 +171,67 @@ impl<'a> Parser<'a> {
             keyword_span,
             local,
             infile_path_span,
-            replace_span,
+            duplicates,
             target_table_span,
             set_span: set_from
                 .filter(|from| *from < end)
                 .map(|from| Span { start: from, end }),
+            set,
         };
         Ok(AstStmt::MysqlLoadData(Box::new(ast)))
     }
 
-    /// The index past the assignments `col = {expr | DEFAULT}` from token
-    /// `first`, apart by commas, up to the first that does not read; `None`
-    /// where the first does not.
-    fn load_assignments_end(&mut self, first: usize) -> Option<usize> {
+    /// The assignments `col = {expr | DEFAULT}` from token `first`, apart by
+    /// commas, up to the first that does not read; the parser is left past the
+    /// last, where there is one.
+    fn load_assignments(&mut self, first: usize) -> Vec<AstLoadAssignment> {
         let punctuated = |p: &Self, at: usize, kind: TokenKind| {
             p.tokens.get(at).filter(|t| t.kind == kind).map(|_| at + 1)
         };
-        let mut end = None;
+        let mut set = Vec::new();
         let mut at = Some(first);
         while let Some(column) = at {
             let eq = TokenKind::Operator(Operator::Eq);
-            let value = self
-                .object_name_end(column)
-                .and_then(|past| punctuated(self, past, eq));
-            let Some(value) = value else {
+            let Some(past_name) = self.object_name_end(column) else {
+                break;
+            };
+            let Some(from) = punctuated(self, past_name, eq) else {
                 break;
             };
             // `DEFAULT(c)` is a call.
             let default = self
-                .words_end(value, &["DEFAULT"])
+                .words_end(from, &["DEFAULT"])
                 .filter(|&past| self.parens_end(past).is_none());
-            let read = match default {
-                Some(past) => past,
-                None => match self.read_end(value, |p| p.parse_expr()) {
-                    Some(past) => past,
-                    None => break,
-                },
+            let (value, past) = match default {
+                Some(past) => (None, past),
+                None => {
+                    let Some(past) = self.read_end(from, |p| p.parse_expr()) else {
+                        break;
+                    };
+                    let before = std::mem::replace(&mut self.idx, from);
+                    let Ok(value) = self.parse_expr() else {
+                        self.idx = before;
+                        break;
+                    };
+                    (Some(Box::new(value)), past)
+                }
             };
-            end = Some(read);
-            at = punctuated(self, read, TokenKind::Punctuation(Punctuation::Comma));
+            let spans = self
+                .tokens_span(column, past_name)
+                .zip(self.tokens_span(column, past));
+            let Some((column_span, span)) = spans else {
+                break;
+            };
+            self.idx = past;
+            set.push(AstLoadAssignment {
+                node_id: self.id_gen.next(),
+                column_span,
+                value,
+                span,
+            });
+            at = punctuated(self, past, TokenKind::Punctuation(Punctuation::Comma));
         }
-        end
+        set
     }
 
     /// The index past the number at `i`, or the word a template writes for

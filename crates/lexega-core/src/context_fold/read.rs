@@ -117,9 +117,8 @@ pub fn read_prepass<'s>(
     let body_namespace = dialect.syntax_meaning().routine_body_namespace;
     let mut named_in_callers_schema: Vec<std::ops::Range<u32>> = Vec::new();
     // The stretch of the script each `CREATE SCHEMA`'s elements cover, with
-    // the schema, and whether the statement read may be one of the last's.
+    // the schema.
     let mut schema_element_scopes: Vec<(std::ops::Range<u32>, facts::IdentName)> = Vec::new();
-    let mut in_schema_elements = false;
     // Literals executed as written, (scope, variable name, literal)
     // assignments, and the variables executed, each with its scope.
     let mut dynamic_sql_literals: Vec<ir::dynamic_sql::ExecutedLiteral> = Vec::new();
@@ -195,34 +194,18 @@ pub fn read_prepass<'s>(
             batch = stmt.span().start;
             batch_starts.push(batch);
         }
-        // T-SQL's schema elements: the statements after a `CREATE SCHEMA`
-        // that make or grant on objects, up to the first that does neither.
-        let element = matches!(
-            stmt,
-            ast::AstStmt::CreateTable(_)
-                | ast::AstStmt::CreateView(_)
-                | ast::AstStmt::Grant(_)
-                | ast::AstStmt::Revoke(_)
-                | ast::AstStmt::Deny(_)
-        );
-        match schema_element_scopes.last_mut() {
-            Some((covered, _)) if in_schema_elements && element => {
-                covered.end = stmt.span().end;
-            }
-            Some(_) | None => in_schema_elements = false,
-        }
-        if let ast::AstStmt::CreateSchema(schema) = stmt {
-            let named = use_target_components(sql, schema.name_span).pop();
-            if let Some(named) = named.filter(|_| schema.elements_follow) {
-                schema_element_scopes.push((schema.span.end..schema.span.end, named));
-                in_schema_elements = true;
-            }
-        }
         nested.clear();
         flatten_statement_tree(stmt, None, &mut nested);
         let first = statements.len();
         let places = body_places(nested.iter().map(|(holder, _)| *holder));
         for &(inner, parent) in &nested {
+            let elements = inner
+                .schema_statement()
+                .and_then(|schema| schema.elements());
+            if let Some((schema, elements)) = elements {
+                let named = use_target_components(sql, schema).pop();
+                schema_element_scopes.extend(named.map(|s| (elements.start..elements.end, s)));
+            }
             let span = inner.span();
             statement_at
                 .entry((span.start, span.end))
@@ -242,8 +225,8 @@ pub fn read_prepass<'s>(
                 may_skip: held_in.is_some_and(|(_, role)| body_may_skip(*role)),
                 in_body: held_in.map(|(place, _)| *place),
                 body: holding_body(inner, sql),
-                parameters: ir::dynamic_sql::created_routine(inner)
-                    .map(|(_, params)| ir::dynamic_sql::parameter_keys(params, sql))
+                parameters: ir::dynamic_sql::created_routine_parts(inner)
+                    .map(|made| ir::dynamic_sql::parameter_keys(made.params, sql, dialect))
                     .unwrap_or_default(),
                 scope,
             });
@@ -253,39 +236,15 @@ pub fn read_prepass<'s>(
             }
             // A routine's own `SET search_path` is its body's path.
             // Staged code and a body with no text have no range.
-            let body_start = |body: Option<&ast::AstRoutineBody>, end: u32| {
-                body.and_then(|body| body.span)
-                    .map_or(end, |text| text.start)
-            };
-            let (routine_path, options, execute_as): (_, &[ast::AstRoutineCharacteristic], _) =
-                if let ast::AstStmt::CreateFunction(function) = inner {
-                    (
-                        function
-                            .routine()
-                            .and_then(|routine| routine.search_path.as_ref())
-                            .map(|entries| {
-                                let end = function.span.end;
-                                (entries, body_start(function.body(), end)..end)
-                            }),
-                        function
-                            .routine()
-                            .map_or(&[][..], |routine| routine.characteristics.as_slice()),
-                        function
-                            .routine()
-                            .and_then(|routine| routine.execute_as_mode.as_ref()),
-                    )
-                } else if let ast::AstStmt::CreateProcedure(procedure) = inner {
-                    (
-                        procedure.search_path.as_ref().map(|entries| {
-                            let end = procedure.span.end;
-                            (entries, body_start(procedure.code.body(), end)..end)
-                        }),
-                        procedure.characteristics.as_slice(),
-                        procedure.execute_as_mode.as_ref(),
-                    )
-                } else {
-                    (None, &[], None)
-                };
+            let routine = inner.routine();
+            let end = inner.span().end;
+            let routine_path = routine.and_then(|routine| {
+                let body = routine.body.and_then(|body| body.span);
+                let start = body.map_or(end, |text| text.start);
+                Some((routine.search_path?, start..end))
+            });
+            let options = routine.map_or(&[][..], |routine| routine.characteristics);
+            let execute_as = routine.and_then(|routine| routine.execute_as);
             let read_options = routine_options(options, sql);
             // The routine runs as another user (`EXECUTE AS OWNER`, `SELF`
             // or a user's name; PostgreSQL's `SECURITY DEFINER`, "executed
@@ -346,12 +305,15 @@ pub fn read_prepass<'s>(
                     });
                 }
             }
-            for (target, place) in ir::dynamic_sql::selected_into(inner) {
-                if let Some(variable) = names.variable(scope, &target, false) {
-                    selected.push((variable, inner.span(), place));
-                }
-            }
             let texts = ir::dynamic_sql::assigned_texts(inner, sql, dialect);
+            for text in &texts {
+                let variable = names.variable(scope, &text.name, false);
+                selected.extend(
+                    variable
+                        .zip(text.place)
+                        .map(|(variable, place)| (variable, inner.span(), place)),
+                );
+            }
             // A variable the statement's own call is passed may be given
             // back by the routine run, at its argument's place.
             let own_call = texts

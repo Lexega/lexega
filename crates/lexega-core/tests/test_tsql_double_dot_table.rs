@@ -8,7 +8,7 @@
 //! stays correct downstream.
 
 use lexega_core::{
-    ast::{AstStmt, FromItemKind},
+    ast::{AstQuery, AstStmt, FromItemKind},
     format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe_with_dialect,
     FormatterConfig, MsSqlDialect,
 };
@@ -28,7 +28,7 @@ fn double_dot_table_parses_with_omitted_middle_part() {
         .stmts
         .iter()
         .find_map(|s| match s {
-            AstStmt::Select(sel) => Some(sel),
+            AstStmt::Query(AstQuery::Select(sel)) => Some(sel),
             _ => None,
         })
         .expect("a SELECT statement, not OpaqueContent");

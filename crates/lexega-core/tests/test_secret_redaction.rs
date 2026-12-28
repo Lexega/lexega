@@ -6496,13 +6496,8 @@ fn a_comment_between_two_tokens_leaves_one_space_in_the_preview() {
         .entries()
         .flat_map(|entry| {
             let RuleMatch::Analysis(found) = entry;
-            found.evidence.iter().filter_map(|evidence| match evidence {
-                lexega_core::analyzer::RiskEvidence::RuleMatch {
-                    statement_preview, ..
-                } => statement_preview.clone(),
-                lexega_core::analyzer::RiskEvidence::TableReference { .. }
-                | lexega_core::analyzer::RiskEvidence::PredicateInfo { .. } => None,
-            })
+            let places = found.evidence.iter();
+            places.filter_map(|place| place.statement_preview.clone())
         })
         .collect();
     assert!(!previews.is_empty());

@@ -82,52 +82,72 @@ impl TableWrite {
     }
 }
 
+/// What a write of a DDL plan does to a table's rows ([`ddl_write`]).
+enum DdlWrite {
+    /// A load adds rows, replacing each a row it loads meets on a key where it
+    /// says so.
+    Loads { replaces: bool },
+    /// A `TRUNCATE` removes every row.
+    Empties,
+}
+
+/// What `plan` does to the rows of the tables it writes; `None` where it
+/// writes none.
+fn ddl_write(plan: &ir::ddl_plan::DdlPlan) -> Option<DdlWrite> {
+    use ir::ddl_plan::DdlAction as Action;
+    match plan.action {
+        Action::BulkLoad => Some(DdlWrite::Loads {
+            replaces: match plan.options.duplicates {
+                Some(ast::AstDuplicateRows::Replace(_)) => true,
+                Some(ast::AstDuplicateRows::Ignore(_)) | None => false,
+            },
+        }),
+        Action::Truncate => Some(DdlWrite::Empties),
+        Action::Create
+        | Action::Drop
+        | Action::Alter
+        | Action::Rename
+        | Action::Comment
+        | Action::Refresh
+        | Action::Grant
+        | Action::Revoke
+        | Action::Execute
+        | Action::Configure
+        | Action::Inspect
+        | Action::Maintenance
+        | Action::Lock
+        | Action::ControlFlow
+        | Action::Transaction
+        | Action::Backup
+        | Action::Restore
+        | Action::Export => None,
+    }
+}
+
 /// The tables a DDL plan writes rows into, in order, each with whether it
 /// writes the table alone (`ONLY`): a load's target; each table a
 /// `TRUNCATE` names, or its one target where it lists none. Any other plan
 /// writes none.
 pub fn ddl_written_tables(plan: &ir::ddl_plan::DdlPlan) -> Vec<(&ir::ddl_plan::DdlTarget, bool)> {
-    match plan.action {
-        ir::ddl_plan::DdlAction::BulkLoad => {
-            plan.target.iter().map(|target| (target, false)).collect()
-        }
-        ir::ddl_plan::DdlAction::Truncate => match plan.truncated.is_empty() {
-            true => plan.target.iter().map(|target| (target, false)).collect(),
-            false => plan
-                .truncated
-                .iter()
-                .map(|table| (&table.target, table.only))
-                .collect(),
-        },
-        ir::ddl_plan::DdlAction::Create
-        | ir::ddl_plan::DdlAction::Drop
-        | ir::ddl_plan::DdlAction::Alter
-        | ir::ddl_plan::DdlAction::Rename
-        | ir::ddl_plan::DdlAction::Comment
-        | ir::ddl_plan::DdlAction::Refresh
-        | ir::ddl_plan::DdlAction::Grant
-        | ir::ddl_plan::DdlAction::Revoke
-        | ir::ddl_plan::DdlAction::Execute
-        | ir::ddl_plan::DdlAction::Configure
-        | ir::ddl_plan::DdlAction::Inspect
-        | ir::ddl_plan::DdlAction::Maintenance
-        | ir::ddl_plan::DdlAction::Lock
-        | ir::ddl_plan::DdlAction::ControlFlow
-        | ir::ddl_plan::DdlAction::Transaction
-        | ir::ddl_plan::DdlAction::Backup
-        | ir::ddl_plan::DdlAction::Restore
-        | ir::ddl_plan::DdlAction::Export => Vec::new(),
+    let target = plan.target.iter().map(|target| (target, false));
+    match ddl_write(plan) {
+        Some(DdlWrite::Empties) if !plan.truncated.is_empty() => plan
+            .truncated
+            .iter()
+            .map(|table| (&table.target, table.only))
+            .collect(),
+        Some(DdlWrite::Loads { .. } | DdlWrite::Empties) => target.collect(),
+        None => Vec::new(),
     }
 }
 
-/// The events a DDL plan's writes raise: a load inserts, replacing each
-/// row a row it loads meets on a key where it says so; a truncate removes
-/// every row.
+/// The events a DDL plan's writes raise.
 fn ddl_events(plan: &ir::ddl_plan::DdlPlan) -> catalog::WriteEvents {
-    match (plan.action, plan.options.replaces_duplicates) {
-        (ir::ddl_plan::DdlAction::Truncate, _) => catalog::WriteKind::Truncate.events(),
-        (_, true) => catalog::WriteKind::Replace.events(),
-        (_, false) => catalog::WriteKind::Insert.events(),
+    match ddl_write(plan) {
+        Some(DdlWrite::Loads { replaces: false }) => catalog::WriteKind::Insert.events(),
+        Some(DdlWrite::Loads { replaces: true }) => catalog::WriteKind::Replace.events(),
+        Some(DdlWrite::Empties) => catalog::WriteKind::Truncate.events(),
+        None => catalog::WriteEvents::NONE,
     }
 }
 
@@ -146,6 +166,7 @@ pub(crate) fn statement_writes(
     match statement_effect(stmt, sql, synonyms) {
         StatementEffect::Writes => {}
         StatementEffect::Nothing
+        | StatementEffect::NotRead
         | StatementEffect::Defines(_)
         | StatementEffect::Alters
         | StatementEffect::RunsText

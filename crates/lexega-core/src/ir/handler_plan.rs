@@ -28,7 +28,7 @@
 //! contains: signal` — no fact field is a renamed rule verdict.
 
 use crate::ast::{
-    AstDeclareHandlerStmt, AstHandlerConditionKind, AstStmt, ExceptionHandlerType, NodeId,
+    AstDeclareHandlerStmt, AstHandlerConditionKind, AstQuery, AstStmt, ExceptionHandlerType, NodeId,
 };
 use crate::lexer::token::Span;
 
@@ -160,11 +160,11 @@ fn collect_body_statement_kinds(stmt: &AstStmt, kinds: &mut Vec<HandlerBodyState
         // ───────── Non-body-bearing leaves ─────────
         // Listed exhaustively so the closed-enum contract remains
         // compiler-enforced.
-        AstStmt::Select(_)
+        AstStmt::Query(AstQuery::Select(_))
         | AstStmt::Perform(_)
-        | AstStmt::SetSelect(_)
-        | AstStmt::ValuesQuery(_)
-        | AstStmt::PipeQuery(_)
+        | AstStmt::Query(AstQuery::Set(_))
+        | AstStmt::Query(AstQuery::Values(_))
+        | AstStmt::Query(AstQuery::Pipe(_))
         | AstStmt::Insert(_)
         | AstStmt::ReplaceInto(_)
         | AstStmt::MultiInsert(_)

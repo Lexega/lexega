@@ -23,7 +23,8 @@
 use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AstAlterFunction, AstAlterFunctionActionKind, AstAlteredRoutine, AstCreateFunctionStmt,
-    AstCreateTableFunctionStmt, AstDefinitionVerb, AstDrop, AstFunctionDefinition, AstStmt, NodeId,
+    AstCreateTableFunctionStmt, AstDefinitionVerb, AstDrop, AstFunctionDefinition, AstQuery,
+    AstStmt, NodeId,
 };
 use crate::context::node_metadata::IdentKey;
 use crate::ir::dynamic_sql::{
@@ -226,7 +227,11 @@ pub fn lower_create_function_to_function_plan(
     synonyms: &crate::ir::dynamic_sql::ScriptSynonyms,
     reasoning: &dyn crate::facts::reasoning::ScriptReasoning,
 ) -> FunctionPlan {
-    let parameters = parameter_keys(s.params().iter().map(|p| p.name_span), source);
+    let parameters = parameter_keys(
+        s.params(),
+        source,
+        &*crate::ir::normalize::dialect_in_force(),
+    );
     let routine = s.routine();
     let routine_stmt;
     let body =
@@ -396,7 +401,11 @@ pub fn lower_create_table_function_to_function_plan(
     synonyms: &crate::ir::dynamic_sql::ScriptSynonyms,
     reasoning: &dyn crate::facts::reasoning::ScriptReasoning,
 ) -> FunctionPlan {
-    let parameters = parameter_keys(s.params.iter().map(|p| p.name_span), _source);
+    let parameters = parameter_keys(
+        &s.params,
+        _source,
+        &*crate::ir::normalize::dialect_in_force(),
+    );
     let create_body = s.body_stmt.as_deref().map(|b| {
         project_create_body(
             b,
@@ -884,11 +893,11 @@ fn collect_body_statement_kinds(
         // ───────── Non-body-bearing leaves ─────────
         // Listed exhaustively so the closed-enum contract remains
         // compiler-enforced.
-        AstStmt::Select(_)
+        AstStmt::Query(AstQuery::Select(_))
         | AstStmt::Perform(_)
-        | AstStmt::SetSelect(_)
-        | AstStmt::ValuesQuery(_)
-        | AstStmt::PipeQuery(_)
+        | AstStmt::Query(AstQuery::Set(_))
+        | AstStmt::Query(AstQuery::Values(_))
+        | AstStmt::Query(AstQuery::Pipe(_))
         | AstStmt::ReplaceInto(_)
         | AstStmt::MultiInsert(_)
         | AstStmt::Update(_)
@@ -1235,28 +1244,10 @@ fn collect_body_statement_kinds(
             *count += 1;
         }
     }
-    // Every body it holds but that of a procedure, function or trigger
-    // defined in this one.
+    // Every body that runs where the statement does.
     for body in stmt.bodies() {
-        match body.role {
-            crate::ast::BodyRole::Routine
-                if super::procedure_plan::defines_reported_routine(stmt) =>
-            {
-                continue
-            }
-            crate::ast::BodyRole::Routine
-            | crate::ast::BodyRole::ExceptionHandler
-            | crate::ast::BodyRole::Declarations
-            | crate::ast::BodyRole::Block
-            | crate::ast::BodyRole::Pipe
-            | crate::ast::BodyRole::Branch
-            | crate::ast::BodyRole::Else
-            | crate::ast::BodyRole::Loop
-            | crate::ast::BodyRole::LoopQuery
-            | crate::ast::BodyRole::Catch
-            | crate::ast::BodyRole::HandlerAction
-            | crate::ast::BodyRole::Query
-            | crate::ast::BodyRole::InsertExec => {}
+        if body.holder.runs_apart() {
+            continue;
         }
         for s in body.stmts {
             collect_body_statement_kinds(

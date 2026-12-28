@@ -42,7 +42,7 @@
 //! catch-all. Adding a new variant fails compilation here, requiring
 //! an explicit classification.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::context::node_metadata::{
     ColumnRef, ColumnSourceType, FunctionCallFact, IdentKey, LogicalOperator, OperandStanding,
@@ -50,10 +50,21 @@ use crate::context::node_metadata::{
     ScopeKind, ScopedPredicateFact, TableRef,
 };
 use crate::ir::column::{BindingTable, ColumnId, ColumnOrigin};
+use crate::ir::constraint_types::{cast_text, pred_to_col_key};
 use crate::ir::expression_fact::ScanIndex;
 use crate::ir::normalize::NameKind;
-use crate::ir::plan::{CteBody, InsertSource, JoinKind, ProjectItem, RelPlan, ResolvedFunc};
-use crate::ir::scalar::{FieldPath, Lit, QuantifiedRhs, Quantifier, ScalarExpr};
+use crate::ir::plan::{
+    AggregateCall, ConflictAction, CteBody, FilterKind, GroupingSpec, InsertSource, JoinKind,
+    ProjectItem, RelPlan, ResolvedFunc,
+};
+use crate::ir::predicate_atom::{
+    operand_variable, written_constant, Claim, Condition, Parts, Subject, Test,
+};
+use crate::ir::queries::LeftRows;
+use crate::ir::scalar::{
+    ColumnRead, ComparisonOp, FieldPath, Lit, LogicalOp, QuantifiedRhs, Quantifier, ScalarExpr,
+};
+use crate::ir::visitor::{walk_rel_plan, RelPlanVisitor};
 
 // ── Temporal function classification ─────────────────────────────────────────
 
@@ -104,40 +115,6 @@ pub(crate) fn column_id_to_ref(
             col_ref
         }
         None => ColumnRef::new(String::new()),
-    }
-}
-
-// ── Literal → string ─────────────────────────────────────────────────────────
-
-/// Convert a `Lit` to the predicate literal-value string.  `Null`
-/// maps to `None` (no `PredicateFact` is emitted for `= NULL`; those
-/// are caught by `IS NULL`/`IS NOT NULL` rather than equality tests).
-/// Parse the raw `ScalarExpr::BinOp.op` string into a typed
-/// [`PredicateOp::Compare`] variant. Returns `None` when the operator
-/// is not a comparison (e.g. concatenation, arithmetic, dialect-specific
-/// operators) so the caller can skip emitting a predicate atom for that
-/// shape.
-fn parse_predicate_binop(op: crate::ir::scalar::BinOpKind) -> Option<PredicateOp> {
-    // Only comparison operators yield a predicate atom; every other
-    // `BinOpKind` (arithmetic, logical, dialect-specific) returns `None`.
-    if let crate::ir::scalar::BinOpKind::Cmp(cmp) = op {
-        Some(PredicateOp::Compare(cmp))
-    } else {
-        None
-    }
-}
-
-fn lit_to_predicate_value(lit: &Lit) -> Option<String> {
-    match lit {
-        Lit::Null | Lit::Default => None,
-        Lit::Bool(b) => Some(b.to_string()),
-        Lit::Integer(s) | Lit::Float(s) | Lit::Str(s) | Lit::Interval { written: s, .. } => {
-            Some(s.clone())
-        }
-        Lit::Bytes { value, .. } | Lit::Typed { value, .. } => Some(value.clone()),
-        // A bind parameter or a variable: a value the statement does not
-        // know.
-        Lit::Variant(_) | Lit::Variable { .. } => None,
     }
 }
 
@@ -430,347 +407,529 @@ fn scalar_has_subquery(expr: &ScalarExpr) -> bool {
 // When an inner subquery's WHERE has an atom referencing an OUTER scope's
 // column (a correlated reference — represented as `ScalarExpr::Column` whose
 // `ColumnId` resolves through `BindingTable` to a column owned by an outer
-// plan subtree), and the subquery sits in conjunctive-non-negated position
-// relative to the outer's WHERE, the atom semantically constrains the
+// plan subtree), and a row that passes the outer condition shows that the
+// subquery's WHERE held for it, the atom semantically constrains the
 // outer's row alongside the outer's own predicates. The lift pass emits a
 // duplicate `PredicateFact` tagged with the outer's `scope_id` so a
 // per-scope grouping by column puts it with the outer's own atoms and
 // Q-PRED-CONTRA fires correctly on the combined disjoint-equality set.
 //
-// Subquery-kind eligibility (whether descent into the body supports the
-// lift):
-//   - `EXISTS` (negated=false)               → lift OK
-//   - `EXISTS` (negated=true / NOT EXISTS)   → no lift
-//   - `QuantifiedCmp` `= ANY` / `IN` positive → lift OK
-//   - `QuantifiedCmp` `<> ALL` / `NOT IN`    → no lift
-//   - `QuantifiedCmp` `ALL`-quantifier any op → no lift (empty subquery is TRUE
-//     for ALL; doesn't require body atoms to hold)
-//   - `ScalarSubquery` inside a comparison's `=` arm at conjunctive position
-//                                            → lift OK
-//   - `ScalarSubquery` elsewhere (projection, comparison with `<>`, etc.)
-//                                            → no lift
-//
-// Outer-position eligibility (whether the subquery's surrounding expression
-// supports the lift): AND-only conjunctive position, non-negated. Any OR
-// or NOT on the path from the outer WHERE root to the subquery breaks the
-// chain.
-//
 // Multi-level: the chain accumulates. If inner-inner sits inside a
-// `NOT EXISTS` inside an `EXISTS`, the inner-inner's `lift_chain_ok` is
-// `false` because the middle `NOT EXISTS` breaks it. The outermost scope
-// is `true` by convention.
+// `NOT EXISTS` inside an `EXISTS`, nothing of it is lifted, because the
+// middle `NOT EXISTS` breaks the chain. The outermost scope is `true` by
+// convention.
 
-/// One subquery occurrence within a scalar expression tree, with the
-/// lift-descent eligibility of THIS descent (subquery-kind eligible AND
-/// outer-position AND-conjunctive non-negated). Computed by
-/// [`collect_subquery_plans_with_lift_info`]; consumed by
-/// [`walk_subquery_predicates_in_expr`] to populate
-/// [`PlanPredicates::scope_lift_eligibility`].
-struct SubqueryLiftSite<'a> {
-    plan: &'a RelPlan,
-    /// True iff this single descent is lift-eligible. Cumulative
-    /// eligibility for the inner scope = parent's cumulative
-    /// eligibility AND this descent's eligibility.
-    lift_eligible_descent: bool,
+/// What a row that passes its condition shows of an expression inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// It is true, or it is false.
+    Truth(bool),
+    /// It is a value that is not NULL: a comparison with it holds.
+    Value,
+    /// Nothing: it is a select item, an operand of an `OR`, the condition of
+    /// a join that keeps the rows it matches nothing to.
+    Nothing,
 }
 
-/// Walk `expr` and collect every embedded subquery [`RelPlan`] along
-/// with whether the descent into that subquery body is lift-eligible.
-///
-/// `outer_is_negated` and `outer_in_or` carry the surrounding
-/// boolean context propagated by the caller. A subquery sitting under
-/// any OR or NOT in the outer expression is NOT in lift-eligible
-/// outer position.
-///
-/// `outer_parent_is_eq_comparison` tracks whether the immediate
-/// scalar-expression parent of a subquery is the RHS of an `=`
-/// comparison — this matters only for `ScalarSubquery`, which is
-/// lift-eligible only in that position.
-fn collect_subquery_plans_with_lift_info<'a>(
+/// One subquery of an expression, and whether a row that passes shows that
+/// the subquery's own conditions held of a row for it.
+struct SubquerySite<'a> {
+    plan: &'a RelPlan,
+    held: bool,
+}
+
+/// What of its source rows a query's rows show.
+enum RowsFrom<'a> {
+    /// Each comes from rows its `WHERE` kept.
+    Kept,
+    /// It gives a row over no rows too: an aggregate with no grouping, whose
+    /// one output, where the query returns nothing else, is this call.
+    Any(Option<&'a AggregateCall>),
+}
+
+/// The aggregate a block's rows come from, under its select list, its
+/// filters and its windows.
+struct BlockAggregate<'a> {
+    input: &'a RelPlan,
+    grouping: &'a GroupingSpec,
+    aggregates: &'a [AggregateCall],
+    output_columns: &'a [ColumnId],
+    has_having: bool,
+    /// The one column the block returns, where it returns nothing else.
+    returned: Option<ColumnId>,
+}
+
+impl<'a> BlockAggregate<'a> {
+    /// Whether it gives totals: rows in which a grouped column is NULL
+    /// whatever it is in the rows below.
+    fn gives_totals(&self) -> bool {
+        match self.grouping {
+            GroupingSpec::Cube(_) | GroupingSpec::Rollup(_) | GroupingSpec::GroupingSets(_) => true,
+            GroupingSpec::None | GroupingSpec::Standard(_) | GroupingSpec::All { .. } => false,
+        }
+    }
+
+    /// Whether `column` is one of the rows grouped that no group has: a
+    /// condition on a group that names it is about a select alias of its
+    /// name (`MAX(y) AS y`), or about any row of the group.
+    fn hides(&self, column: ColumnId, bindings: &BindingTable) -> bool {
+        !self.output_columns.contains(&column) && LeftRows::of(self.input, bindings).holds(column)
+    }
+
+    /// The call whose value is all the block returns, no `HAVING` over it.
+    fn returned_call(&self) -> Option<&'a AggregateCall> {
+        if self.has_having {
+            return None;
+        }
+        let at = self
+            .output_columns
+            .iter()
+            .position(|output| Some(*output) == self.returned)?;
+        self.aggregates.get(at)
+    }
+}
+
+fn rows_from(plan: &RelPlan) -> RowsFrom<'_> {
+    let Some(aggregate) = block_aggregate(plan) else {
+        // Its rows are those its sources give and its conditions keep; a
+        // scope of its own passes nothing on.
+        return RowsFrom::Kept;
+    };
+    match aggregate.grouping {
+        GroupingSpec::Standard(_) | GroupingSpec::All { .. } => RowsFrom::Kept,
+        GroupingSpec::None => RowsFrom::Any(aggregate.returned_call()),
+        // A set of no keys gives the grand total.
+        GroupingSpec::Cube(_) | GroupingSpec::Rollup(_) | GroupingSpec::GroupingSets(_) => {
+            RowsFrom::Any(None)
+        }
+    }
+}
+
+/// The aggregate `plan`'s block has, if any.
+fn block_aggregate(plan: &RelPlan) -> Option<BlockAggregate<'_>> {
+    let mut returned: Option<ColumnId> = None;
+    let mut at = plan;
+    loop {
+        at = match at {
+            RelPlan::Project { input, items, .. } => {
+                returned = match items.as_slice() {
+                    [ProjectItem::Expr(item)] => {
+                        item.expr.column_read().and_then(|read| read.whole())
+                    }
+                    [] | [ProjectItem::Star(_)] | [_, _, ..] => None,
+                };
+                input
+            }
+            RelPlan::Filter { input, .. }
+            | RelPlan::Window { input, .. }
+            | RelPlan::Sort { input, .. }
+            | RelPlan::Limit { input, .. }
+            | RelPlan::TableSample { input, .. } => input,
+            RelPlan::WithScope { body, .. } => body,
+            RelPlan::Aggregate {
+                input,
+                grouping,
+                aggregates,
+                output_columns,
+                having,
+                ..
+            } => {
+                return Some(BlockAggregate {
+                    input,
+                    grouping,
+                    aggregates,
+                    output_columns,
+                    has_having: having.is_some(),
+                    returned,
+                })
+            }
+            RelPlan::Scan { .. }
+            | RelPlan::Values { .. }
+            | RelPlan::CteRef { .. }
+            | RelPlan::ModelRef { .. }
+            | RelPlan::Join { .. }
+            | RelPlan::SetOp { .. }
+            | RelPlan::DerivedTable { .. }
+            | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
+            | RelPlan::Pivot { .. }
+            | RelPlan::Unpivot { .. }
+            | RelPlan::MatchRecognize { .. }
+            | RelPlan::ConnectBy { .. }
+            | RelPlan::Unnest { .. }
+            | RelPlan::Insert { .. }
+            | RelPlan::Update { .. }
+            | RelPlan::Delete { .. }
+            | RelPlan::Merge { .. }
+            | RelPlan::MultiInsert { .. }
+            | RelPlan::Explain { .. }
+            | RelPlan::CreateAsQuery { .. }
+            | RelPlan::CreateTableForm { .. }
+            | RelPlan::InvalidInput { .. }
+            | RelPlan::ParseRecovery { .. }
+            | RelPlan::Opaque { .. } => return None,
+        };
+    }
+}
+
+/// Whether a row of `plan` shows that its `WHERE` kept one.
+fn a_row_shows_its_where(plan: &RelPlan) -> bool {
+    match rows_from(plan) {
+        RowsFrom::Kept => true,
+        RowsFrom::Any(_) => false,
+    }
+}
+
+/// Whether a value of `plan` that is not NULL shows that its `WHERE` kept a
+/// row: over none, `MAX` is NULL and `COUNT` is not.
+fn a_value_shows_its_where(
+    plan: &RelPlan,
+    func_catalog: &crate::ir::catalog::FunctionCatalog,
+) -> bool {
+    use crate::ir::catalog::NoRowsValue;
+    match rows_from(plan) {
+        RowsFrom::Kept => true,
+        RowsFrom::Any(None) => false,
+        RowsFrom::Any(Some(call)) => {
+            let over_no_rows = match &call.func {
+                ResolvedFunc::Resolved { id, .. } => func_catalog
+                    .signature(*id)
+                    .and_then(|signature| signature.over_no_rows),
+                ResolvedFunc::Unresolved { .. } => None,
+            };
+            match over_no_rows {
+                Some(NoRowsValue::Null) => true,
+                Some(NoRowsValue::Zero) | None => false,
+            }
+        }
+    }
+}
+
+/// Every subquery of `expr`, of which a row that passes shows `shown`.
+fn subqueries_of<'a>(
     expr: &'a ScalarExpr,
-    outer_is_negated: bool,
-    outer_in_or: bool,
-    outer_parent_is_eq_comparison: bool,
-    out: &mut Vec<SubqueryLiftSite<'a>>,
+    shown: Shown,
+    func_catalog: &crate::ir::catalog::FunctionCatalog,
+) -> Vec<SubquerySite<'a>> {
+    let mut sites = Vec::new();
+    collect_subqueries(expr, shown, func_catalog, &mut sites);
+    sites
+}
+
+/// [`subqueries_of`], added to `out`.
+fn collect_subqueries<'a>(
+    expr: &'a ScalarExpr,
+    shown: Shown,
+    func_catalog: &crate::ir::catalog::FunctionCatalog,
+    out: &mut Vec<SubquerySite<'a>>,
 ) {
-    match expr {
-        ScalarExpr::Exists {
-            subquery, negated, ..
-        } => {
-            let descent_ok = !outer_is_negated && !outer_in_or && !*negated;
-            out.push(SubqueryLiftSite {
+    let mut read =
+        |expr: &'a ScalarExpr, shown: Shown| collect_subqueries(expr, shown, func_catalog, out);
+    match shown {
+        Shown::Truth(holds) => match (Claim { expr, holds }).parts() {
+            Parts::Joined(op, claims) => {
+                for claim in claims {
+                    let shown = match op {
+                        LogicalOp::And => Shown::Truth(claim.holds),
+                        LogicalOp::Or => Shown::Nothing,
+                    };
+                    read(claim.expr, shown);
+                }
+            }
+            Parts::One(claim) => collect_of_test(claim, func_catalog, out),
+        },
+        Shown::Value => match expr {
+            ScalarExpr::ScalarSubquery {
+                subquery,
+                function_input: false,
+                ..
+            } => out.push(SubquerySite {
                 plan: subquery,
-                lift_eligible_descent: descent_ok,
-            });
+                held: a_value_shows_its_where(subquery, func_catalog),
+            }),
+            // A cast of a value that is not NULL is of one.
+            ScalarExpr::Cast { expr, .. } => read(expr, Shown::Value),
+            ScalarExpr::ScalarSubquery {
+                function_input: true,
+                ..
+            }
+            | ScalarExpr::Column { .. }
+            | ScalarExpr::OuterRef { .. }
+            | ScalarExpr::Lit { .. }
+            | ScalarExpr::BinOp { .. }
+            | ScalarExpr::LogicalChain { .. }
+            | ScalarExpr::OperatorChain { .. }
+            | ScalarExpr::UnaryOp { .. }
+            | ScalarExpr::FuncCall { .. }
+            | ScalarExpr::Row { .. }
+            | ScalarExpr::Case { .. }
+            | ScalarExpr::InList { .. }
+            | ScalarExpr::Between { .. }
+            | ScalarExpr::Like { .. }
+            | ScalarExpr::Exists { .. }
+            | ScalarExpr::QuantifiedCmp { .. }
+            | ScalarExpr::RowCmp { .. }
+            | ScalarExpr::WindowFn { .. }
+            | ScalarExpr::FieldAccess { .. }
+            | ScalarExpr::Lambda { .. }
+            | ScalarExpr::PatternVarRef { .. }
+            | ScalarExpr::Opaque { .. } => read(expr, Shown::Nothing),
+        },
+        Shown::Nothing => {
+            struct Unread<'o, 'a>(&'o mut Vec<SubquerySite<'a>>);
+            impl<'a> RelPlanVisitor<'a> for Unread<'_, 'a> {
+                fn visit_rel_plan(&mut self, plan: &'a RelPlan) {
+                    self.0.push(SubquerySite { plan, held: false });
+                }
+            }
+            Unread(out).visit_scalar_expr(expr);
         }
-        ScalarExpr::ScalarSubquery { subquery, .. } => {
-            // Eligible only when the scalar subquery sits as the RHS
-            // of an `=` comparison at outer-conjunctive non-negated
-            // position. Anywhere else (projection list, `<>`, function
-            // arg, CASE branch, etc.) it's a value-producer whose
-            // body atoms don't constrain the outer row in a way the
-            // lift can soundly capture.
-            let descent_ok = !outer_is_negated && !outer_in_or && outer_parent_is_eq_comparison;
-            out.push(SubqueryLiftSite {
-                plan: subquery,
-                lift_eligible_descent: descent_ok,
-            });
+    }
+}
+
+/// [`collect_subqueries`] of a claim that holds of a row that passes and
+/// joins no others.
+fn collect_of_test<'a>(
+    claim: Claim<'a>,
+    func_catalog: &crate::ir::catalog::FunctionCatalog,
+    out: &mut Vec<SubquerySite<'a>>,
+) {
+    let mut read =
+        |expr: &'a ScalarExpr, shown: Shown| collect_subqueries(expr, shown, func_catalog, out);
+    let test = match claim.expr.condition() {
+        Condition::Test(test) => test,
+        // True of one side alone, or never NULL.
+        Condition::Joined(..)
+        | Condition::Odd(_)
+        | Condition::Not(_)
+        | Condition::Same(_)
+        | Condition::Truth { .. } => return read(claim.expr, Shown::Nothing),
+    };
+    match test {
+        // It holds, or its negation does, of two values that are not NULL.
+        Test::Compare { left, right, .. } => {
+            read(left, Shown::Value);
+            read(right, Shown::Value);
         }
-        ScalarExpr::QuantifiedCmp {
-            op,
-            quantifier,
+        Test::Null { operand, negated } => read(
+            operand,
+            match negated == claim.holds {
+                true => Shown::Value,
+                false => Shown::Nothing,
+            },
+        ),
+        // In a list it equals one member; in none it is unlike each.
+        Test::Among {
+            operand,
+            members,
             negated,
-            left,
+        } => {
+            read(operand, Shown::Value);
+            for member in members {
+                read(
+                    member,
+                    match negated == claim.holds {
+                        true => Shown::Value,
+                        false => Shown::Nothing,
+                    },
+                );
+            }
+        }
+        Test::Between {
+            operand,
+            low,
+            high,
+            negated,
+        } => {
+            read(operand, Shown::Value);
+            let bound = match negated == claim.holds {
+                true => Shown::Nothing,
+                false => Shown::Value,
+            };
+            read(low, bound);
+            read(high, bound);
+        }
+        // Some row of the query compares as asked; `ALL` holds of no rows.
+        Test::Quantified {
+            quantifier,
+            operand,
             right,
             ..
         } => {
-            // Recurse into `left` for nested subqueries (rare but
-            // possible — e.g. `(SELECT ...) = ANY (SELECT ...)`).
-            collect_subquery_plans_with_lift_info(left, outer_is_negated, outer_in_or, false, out);
+            let some = match quantifier {
+                Quantifier::Any => claim.holds,
+                Quantifier::All => !claim.holds,
+            };
+            read(operand, Shown::Nothing);
             match right {
-                QuantifiedRhs::Subquery(plan, _) => {
-                    // `IN (subq)` ≡ `= ANY (subq)` — lift OK positive.
-                    // `NOT IN (subq)` ≡ `<> ALL (subq)` — no lift.
-                    // `= ANY` positive — lift OK.
-                    // `<> ALL` positive — no lift.
-                    // `ALL` quantifier with any op — no lift (empty
-                    // subquery makes ALL trivially TRUE).
-                    let kind_ok = matches!(
-                        (op, quantifier, negated),
-                        (crate::ir::scalar::ComparisonOp::Eq, Quantifier::Any, false,)
-                    );
-                    let descent_ok = !outer_is_negated && !outer_in_or && kind_ok;
-                    out.push(SubqueryLiftSite {
-                        plan,
-                        lift_eligible_descent: descent_ok,
-                    });
-                }
+                QuantifiedRhs::Subquery(plan, _) => out.push(SubquerySite {
+                    plan,
+                    held: some && a_value_shows_its_where(plan, func_catalog),
+                }),
                 QuantifiedRhs::List(items) => {
-                    for e in items {
-                        collect_subquery_plans_with_lift_info(
-                            e,
-                            outer_is_negated,
-                            outer_in_or,
-                            false,
-                            out,
-                        );
+                    for item in items {
+                        read(item, Shown::Nothing);
                     }
                 }
-                QuantifiedRhs::Array(array) => collect_subquery_plans_with_lift_info(
-                    array,
-                    outer_is_negated,
-                    outer_in_or,
-                    false,
-                    out,
-                ),
+                QuantifiedRhs::Array(array) => read(array, Shown::Nothing),
             }
         }
-        // As the comparison of a row with a scalar subquery, or the
-        // quantified comparison, it states.
-        ScalarExpr::RowCmp {
-            op,
-            quantifier,
-            negated,
-            left,
-            subquery,
-            ..
-        } => {
-            for e in left {
-                collect_subquery_plans_with_lift_info(e, outer_is_negated, outer_in_or, false, out);
-            }
-            let kind_ok = match quantifier {
-                None => matches!(op, crate::ir::scalar::ComparisonOp::Eq),
-                Some(quantifier) => matches!(
-                    (op, quantifier, negated),
-                    (crate::ir::scalar::ComparisonOp::Eq, Quantifier::Any, false)
-                ),
-            };
-            out.push(SubqueryLiftSite {
+        Test::NullSafe { .. } | Test::Strict(_) => read(claim.expr, Shown::Nothing),
+        Test::Other => match claim.expr {
+            ScalarExpr::Exists {
+                subquery, negated, ..
+            } => out.push(SubquerySite {
                 plan: subquery,
-                lift_eligible_descent: !outer_is_negated && !outer_in_or && kind_ok,
-            });
-        }
-        ScalarExpr::BinOp {
-            op, left, right, ..
-        } => {
-            if matches!(op, crate::ir::scalar::BinOpKind::And) {
-                collect_subquery_plans_with_lift_info(
-                    left,
-                    outer_is_negated,
-                    outer_in_or,
-                    false,
-                    out,
-                );
-                collect_subquery_plans_with_lift_info(
-                    right,
-                    outer_is_negated,
-                    outer_in_or,
-                    false,
-                    out,
-                );
-            } else if matches!(op, crate::ir::scalar::BinOpKind::Or) {
-                // Past an OR: any subquery below is in disjunctive
-                // outer position — not lift-eligible.
-                collect_subquery_plans_with_lift_info(left, outer_is_negated, true, false, out);
-                collect_subquery_plans_with_lift_info(right, outer_is_negated, true, false, out);
-            } else if matches!(
-                op,
-                crate::ir::scalar::BinOpKind::Cmp(crate::ir::scalar::ComparisonOp::Eq)
-            ) {
-                // Mark each side as "parent is = comparison" so a
-                // ScalarSubquery on either side becomes lift-eligible.
-                collect_subquery_plans_with_lift_info(
-                    left,
-                    outer_is_negated,
-                    outer_in_or,
-                    true,
-                    out,
-                );
-                collect_subquery_plans_with_lift_info(
-                    right,
-                    outer_is_negated,
-                    outer_in_or,
-                    true,
-                    out,
-                );
-            } else {
-                collect_subquery_plans_with_lift_info(
-                    left,
-                    outer_is_negated,
-                    outer_in_or,
-                    false,
-                    out,
-                );
-                collect_subquery_plans_with_lift_info(
-                    right,
-                    outer_is_negated,
-                    outer_in_or,
-                    false,
-                    out,
-                );
+                held: *negated != claim.holds && a_row_shows_its_where(subquery),
+            }),
+            // As the comparison of a row with a scalar subquery, or the
+            // quantified comparison, it states.
+            ScalarExpr::RowCmp {
+                op: _,
+                quantifier,
+                negated,
+                left,
+                subquery,
+                ..
+            } => {
+                for element in left {
+                    read(element, Shown::Nothing);
+                }
+                let some = match quantifier {
+                    None => true,
+                    Some(Quantifier::Any) => *negated != claim.holds,
+                    Some(Quantifier::All) => *negated == claim.holds,
+                };
+                out.push(SubquerySite {
+                    plan: subquery,
+                    held: some && a_row_shows_its_where(subquery),
+                });
             }
-        }
-        // N-ary spelling of the `And` / `Or` branches above: `AND`
-        // leaves conjunctive position intact, `OR` puts every operand
-        // in disjunctive outer position.
-        ScalarExpr::LogicalChain { op, operands, .. } => {
-            let in_or = outer_in_or || matches!(op, crate::ir::scalar::LogicalOp::Or);
-            for operand in operands {
-                collect_subquery_plans_with_lift_info(operand, outer_is_negated, in_or, false, out);
-            }
-        }
-        // A run of operators, as the last branch of the `BinOp` arm.
-        ScalarExpr::OperatorChain { operands, .. } => {
-            for operand in operands {
-                collect_subquery_plans_with_lift_info(
-                    operand,
-                    outer_is_negated,
-                    outer_in_or,
-                    false,
-                    out,
-                );
-            }
-        }
-        ScalarExpr::UnaryOp { op, arg, .. } => {
-            if matches!(op, crate::ir::scalar::UnaryOpKind::Not) {
-                collect_subquery_plans_with_lift_info(
-                    arg,
-                    !outer_is_negated,
-                    outer_in_or,
-                    false,
-                    out,
-                );
-            } else {
-                collect_subquery_plans_with_lift_info(
-                    arg,
-                    outer_is_negated,
-                    outer_in_or,
-                    false,
-                    out,
-                );
-            }
-        }
-        ScalarExpr::Cast { expr, .. } => {
-            collect_subquery_plans_with_lift_info(expr, outer_is_negated, outer_in_or, false, out)
-        }
-        ScalarExpr::Case {
-            operand,
-            branches,
-            else_,
-            ..
-        } => {
-            // CASE branches are conditional — subqueries inside
-            // don't sit in unconditional conjunctive position.
-            if let Some(op_e) = operand {
-                collect_subquery_plans_with_lift_info(op_e, outer_is_negated, true, false, out);
-            }
-            for (c, r) in branches {
-                collect_subquery_plans_with_lift_info(c, outer_is_negated, true, false, out);
-                collect_subquery_plans_with_lift_info(r, outer_is_negated, true, false, out);
-            }
-            if let Some(e) = else_ {
-                collect_subquery_plans_with_lift_info(e, outer_is_negated, true, false, out);
-            }
-        }
-        ScalarExpr::InList { expr, list, .. } => {
-            collect_subquery_plans_with_lift_info(expr, outer_is_negated, outer_in_or, false, out);
-            for e in list {
-                collect_subquery_plans_with_lift_info(e, outer_is_negated, outer_in_or, false, out);
-            }
-        }
-        ScalarExpr::Between {
-            expr, low, high, ..
-        } => {
-            collect_subquery_plans_with_lift_info(expr, outer_is_negated, outer_in_or, false, out);
-            collect_subquery_plans_with_lift_info(low, outer_is_negated, outer_in_or, false, out);
-            collect_subquery_plans_with_lift_info(high, outer_is_negated, outer_in_or, false, out);
-        }
-        ScalarExpr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            collect_subquery_plans_with_lift_info(expr, outer_is_negated, outer_in_or, false, out);
-            collect_subquery_plans_with_lift_info(
-                pattern,
-                outer_is_negated,
-                outer_in_or,
-                false,
-                out,
-            );
-            if let Some(e) = escape {
-                collect_subquery_plans_with_lift_info(e, outer_is_negated, outer_in_or, false, out);
-            }
-        }
-        ScalarExpr::Row { elements, .. } => {
-            for e in elements {
-                collect_subquery_plans_with_lift_info(e, outer_is_negated, outer_in_or, false, out);
-            }
-        }
-        ScalarExpr::FuncCall {
-            args, named_args, ..
-        } => {
-            for a in args {
-                collect_subquery_plans_with_lift_info(a, outer_is_negated, outer_in_or, false, out);
-            }
-            for (_, a) in named_args {
-                collect_subquery_plans_with_lift_info(a, outer_is_negated, outer_in_or, false, out);
-            }
-        }
-        ScalarExpr::FieldAccess { base, .. } => {
-            collect_subquery_plans_with_lift_info(base, outer_is_negated, outer_in_or, false, out)
-        }
-        ScalarExpr::Lambda { body, .. } => {
-            collect_subquery_plans_with_lift_info(body, outer_is_negated, outer_in_or, false, out)
-        }
-        ScalarExpr::Column { .. }
-        | ScalarExpr::OuterRef { .. }
-        | ScalarExpr::Lit { .. }
-        | ScalarExpr::PatternVarRef { .. }
-        | ScalarExpr::WindowFn { .. }
-        | ScalarExpr::Opaque { .. } => {}
+            // A value standing as the condition.
+            ScalarExpr::ScalarSubquery { .. } => read(claim.expr, Shown::Value),
+            ScalarExpr::Column { .. }
+            | ScalarExpr::OuterRef { .. }
+            | ScalarExpr::Lit { .. }
+            | ScalarExpr::BinOp { .. }
+            | ScalarExpr::LogicalChain { .. }
+            | ScalarExpr::OperatorChain { .. }
+            | ScalarExpr::UnaryOp { .. }
+            | ScalarExpr::FuncCall { .. }
+            | ScalarExpr::Row { .. }
+            | ScalarExpr::Case { .. }
+            | ScalarExpr::Cast { .. }
+            | ScalarExpr::InList { .. }
+            | ScalarExpr::Between { .. }
+            | ScalarExpr::Like { .. }
+            | ScalarExpr::QuantifiedCmp { .. }
+            | ScalarExpr::WindowFn { .. }
+            | ScalarExpr::FieldAccess { .. }
+            | ScalarExpr::Lambda { .. }
+            | ScalarExpr::PatternVarRef { .. }
+            | ScalarExpr::Opaque { .. } => read(claim.expr, Shown::Nothing),
+        },
     }
+}
+
+/// The conditions `plan`'s own node tests rows with, which
+/// [`walk_plan`] reads the atoms of.
+fn own_conditions(plan: &RelPlan) -> Vec<&ScalarExpr> {
+    match plan {
+        RelPlan::Filter { predicate, .. } => vec![predicate],
+        RelPlan::Aggregate { having, .. } => having.iter().collect(),
+        RelPlan::Join { on, .. } => on.iter().collect(),
+        RelPlan::Update { predicate, .. } | RelPlan::Delete { predicate, .. } => {
+            predicate.iter().collect()
+        }
+        RelPlan::Merge { on, branches, .. } => std::iter::once(on)
+            .chain(
+                branches
+                    .iter()
+                    .filter_map(|branch| branch.predicate.as_ref()),
+            )
+            .collect(),
+        RelPlan::Insert { on_conflict, .. } => on_conflict
+            .iter()
+            .flat_map(|conflict| {
+                let updated = match &conflict.action {
+                    ConflictAction::DoUpdate { where_clause, .. } => where_clause.as_ref(),
+                    ConflictAction::DoNothing | ConflictAction::MySqlDuplicateKeyUpdate { .. } => {
+                        None
+                    }
+                };
+                conflict.where_clause.as_ref().into_iter().chain(updated)
+            })
+            .collect(),
+        RelPlan::ConnectBy {
+            start_with,
+            connect,
+            ..
+        } => start_with.iter().chain(std::iter::once(connect)).collect(),
+        RelPlan::Scan { .. }
+        | RelPlan::Values { .. }
+        | RelPlan::CteRef { .. }
+        | RelPlan::ModelRef { .. }
+        | RelPlan::Project { .. }
+        | RelPlan::Window { .. }
+        | RelPlan::SetOp { .. }
+        | RelPlan::Sort { .. }
+        | RelPlan::Limit { .. }
+        | RelPlan::MultiInsert { .. }
+        | RelPlan::Explain { .. }
+        | RelPlan::CreateAsQuery { .. }
+        | RelPlan::CreateTableForm { .. }
+        | RelPlan::WithScope { .. }
+        | RelPlan::DerivedTable { .. }
+        | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
+        | RelPlan::Unnest { .. }
+        | RelPlan::Pivot { .. }
+        | RelPlan::Unpivot { .. }
+        | RelPlan::MatchRecognize { .. }
+        | RelPlan::TableSample { .. }
+        | RelPlan::InvalidInput { .. }
+        | RelPlan::ParseRecovery { .. }
+        | RelPlan::Opaque { .. } => Vec::new(),
+    }
+}
+
+/// The subqueries `plan`'s own node computes values with, outside its
+/// conditions: in a select item, a sort key, an aggregate's argument, a value
+/// a write sets. A row shows nothing of what theirs hold.
+fn computed_subqueries<'a>(
+    plan: &'a RelPlan,
+    func_catalog: &crate::ir::catalog::FunctionCatalog,
+) -> Vec<SubquerySite<'a>> {
+    #[derive(Default)]
+    struct Own<'a> {
+        exprs: Vec<&'a ScalarExpr>,
+        queries: Vec<&'a RelPlan>,
+    }
+    impl<'a> RelPlanVisitor<'a> for Own<'a> {
+        // An input: read for itself.
+        fn visit_rel_plan(&mut self, _input: &'a RelPlan) {}
+        fn visit_scalar_expr(&mut self, expr: &'a ScalarExpr) {
+            self.exprs.push(expr);
+        }
+        // `SET (a, b) = (SELECT …)`.
+        fn visit_subquery(&mut self, plan: &'a RelPlan, _correlates_with: &'a [ColumnId]) {
+            self.queries.push(plan);
+        }
+    }
+    let mut own = Own::default();
+    walk_rel_plan(&mut own, plan);
+    let conditions = own_conditions(plan);
+    let mut sites: Vec<SubquerySite<'a>> = own
+        .queries
+        .into_iter()
+        .map(|plan| SubquerySite { plan, held: false })
+        .collect();
+    for expr in own.exprs {
+        if !conditions.iter().any(|one| std::ptr::eq(*one, expr)) {
+            collect_subqueries(expr, Shown::Nothing, func_catalog, &mut sites);
+        }
+    }
+    sites
 }
 
 /// Collect every `ColumnId` AND scan-source `NodeId` (from `Scan` /
@@ -811,8 +970,12 @@ fn collect_scope_owned_identities(
         }
         RelPlan::Project { items, input, .. } => {
             for it in items {
-                if let ProjectItem::Expr(e) = it {
-                    cols.insert(e.output);
+                match it {
+                    ProjectItem::Expr(e) => {
+                        cols.insert(e.output);
+                    }
+                    // Its columns are those of the input below.
+                    ProjectItem::Star(_) => {}
                 }
             }
             collect_scope_owned_identities(input, cols, scan_nodes);
@@ -907,14 +1070,22 @@ fn collect_scope_owned_identities(
             }
             InsertSource::DefaultValues | InsertSource::FromClient => {}
         },
-        RelPlan::Update { from, .. } => {
-            if let Some(f) = from {
-                collect_scope_owned_identities(f, cols, scan_nodes);
-            }
+        RelPlan::Update {
+            from: source,
+            target_node,
+            target_read_columns,
+            ..
         }
-        RelPlan::Delete { using, .. } => {
-            if let Some(u) = using {
-                collect_scope_owned_identities(u, cols, scan_nodes);
+        | RelPlan::Delete {
+            using: source,
+            target_node,
+            target_read_columns,
+            ..
+        } => {
+            scan_nodes.insert(*target_node);
+            cols.extend(target_read_columns.iter().copied());
+            if let Some(source) = source {
+                collect_scope_owned_identities(source, cols, scan_nodes);
             }
         }
         RelPlan::Merge { source, .. } => collect_scope_owned_identities(source, cols, scan_nodes),
@@ -963,9 +1134,9 @@ fn apply_correlation_lift(result: &mut PlanPredicates, bindings: &BindingTable) 
     }
     let mut lifted: Vec<ScopedPredicateFact> = Vec::new();
     for sp in &result.scoped_predicates {
-        // Inner-position gate: the lift only carries up atoms in the
-        // inner's AND-conjunctive non-negated position.
-        if sp.predicate.is_negated || sp.predicate.or_branch_id != 0 {
+        // An atom under an `OR` need not hold. One under a `NOT` does: its
+        // operator is the negated one.
+        if sp.predicate.or_branch_id != 0 {
             continue;
         }
         // Chain-from-outermost gate: the inner scope itself must be
@@ -1056,21 +1227,6 @@ fn resolve_column_source_scan_node(
         }
     }
     None
-}
-
-// ── IN-list values ────────────────────────────────────────────────────────────
-
-/// If every item in `list` is a plain literal, return the string forms.
-/// Returns `None` if any item is non-literal.
-fn in_list_literal_values(list: &[ScalarExpr]) -> Option<Vec<String>> {
-    let mut out = Vec::with_capacity(list.len());
-    for item in list {
-        match item {
-            ScalarExpr::Lit { value, .. } => out.push(lit_to_predicate_value(value)?),
-            _ => return None,
-        }
-    }
-    Some(out)
 }
 
 // ── Null-safe function detection ─────────────────────────────────────────────
@@ -1245,37 +1401,13 @@ fn argument_nullness(
 }
 
 /// Whether `expr` is a column reference, or field steps over one.
-fn is_column_path(mut expr: &ScalarExpr) -> bool {
-    while let ScalarExpr::FieldAccess { base, .. } = expr {
-        expr = base;
-    }
-    matches!(
-        expr,
-        ScalarExpr::Column { .. } | ScalarExpr::OuterRef { .. } | ScalarExpr::PatternVarRef { .. }
-    )
-}
-
-/// The column an atom's operand reads and the field path below it: a
-/// column or outer reference, or a field access over one with no cast
-/// and no dynamic index. A cast field is another value; a dynamic index
-/// names no one field.
-fn operand_column(expr: &ScalarExpr) -> Option<(ColumnId, FieldPath)> {
+fn is_column_path(expr: &ScalarExpr) -> bool {
     match expr {
-        ScalarExpr::Column { column, .. } | ScalarExpr::OuterRef { column, .. } => {
-            Some((*column, FieldPath::empty()))
-        }
-        ScalarExpr::FieldAccess {
-            base,
-            path,
-            cast: None,
-            ..
-        } => {
-            let (column, below) = operand_column(base)?;
-            let path = below.extend(&FieldPath::from_field_steps(path));
-            (!path.has_dynamic()).then_some((column, path))
-        }
-        ScalarExpr::FieldAccess { cast: Some(_), .. }
-        | ScalarExpr::Lit { .. }
+        ScalarExpr::FieldAccess { base, .. } => is_column_path(base),
+        ScalarExpr::Column { .. }
+        | ScalarExpr::OuterRef { .. }
+        | ScalarExpr::PatternVarRef { .. } => true,
+        ScalarExpr::Lit { .. }
         | ScalarExpr::BinOp { .. }
         | ScalarExpr::LogicalChain { .. }
         | ScalarExpr::OperatorChain { .. }
@@ -1293,8 +1425,7 @@ fn operand_column(expr: &ScalarExpr) -> Option<(ColumnId, FieldPath)> {
         | ScalarExpr::RowCmp { .. }
         | ScalarExpr::WindowFn { .. }
         | ScalarExpr::Lambda { .. }
-        | ScalarExpr::PatternVarRef { .. }
-        | ScalarExpr::Opaque { .. } => None,
+        | ScalarExpr::Opaque { .. } => false,
     }
 }
 
@@ -1327,167 +1458,6 @@ fn column_path_ref(
     col_ref
 }
 
-/// The variable, or the named or numbered parameter, `expr` reads: its
-/// identity and a reference naming it as written. A named or numbered
-/// parameter is known by its text, as a comparison that holds one is; an
-/// anonymous `?` is a new value at each read.
-fn operand_variable(source: &str, expr: &ScalarExpr) -> Option<(IdentKey, ColumnRef)> {
-    let ScalarExpr::Lit { value, span } = expr else {
-        return None;
-    };
-    let (key, written) = match value {
-        Lit::Variable { name, written, .. } if written != "?" => (name.clone(), written.clone()),
-        Lit::Variable { .. } | Lit::Variant(_) => {
-            let text = span_text(source, *span);
-            if text.is_empty() || text == "?" {
-                return None;
-            }
-            (
-                IdentKey::from_normalized(text.to_string()),
-                text.to_string(),
-            )
-        }
-        Lit::Null
-        | Lit::Default
-        | Lit::Bool(_)
-        | Lit::Integer(_)
-        | Lit::Float(_)
-        | Lit::Str(_)
-        | Lit::Interval { .. }
-        | Lit::Bytes { .. }
-        | Lit::Typed { .. } => return None,
-    };
-    Some((key, ColumnRef::new(written).with_span(*span)))
-}
-
-/// The connective `expr` is: an `AND` or an `OR`, binary or n-ary; `None`
-/// for any other expression.
-fn connective_of(expr: &ScalarExpr) -> Option<crate::ir::scalar::LogicalOp> {
-    match expr {
-        ScalarExpr::BinOp { op, .. } => op.as_logical_op(),
-        ScalarExpr::LogicalChain { op, .. } => Some(*op),
-        ScalarExpr::Column { .. }
-        | ScalarExpr::OuterRef { .. }
-        | ScalarExpr::Lit { .. }
-        | ScalarExpr::OperatorChain { .. }
-        | ScalarExpr::UnaryOp { .. }
-        | ScalarExpr::FuncCall { .. }
-        | ScalarExpr::Row { .. }
-        | ScalarExpr::Case { .. }
-        | ScalarExpr::Cast { .. }
-        | ScalarExpr::InList { .. }
-        | ScalarExpr::Between { .. }
-        | ScalarExpr::Like { .. }
-        | ScalarExpr::Exists { .. }
-        | ScalarExpr::ScalarSubquery { .. }
-        | ScalarExpr::QuantifiedCmp { .. }
-        | ScalarExpr::RowCmp { .. }
-        | ScalarExpr::WindowFn { .. }
-        | ScalarExpr::FieldAccess { .. }
-        | ScalarExpr::Lambda { .. }
-        | ScalarExpr::PatternVarRef { .. }
-        | ScalarExpr::Opaque { .. } => None,
-    }
-}
-
-/// The operands of the tree of `connective` at `expr`, in order: an
-/// operand that is the same connective is read through, so `(a OR b) OR c`
-/// and `a OR b OR c` have the same three.
-fn connective_operands<'e>(
-    expr: &'e ScalarExpr,
-    connective: crate::ir::scalar::LogicalOp,
-    out: &mut Vec<&'e ScalarExpr>,
-) {
-    match expr {
-        ScalarExpr::BinOp {
-            op, left, right, ..
-        } if op.as_logical_op() == Some(connective) => {
-            connective_operands(left, connective, out);
-            connective_operands(right, connective, out);
-        }
-        ScalarExpr::LogicalChain { op, operands, .. } if *op == connective => {
-            for operand in operands {
-                connective_operands(operand, connective, out);
-            }
-        }
-        ScalarExpr::BinOp { .. }
-        | ScalarExpr::LogicalChain { .. }
-        | ScalarExpr::Column { .. }
-        | ScalarExpr::OuterRef { .. }
-        | ScalarExpr::Lit { .. }
-        | ScalarExpr::OperatorChain { .. }
-        | ScalarExpr::UnaryOp { .. }
-        | ScalarExpr::FuncCall { .. }
-        | ScalarExpr::Row { .. }
-        | ScalarExpr::Case { .. }
-        | ScalarExpr::Cast { .. }
-        | ScalarExpr::InList { .. }
-        | ScalarExpr::Between { .. }
-        | ScalarExpr::Like { .. }
-        | ScalarExpr::Exists { .. }
-        | ScalarExpr::ScalarSubquery { .. }
-        | ScalarExpr::QuantifiedCmp { .. }
-        | ScalarExpr::RowCmp { .. }
-        | ScalarExpr::WindowFn { .. }
-        | ScalarExpr::FieldAccess { .. }
-        | ScalarExpr::Lambda { .. }
-        | ScalarExpr::PatternVarRef { .. }
-        | ScalarExpr::Opaque { .. } => out.push(expr),
-    }
-}
-
-/// Where an atom sits in its predicate.
-#[derive(Clone, Copy)]
-struct AtomPlace {
-    context: PredicateContext,
-    logical_operator: Option<LogicalOperator>,
-    or_branch_id: u32,
-    disjunct: Option<OrOperand>,
-    not_isolation_id: u32,
-    scope_id: u32,
-    is_negated: bool,
-}
-
-/// An atom of the variable `key`, named by `reference`: it reads no column.
-fn variable_atom(
-    (key, reference): &(IdentKey, ColumnRef),
-    operator: PredicateOp,
-    literal_value: Option<String>,
-    in_list_values: Option<Vec<String>>,
-    place: AtomPlace,
-    span: crate::lexer::Span,
-) -> PredWithCorr {
-    PredWithCorr::new(
-        PredicateFact {
-            column_id: None,
-            field_path: FieldPath::empty(),
-            column: reference.clone(),
-            operator,
-            literal_value,
-            rhs_text: None,
-            has_temporal: false,
-            has_subquery: false,
-            subquery_column: None,
-            subquery_table: None,
-            function_calls: Vec::new(),
-            in_list_values,
-            between_bounds: None,
-            context: place.context,
-            logical_operator: place.logical_operator,
-            or_branch_id: place.or_branch_id,
-            disjunct: place.disjunct,
-            not_isolation_id: place.not_isolation_id,
-            scope_id: place.scope_id,
-            join_scope_id: 0,
-            is_negated: place.is_negated,
-            is_reflexive: false,
-            variable: Some(key.clone()),
-            span,
-        },
-        Vec::new(),
-    )
-}
-
 // ── RHS text reconstruction ───────────────────────────────────────────────────
 
 /// Reconstruct `rhs_text` from an IR RHS expression.
@@ -1510,7 +1480,7 @@ fn rhs_as_text(
         } => Some(span_text(source, *span))
             .filter(|text| !text.is_empty())
             .map(str::to_string),
-        ScalarExpr::Lit { value, .. } => lit_to_predicate_value(value),
+        ScalarExpr::Lit { value, .. } => value.atom_value(),
         ScalarExpr::Column { column, .. } => {
             let col_ref = column_id_to_ref(*column, bindings, scan_index);
             Some(if let Some(t) = &col_ref.resolved_table {
@@ -1639,27 +1609,17 @@ impl PredWithCorr {
     }
 }
 
-/// Walk a scalar expression tree and collect [`PredicateFact`]s.
+/// The atoms of the condition `expr`, one per test of a column, a field or a
+/// variable: what each states when the condition holds, read by
+/// [`Claim::parts`].
 ///
-/// - `context`: `Where` or `Having` (or `JoinCondition` for ON clauses,
-///   not called from here directly).
-/// - `scope_id`: enclosing scope depth counter (0 = main query).
+/// - `context`: `Where`, `Having` or `JoinCondition`.
+/// - `scope_id`: the scope the condition stands in.
 /// - `or_counter`: incremented for each operand of an OR entered; the
-///   `or_branch_id` each operand's atoms get.
-/// - `not_isolation_counter`: monotonically incremented each time a
-///   `NOT` is entered. Used to generate fresh `not_isolation_id`s so
-///   the constraint-detection algebra can treat each NOT subtree
-///   opaquely without polluting the OR-branch id (which the diff
-///   layer's `PredicateFact` multiset equality keys on).
-/// - `current_not_isolation`: the `not_isolation_id` of the enclosing
-///   NOT subtree; `0` outside any NOT.
-/// - `is_negated`: whether this sub-tree is inside a `NOT`.
-/// - `parent_logical_op`: `AND`/`OR` connector from the enclosing
-///   logical expression.
-/// - `branch`: the `or_branch_id` of the conjunction `expr` stands in.
-/// - `place`: where `expr` stands in the operand of the innermost `OR`
-///   around it ([`PredicateFact::disjunct`]); `None` outside every `OR`.
-pub(crate) fn extract_scalar_predicates(
+///   `or_branch_id` each operand's atoms get. An atom outside every OR has
+///   0, as those of the scope's other conditions.
+#[allow(clippy::too_many_arguments)] // what the walk reads and where the condition stands
+fn condition_atoms(
     source: &str,
     expr: &ScalarExpr,
     bindings: &BindingTable,
@@ -1668,736 +1628,328 @@ pub(crate) fn extract_scalar_predicates(
     context: PredicateContext,
     scope_id: u32,
     or_counter: &mut u32,
-    not_isolation_counter: &mut u32,
-    current_not_isolation: u32,
-    is_negated: bool,
-    parent_logical_op: Option<LogicalOperator>,
+) -> Vec<PredWithCorr> {
+    let mut reader = AtomReader {
+        source,
+        bindings,
+        scan_index,
+        func_catalog,
+        context,
+        scope_id,
+        or_counter,
+        out: Vec::new(),
+    };
+    reader.read(
+        Claim::of(expr),
+        Standing {
+            joined_by: None,
+            branch: 0,
+            disjunct: None,
+        },
+    );
+    reader.out
+}
+
+/// Where a claim stands in its condition.
+#[derive(Clone, Copy)]
+struct Standing {
+    /// The connective it is an operand of.
+    joined_by: Option<LogicalOperator>,
+    /// The `or_branch_id` of the conjunction it stands in.
     branch: u32,
-    place: Option<OrOperand>,
-    out: &mut Vec<PredWithCorr>,
-) {
-    match expr {
-        // ── AND / OR, binary or n-ary: the operands of a tree of one
-        // connective, read as one connective whatever their nesting. Under
-        // a `NOT` the connective is read through De Morgan: `NOT (a OR b)`
-        // is `NOT a AND NOT b`, `NOT (a AND b)` is `NOT a OR NOT b`. Each
-        // operand of an OR read so gets a fresh or_branch_id, so one id is
-        // one conjunction, and the conjuncts beside an OR keep theirs.
-        ScalarExpr::BinOp {
-            op:
-                crate::ir::scalar::BinOpKind::And
-                | crate::ir::scalar::BinOpKind::Or
-                | crate::ir::scalar::BinOpKind::LogicalOr,
-            span,
-            ..
-        }
-        | ScalarExpr::LogicalChain { span, .. } => {
-            let Some(connective) = connective_of(expr) else {
-                return;
-            };
-            let mut operands = Vec::new();
-            connective_operands(expr, connective, &mut operands);
-            let parent = Some(match connective {
-                crate::ir::scalar::LogicalOp::And => LogicalOperator::And,
-                crate::ir::scalar::LogicalOp::Or => LogicalOperator::Or,
-            });
-            let read_as_or = match (connective, is_negated) {
-                (crate::ir::scalar::LogicalOp::Or, false)
-                | (crate::ir::scalar::LogicalOp::And, true) => true,
-                (crate::ir::scalar::LogicalOp::Or, true)
-                | (crate::ir::scalar::LogicalOp::And, false) => false,
-            };
-            let count = u32::try_from(operands.len()).unwrap_or(u32::MAX);
-            for operand in operands {
-                let (operand_branch, operand_place, isolation) = match read_as_or {
-                    true => {
-                        *or_counter += 1;
-                        (
-                            *or_counter,
-                            Some(OrOperand {
-                                or: *span,
-                                standing: OperandStanding::Whole,
-                            }),
-                            current_not_isolation,
-                        )
-                    }
-                    // A conjunct of a negated OR is a negation of its own,
-                    // read as the inverted atom where it is one.
-                    false => (
-                        branch,
-                        place.map(|held| held.conjunct(count)),
-                        match is_negated {
-                            true => {
-                                *not_isolation_counter += 1;
-                                *not_isolation_counter
+    /// Where it stands in the operand of the innermost `OR` around it
+    /// ([`PredicateFact::disjunct`]).
+    disjunct: Option<OrOperand>,
+}
+
+struct AtomReader<'a> {
+    source: &'a str,
+    bindings: &'a BindingTable,
+    scan_index: &'a ScanIndex,
+    func_catalog: &'a crate::ir::catalog::FunctionCatalog,
+    context: PredicateContext,
+    scope_id: u32,
+    or_counter: &'a mut u32,
+    out: Vec<PredWithCorr>,
+}
+
+impl AtomReader<'_> {
+    fn read(&mut self, claim: Claim<'_>, standing: Standing) {
+        match claim.parts() {
+            Parts::Joined(op, claims) => {
+                let or = claim.expr.span();
+                let count = u32::try_from(claims.len()).unwrap_or(u32::MAX);
+                for claim in claims {
+                    let standing = match op {
+                        LogicalOp::And => Standing {
+                            joined_by: Some(LogicalOperator::And),
+                            disjunct: standing.disjunct.map(|held| held.conjunct(count)),
+                            ..standing
+                        },
+                        LogicalOp::Or => {
+                            *self.or_counter += 1;
+                            Standing {
+                                joined_by: Some(LogicalOperator::Or),
+                                branch: *self.or_counter,
+                                disjunct: Some(OrOperand {
+                                    or,
+                                    standing: OperandStanding::Whole,
+                                }),
                             }
-                            false => current_not_isolation,
-                        },
-                    ),
-                };
-                extract_scalar_predicates(
-                    source,
-                    operand,
-                    bindings,
-                    scan_index,
-                    func_catalog,
-                    context,
-                    scope_id,
-                    or_counter,
-                    not_isolation_counter,
-                    isolation,
-                    is_negated,
-                    parent,
-                    operand_branch,
-                    operand_place,
-                    out,
-                );
+                        }
+                    };
+                    self.read(claim, standing);
+                }
             }
+            Parts::One(claim) => self.test(claim, standing),
         }
+    }
 
-        // ── NOT: flip `is_negated` and open a fresh NOT-isolation
-        // subtree id for the negated atom(s). Each NOT structurally
-        // isolates its argument: even though `NOT NOT X ≡ X`
-        // cancellation-wise, each NOT is an opaque boundary so a
-        // doubly-NOTted positive atom does not get AND-combined with
-        // outer atoms (see [`no_false_positive_double_not`]). Single
-        // NOT surfaces as `is_negated: true` with a non-zero
-        // `not_isolation_id`; a subtree holding exactly one negated
-        // atom reads as the inverted atom (`NOT a='Y'` as `a<>'Y'`),
-        // so `a='X' AND NOT a='Y'` stays consistent. The bump is on
-        // `not_isolation_counter`, **not** `or_counter`: the diff
-        // layer's `PredicateFact` multiset equality keys on
-        // `or_branch_id` and must remain stable across `NOT (cmp)` ↔
-        // `inv-cmp` rewrites (gap5a semantic-equivalence pin in
-        // `test_diff_semantic_equivalence`). An atom under it stands
-        // within the operand of an OR around the NOT, not as it.
-        ScalarExpr::UnaryOp {
-            op: crate::ir::scalar::UnaryOpKind::Not,
-            arg,
-            ..
-        } => {
-            *not_isolation_counter += 1;
-            let new_isolation = *not_isolation_counter;
-            extract_scalar_predicates(
-                source,
-                arg,
-                bindings,
-                scan_index,
-                func_catalog,
-                context,
-                scope_id,
-                or_counter,
-                not_isolation_counter,
-                new_isolation,
-                !is_negated,
-                parent_logical_op,
-                branch,
-                place.map(OrOperand::within),
-                out,
-            );
-        }
-
-        // ── IS NULL / IS NOT NULL: lowered as a unary postfix op on
-        //    the column. Surface as a predicate fact carrying the
-        //    typed null-test operator.
-        ScalarExpr::UnaryOp { op, arg, span }
-            if matches!(
-                op,
-                crate::ir::scalar::UnaryOpKind::IsNull
-                    | crate::ir::scalar::UnaryOpKind::IsNotNull
-            ) =>
-        {
-            if let Some((column, field_path)) = operand_column(arg) {
-                let col_ref = column_path_ref(column, &field_path, bindings, scan_index);
-                let op_kind = match op {
-                    crate::ir::scalar::UnaryOpKind::IsNull => PredicateOp::IsNull,
-                    crate::ir::scalar::UnaryOpKind::IsNotNull => PredicateOp::IsNotNull,
-                    _ => unreachable!("guarded by matches! above"),
-                };
-                let outer_refs = if is_outer_ref_column(column, bindings) {
-                    vec![col_ref.clone()]
-                } else {
-                    vec![]
-                };
-                out.push(PredWithCorr::new(
-                    PredicateFact {
-                        column_id: Some(column),
-                        field_path,
-                        column: col_ref,
-                        operator: op_kind,
-                        literal_value: None,
-                        rhs_text: None,
-                        has_temporal: false,
-                        has_subquery: false,
-                        subquery_column: None,
-                        subquery_table: None,
-                        function_calls: Vec::new(),
-                        in_list_values: None,
-                        context,
-                        logical_operator: parent_logical_op,
-                        or_branch_id: branch,
-                        disjunct: place,
-                        not_isolation_id: current_not_isolation,
-                        scope_id,
-                        join_scope_id: 0,
-                        is_negated,
-                        is_reflexive: false,
-                        variable: None,
-                        between_bounds: None,
-                        span: *span,
-                    },
-                    outer_refs,
-                ));
-            }
-        }
-
-        // ── Comparison: column op value
-        ScalarExpr::BinOp { op, left, right, span } => {
-            // Recognise comparison operators only; non-comparison BinOps at
-            // predicate atom level (e.g. `||`, dialect-specific) don't
-            // contribute a typed `PredicateFact`.
-            let Some(op_kind) = parse_predicate_binop(*op) else {
+    /// The atoms of a claim that joins no others.
+    fn test(&mut self, claim: Claim<'_>, standing: Standing) {
+        let refer = |read: &ColumnRead<'_>| {
+            let mut named =
+                column_path_ref(read.column, &read.path, self.bindings, self.scan_index);
+            named
+                .name
+                .push_str(&read.cast.map(cast_text).unwrap_or_default());
+            named
+        };
+        let reads_a_column =
+            |expr: &ScalarExpr| expr.column_read().is_some_and(|read| read.cast.is_none());
+        let atom = claim.atom(Some(self.source), &refer);
+        let span = claim.expr.span();
+        let test = match claim.expr.condition() {
+            Condition::Test(test) => test,
+            Condition::Truth { .. } => {
+                if let Some(atom) = atom {
+                    self.push(atom, standing, None);
+                }
                 return;
-            };
-            // A variable compared with itself: an atom of the variable,
-            // keyed by its identity apart from every column.
-            if let (
-                ScalarExpr::Lit {
-                    value: Lit::Variable { name, written, .. },
-                    span: name_span,
-                },
-                ScalarExpr::Lit {
-                    value: Lit::Variable { name: other, .. },
-                    ..
-                },
-                PredicateOp::Compare(_),
-            ) = (left.as_ref(), right.as_ref(), op_kind)
-            {
-                if name == other {
-                    out.push(PredWithCorr::new(
-                        PredicateFact {
-                            column_id: None,
-                            column: ColumnRef::new(written.clone()).with_span(*name_span),
-                            operator: op_kind,
-                            literal_value: None,
-                            rhs_text: rhs_as_text(source, right, bindings, scan_index),
-                            has_temporal: false,
-                            has_subquery: false,
-                            subquery_column: None,
-                            subquery_table: None,
-                            function_calls: Vec::new(),
-                            in_list_values: None,
-                            between_bounds: None,
-                            context,
-                            logical_operator: parent_logical_op,
-                            or_branch_id: branch,
-                            disjunct: place,
-                            not_isolation_id: current_not_isolation,
-                            scope_id,
-                            join_scope_id: 0,
-                            is_negated,
-                            is_reflexive: true,
-                            variable: Some(name.clone()),
-                            field_path: FieldPath::empty(),
-                            span: *span,
-                        },
-                        Vec::new(),
-                    ));
-                }
             }
-            // A variable or a parameter compared with a literal: an atom
-            // of it, one value wherever it is read.
-            if let (Some(variable), ScalarExpr::Lit { value, .. }, PredicateOp::Compare(_)) =
-                (operand_variable(source, left), right.as_ref(), op_kind)
-            {
-                if let Some(literal_value) = lit_to_predicate_value(value) {
-                    let place = AtomPlace {
-                        context,
-                        logical_operator: parent_logical_op,
-                        or_branch_id: branch,
-                        disjunct: place,
-                        not_isolation_id: current_not_isolation,
-                        scope_id,
-                        is_negated,
-                    };
-                    out.push(variable_atom(
-                        &variable,
-                        op_kind,
-                        Some(literal_value),
-                        None,
-                        place,
-                        *span,
-                    ));
-                }
+            Condition::Joined(..) | Condition::Odd(_) | Condition::Not(_) | Condition::Same(_) => {
+                return
             }
-            if let Some((column, field_path)) = operand_column(left) {
-                let col_ref = column_path_ref(column, &field_path, bindings, scan_index);
-                let literal_value = match right.as_ref() {
-                    ScalarExpr::Lit { value, .. } => lit_to_predicate_value(value),
-                    _ => None,
+        };
+        let about = |operand: &ScalarExpr, operator: PredicateOp| {
+            Subject::of(operand, Some(self.source))
+                .map(|subject| subject.atom(operator, span, &refer))
+        };
+        let signed = |operator: PredicateOp| match claim.holds {
+            true => operator,
+            false => operator.negated(),
+        };
+        match test {
+            Test::Compare { left, right, .. } | Test::NullSafe { left, right, .. } => {
+                let compared = match test {
+                    Test::Compare { op, .. } => Some(op),
+                    Test::NullSafe { .. }
+                    | Test::Null { .. }
+                    | Test::Among { .. }
+                    | Test::Between { .. }
+                    | Test::Quantified { .. }
+                    | Test::Strict(_)
+                    | Test::Other => None,
                 };
-                // Reflexive `x = x`: RHS is the same column and path as the
-                // LHS. Recorded as a typed flag because the RHS identity
-                // is not otherwise preserved on the emitted fact.
-                let is_reflexive = matches!(op_kind, PredicateOp::Compare(_))
-                    && operand_column(right).is_some_and(|(rc, rp)| rc == column && rp == field_path);
-                // A named or numbered parameter is one value wherever the
-                // statement reads it; an anonymous `?` a new one each time.
-                let compared_variant = match right.as_ref() {
-                    ScalarExpr::Lit {
-                        value: Lit::Variant(_) | Lit::Variable { .. },
-                        span,
-                    } => matches!(op_kind, PredicateOp::Compare(_)).then_some(*span),
-                    ScalarExpr::Lit { .. }
-                    | ScalarExpr::Column { .. }
-                    | ScalarExpr::OuterRef { .. }
-                    | ScalarExpr::BinOp { .. }
-                    | ScalarExpr::LogicalChain { .. }
-                    | ScalarExpr::OperatorChain { .. }
-                    | ScalarExpr::UnaryOp { .. }
-                    | ScalarExpr::FuncCall { .. }
-                    | ScalarExpr::Row { .. }
-                    | ScalarExpr::Case { .. }
-                    | ScalarExpr::Cast { .. }
-                    | ScalarExpr::InList { .. }
-                    | ScalarExpr::Between { .. }
-                    | ScalarExpr::Like { .. }
-                    | ScalarExpr::Exists { .. }
-                    | ScalarExpr::ScalarSubquery { .. }
-                    | ScalarExpr::QuantifiedCmp { .. }
-                    | ScalarExpr::RowCmp { .. }
-                    | ScalarExpr::WindowFn { .. }
-                    | ScalarExpr::FieldAccess { .. }
-                    | ScalarExpr::Lambda { .. }
-                    | ScalarExpr::PatternVarRef { .. }
-                    | ScalarExpr::Opaque { .. } => None,
-                };
-                let parameter = compared_variant
-                    .map(|span| span_text(source, span))
-                    .filter(|text| !text.is_empty() && *text != "?")
-                    .map(str::to_string);
-                let rhs_text = rhs_as_text(source, right, bindings, scan_index);
-                let has_temporal = scalar_has_temporal(right, func_catalog);
-                let has_subquery = scalar_has_subquery(right);
-                let mut function_calls = Vec::new();
-                collect_function_calls(source, left, &mut function_calls);
-                collect_function_calls(source, right, &mut function_calls);
-                let outer_refs = if is_outer_ref_column(column, bindings) {
-                    vec![col_ref.clone()]
+                // The operand the atom compares its column with.
+                let on_left = Subject::of(left, Some(self.source)).is_some()
+                    && written_constant(left, Some(self.source)).is_none();
+                let (operand, other) = if on_left {
+                    (left, right)
                 } else {
-                    vec![]
+                    (right, left)
                 };
-                out.push(PredWithCorr::new(
-                    PredicateFact {
-                        column_id: Some(column),
-                        field_path,
-                        column: col_ref,
-                        operator: op_kind,
-                        literal_value,
-                        rhs_text,
-                        has_temporal,
-                        has_subquery,
-                        subquery_column: None,
-                        subquery_table: None,
-                        function_calls,
-                        in_list_values: None,
-                        between_bounds: None,
-                        context,
-                        logical_operator: parent_logical_op,
-                        or_branch_id: branch,
-                        disjunct: place,
-                        not_isolation_id: current_not_isolation,
-                        scope_id,
-                        join_scope_id: 0,
-                        is_negated,
-                        is_reflexive,
-                        variable: None,
-                        span: *span,
-                    },
-                    outer_refs,
-                )
-                .comparing(parameter));
-            }
-            // Only left-is-column is handled; the mirrored
-            // (literal op column) form is skipped.
-        }
-
-        // Pattern match: a LIKE predicate does not contribute a
-        // typed comparison `PredicateFact`.
-        ScalarExpr::Like { .. } => {}
-
-        // ── IN / NOT IN list
-        ScalarExpr::InList { expr, list, negated, span } => {
-            if let Some((column, field_path)) = operand_column(expr) {
-                let col_ref = column_path_ref(column, &field_path, bindings, scan_index);
-                let in_list_values = in_list_literal_values(list);
-                let operator = if *negated { PredicateOp::NotIn } else { PredicateOp::In };
-                let has_subquery = false;
-                let has_temporal = list.iter().any(|e| scalar_has_temporal(e, func_catalog));
-                let mut function_calls = Vec::new();
-                for v in list {
-                    collect_function_calls(source, v, &mut function_calls);
+                let atom = atom.or_else(|| {
+                    // A comparison with no constant: with another column, a
+                    // parameter or a value computed at run time.
+                    let op = compared.filter(|_| {
+                        reads_a_column(operand) && (on_left || self.parameter(other).is_some())
+                    })?;
+                    let op = if on_left { op } else { op.swapped() };
+                    about(operand, signed(PredicateOp::Compare(op)))
+                });
+                let is_reflexive = atom.as_ref().is_some_and(|atom| atom.is_reflexive);
+                if let Some(mut atom) = atom {
+                    if atom.variable.is_none() || atom.is_reflexive {
+                        atom.rhs_text =
+                            rhs_as_text(self.source, other, self.bindings, self.scan_index);
+                    }
+                    if atom.variable.is_none() {
+                        atom.has_temporal = scalar_has_temporal(other, self.func_catalog);
+                        atom.has_subquery = scalar_has_subquery(other);
+                        collect_function_calls(self.source, operand, &mut atom.function_calls);
+                        collect_function_calls(self.source, other, &mut atom.function_calls);
+                    }
+                    let parameter = compared
+                        .filter(|_| atom.variable.is_none())
+                        .and_then(|_| self.parameter(other));
+                    self.push(atom, standing, parameter);
                 }
-                let outer_refs = if is_outer_ref_column(column, bindings) {
-                    vec![col_ref.clone()]
-                } else {
-                    vec![]
-                };
-                out.push(PredWithCorr::new(
-                    PredicateFact {
-                        column_id: Some(column),
-                        field_path,
-                        column: col_ref,
-                        operator,
-                        literal_value: None,
-                        rhs_text: None,
-                        has_temporal,
-                        has_subquery,
-                        subquery_column: None,
-                        subquery_table: None,
-                        function_calls,
-                        in_list_values,
-                        context,
-                        logical_operator: parent_logical_op,
-                        or_branch_id: branch,
-                        disjunct: place,
-                        not_isolation_id: current_not_isolation,
-                        scope_id,
-                        // `is_negated` is the outer-NOT context, not the
-                        // AST's own `NOT IN` flag — the latter is already
-                        // encoded in `operator: PredicateOp::NotIn`.
-                        // Using `*negated` here would double-negate
-                        // `col NOT IN (...)` (op=NotIn AND is_negated=true),
-                        // which reads as `IN` and produces spurious
-                        // contradictions when two `NOT IN` clauses on the
-                        // same column have disjoint value sets.
-                        is_negated,
-                        is_reflexive: false,
-                        variable: None,
-                        between_bounds: None,
-                        join_scope_id: 0,
-                        span: *span,
-                    },
-                    outer_refs,
-                ));
-            } else if let (Some(variable), Some(values)) =
-                (operand_variable(source, expr), in_list_literal_values(list))
-            {
-                let place = AtomPlace {
-                    context,
-                    logical_operator: parent_logical_op,
-                    or_branch_id: branch,
-                    disjunct: place,
-                    not_isolation_id: current_not_isolation,
-                    scope_id,
-                    is_negated,
-                };
-                let operator = if *negated { PredicateOp::NotIn } else { PredicateOp::In };
-                out.push(variable_atom(&variable, operator, None, Some(values), place, *span));
-            }
-        }
-
-        // ── BETWEEN / NOT BETWEEN
-        //
-        // Positive BETWEEN is the AND-conjunction `col >= low AND col <= high`.
-        // When both bounds are literal we decompose into two `PredicateFact`s
-        // sharing the BETWEEN span so within-scope analyses (Q-PRED-CONTRA /
-        // REDUNDANT / TAUTOLOGY) can compose the decomposed bounds with
-        // sibling `>=` / `>` / `<=` / `<` atoms. An opaque `BETWEEN`
-        // atom carries no comparable bound, so emitting that form would
-        // make sibling-comparison rules skip the BETWEEN bound entirely.
-        //
-        // `NOT BETWEEN` is OR-disjunctive (`< low OR > high`) and stays
-        // emitted as a single opaque `NOT BETWEEN` fact for this pass;
-        // OR-branching atom emission requires `or_counter` plumbing the
-        // BETWEEN arm doesn't currently set up. Non-literal bounds also
-        // fall back to the opaque form.
-        ScalarExpr::Between { expr, low, high, negated, span } => {
-            // `low <= x AND x <= high`: the two atoms a BETWEEN is read as are
-            // the operand's two conjuncts where it is an OR's operand whole.
-            let interval = place.map(|held| held.conjunct(2));
-            if let Some((column, field_path)) = operand_column(expr) {
-                let col_ref = column_path_ref(column, &field_path, bindings, scan_index);
-                let has_temporal = scalar_has_temporal(low, func_catalog)
-                    || scalar_has_temporal(high, func_catalog);
-                let mut function_calls = Vec::new();
-                collect_function_calls(source, low, &mut function_calls);
-                collect_function_calls(source, high, &mut function_calls);
-                let outer_refs = if is_outer_ref_column(column, bindings) {
-                    vec![col_ref.clone()]
-                } else {
-                    vec![]
-                };
-                let low_lit = match low.as_ref() {
-                    ScalarExpr::Lit { value, .. } => lit_to_predicate_value(value),
-                    _ => None,
-                };
-                let high_lit = match high.as_ref() {
-                    ScalarExpr::Lit { value, .. } => lit_to_predicate_value(value),
-                    _ => None,
-                };
-                // Closed interval bounds, when both ends are literals —
-                // consumed by the BETWEEN/NOT-BETWEEN complement tautology
-                // pattern. Computed before the decomposition branch moves
-                // `low_lit` / `high_lit` into the Compare atoms.
-                let between_bounds = match (&low_lit, &high_lit) {
-                    (Some(l), Some(h)) => Some(crate::context::node_metadata::BetweenBounds {
-                        low: l.clone(),
-                        high: h.clone(),
-                    }),
-                    _ => None,
-                };
-                if !*negated && low_lit.is_some() && high_lit.is_some() {
-                    // Lower bound atom: col >= low
-                    out.push(PredWithCorr::new(
-                        PredicateFact {
-                            column_id: Some(column),
-                            field_path: field_path.clone(),
-                            column: col_ref.clone(),
-                            operator: PredicateOp::Compare(
-                                crate::ir::scalar::ComparisonOp::GtEq,
-                            ),
-                            literal_value: low_lit,
-                            rhs_text: None,
-                            has_temporal,
-                            has_subquery: false,
-                            subquery_column: None,
-                            subquery_table: None,
-                            function_calls: function_calls.clone(),
-                            in_list_values: None,
-                            context,
-                            logical_operator: parent_logical_op,
-                            or_branch_id: branch,
-                            disjunct: interval,
-                            not_isolation_id: current_not_isolation,
-                            scope_id,
-                            join_scope_id: 0,
-                            is_negated: false,
-                            is_reflexive: false,
-                            variable: None,
-                            between_bounds: None,
-                            span: *span,
-                        },
-                        outer_refs.clone(),
-                    ));
-                    // Upper bound atom: col <= high
-                    out.push(PredWithCorr::new(
-                        PredicateFact {
-                            column_id: Some(column),
-                            field_path,
-                            column: col_ref,
-                            operator: PredicateOp::Compare(
-                                crate::ir::scalar::ComparisonOp::LtEq,
-                            ),
-                            literal_value: high_lit,
-                            rhs_text: None,
-                            has_temporal,
-                            has_subquery: false,
-                            subquery_column: None,
-                            subquery_table: None,
-                            function_calls,
-                            in_list_values: None,
-                            context,
-                            logical_operator: parent_logical_op,
-                            or_branch_id: branch,
-                            disjunct: interval,
-                            not_isolation_id: current_not_isolation,
-                            scope_id,
-                            join_scope_id: 0,
-                            is_negated: false,
-                            is_reflexive: false,
-                            variable: None,
-                            between_bounds: None,
-                            span: *span,
-                        },
-                        outer_refs,
-                    ));
-                } else {
-                    let operator = if *negated {
-                        PredicateOp::NotBetween
-                    } else {
-                        PredicateOp::Between
-                    };
-                    out.push(PredWithCorr::new(
-                        PredicateFact {
-                            column_id: Some(column),
-                            field_path,
-                            column: col_ref,
-                            operator,
-                            literal_value: None,
-                            rhs_text: None,
-                            has_temporal,
-                            has_subquery: false,
-                            subquery_column: None,
-                            subquery_table: None,
-                            function_calls,
-                            in_list_values: None,
-                            between_bounds,
-                            context,
-                            logical_operator: parent_logical_op,
-                            or_branch_id: branch,
-                            disjunct: place,
-                            not_isolation_id: current_not_isolation,
-                            scope_id,
-                            join_scope_id: 0,
-                            is_negated: *negated,
-                            is_reflexive: false,
-                            variable: None,
-                            span: *span,
-                        },
-                        outer_refs,
-                    ));
-                }
-            } else if let Some(variable) = operand_variable(source, expr).filter(|_| !*negated) {
-                // `low <= v AND v <= high`, where both bounds are literals.
-                let bound = |bound: &ScalarExpr| {
-                    let ScalarExpr::Lit { value, .. } = bound else {
-                        return None;
-                    };
-                    lit_to_predicate_value(value)
-                };
-                if let (Some(low), Some(high)) = (bound(low), bound(high)) {
-                    let place = AtomPlace {
-                        context,
-                        logical_operator: parent_logical_op,
-                        or_branch_id: branch,
-                        disjunct: interval,
-                        not_isolation_id: current_not_isolation,
-                        scope_id,
-                        is_negated,
-                    };
-                    for (comparison, value) in [
-                        (crate::ir::scalar::ComparisonOp::GtEq, low),
-                        (crate::ir::scalar::ComparisonOp::LtEq, high),
-                    ] {
-                        out.push(variable_atom(
-                            &variable,
-                            PredicateOp::Compare(comparison),
-                            Some(value),
-                            None,
-                            place,
-                            *span,
-                        ));
+                // `a = b` keeps no row where `b` is NULL either.
+                if compared.is_some() && !is_reflexive && reads_a_column(other) {
+                    if let Some(atom) = about(other, PredicateOp::Strict) {
+                        self.push(atom, standing, None);
                     }
                 }
             }
-        }
-
-        // ── [NOT] IN (subquery) / QuantifiedCmp
-        ScalarExpr::QuantifiedCmp {
-            op,
-            left,
-            right,
-            span,
-            quantifier,
-            negated,
-        } => {
-            use crate::ir::scalar::ComparisonOp;
-            if let ScalarExpr::Column { column, .. } | ScalarExpr::OuterRef { column, .. } =
-                left.as_ref()
-            {
-                let col_ref = predicate_column_ref(*column, bindings, scan_index);
-                // Compose the typed predicate-op variant from `(op, quantifier,
-                // effective_negated)`. `(Eq, Any)` and `(NotEq, All)` normalize
-                // to [`PredicateOp::In`] / [`PredicateOp::NotIn`] under the
-                // semantic equivalences `col = ANY(s) ≡ col IN s` and
-                // `col <> ALL(s) ≡ col NOT IN s`. Outer-NOT-wrap propagation
-                // lives in `is_negated`, the node's own `negated` field
-                // carries the surface `NOT IN` lift, and their XOR is the
-                // effective negation.
-                let effective_negated = is_negated ^ *negated;
-                let predicate_quantifier = match quantifier {
+            Test::Null { .. } | Test::Other => {
+                if let Some(atom) = atom {
+                    self.push(atom, standing, None);
+                }
+            }
+            Test::Among {
+                operand,
+                members,
+                negated,
+            } => {
+                let operator = match negated {
+                    false => PredicateOp::In,
+                    true => PredicateOp::NotIn,
+                };
+                let atom = atom.or_else(|| {
+                    reads_a_column(operand).then(|| about(operand, signed(operator)))?
+                });
+                if let Some(mut atom) = atom {
+                    if atom.variable.is_none() {
+                        atom.has_temporal = members
+                            .iter()
+                            .any(|e| scalar_has_temporal(e, self.func_catalog));
+                        for member in members {
+                            collect_function_calls(self.source, member, &mut atom.function_calls);
+                        }
+                    }
+                    self.push(atom, standing, None);
+                }
+            }
+            // An interval with constant bounds is read as the two
+            // comparisons it states, so the bounds compose with those of
+            // other comparisons of the column.
+            Test::Between {
+                operand,
+                low,
+                high,
+                negated,
+            } => {
+                let operator = match negated {
+                    false => PredicateOp::Between,
+                    true => PredicateOp::NotBetween,
+                };
+                let atom = atom.or_else(|| {
+                    reads_a_column(operand).then(|| about(operand, signed(operator)))?
+                });
+                let Some(mut atom) = atom else {
+                    return;
+                };
+                if atom.variable.is_none() {
+                    atom.has_temporal = scalar_has_temporal(low, self.func_catalog)
+                        || scalar_has_temporal(high, self.func_catalog);
+                    collect_function_calls(self.source, low, &mut atom.function_calls);
+                    collect_function_calls(self.source, high, &mut atom.function_calls);
+                }
+                match atom.between_bounds.take() {
+                    Some(bounds) if atom.operator == PredicateOp::Between => {
+                        let interval = Standing {
+                            disjunct: standing.disjunct.map(|held| held.conjunct(2)),
+                            ..standing
+                        };
+                        for (op, bound) in [
+                            (ComparisonOp::GtEq, bounds.low),
+                            (ComparisonOp::LtEq, bounds.high),
+                        ] {
+                            let bound = PredicateFact {
+                                operator: PredicateOp::Compare(op),
+                                literal_value: Some(bound),
+                                ..atom.clone()
+                            };
+                            self.push(bound, interval, None);
+                        }
+                    }
+                    bounds => {
+                        atom.between_bounds = bounds;
+                        self.push(atom, standing, None);
+                    }
+                }
+            }
+            Test::Quantified {
+                op,
+                quantifier,
+                operand,
+                right,
+            } => {
+                let quantifier = match quantifier {
                     Quantifier::Any => PredicateQuantifier::Any,
                     Quantifier::All => PredicateQuantifier::All,
                 };
-                // Which elements an array holds is not known: it is no list.
-                let listed = !matches!(right, QuantifiedRhs::Array(_));
-                let operator = match (op, quantifier) {
-                    (ComparisonOp::Eq, Quantifier::Any) if listed => {
-                        if effective_negated {
-                            PredicateOp::NotIn
-                        } else {
-                            PredicateOp::In
-                        }
-                    }
-                    (ComparisonOp::NotEq, Quantifier::All) if listed => {
-                        if effective_negated {
-                            PredicateOp::In
-                        } else {
-                            PredicateOp::NotIn
-                        }
-                    }
-                    _ => PredicateOp::Quantified {
-                        op: *op,
-                        quantifier: predicate_quantifier,
-                    },
+                if !reads_a_column(operand) {
+                    return;
+                }
+                let operator = signed(PredicateOp::Quantified { op, quantifier });
+                let queried = match right {
+                    QuantifiedRhs::Subquery(plan, _) => Some(plan),
+                    // Which elements it holds is not known: it is no list.
+                    QuantifiedRhs::List(_) | QuantifiedRhs::Array(_) => None,
                 };
-                let has_subquery = matches!(right, QuantifiedRhs::Subquery(..));
-                let (subquery_column, subquery_table) = match right {
-                    QuantifiedRhs::Subquery(plan, _) => {
-                        subquery_column_and_table_from_plan(plan, bindings)
+                let operator = match (operator, queried) {
+                    (
+                        PredicateOp::Quantified {
+                            op: ComparisonOp::Eq,
+                            quantifier: PredicateQuantifier::Any,
+                        },
+                        Some(_),
+                    ) => PredicateOp::In,
+                    (
+                        PredicateOp::Quantified {
+                            op: ComparisonOp::NotEq,
+                            quantifier: PredicateQuantifier::All,
+                        },
+                        Some(_),
+                    ) => PredicateOp::NotIn,
+                    (operator, _) => operator,
+                };
+                if let Some(mut atom) = about(operand, operator) {
+                    if let Some(plan) = queried {
+                        atom.has_subquery = true;
+                        (atom.subquery_column, atom.subquery_table) =
+                            subquery_column_and_table_from_plan(plan, self.bindings);
                     }
-                    QuantifiedRhs::List(_) | QuantifiedRhs::Array(_) => (None, None),
-                };
-                let outer_refs = if is_outer_ref_column(*column, bindings) {
-                    vec![col_ref.clone()]
-                } else {
-                    vec![]
-                };
-                out.push(PredWithCorr::new(
-                    PredicateFact {
-                        column_id: Some(*column),
-                        column: col_ref,
-                        operator,
-                        literal_value: None,
-                        rhs_text: None,
-                        has_temporal: false,
-                        has_subquery,
-                        subquery_column,
-                        subquery_table,
-                        function_calls: Vec::new(),
-                        in_list_values: None,
-                        context,
-                        logical_operator: parent_logical_op,
-                        or_branch_id: branch,
-                        disjunct: place,
-                        not_isolation_id: current_not_isolation,
-                        scope_id,
-                        join_scope_id: 0,
-                        is_negated: effective_negated,
-                        is_reflexive: false,
-                        variable: None,
-                        field_path: FieldPath::empty(),
-                        between_bounds: None,
-                        span: *span,
-                    },
-                    outer_refs,
-                ));
+                    self.push(atom, standing, None);
+                }
+            }
+            Test::Strict(operand) => {
+                if reads_a_column(operand) {
+                    if let Some(atom) = about(operand, PredicateOp::Strict) {
+                        self.push(atom, standing, None);
+                    }
+                }
             }
         }
+    }
 
-        // ── Leaf / non-predicate scalars — do not emit PredicateFact
-        ScalarExpr::Column { .. }
-        | ScalarExpr::OuterRef { .. }
-        | ScalarExpr::Lit { .. }
-        | ScalarExpr::Cast { .. }
-        | ScalarExpr::Case { .. }
-        | ScalarExpr::Row { .. }
-        | ScalarExpr::FuncCall { .. }
-        | ScalarExpr::WindowFn { .. }
-        | ScalarExpr::FieldAccess { .. }
-        | ScalarExpr::Lambda { .. }
-        | ScalarExpr::PatternVarRef { .. }
-        | ScalarExpr::Exists { .. }
-        | ScalarExpr::ScalarSubquery { .. }
-        // A row compared with a subquery names no one column.
-        | ScalarExpr::RowCmp { .. }
-        // Non-NOT unary operators (e.g. unary minus): no predicate.
-        | ScalarExpr::UnaryOp { .. }
-        // A run of arithmetic compares nothing, as a non-comparison
-        // `BinOp` above.
-        | ScalarExpr::OperatorChain { .. }
-        | ScalarExpr::Opaque { .. } => {}
+    /// The named or numbered parameter `expr` is, as written: one value
+    /// wherever the statement reads it. An anonymous `?` is a new one each
+    /// time.
+    fn parameter(&self, expr: &ScalarExpr) -> Option<String> {
+        operand_variable(self.source, expr)?;
+        Some(span_text(self.source, expr.span()).to_string()).filter(|text| !text.is_empty())
+    }
+
+    fn push(&mut self, atom: PredicateFact, standing: Standing, parameter: Option<String>) {
+        let outer_refs = match atom.column_id {
+            Some(column) if is_outer_ref_column(column, self.bindings) => {
+                vec![atom.column.clone()]
+            }
+            Some(_) | None => Vec::new(),
+        };
+        let fact = PredicateFact {
+            context: self.context,
+            logical_operator: standing.joined_by,
+            or_branch_id: standing.branch,
+            disjunct: standing.disjunct,
+            scope_id: self.scope_id,
+            ..atom
+        };
+        self.out
+            .push(PredWithCorr::new(fact, outer_refs).comparing(parameter));
     }
 }
 
@@ -2466,7 +2018,7 @@ pub struct PlanPredicates {
     /// subquery in `=` comparison position, AND each intermediate
     /// subquery sat in outer AND-conjunctive non-negated position.
     /// The outermost scope is always `true` (no descent).
-    /// Populated by `walk_subquery_predicates_in_expr` / `walk_plan`
+    /// Populated by `walk_subqueries` / `walk_plan`
     /// and consumed by the lift post-pass.
     pub(crate) scope_lift_eligibility: std::collections::BTreeMap<u32, bool>,
     /// The named or numbered parameter each comparison compares its
@@ -2503,7 +2055,6 @@ pub fn extract_predicates_from_plan(
     };
     let main_scope = vec![ScopeDescriptor::new(ScopeKind::MainQuery, 0)];
     let mut or_counter = 0u32;
-    let mut not_isolation_counter = 0u32;
     let mut scope_id_gen = 1u32;
     let mut join_scope_counter = 0u32;
 
@@ -2527,7 +2078,6 @@ pub fn extract_predicates_from_plan(
         0, // scope_id
         0, // parent_scope_id
         &mut or_counter,
-        &mut not_isolation_counter,
         &mut scope_id_gen,
         &mut join_scope_counter,
         &mut result,
@@ -2606,7 +2156,6 @@ fn hold_named_parameters(result: &mut PlanPredicates) {
 /// - `scope_id`: scope identifier for the current level.
 /// - `parent_scope_id`: parent's scope identifier.
 /// - `or_counter`: shared OR-branch counter (reset per-scope).
-/// - `not_isolation_counter`: shared monotonic NOT-subtree id counter.
 /// - `scope_id_gen`: monotonic scope-id generator.
 /// - `join_scope_counter`: monotonic counter incremented at each JOIN
 ///   node; predicates extracted from a JOIN's ON clause are stamped
@@ -2623,11 +2172,22 @@ fn walk_plan(
     scope_id: u32,
     parent_scope_id: u32,
     or_counter: &mut u32,
-    not_isolation_counter: &mut u32,
     scope_id_gen: &mut u32,
     join_scope_counter: &mut u32,
     result: &mut PlanPredicates,
 ) {
+    walk_subqueries(
+        source,
+        computed_subqueries(plan, func_catalog),
+        bindings,
+        scan_index,
+        func_catalog,
+        scope_path,
+        scope_id,
+        scope_id_gen,
+        join_scope_counter,
+        result,
+    );
     match plan {
         // ── WHERE / HAVING / QUALIFY Filter ───────────────────────────────────
         RelPlan::Filter {
@@ -2636,66 +2196,53 @@ fn walk_plan(
             kind,
             ..
         } => {
-            use crate::ir::plan::FilterKind;
-            // QUALIFY predicates are not `where_predicates`;
-            // they're emitted on `has_qualify`. Skip extraction for QUALIFY.
-            // A HAVING that reads a select alias sits here, above the
-            // projection, and is read as an aggregate's own HAVING is:
-            // with its own OR-branch numbering.
-            let read = match kind {
-                FilterKind::Where => Some((PredicateContext::Where, *or_counter)),
-                FilterKind::Having => Some((PredicateContext::Having, 0)),
-                FilterKind::Qualify => None,
+            let context = match kind {
+                FilterKind::Where => PredicateContext::Where,
+                // Each keeps rows of the block after its WHERE did.
+                FilterKind::Having | FilterKind::Qualify => PredicateContext::Having,
             };
-            if let Some((context, mut local_or)) = read {
-                let mut local_preds: Vec<PredWithCorr> = Vec::new();
-                let top = local_or;
-                extract_scalar_predicates(
-                    source,
-                    predicate,
-                    bindings,
-                    scan_index,
-                    func_catalog,
-                    context,
-                    scope_id,
-                    &mut local_or,
-                    not_isolation_counter,
-                    0,
-                    false,
-                    None,
-                    top,
-                    None,
-                    &mut local_preds,
-                );
-                let facts = local_preds.iter().map(|p| p.fact.clone());
-                if matches!(kind, FilterKind::Where) {
-                    *or_counter = local_or;
-                    // `where_predicates` only collects from the immediate scope (scope_id == 0
-                    // means main query or CTE body being merged into the outer list).
-                    result.where_predicates.extend(facts);
-                } else {
-                    result.having_predicates.extend(facts);
-                }
-                result.scoped_predicates.extend(wrap_in_scope(
-                    &mut result.compared_parameters,
-                    &local_preds,
-                    scope_path.to_vec(),
-                    scope_id,
-                    parent_scope_id,
-                ));
-                walk_subquery_predicates_in_expr(
-                    source,
-                    predicate,
-                    bindings,
-                    scan_index,
-                    func_catalog,
-                    scope_path,
-                    scope_id,
-                    scope_id_gen,
-                    join_scope_counter,
-                    result,
-                );
+            let local_preds = condition_atoms(
+                source,
+                predicate,
+                bindings,
+                scan_index,
+                func_catalog,
+                context,
+                scope_id,
+                or_counter,
+            );
+            let facts = local_preds.iter().map(|p| p.fact.clone());
+            match kind {
+                // `where_predicates` only collects from the immediate scope (scope_id == 0
+                // means main query or CTE body being merged into the outer list).
+                FilterKind::Where => result.where_predicates.extend(facts),
+                // A HAVING that reads a select alias sits here, above the
+                // projection.
+                FilterKind::Having => result.having_predicates.extend(facts),
+                FilterKind::Qualify => {}
             }
+            record_atoms(
+                input,
+                local_preds,
+                bindings,
+                scope_path,
+                scope_id,
+                parent_scope_id,
+                scope_id_gen,
+                result,
+            );
+            walk_subqueries(
+                source,
+                subqueries_of(predicate, Shown::Truth(true), func_catalog),
+                bindings,
+                scan_index,
+                func_catalog,
+                scope_path,
+                scope_id,
+                scope_id_gen,
+                join_scope_counter,
+                result,
+            );
             walk_plan(
                 source,
                 input,
@@ -2706,7 +2253,6 @@ fn walk_plan(
                 scope_id,
                 parent_scope_id,
                 or_counter,
-                not_isolation_counter,
                 scope_id_gen,
                 join_scope_counter,
                 result,
@@ -2716,9 +2262,7 @@ fn walk_plan(
         // ── HAVING (inside Aggregate) ─────────────────────────────────────
         RelPlan::Aggregate { input, having, .. } => {
             if let Some(having_expr) = having {
-                let mut local_preds: Vec<PredWithCorr> = Vec::new();
-                let mut local_or = 0u32;
-                extract_scalar_predicates(
+                let local_preds = condition_atoms(
                     source,
                     having_expr,
                     bindings,
@@ -2726,29 +2270,25 @@ fn walk_plan(
                     func_catalog,
                     PredicateContext::Having,
                     scope_id,
-                    &mut local_or,
-                    not_isolation_counter,
-                    0,
-                    false,
-                    None,
-                    0,
-                    None,
-                    &mut local_preds,
+                    or_counter,
                 );
 
                 result
                     .having_predicates
                     .extend(local_preds.iter().map(|p| p.fact.clone()));
-                result.scoped_predicates.extend(wrap_in_scope(
-                    &mut result.compared_parameters,
-                    &local_preds,
-                    scope_path.to_vec(),
+                record_atoms(
+                    plan,
+                    local_preds,
+                    bindings,
+                    scope_path,
                     scope_id,
                     parent_scope_id,
-                ));
-                walk_subquery_predicates_in_expr(
+                    scope_id_gen,
+                    result,
+                );
+                walk_subqueries(
                     source,
-                    having_expr,
+                    subqueries_of(having_expr, Shown::Truth(true), func_catalog),
                     bindings,
                     scan_index,
                     func_catalog,
@@ -2769,7 +2309,6 @@ fn walk_plan(
                 scope_id,
                 parent_scope_id,
                 or_counter,
-                not_isolation_counter,
                 scope_id_gen,
                 join_scope_counter,
                 result,
@@ -2815,7 +2354,6 @@ fn walk_plan(
                     path
                 };
                 let mut cte_or = 0u32;
-                let mut cte_not_iso = 0u32;
                 walk_cte_body(
                     source,
                     &cte.body,
@@ -2826,7 +2364,6 @@ fn walk_plan(
                     cte_scope_id,
                     scope_id,
                     &mut cte_or,
-                    &mut cte_not_iso,
                     scope_id_gen,
                     join_scope_counter,
                     result,
@@ -2842,7 +2379,6 @@ fn walk_plan(
                 scope_id,
                 parent_scope_id,
                 or_counter,
-                not_isolation_counter,
                 scope_id_gen,
                 join_scope_counter,
                 result,
@@ -2879,7 +2415,6 @@ fn walk_plan(
                 path
             };
             let mut inner_or = 0u32;
-            let mut inner_not_iso = 0u32;
             // Inner predicates go to scoped_predicates only — NOT
             // into where_predicates / having_predicates.
             let mut inner_result = PlanPredicates {
@@ -2901,7 +2436,6 @@ fn walk_plan(
                 derived_scope_id,
                 scope_id,
                 &mut inner_or,
-                &mut inner_not_iso,
                 scope_id_gen,
                 join_scope_counter,
                 &mut inner_result,
@@ -2920,9 +2454,9 @@ fn walk_plan(
             from, predicate, ..
         } => {
             if let Some(pred) = predicate {
-                walk_subquery_predicates_in_expr(
+                walk_subqueries(
                     source,
-                    pred,
+                    subqueries_of(pred, Shown::Truth(true), func_catalog),
                     bindings,
                     scan_index,
                     func_catalog,
@@ -2932,9 +2466,8 @@ fn walk_plan(
                     join_scope_counter,
                     result,
                 );
-                let mut local_preds: Vec<PredWithCorr> = Vec::new();
                 let mut local_or = *or_counter;
-                extract_scalar_predicates(
+                let local_preds = condition_atoms(
                     source,
                     pred,
                     bindings,
@@ -2943,13 +2476,6 @@ fn walk_plan(
                     PredicateContext::Where,
                     scope_id,
                     &mut local_or,
-                    not_isolation_counter,
-                    0,
-                    false,
-                    None,
-                    *or_counter,
-                    None,
-                    &mut local_preds,
                 );
                 *or_counter = local_or;
                 result
@@ -2974,7 +2500,6 @@ fn walk_plan(
                     scope_id,
                     parent_scope_id,
                     or_counter,
-                    not_isolation_counter,
                     scope_id_gen,
                     join_scope_counter,
                     result,
@@ -2986,9 +2511,9 @@ fn walk_plan(
             using, predicate, ..
         } => {
             if let Some(pred) = predicate {
-                walk_subquery_predicates_in_expr(
+                walk_subqueries(
                     source,
-                    pred,
+                    subqueries_of(pred, Shown::Truth(true), func_catalog),
                     bindings,
                     scan_index,
                     func_catalog,
@@ -2998,9 +2523,8 @@ fn walk_plan(
                     join_scope_counter,
                     result,
                 );
-                let mut local_preds: Vec<PredWithCorr> = Vec::new();
                 let mut local_or = *or_counter;
-                extract_scalar_predicates(
+                let local_preds = condition_atoms(
                     source,
                     pred,
                     bindings,
@@ -3009,13 +2533,6 @@ fn walk_plan(
                     PredicateContext::Where,
                     scope_id,
                     &mut local_or,
-                    not_isolation_counter,
-                    0,
-                    false,
-                    None,
-                    *or_counter,
-                    None,
-                    &mut local_preds,
                 );
                 *or_counter = local_or;
                 result
@@ -3040,7 +2557,6 @@ fn walk_plan(
                     scope_id,
                     parent_scope_id,
                     or_counter,
-                    not_isolation_counter,
                     scope_id_gen,
                     join_scope_counter,
                     result,
@@ -3067,9 +2583,8 @@ fn walk_plan(
                 *scope_id_gen += 1;
                 id
             };
-            let mut on_preds: Vec<PredWithCorr> = Vec::new();
             let mut on_or = 0u32;
-            extract_scalar_predicates(
+            let on_preds = condition_atoms(
                 source,
                 on,
                 bindings,
@@ -3078,13 +2593,6 @@ fn walk_plan(
                 PredicateContext::Where,
                 merge_on_scope_id,
                 &mut on_or,
-                not_isolation_counter,
-                0,
-                false,
-                None,
-                0,
-                None,
-                &mut on_preds,
             );
             result.scoped_predicates.extend(wrap_in_scope(
                 &mut result.compared_parameters,
@@ -3093,9 +2601,9 @@ fn walk_plan(
                 merge_on_scope_id,
                 scope_id,
             ));
-            walk_subquery_predicates_in_expr(
+            walk_subqueries(
                 source,
-                on,
+                subqueries_of(on, Shown::Truth(true), func_catalog),
                 bindings,
                 scan_index,
                 func_catalog,
@@ -3121,9 +2629,8 @@ fn walk_plan(
                         *scope_id_gen += 1;
                         id
                     };
-                    let mut local_preds: Vec<PredWithCorr> = Vec::new();
                     let mut local_or = 0u32;
-                    extract_scalar_predicates(
+                    let local_preds = condition_atoms(
                         source,
                         cond,
                         bindings,
@@ -3132,13 +2639,6 @@ fn walk_plan(
                         PredicateContext::Where,
                         branch_scope_id,
                         &mut local_or,
-                        not_isolation_counter,
-                        0,
-                        false,
-                        None,
-                        0,
-                        None,
-                        &mut local_preds,
                     );
                     result
                         .where_predicates
@@ -3157,10 +2657,14 @@ fn walk_plan(
                     // intentionally excluded — the ON equality side
                     // didn't match for those branches, so the matched-
                     // row constraint semantics don't apply.
-                    if matches!(branch.kind, MergeBranchKind::WhenMatched) {
-                        let mut on_into_branch: Vec<PredWithCorr> = Vec::new();
+                    let on_holds = match branch.kind {
+                        MergeBranchKind::WhenMatched => true,
+                        MergeBranchKind::WhenNotMatched
+                        | MergeBranchKind::WhenNotMatchedBySource => false,
+                    };
+                    if on_holds {
                         let mut branch_on_or = 0u32;
-                        extract_scalar_predicates(
+                        let on_into_branch = condition_atoms(
                             source,
                             on,
                             bindings,
@@ -3169,13 +2673,6 @@ fn walk_plan(
                             PredicateContext::Where,
                             branch_scope_id,
                             &mut branch_on_or,
-                            not_isolation_counter,
-                            0,
-                            false,
-                            None,
-                            0,
-                            None,
-                            &mut on_into_branch,
                         );
                         // Emit to scoped_predicates only (avoid
                         // duplicate ON atoms in where_predicates).
@@ -3187,9 +2684,9 @@ fn walk_plan(
                             scope_id,
                         ));
                     }
-                    walk_subquery_predicates_in_expr(
+                    walk_subqueries(
                         source,
-                        cond,
+                        subqueries_of(cond, Shown::Truth(true), func_catalog),
                         bindings,
                         scan_index,
                         func_catalog,
@@ -3211,45 +2708,6 @@ fn walk_plan(
                 scope_id,
                 parent_scope_id,
                 or_counter,
-                not_isolation_counter,
-                scope_id_gen,
-                join_scope_counter,
-                result,
-            );
-        }
-
-        // ── Project: walk subquery plans embedded in projection items
-        // (scalar subquery `(SELECT … FROM … WHERE …)` carries its own
-        // body whose predicates Q-PRED-* / Q-NULL-* should see), then
-        // walk input.
-        RelPlan::Project { input, items, .. } => {
-            for item in items {
-                if let ProjectItem::Expr(e) = item {
-                    walk_subquery_predicates_in_expr(
-                        source,
-                        e.as_written(input),
-                        bindings,
-                        scan_index,
-                        func_catalog,
-                        scope_path,
-                        scope_id,
-                        scope_id_gen,
-                        join_scope_counter,
-                        result,
-                    );
-                }
-            }
-            walk_plan(
-                source,
-                input,
-                bindings,
-                scan_index,
-                func_catalog,
-                scope_path,
-                scope_id,
-                parent_scope_id,
-                or_counter,
-                not_isolation_counter,
                 scope_id_gen,
                 join_scope_counter,
                 result,
@@ -3257,14 +2715,14 @@ fn walk_plan(
         }
 
         // ── Scope-preserving single-input operators ───────────────────────
-        RelPlan::Window { input, .. }
+        RelPlan::Project { input, .. }
+        | RelPlan::Window { input, .. }
         | RelPlan::Sort { input, .. }
         | RelPlan::Limit { input, .. }
         | RelPlan::TableSample { input, .. }
         | RelPlan::Pivot { input, .. }
         | RelPlan::Unpivot { input, .. }
         | RelPlan::MatchRecognize { input, .. }
-        | RelPlan::ConnectBy { input, .. }
         | RelPlan::Unnest { input, .. } => {
             walk_plan(
                 source,
@@ -3276,7 +2734,37 @@ fn walk_plan(
                 scope_id,
                 parent_scope_id,
                 or_counter,
-                not_isolation_counter,
+                scope_id_gen,
+                join_scope_counter,
+                result,
+            );
+        }
+
+        // A row passes the one condition or the other: `START WITH` picks the
+        // first rows, `CONNECT BY` those under them.
+        RelPlan::ConnectBy { input, .. } => {
+            walk_apart(
+                source,
+                own_conditions(plan),
+                bindings,
+                scan_index,
+                func_catalog,
+                scope_path,
+                scope_id,
+                scope_id_gen,
+                join_scope_counter,
+                result,
+            );
+            walk_plan(
+                source,
+                input,
+                bindings,
+                scan_index,
+                func_catalog,
+                scope_path,
+                scope_id,
+                parent_scope_id,
+                or_counter,
                 scope_id_gen,
                 join_scope_counter,
                 result,
@@ -3313,7 +2801,6 @@ fn walk_plan(
                 scope_id,
                 parent_scope_id,
                 or_counter,
-                not_isolation_counter,
                 scope_id_gen,
                 join_scope_counter,
                 result,
@@ -3328,15 +2815,13 @@ fn walk_plan(
                 scope_id,
                 parent_scope_id,
                 or_counter,
-                not_isolation_counter,
                 scope_id_gen,
                 join_scope_counter,
                 result,
             );
             if let Some(on_expr) = on {
-                let mut local_preds: Vec<PredWithCorr> = Vec::new();
                 let mut local_or = *or_counter;
-                extract_scalar_predicates(
+                let mut local_preds = condition_atoms(
                     source,
                     on_expr,
                     bindings,
@@ -3345,13 +2830,6 @@ fn walk_plan(
                     PredicateContext::JoinCondition,
                     scope_id,
                     &mut local_or,
-                    not_isolation_counter,
-                    0,
-                    false,
-                    None,
-                    *or_counter,
-                    None,
-                    &mut local_preds,
                 );
                 *or_counter = local_or;
                 // INNER JOIN ON predicates are row filters at the
@@ -3377,12 +2855,20 @@ fn walk_plan(
                 // (negated-existence) side without giving up real
                 // detection (SEMI's existence-based contradiction
                 // is not what Q-PRED-CONTRA targets).
-                let merges_with_where = matches!(kind, JoinKind::Inner);
-                let this_join_id = if merges_with_where {
-                    0
-                } else {
-                    *join_scope_counter += 1;
-                    *join_scope_counter
+                let (this_join_id, on_shows) = match kind {
+                    JoinKind::Inner => (0, Shown::Truth(true)),
+                    JoinKind::Cross
+                    | JoinKind::LeftOuter
+                    | JoinKind::RightOuter
+                    | JoinKind::FullOuter
+                    | JoinKind::Asof
+                    | JoinKind::LeftSemi
+                    | JoinKind::RightSemi
+                    | JoinKind::LeftAnti
+                    | JoinKind::RightAnti => {
+                        *join_scope_counter += 1;
+                        (*join_scope_counter, Shown::Nothing)
+                    }
                 };
                 for p in &mut local_preds {
                     p.fact.join_scope_id = this_join_id;
@@ -3397,9 +2883,9 @@ fn walk_plan(
                     scope_id,
                     parent_scope_id,
                 ));
-                walk_subquery_predicates_in_expr(
+                walk_subqueries(
                     source,
-                    on_expr,
+                    subqueries_of(on_expr, on_shows, func_catalog),
                     bindings,
                     scan_index,
                     func_catalog,
@@ -3425,7 +2911,6 @@ fn walk_plan(
                     scope_id,
                     parent_scope_id,
                     or_counter,
-                    not_isolation_counter,
                     scope_id_gen,
                     join_scope_counter,
                     result,
@@ -3442,7 +2927,6 @@ fn walk_plan(
                     id
                 };
                 let mut branch_or = 0u32;
-                let mut branch_not_iso = 0u32;
                 let mut branch_result = PlanPredicates {
                     where_predicates: Vec::new(),
                     having_predicates: Vec::new(),
@@ -3462,7 +2946,6 @@ fn walk_plan(
                     branch_scope_id,
                     scope_id,
                     &mut branch_or,
-                    &mut branch_not_iso,
                     scope_id_gen,
                     join_scope_counter,
                     &mut branch_result,
@@ -3489,7 +2972,6 @@ fn walk_plan(
                 scope_id,
                 parent_scope_id,
                 or_counter,
-                not_isolation_counter,
                 scope_id_gen,
                 join_scope_counter,
                 result,
@@ -3509,7 +2991,6 @@ fn walk_plan(
                     scope_id,
                     parent_scope_id,
                     or_counter,
-                    not_isolation_counter,
                     scope_id_gen,
                     join_scope_counter,
                     result,
@@ -3528,7 +3009,6 @@ fn walk_plan(
                     scope_id,
                     parent_scope_id,
                     or_counter,
-                    not_isolation_counter,
                     scope_id_gen,
                     join_scope_counter,
                     result,
@@ -3541,6 +3021,20 @@ fn walk_plan(
             source: insert_source,
             ..
         } => {
+            // The WHERE of a conflict's target picks an index, that of its
+            // update the rows updated.
+            walk_apart(
+                source,
+                own_conditions(plan),
+                bindings,
+                scan_index,
+                func_catalog,
+                scope_path,
+                scope_id,
+                scope_id_gen,
+                join_scope_counter,
+                result,
+            );
             walk_insert_source(
                 source,
                 insert_source,
@@ -3551,7 +3045,6 @@ fn walk_plan(
                 scope_id,
                 parent_scope_id,
                 or_counter,
-                not_isolation_counter,
                 scope_id_gen,
                 join_scope_counter,
                 result,
@@ -3572,7 +3065,6 @@ fn walk_plan(
                 scope_id,
                 parent_scope_id,
                 or_counter,
-                not_isolation_counter,
                 scope_id_gen,
                 join_scope_counter,
                 result,
@@ -3602,7 +3094,6 @@ fn walk_cte_body(
     scope_id: u32,
     parent_scope_id: u32,
     or_counter: &mut u32,
-    not_isolation_counter: &mut u32,
     scope_id_gen: &mut u32,
     join_scope_counter: &mut u32,
     result: &mut PlanPredicates,
@@ -3619,7 +3110,6 @@ fn walk_cte_body(
                 scope_id,
                 parent_scope_id,
                 or_counter,
-                not_isolation_counter,
                 scope_id_gen,
                 join_scope_counter,
                 result,
@@ -3636,7 +3126,6 @@ fn walk_cte_body(
                 scope_id,
                 parent_scope_id,
                 or_counter,
-                not_isolation_counter,
                 scope_id_gen,
                 join_scope_counter,
                 result,
@@ -3651,7 +3140,6 @@ fn walk_cte_body(
                 scope_id,
                 parent_scope_id,
                 or_counter,
-                not_isolation_counter,
                 scope_id_gen,
                 join_scope_counter,
                 result,
@@ -3671,7 +3159,6 @@ fn walk_insert_source(
     scope_id: u32,
     parent_scope_id: u32,
     or_counter: &mut u32,
-    not_isolation_counter: &mut u32,
     scope_id_gen: &mut u32,
     join_scope_counter: &mut u32,
     result: &mut PlanPredicates,
@@ -3688,7 +3175,6 @@ fn walk_insert_source(
                 scope_id,
                 parent_scope_id,
                 or_counter,
-                not_isolation_counter,
                 scope_id_gen,
                 join_scope_counter,
                 result,
@@ -3698,18 +3184,133 @@ fn walk_insert_source(
     }
 }
 
-/// Walk every subquery [`RelPlan`] embedded in a predicate's scalar
-/// tree (`EXISTS`, scalar subquery, `x IN (SELECT …)` quantified-RHS)
-/// with a fresh scope id per subquery so within-subquery
+/// Records the atoms of a condition on the rows `rows` gives in the block's
+/// scope, beside those of its `WHERE`.
+///
+/// Those of a condition on groups that say nothing of the rows the `WHERE`
+/// kept have a scope of their own: a test of a column no group has, and,
+/// where the grouping gives totals, one that a NULL passes, unless another
+/// test of the column fails a NULL.
+#[allow(clippy::too_many_arguments)] // the walk's inputs, scope position and counters, as each level passes them on
+fn record_atoms(
+    rows: &RelPlan,
+    atoms: Vec<PredWithCorr>,
+    bindings: &BindingTable,
+    scope_path: &[ScopeDescriptor],
+    scope_id: u32,
+    parent_scope_id: u32,
+    scope_id_gen: &mut u32,
+    result: &mut PlanPredicates,
+) {
+    let (of_rows, mut apart) = match block_aggregate(rows) {
+        Some(aggregate) => {
+            let null_passes = |atom: &PredWithCorr| atom.fact.states().admits_null;
+            let key = |atom: &PredWithCorr| pred_to_col_key(&atom.fact, bindings);
+            let totals = aggregate.gives_totals();
+            let not_null: HashSet<IdentKey> = atoms
+                .iter()
+                .filter(|atom| totals && atom.fact.or_branch_id == 0 && !null_passes(atom))
+                .map(key)
+                .collect();
+            atoms.into_iter().partition(|atom| {
+                let hidden = atom
+                    .fact
+                    .column_id
+                    .is_some_and(|column| aggregate.hides(column, bindings));
+                let of_a_total = totals
+                    && atom.fact.or_branch_id == 0
+                    && null_passes(atom)
+                    && !not_null.contains(&key(atom));
+                !hidden && !of_a_total
+            })
+        }
+        None => (atoms, Vec::new()),
+    };
+    result.scoped_predicates.extend(wrap_in_scope(
+        &mut result.compared_parameters,
+        &of_rows,
+        scope_path.to_vec(),
+        scope_id,
+        parent_scope_id,
+    ));
+    if apart.is_empty() {
+        return;
+    }
+    let own_scope_id = *scope_id_gen;
+    *scope_id_gen += 1;
+    for atom in &mut apart {
+        atom.fact.scope_id = own_scope_id;
+    }
+    result.scoped_predicates.extend(wrap_in_scope(
+        &mut result.compared_parameters,
+        &apart,
+        scope_path.to_vec(),
+        own_scope_id,
+        scope_id,
+    ));
+}
+
+/// Reads each of `conditions`, which keep rows apart from one another and
+/// from the block's own `WHERE`, in a scope of its own.
+#[allow(clippy::too_many_arguments)] // the walk's inputs, scope position and counters, as each level passes them on
+fn walk_apart(
+    source: &str,
+    conditions: Vec<&ScalarExpr>,
+    bindings: &BindingTable,
+    scan_index: &ScanIndex,
+    func_catalog: &crate::ir::catalog::FunctionCatalog,
+    scope_path: &[ScopeDescriptor],
+    parent_scope_id: u32,
+    scope_id_gen: &mut u32,
+    join_scope_counter: &mut u32,
+    result: &mut PlanPredicates,
+) {
+    for condition in conditions {
+        let scope_id = *scope_id_gen;
+        *scope_id_gen += 1;
+        let atoms = condition_atoms(
+            source,
+            condition,
+            bindings,
+            scan_index,
+            func_catalog,
+            PredicateContext::Where,
+            scope_id,
+            &mut 0,
+        );
+        result.scoped_predicates.extend(wrap_in_scope(
+            &mut result.compared_parameters,
+            &atoms,
+            scope_path.to_vec(),
+            scope_id,
+            parent_scope_id,
+        ));
+        walk_subqueries(
+            source,
+            subqueries_of(condition, Shown::Truth(true), func_catalog),
+            bindings,
+            scan_index,
+            func_catalog,
+            scope_path,
+            scope_id,
+            scope_id_gen,
+            join_scope_counter,
+            result,
+        );
+    }
+}
+
+/// Walk the subqueries at `sites` (`EXISTS`, scalar subquery, `x IN
+/// (SELECT …)` quantified-RHS) with a fresh scope id per subquery so within-subquery
 /// `WHERE`/`HAVING` atoms get their own bucket in the per-(scope,
 /// column) constraint map. Only `scoped_predicates` merge into the
 /// outer result — the subquery body's atoms never leak into the
 /// caller's `where_predicates` / `having_predicates`, matching the
 /// `DerivedTable` / `SetOp` isolation pattern.
 #[allow(clippy::too_many_arguments)]
-fn walk_subquery_predicates_in_expr(
+fn walk_subqueries(
     source: &str,
-    expr: &ScalarExpr,
+    sites: Vec<SubquerySite<'_>>,
     bindings: &BindingTable,
     scan_index: &ScanIndex,
     func_catalog: &crate::ir::catalog::FunctionCatalog,
@@ -3719,8 +3320,6 @@ fn walk_subquery_predicates_in_expr(
     join_scope_counter: &mut u32,
     result: &mut PlanPredicates,
 ) {
-    let mut sites: Vec<SubqueryLiftSite<'_>> = Vec::new();
-    collect_subquery_plans_with_lift_info(expr, false, false, false, &mut sites);
     // Outer scope's cumulative lift-eligibility from the outermost.
     // For the lift chain to extend INTO a child subquery, this must
     // be true (parent reachable) AND the descent must be lift-eligible.
@@ -3744,7 +3343,7 @@ fn walk_subquery_predicates_in_expr(
             path
         };
         // Cumulative lift-eligibility for this subquery scope.
-        let child_lift_ok = outer_lift_ok && site.lift_eligible_descent;
+        let child_lift_ok = outer_lift_ok && site.held;
         // Populate scope identity + eligibility maps for the child
         // subquery scope BEFORE the recursive walk, so any further
         // descents from inside it can read the parent's eligibility.
@@ -3762,7 +3361,6 @@ fn walk_subquery_predicates_in_expr(
             .insert(subquery_scope_id, child_lift_ok);
 
         let mut sub_or = 0u32;
-        let mut sub_not_iso = 0u32;
         let mut sub_result = PlanPredicates {
             where_predicates: Vec::new(),
             having_predicates: Vec::new(),
@@ -3776,7 +3374,7 @@ fn walk_subquery_predicates_in_expr(
         // descents see the chain. The outer map already carries
         // entries for every scope we've allocated; mirror the entries
         // relevant to the inner walk into sub_result so its own
-        // `walk_subquery_predicates_in_expr` calls (for nested
+        // `walk_subqueries` calls (for nested
         // subqueries) can compute cumulative eligibility correctly.
         sub_result
             .scope_lift_eligibility
@@ -3808,7 +3406,6 @@ fn walk_subquery_predicates_in_expr(
             subquery_scope_id,
             outer_scope_id,
             &mut sub_or,
-            &mut sub_not_iso,
             scope_id_gen,
             join_scope_counter,
             &mut sub_result,

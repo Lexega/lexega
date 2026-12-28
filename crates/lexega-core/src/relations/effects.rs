@@ -53,6 +53,9 @@ impl PlanWrite<'_> {}
 pub enum StatementEffect<'s> {
     /// Gives none.
     Nothing,
+    /// Not read, or it does not say which rows of a table it writes (T-SQL
+    /// `RECEIVE … INTO @t`): gives none as far as is read.
+    NotRead,
     /// Gives none, and its plan writes rows into tables: a DML statement,
     /// a query holding one in its `WITH`, a load or a truncate
     /// ([`crate::relations::writes::statement_writes`]).
@@ -90,9 +93,8 @@ pub enum Made<'s> {
     /// A table: the values its query writes, the rows it takes from
     /// another relation.
     Table(MadeTable<'s>),
-    /// A relation showing its query's columns: a view, a materialized view,
-    /// a dynamic table.
-    View,
+    /// A relation showing its query's columns.
+    View(MadeView<'s>),
     /// A stream on a table or a view, which shows its columns.
     Stream(&'s ast::AstCreateStream),
 }
@@ -105,7 +107,23 @@ pub enum MadeTable<'s> {
     /// `CACHE TABLE`.
     Cache,
     /// BigQuery `CREATE SNAPSHOT TABLE`.
-    Snapshot,
+    Snapshot(&'s ast::AstBqCreateSnapshotTable),
+    /// `CREATE EXTERNAL TABLE`.
+    External(&'s ast::AstCreateExternalTable),
+    /// PostgreSQL `CREATE FOREIGN TABLE`.
+    Foreign(&'s ast::AstCreateForeignTable),
+}
+
+/// The statement making a relation that shows a query's columns
+/// ([`Made::View`]).
+#[derive(Debug, Clone, Copy)]
+pub enum MadeView<'s> {
+    /// `CREATE VIEW`, `CREATE MATERIALIZED VIEW`.
+    View(&'s ast::AstCreateView),
+    /// `CREATE DYNAMIC TABLE`.
+    Dynamic(&'s ast::AstCreateDynamicTable),
+    /// `ALTER VIEW … AS <query>`: a view that is there, defined anew.
+    Redefined(&'s ast::AstViewDefinition),
 }
 
 /// Whether `effect` is [`StatementEffect::Writes`].
@@ -113,6 +131,7 @@ fn matches_writes(effect: StatementEffect<'_>) -> bool {
     match effect {
         StatementEffect::Writes => true,
         StatementEffect::Nothing
+        | StatementEffect::NotRead
         | StatementEffect::Defines(_)
         | StatementEffect::Alters
         | StatementEffect::RunsText
@@ -120,6 +139,34 @@ fn matches_writes(effect: StatementEffect<'_>) -> bool {
         | StatementEffect::Runs(_)
         | StatementEffect::Holds(_) => false,
     }
+}
+
+/// Whether a write stands in `query`: a query writes where a statement its
+/// `WITH` holds does, and so does a branch of a set operation or the input of
+/// a pipe query.
+fn query_writes(
+    query: &ast::AstQuery,
+    sql: &str,
+    synonyms: &ir::dynamic_sql::ScriptSynonyms,
+) -> bool {
+    let leads = query.with_clause().is_some_and(|with| {
+        with.ctes.iter().any(|cte| match cte {
+            ast::CteItem::Cte(cte) => matches_writes(statement_effect(&cte.query, sql, synonyms)),
+            // A block a template renders is not read.
+            ast::CteItem::JinjaBlock(_) => false,
+        })
+    });
+    leads
+        || match query {
+            ast::AstQuery::Set(set) => set
+                .queries()
+                .any(|query| query_writes(query, sql, synonyms)),
+            ast::AstQuery::Pipe(pipe) => match &pipe.input {
+                ast::AstPipeInput::Query(query) => query_writes(query, sql, synonyms),
+                ast::AstPipeInput::From { .. } => false,
+            },
+            ast::AstQuery::Select(_) | ast::AstQuery::Values(_) => false,
+        }
 }
 
 /// The effect of `stmt`, a statement of `sql`, beside the bodies it holds
@@ -133,33 +180,13 @@ pub fn statement_effect<'s>(
 ) -> StatementEffect<'s> {
     use ast::AstStmt as S;
     // A query writes where a statement its `WITH` holds does.
-    let with = |with: Option<&ast::AstWithClause>| {
-        let writes = with.is_some_and(|with| {
-            with.ctes.iter().any(|cte| match cte {
-                ast::CteItem::Cte(cte) => {
-                    matches_writes(statement_effect(&cte.query, sql, synonyms))
-                }
-                // A block a template renders is not read.
-                ast::CteItem::JinjaBlock(_) => false,
-            })
-        });
-        match writes {
-            true => StatementEffect::Writes,
-            false => StatementEffect::Nothing,
-        }
+    let of_query = |query: &ast::AstQuery| match query_writes(query, sql, synonyms) {
+        true => StatementEffect::Writes,
+        false => StatementEffect::Nothing,
     };
     match stmt {
-        S::Select(select) => with(select.with_clause.as_deref()),
-        S::PipeQuery(query) => with(query.with_clause.as_deref()),
-        S::SetSelect(set) => {
-            let writes = set
-                .queries()
-                .any(|query| matches_writes(statement_effect(query, sql, synonyms)));
-            match writes {
-                true => StatementEffect::Writes,
-                false => StatementEffect::Nothing,
-            }
-        }
+        S::Query(query) => of_query(query),
+        S::Perform(perform) => of_query(&perform.query),
         S::Insert { .. }
         | S::ReplaceInto { .. }
         | S::MultiInsert { .. }
@@ -181,22 +208,32 @@ pub fn statement_effect<'s>(
                 ast::PgCopyDirection::From | ast::PgCopyDirection::To,
             ) => StatementEffect::Nothing,
         },
-        S::ValuesQuery { .. }
-        | S::Explain { .. }
-        | S::Perform { .. }
-        | S::MysqlDo { .. }
-        | S::PipeChain { .. } => StatementEffect::Nothing,
+        S::Explain { .. } | S::MysqlDo { .. } | S::PipeChain { .. } => StatementEffect::Nothing,
         S::CreateTable(table) => StatementEffect::Defines(Made::Table(MadeTable::Create(table))),
         S::CacheTable { .. } => StatementEffect::Defines(Made::Table(MadeTable::Cache)),
-        S::BqCreateSnapshotTable { .. } => {
-            StatementEffect::Defines(Made::Table(MadeTable::Snapshot))
+        S::BqCreateSnapshotTable(table) => {
+            StatementEffect::Defines(Made::Table(MadeTable::Snapshot(table)))
         }
-        S::CreateView { .. } | S::CreateDynamicTable { .. } => StatementEffect::Defines(Made::View),
+        S::CreateExternalTable(table) => {
+            StatementEffect::Defines(Made::Table(MadeTable::External(table)))
+        }
+        S::CreateForeignTable(table) => {
+            StatementEffect::Defines(Made::Table(MadeTable::Foreign(table)))
+        }
+        S::CreateView(view) => StatementEffect::Defines(Made::View(MadeView::View(view))),
+        S::CreateDynamicTable(table) => {
+            StatementEffect::Defines(Made::View(MadeView::Dynamic(table)))
+        }
         S::CreateStream(stream) => StatementEffect::Defines(Made::Stream(stream)),
         // A name a synonym gives is read through it where it is read.
         S::CreateSynonym(_) => StatementEffect::Nothing,
+        S::AlterView(view) => match view.definition() {
+            Some(definition) => {
+                StatementEffect::Defines(Made::View(MadeView::Redefined(definition)))
+            }
+            None => StatementEffect::Alters,
+        },
         S::AlterTable { .. }
-        | S::AlterView { .. }
         | S::AlterMaterializedView { .. }
         | S::AlterDynamicTable { .. }
         | S::MysqlRenameTable { .. }
@@ -204,13 +241,14 @@ pub fn statement_effect<'s>(
         | S::AlterDatabase { .. } => StatementEffect::Alters,
         S::ExecuteImmediate { .. } | S::PgPrepare { .. } => StatementEffect::RunsText,
         S::Call { .. } | S::ExecuteTask { .. } => StatementEffect::Calls,
+        S::OpaqueContent { .. }
+        | S::Error { .. }
+        | S::ClauseFragment { .. }
+        | S::MssqlReceive { .. } => StatementEffect::NotRead,
         // Text the run does not read, and a routine, trigger, event, task or
         // block: what a body holds is read statement by statement
         // ([`ast::AstStmt::bodies`]).
         S::Restore { .. }
-        | S::OpaqueContent { .. }
-        | S::Error { .. }
-        | S::ClauseFragment { .. }
         | S::JinjaPlaceholder { .. }
         | S::JinjaConditionalStmt { .. }
         | S::ExecuteImmediateFrom { .. }
@@ -286,7 +324,6 @@ pub fn statement_effect<'s>(
         | S::MysqlSet { .. }
         | S::MysqlUnlockTables { .. }
         | S::MssqlWaitfor { .. }
-        | S::MssqlReceive { .. }
         | S::MssqlGoto { .. }
         | S::MssqlLabel { .. }
         | S::DropTrigger { .. }
@@ -301,7 +338,6 @@ pub fn statement_effect<'s>(
         | S::CreateUserMapping { .. }
         | S::AlterUserMapping { .. }
         | S::DropUserMapping { .. }
-        | S::CreateForeignTable { .. }
         | S::ImportForeignSchema { .. }
         | S::MssqlAlterExternalModel { .. }
         | S::MssqlDropExternalModel { .. }
@@ -525,7 +561,6 @@ pub fn statement_effect<'s>(
         | S::CreateConnection { .. }
         | S::AlterConnection { .. }
         | S::DropConnection { .. }
-        | S::CreateExternalTable { .. }
         | S::CreateExternalSchema { .. }
         | S::Block { .. }
         | S::If { .. }
@@ -584,7 +619,9 @@ pub fn plan_writes<'p>(plan: &'p ir::RelPlan, writes: &mut Vec<PlanWrite<'p>>) {
             target,
             target_columns,
             source,
-            overwrite: matches!(overwrite, Some(ir::OverwriteScope::Table)),
+            overwrite: overwrite
+                .as_ref()
+                .is_some_and(ir::OverwriteScope::replaces_the_table),
             on_conflict: on_conflict.as_ref(),
             kind: insert_kind(*replace_into, overwrite.is_some(), on_conflict.as_ref()),
         }),
@@ -711,20 +748,60 @@ pub fn output_written(plan: &ir::RelPlan) -> Option<&ir::DmlOutput> {
     output.into_target.is_some().then_some(output)
 }
 
-/// The columns of the list a statement `plan` that writes returns of its rows
-/// (`RETURNING`); `None` where it returns none, or an item has no column.
+/// The columns of the list a statement `plan` that writes returns of its rows:
+/// `RETURNING`, or a T-SQL `OUTPUT` that fills no table; `None` where it returns
+/// none, or an item has no column.
 pub fn returned_columns(plan: &ir::RelPlan) -> Option<Vec<ir::ColumnId>> {
     use ir::RelPlan;
-    let (RelPlan::Insert { returning, .. }
-    | RelPlan::Update { returning, .. }
-    | RelPlan::Delete { returning, .. }
-    | RelPlan::Merge { returning, .. }) = plan
-    else {
-        return None;
+    let (returning, output) = match plan.inside_with() {
+        RelPlan::Insert {
+            returning, output, ..
+        }
+        | RelPlan::Update {
+            returning, output, ..
+        }
+        | RelPlan::Delete {
+            returning, output, ..
+        }
+        | RelPlan::Merge {
+            returning, output, ..
+        } => (returning, output),
+        RelPlan::Scan { .. }
+        | RelPlan::Values { .. }
+        | RelPlan::CteRef { .. }
+        | RelPlan::ModelRef { .. }
+        | RelPlan::Project { .. }
+        | RelPlan::Filter { .. }
+        | RelPlan::Aggregate { .. }
+        | RelPlan::Window { .. }
+        | RelPlan::Join { .. }
+        | RelPlan::SetOp { .. }
+        | RelPlan::Sort { .. }
+        | RelPlan::Limit { .. }
+        | RelPlan::MultiInsert { .. }
+        | RelPlan::CreateAsQuery { .. }
+        | RelPlan::CreateTableForm { .. }
+        | RelPlan::DerivedTable { .. }
+        | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
+        | RelPlan::Unnest { .. }
+        | RelPlan::Pivot { .. }
+        | RelPlan::Unpivot { .. }
+        | RelPlan::MatchRecognize { .. }
+        | RelPlan::ConnectBy { .. }
+        | RelPlan::TableSample { .. }
+        | RelPlan::InvalidInput { .. }
+        | RelPlan::ParseRecovery { .. }
+        | RelPlan::Opaque { .. }
+        | RelPlan::WithScope { .. }
+        | RelPlan::Explain { .. } => return None,
     };
-    returning
-        .as_ref()?
-        .items
+    let items = match (returning, output) {
+        (Some(returning), _) => &returning.items,
+        (None, Some(output)) if output.into_target.is_none() => &output.items,
+        (None, Some(_) | None) => return None,
+    };
+    items
         .iter()
         .filter_map(|item| match item {
             ir::ReturningItem::Expr { output, .. } => Some(*output),
@@ -737,10 +814,9 @@ pub fn returned_columns(plan: &ir::RelPlan) -> Option<Vec<ir::ColumnId>> {
 /// The variables the assignments of `plan`, an `UPDATE` or a `MERGE`, set.
 pub fn assigned_variables(plan: &ir::RelPlan) -> Vec<&ir::plan::AssignedVariable> {
     use ir::RelPlan;
-    let assignments: Vec<&ir::Assignment> = if let RelPlan::Update { assignments, .. } = plan {
-        assignments.iter().collect()
-    } else if let RelPlan::Merge { branches, .. } = plan {
-        branches
+    let assignments: Vec<&ir::Assignment> = match plan {
+        RelPlan::Update { assignments, .. } => assignments.iter().collect(),
+        RelPlan::Merge { branches, .. } => branches
             .iter()
             .flat_map(|branch| match &branch.action {
                 ir::MergeAction::Update { assignments } => assignments.as_slice(),
@@ -752,9 +828,38 @@ pub fn assigned_variables(plan: &ir::RelPlan) -> Vec<&ir::plan::AssignedVariable
                 | ir::MergeAction::Delete
                 | ir::MergeAction::DoNothing => &[],
             })
-            .collect()
-    } else {
-        Vec::new()
+            .collect(),
+        RelPlan::Scan { .. }
+        | RelPlan::Values { .. }
+        | RelPlan::CteRef { .. }
+        | RelPlan::ModelRef { .. }
+        | RelPlan::Project { .. }
+        | RelPlan::Filter { .. }
+        | RelPlan::Aggregate { .. }
+        | RelPlan::Window { .. }
+        | RelPlan::Join { .. }
+        | RelPlan::SetOp { .. }
+        | RelPlan::Sort { .. }
+        | RelPlan::Limit { .. }
+        | RelPlan::Insert { .. }
+        | RelPlan::Delete { .. }
+        | RelPlan::MultiInsert { .. }
+        | RelPlan::CreateAsQuery { .. }
+        | RelPlan::CreateTableForm { .. }
+        | RelPlan::DerivedTable { .. }
+        | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
+        | RelPlan::Unnest { .. }
+        | RelPlan::Pivot { .. }
+        | RelPlan::Unpivot { .. }
+        | RelPlan::MatchRecognize { .. }
+        | RelPlan::ConnectBy { .. }
+        | RelPlan::TableSample { .. }
+        | RelPlan::InvalidInput { .. }
+        | RelPlan::ParseRecovery { .. }
+        | RelPlan::Opaque { .. }
+        | RelPlan::WithScope { .. }
+        | RelPlan::Explain { .. } => Vec::new(),
     };
     assignments
         .into_iter()
@@ -767,10 +872,40 @@ pub fn assigned_variables(plan: &ir::RelPlan) -> Vec<&ir::plan::AssignedVariable
 /// ill-formed, or an opaque one whose reason means findings were lost, not
 /// a statement the query path correctly declined.
 pub(crate) fn reads_nothing(plan: &ir::RelPlan) -> bool {
-    matches!(
-        plan,
-        ir::RelPlan::ParseRecovery { .. } | ir::RelPlan::InvalidInput { .. }
-    ) || matches!(plan, ir::RelPlan::Opaque { reason, .. } if reason.indicates_lost_analysis())
+    match plan {
+        ir::RelPlan::ParseRecovery { .. } | ir::RelPlan::InvalidInput { .. } => true,
+        ir::RelPlan::Opaque { reason, .. } => reason.indicates_lost_analysis(),
+        ir::RelPlan::Scan { .. }
+        | ir::RelPlan::Values { .. }
+        | ir::RelPlan::CteRef { .. }
+        | ir::RelPlan::ModelRef { .. }
+        | ir::RelPlan::Project { .. }
+        | ir::RelPlan::Filter { .. }
+        | ir::RelPlan::Aggregate { .. }
+        | ir::RelPlan::Window { .. }
+        | ir::RelPlan::Join { .. }
+        | ir::RelPlan::SetOp { .. }
+        | ir::RelPlan::Sort { .. }
+        | ir::RelPlan::Limit { .. }
+        | ir::RelPlan::Insert { .. }
+        | ir::RelPlan::Update { .. }
+        | ir::RelPlan::Delete { .. }
+        | ir::RelPlan::Merge { .. }
+        | ir::RelPlan::MultiInsert { .. }
+        | ir::RelPlan::CreateAsQuery { .. }
+        | ir::RelPlan::CreateTableForm { .. }
+        | ir::RelPlan::DerivedTable { .. }
+        | ir::RelPlan::TableFunction { .. }
+        | ir::RelPlan::Lockstep { .. }
+        | ir::RelPlan::Unnest { .. }
+        | ir::RelPlan::Pivot { .. }
+        | ir::RelPlan::Unpivot { .. }
+        | ir::RelPlan::MatchRecognize { .. }
+        | ir::RelPlan::ConnectBy { .. }
+        | ir::RelPlan::TableSample { .. }
+        | ir::RelPlan::WithScope { .. }
+        | ir::RelPlan::Explain { .. } => false,
+    }
 }
 
 /// Whether `plan` or a query in it, at any depth, [`reads_nothing`].
@@ -796,13 +931,11 @@ pub(crate) fn holds_unread_query(plan: &ir::RelPlan) -> bool {
 #[derive(Debug, Clone)]
 pub enum ChangeBesidePlan {
     /// It makes the table `target` names: a T-SQL or PostgreSQL
-    /// `SELECT … INTO t`, a PostgreSQL foreign table; `temporary` where the
-    /// name is a T-SQL temporary table's. `disposition`: what it does where
-    /// the table is there (a foreign table may be written `IF NOT EXISTS`).
+    /// `SELECT … INTO t`, which fails where the table is there; `temporary`
+    /// where it is a session's (`#t`, `INTO TEMP t`).
     Makes {
         target: ir::ddl_plan::DdlTarget,
         temporary: bool,
-        disposition: ir::ddl_plan::CreateDisposition,
     },
     /// A T-SQL `EXEC sp_rename`.
     Renames(ProcedureRename),
@@ -838,14 +971,24 @@ pub enum ProcedureRename {
 /// What `stmt` does to a relation that its DDL plan does not say
 /// ([`ChangeBesidePlan`]); `None` where it does nothing more.
 pub fn change_beside_plan(stmt: &ast::AstStmt, sql: &str) -> Option<ChangeBesidePlan> {
-    if let ast::AstStmt::MssqlExec(exec) = stmt {
-        return procedure_rename(exec, sql).map(ChangeBesidePlan::Renames);
+    match stmt.run() {
+        Some(ast::AstRun::Exec(exec)) => {
+            return procedure_rename(exec, sql).map(ChangeBesidePlan::Renames);
+        }
+        Some(
+            ast::AstRun::Text(_)
+            | ast::AstRun::Call(_)
+            | ast::AstRun::Prepare(_)
+            | ast::AstRun::Prepared(_)
+            | ast::AstRun::QueryRows(_)
+            | ast::AstRun::File(_),
+        ) => return None,
+        None => {}
     }
-    let (name, target, disposition) = created_beside_ddl_plan(stmt, sql)?;
+    let into = stmt.into_new_table()?;
     Some(ChangeBesidePlan::Makes {
-        target,
-        temporary: ir::table_plan::names_a_temporary_table(name),
-        disposition,
+        target: ir::lower_ddl::target_from_name(&into.name, sql)?,
+        temporary: into.temp_kind.is_temporary(),
     })
 }
 
@@ -971,30 +1114,4 @@ pub fn procedure_rename(exec: &ast::AstMssqlExec, sql: &str) -> Option<Procedure
             (!tables.is_empty()).then(|| unread(tables))
         }
     }
-}
-
-/// The relation `stmt` creates that its DDL plan does not name as one, by
-/// the name written and its target: the table a T-SQL or PostgreSQL
-/// `SELECT … INTO t` creates, and a PostgreSQL foreign table.
-fn created_beside_ddl_plan<'s>(
-    stmt: &'s ast::AstStmt,
-    sql: &str,
-) -> Option<(
-    &'s ast::AstObjectRef,
-    ir::ddl_plan::DdlTarget,
-    ir::ddl_plan::CreateDisposition,
-)> {
-    let (name, disposition) = if let Some(into) = stmt.into_new_table() {
-        // `SELECT … INTO` fails where the table is there.
-        (&*into.name, ir::ddl_plan::CreateDisposition::Create)
-    } else if let ast::AstStmt::CreateForeignTable(foreign) = stmt {
-        (
-            &foreign.name,
-            ir::ddl_plan::CreateDisposition::of(None, foreign.if_not_exists),
-        )
-    } else {
-        return None;
-    };
-    let target = ir::lower_ddl::target_from_name(name, sql)?;
-    Some((name, target, disposition))
 }

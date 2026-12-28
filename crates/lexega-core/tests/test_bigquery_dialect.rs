@@ -15,7 +15,7 @@ use lexega_core::dialect::{bigquery, mysql, snowflake, BigQueryDialect, Dialect}
 use lexega_core::lexer::tokenize_with_dialect;
 use lexega_core::parser::try_parse_script_with_dialect;
 use lexega_core::{
-    format_sql_with_config, AstStmt, FormatterConfig, LiteralKind, TokenKind, TriviaKind,
+    format_sql_with_config, AstQuery, AstStmt, FormatterConfig, LiteralKind, TokenKind, TriviaKind,
 };
 
 // ============================================================================
@@ -67,7 +67,7 @@ fn extract_first_expr(sql: &str, dialect: &dyn Dialect) -> AstExpr {
     let script = try_parse_script_with_dialect(sql, &result.tokens, dialect).expect("should parse");
     assert_eq!(script.stmts.len(), 1, "expected 1 statement");
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             AstProjectionKind::Columns(items) => {
                 assert!(!items.is_empty(), "expected at least one projection item");
                 match &items[0].kind {

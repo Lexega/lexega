@@ -916,7 +916,7 @@ fn a_write_target_is_the_name_its_tokens_spell() {
 fn a_table_reference_says_what_kind_of_name_it_is() {
     use ast::AstTableNameKind as K;
     let read = |src: &str, dialect: &dyn lexega_syntax::dialect::Dialect| {
-        let ast::AstStmt::Select(select) = first_stmt(src, dialect) else {
+        let ast::AstStmt::Query(ast::AstQuery::Select(select)) = first_stmt(src, dialect) else {
             panic!("{src}: not a SELECT");
         };
         let ast::FromItemKind::TableRef(table) = &select.from[0].kind else {
@@ -960,7 +960,7 @@ fn a_table_reference_says_what_kind_of_name_it_is() {
 fn a_dollar_string_given_as_words_is_a_string_only_where_the_dialect_writes_one() {
     use lexega_syntax::dialect::{bigquery, databricks, mysql, snowflake};
     let first_item = |src: &str, dialect: &dyn lexega_syntax::dialect::Dialect| {
-        let ast::AstStmt::Select(select) = first_stmt(src, dialect) else {
+        let ast::AstStmt::Query(ast::AstQuery::Select(select)) = first_stmt(src, dialect) else {
             panic!("{src}: not a SELECT");
         };
         let ast::AstProjectionKind::Columns(items) = &select.projection.kind else {
@@ -1062,7 +1062,7 @@ fn a_prefixed_or_introduced_literal_is_one_value_in_an_expression() {
         ("SELECT X'1F', B'101', N'x' FROM t", postgres(), "X'1F'"),
         ("SELECT rb'\\x01', r\"a\" FROM t", bigquery(), "rb'\\x01'"),
     ] {
-        let ast::AstStmt::Select(select) = parse_one(src, &*dialect) else {
+        let ast::AstStmt::Query(ast::AstQuery::Select(select)) = parse_one(src, &*dialect) else {
             panic!("expected SELECT: {src}");
         };
         let ast::AstProjectionKind::Columns(items) = &select.projection.kind else {
@@ -1119,7 +1119,7 @@ fn a_dashed_project_name_is_one_part_of_a_table_name() {
         assert_eq!(parts(src, target), ["my-project", "ds", "t"]);
 
         let src = "SELECT * FROM my-proj-x.ds.t AS x JOIN my-other.ds.u ON x.id = u.id";
-        let ast::AstStmt::Select(select) = parse_one(src, &*dialect) else {
+        let ast::AstStmt::Query(ast::AstQuery::Select(select)) = parse_one(src, &*dialect) else {
             panic!("expected SELECT: {src}");
         };
         assert_eq!(parts(src, &select.from[0]), ["my-proj-x", "ds", "t"]);
@@ -1148,7 +1148,9 @@ fn a_dashed_project_name_is_one_part_of_a_table_name() {
         }
 
         // In an expression the dash stays a subtraction.
-        let ast::AstStmt::Select(select) = parse_one("SELECT a-b FROM t", &*dialect) else {
+        let ast::AstStmt::Query(ast::AstQuery::Select(select)) =
+            parse_one("SELECT a-b FROM t", &*dialect)
+        else {
             panic!("expected SELECT");
         };
         let ast::AstProjectionKind::Columns(items) = &select.projection.kind else {
@@ -1192,7 +1194,7 @@ fn a_dashed_name_takes_number_and_keyword_segments() {
         script.stmts.into_iter().next().expect("one statement")
     }
     fn first_item(stmt: ast::AstStmt) -> ast::AstExpr {
-        let ast::AstStmt::Select(select) = stmt else {
+        let ast::AstStmt::Query(ast::AstQuery::Select(select)) = stmt else {
             panic!("expected SELECT");
         };
         let ast::AstProjectionKind::Columns(items) = &select.projection.kind else {
@@ -1222,7 +1224,8 @@ fn a_dashed_name_takes_number_and_keyword_segments() {
             ("SELECT * FROM p-1-2.ds.t", "p-1-2"),
             ("SELECT * FROM p-1-x.ds.t", "p-1-x"),
         ] {
-            let ast::AstStmt::Select(select) = parse_one(src, &*dialect) else {
+            let ast::AstStmt::Query(ast::AstQuery::Select(select)) = parse_one(src, &*dialect)
+            else {
                 panic!("expected SELECT: {src}");
             };
             assert_eq!(
@@ -1565,7 +1568,7 @@ fn an_overwrite_naming_its_table_and_an_insert_of_the_source_row_parse() {
             panic!("{src}: not a MERGE");
         };
         let row = merge.clauses.iter().find_map(|clause| match &clause.action {
-            ast::AstMergeActionKind::InsertRow { insert_span } => Some(*insert_span),
+            ast::AstMergeActionKind::InsertRow { insert_span, .. } => Some(*insert_span),
             ast::AstMergeActionKind::DoNothing { .. }
             | ast::AstMergeActionKind::UpdateAllByName { .. }
             | ast::AstMergeActionKind::UpdateSetStar { .. }
@@ -1574,7 +1577,8 @@ fn an_overwrite_naming_its_table_and_an_insert_of_the_source_row_parse() {
             | ast::AstMergeActionKind::InsertAllByName { .. }
             | ast::AstMergeActionKind::InsertStar { .. }
             | ast::AstMergeActionKind::InsertValues { .. }
-            | ast::AstMergeActionKind::InsertDefaultValues { .. } => None,
+            | ast::AstMergeActionKind::InsertDefaultValues { .. }
+            | ast::AstMergeActionKind::Unread(_) => None,
         });
         let row = row.map(|s| &src[s.start as usize..s.end as usize]);
         assert_eq!(row, Some("INSERT ROW"), "{src}");

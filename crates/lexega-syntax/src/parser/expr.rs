@@ -24,262 +24,9 @@ enum OdbcExprIntro {
     Interval,
 }
 
-// ============================================================================
-// Logical Chain Flattening
-// ============================================================================
-
-/// Threshold for converting nested BinaryOp OR/AND chains into LogicalChain.
-/// Chains shorter than this remain as nested BinaryOp for simpler processing.
-const LOGICAL_CHAIN_THRESHOLD: usize = 3;
-
-/// Flatten deeply nested OR/AND chains into LogicalChain nodes.
-/// This prevents stack overflow when walking expressions with 100s of conditions.
-///
-/// The function walks the expression tree iteratively and converts:
-///   BinaryOp(a, OR, BinaryOp(b, OR, BinaryOp(c, OR, d)))
-/// Into:
-///   LogicalChain { operator: Or, operands: [a, b, c, d] }
-///
-/// Only chains of 3+ same-operator OR/AND are flattened.
-pub(crate) fn flatten_logical_chains(expr: AstExpr) -> AstExpr {
-    // Iterative work stack to avoid recursion during flattening
-    // We use a vec of (expr, parent_idx, is_processed) tuples
-    // where parent_idx points to where to store the result
-
-    // For simplicity, we'll do a single pass that handles the top-level OR/AND chains
-    // and recursively (but safely) flatten children
-    flatten_expr(expr)
-}
-
-/// Recursively flatten an expression, converting long OR/AND chains.
-fn flatten_expr(expr: AstExpr) -> AstExpr {
-    match expr {
-        // Check if this is an OR or AND chain that should be flattened
-        AstExpr::BinaryOp {
-            node_id: nid,
-            operator,
-            left,
-            right,
-            span,
-            syntax_id,
-        } if matches!(operator, BinaryOperator::Or | BinaryOperator::And) => {
-            // Collect all operands in the chain
-            let mut operands: Vec<Box<AstExpr>> = Vec::new();
-            let mut syntax_ids: Vec<crate::syntax::SyntaxBinaryOpId> = Vec::new();
-
-            // Use a work stack to collect chain elements iteratively
-            collect_chain_operands(
-                AstExpr::BinaryOp {
-                    node_id: nid,
-                    operator,
-                    left,
-                    right,
-                    span,
-                    syntax_id,
-                },
-                operator,
-                &mut operands,
-                &mut syntax_ids,
-            );
-
-            // If chain is long enough, create LogicalChain
-            if operands.len() >= LOGICAL_CHAIN_THRESHOLD {
-                // Recursively flatten children (they are already non-matching operator nodes)
-                let flattened_operands: Vec<Box<AstExpr>> = operands
-                    .into_iter()
-                    .map(|op| Box::new(flatten_expr(*op)))
-                    .collect();
-
-                let chain_operator = match operator {
-                    BinaryOperator::Or => LogicalChainOperator::Or,
-                    BinaryOperator::And => LogicalChainOperator::And,
-                    _ => unreachable!(),
-                };
-
-                AstExpr::LogicalChain {
-                    node_id: nid,
-                    operator: chain_operator,
-                    operands: flattened_operands,
-                    operator_syntax_ids: syntax_ids,
-                    span,
-                }
-            } else {
-                // Short chain - keep as nested BinaryOp but flatten children
-                rebuild_binary_chain(operands, syntax_ids, operator, span)
-            }
-        }
-
-        // Recursively flatten children for other expression types
-        AstExpr::BinaryOp {
-            node_id: nid,
-            operator,
-            left,
-            right,
-            span,
-            syntax_id,
-        } => AstExpr::BinaryOp {
-            node_id: nid,
-            operator,
-            left: Box::new(flatten_expr(*left)),
-            right: Box::new(flatten_expr(*right)),
-            span,
-            syntax_id,
-        },
-
-        AstExpr::OperatorChain {
-            node_id,
-            operands,
-            operators,
-            span,
-        } => AstExpr::OperatorChain {
-            node_id,
-            operands: operands
-                .into_iter()
-                .map(|operand| Box::new(flatten_expr(*operand)))
-                .collect(),
-            operators,
-            span,
-        },
-
-        AstExpr::Parenthesized {
-            node_id: nid,
-            expr: inner,
-            syntax_id,
-            span,
-        } => AstExpr::Parenthesized {
-            node_id: nid,
-            expr: Box::new(flatten_expr(*inner)),
-            syntax_id,
-            span,
-        },
-
-        AstExpr::Case {
-            node_id: nid,
-            syntax_id,
-            kind,
-            operand,
-            whens,
-            else_expr,
-            span,
-        } => AstExpr::Case {
-            node_id: nid,
-            syntax_id,
-            kind,
-            operand: operand.map(|e| Box::new(flatten_expr(*e))),
-            whens: whens
-                .into_iter()
-                .map(|w| {
-                    Box::new(crate::ast::AstCaseWhen {
-                        node_id: w.node_id,
-                        prefix_inline_fragments: w.prefix_inline_fragments,
-                        when_span: w.when_span,
-                        cond: flatten_expr(w.cond),
-                        then_span: w.then_span,
-                        result: flatten_expr(w.result),
-                        suffix_inline_fragments: w.suffix_inline_fragments,
-                    })
-                })
-                .collect(),
-            else_expr: else_expr.map(|e| Box::new(flatten_expr(*e))),
-            span,
-        },
-
-        // Pass through other expression types unchanged
-        // (they either have no children or children don't need flattening)
-        other => other,
-    }
-}
-
-/// Collect all operands from a chain of same-operator OR/AND expressions.
-/// Uses iterative approach to avoid recursion.
-#[allow(clippy::vec_box)] // fills `AstExpr::LogicalChain::operands`, a `Vec<Box<AstExpr>>`
-fn collect_chain_operands(
-    expr: AstExpr,
-    target_op: BinaryOperator,
-    operands: &mut Vec<Box<AstExpr>>,
-    syntax_ids: &mut Vec<crate::syntax::SyntaxBinaryOpId>,
-) {
-    let mut stack = vec![expr];
-
-    while let Some(current) = stack.pop() {
-        match current {
-            AstExpr::BinaryOp {
-                node_id: _,
-                operator,
-                left,
-                right,
-                syntax_id,
-                ..
-            } if operator == target_op => {
-                // This is part of the chain - push right first (so left is processed first)
-                syntax_ids.push(syntax_id);
-                stack.push(*right);
-                stack.push(*left);
-            }
-            other => {
-                // Not part of chain - this is an operand
-                operands.push(Box::new(other));
-            }
-        }
-    }
-
-    // Syntax IDs are collected in reverse order (outermost to innermost)
-    // but we need them in forward order (innermost to outermost) for formatting
-    syntax_ids.reverse();
-}
-
-/// Rebuild a short chain back into nested BinaryOp nodes.
-#[allow(clippy::vec_box)] // takes the operands `collect_chain_operands` gathered
-fn rebuild_binary_chain(
-    mut operands: Vec<Box<AstExpr>>,
-    mut syntax_ids: Vec<crate::syntax::SyntaxBinaryOpId>,
-    operator: BinaryOperator,
-    overall_span: Span,
-) -> AstExpr {
-    // Start from the last operand and build backwards
-    if operands.is_empty() {
-        // Should not happen, but return a placeholder
-        return AstExpr::Literal {
-            node_id: crate::ast::NodeId::new(overall_span.start),
-            literal: AstLiteral::Null { span: overall_span },
-        };
-    }
-
-    // Flatten children first
-    operands = operands
-        .into_iter()
-        .map(|op| Box::new(flatten_expr(*op)))
-        .collect();
-
-    // Build right-to-left
-    let mut result = *operands
-        .pop()
-        .expect_invariant("operands checked non-empty above");
-    while let Some(left_operand) = operands.pop() {
-        let syntax_id = syntax_ids
-            .pop()
-            .unwrap_or(crate::syntax::SyntaxBinaryOpId(0));
-        let left_start = left_operand.span().start;
-        let right_end = result.span().end;
-
-        result = AstExpr::BinaryOp {
-            node_id: crate::ast::NodeId::new(left_start),
-            left: left_operand,
-            operator,
-            syntax_id,
-            right: Box::new(result),
-            span: Span {
-                start: left_start,
-                end: right_end,
-            },
-        };
-    }
-
-    result
-}
-
 /// A precedence level of left-associative operators. A run of operators of
-/// one level is one [`AstExpr::OperatorChain`].
+/// one level is one node, however long it is: an [`AstExpr::LogicalChain`]
+/// of `AND` or `OR`, an [`AstExpr::OperatorChain`] of the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChainLevel {
     /// `+`, `-`, `||` as concatenation, `<->`
@@ -290,6 +37,10 @@ pub(crate) enum ChainLevel {
     Bitwise,
     /// MySQL's `XOR`
     ExclusiveOr,
+    /// `AND`, and `&&` where it is written for it
+    And,
+    /// `OR`, and MySQL's `||`
+    Or,
 }
 
 impl ChainLevel {
@@ -308,6 +59,8 @@ impl ChainLevel {
             | Op::BitwiseAnd
             | Op::BitwiseOr => Some(Self::Bitwise),
             Op::Xor => Some(Self::ExclusiveOr),
+            Op::And | Op::LogicalAnd => Some(Self::And),
+            Op::Or | Op::LogicalOr => Some(Self::Or),
             Op::Equal
             | Op::NotEqual
             | Op::LessThan
@@ -315,11 +68,7 @@ impl ChainLevel {
             | Op::GreaterThan
             | Op::GreaterThanOrEqual
             | Op::NullSafeEqual
-            | Op::And
-            | Op::Or
             | Op::Not
-            | Op::LogicalAnd
-            | Op::LogicalOr
             | Op::Like
             | Op::ILike
             | Op::RLike
@@ -349,7 +98,20 @@ impl ChainLevel {
             | Op::AbsoluteValue
             | Op::SoundsLike
             | Op::MemberOf
-            | Op::BinaryCast => None,
+            | Op::BinaryCast
+            | Op::JsonDeletePath
+            | Op::Other(_)
+            | Op::OtherPrefix(_) => None,
+        }
+    }
+
+    /// The operator of the [`AstExpr::LogicalChain`] a run of this level is;
+    /// `None` where it is an [`AstExpr::OperatorChain`].
+    pub(crate) fn logical(self) -> Option<LogicalChainOperator> {
+        match self {
+            Self::And => Some(LogicalChainOperator::And),
+            Self::Or => Some(LogicalChainOperator::Or),
+            Self::Additive | Self::Multiplicative | Self::Bitwise | Self::ExclusiveOr => None,
         }
     }
 }
@@ -370,17 +132,37 @@ pub(crate) fn infix_binding_power(
     use crate::lexer::Operator;
 
     match &tok.kind {
+        TokenKind::Operator(operator)
+            if dialect.supports_postgres_operator_symbols()
+                && operator.on_postgres_common_level() =>
+        {
+            Some((35, 36))
+        }
+
+        // MySQL's `column->path` and `column->>path`: one operand of any
+        // other operator.
+        TokenKind::Operator(Operator::RightArrow | Operator::MinusGtGt)
+            if dialect.supports_json_operators() =>
+        {
+            Some((65, 66))
+        }
+
         // OR - lowest precedence (left-associative)
         TokenKind::Keyword(Keyword::Or) => Some((10, 11)),
 
         // || as logical OR (MySQL): same precedence as OR keyword
         TokenKind::Operator(Operator::PipePipe) if !dialect.pipe_pipe_is_concat() => Some((10, 11)),
 
-        // XOR (MySQL): between OR and AND
+        // MySQL's words: XOR, and the two written for `/` and `%`; the
+        // others are written after their operand.
         TokenKind::Identifier {
-            word_operator: Some(WordOperator::Xor),
+            word_operator: Some(word),
             ..
-        } => Some((15, 16)),
+        } => match word {
+            WordOperator::Xor => Some((15, 16)),
+            WordOperator::IntegerDivide | WordOperator::Modulo => Some((50, 51)),
+            WordOperator::IsNull | WordOperator::NotNull => None,
+        },
 
         // AND, and `&&` where it is the logical AND (left-associative)
         TokenKind::Keyword(Keyword::And) | TokenKind::Operator(Operator::AmpAmpAnd) => {
@@ -417,15 +199,10 @@ pub(crate) fn infix_binding_power(
         | TokenKind::Operator(Operator::PipePipe)  // concat case (guard above handles OR case)
         | TokenKind::Operator(Operator::LtMinusGt) => Some((40, 41)),
 
-        // Multiplication/division/modulo, and the words MySQL writes two
-        // of them as (left-associative)
+        // Multiplication/division/modulo (left-associative)
         TokenKind::Operator(Operator::Star)
         | TokenKind::Operator(Operator::Slash)
-        | TokenKind::Operator(Operator::Percent)
-        | TokenKind::Identifier {
-            word_operator: Some(WordOperator::IntegerDivide | WordOperator::Modulo),
-            ..
-        } => Some((50, 51)),
+        | TokenKind::Operator(Operator::Percent) => Some((50, 51)),
 
         // PostgreSQL array/JSON operators - same precedence as comparison
         TokenKind::Operator(Operator::AtGt)          // @> contains
@@ -483,11 +260,14 @@ pub(crate) fn infix_binding_power(
 #[inline]
 pub(crate) fn compound_predicate_binding_power(tok: &Token) -> Option<(u8, u8)> {
     match &tok.kind {
-        TokenKind::Keyword(Keyword::Is)
-        | TokenKind::Identifier {
-            word_operator: Some(WordOperator::IsNull | WordOperator::NotNull),
+        TokenKind::Identifier {
+            word_operator: Some(word),
             ..
-        }
+        } => match word.between_operands() {
+            None => Some((30, 31)),
+            Some(_) => None,
+        },
+        TokenKind::Keyword(Keyword::Is)
         | TokenKind::Keyword(Keyword::In)
         | TokenKind::Keyword(Keyword::Not) // NOT IN, NOT LIKE, NOT BETWEEN
         | TokenKind::Keyword(Keyword::Between)
@@ -3218,16 +2998,11 @@ impl<'a> Parser<'a> {
             TokenKind::JinjaStmtOpen => {
                 // Check if this is a control flow block ({% if %}, {% for %})
                 if let Some(kind) = self.peek_jinja_block_kind() {
-                    match kind {
-                        crate::ast::JinjaBlockKind::If | crate::ast::JinjaBlockKind::For => {
-                            // Parse as a full conditional expression
-                            if let Ok(Some(conditional)) = self.parse_jinja_conditional_expr(kind) {
-                                return Ok(conditional);
-                            }
-                            // Fall through to placeholder if conditional parse fails
-                        }
-                        _ => {
-                            // Other block types (set, docs, etc.) - parse as placeholder
+                    if kind.wraps_sql() {
+                        // Parse as a full conditional expression; a
+                        // placeholder where that fails, as any other tag is.
+                        if let Ok(Some(conditional)) = self.parse_jinja_conditional_expr(kind) {
+                            return Ok(conditional);
                         }
                     }
                 }
@@ -3620,6 +3395,20 @@ impl<'a> Parser<'a> {
                 .parse_prefix_operation(crate::ast::BinaryOperator::AbsoluteValue, |p| {
                     p.parse_expr_bp(36)
                 }),
+            // Its other prefix operators: `!! query`, `||/ a`, `# path`.
+            TokenKind::Operator(
+                crate::lexer::Operator::Other
+                | crate::lexer::Operator::AtAt
+                | crate::lexer::Operator::Hash,
+            ) if self.dialect.supports_postgres_operator_symbols() => {
+                let name =
+                    crate::ast::OperatorName::of(tok.lexeme(self.source)).ok_or_else(|| {
+                        ParseError::invalid_expression(tok.span, "Unknown operator".to_string())
+                    })?;
+                self.parse_prefix_operation(crate::ast::BinaryOperator::OtherPrefix(name), |p| {
+                    p.parse_expr_bp(36)
+                })
+            }
             // Unary minus for numeric literals, positional refs, and general expressions
             TokenKind::Operator(crate::lexer::Operator::Minus) => {
                 let minus_token_id = self.current_token_id();

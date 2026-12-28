@@ -162,15 +162,15 @@ impl ScriptPrepass {
     }
 
     /// What the statement starting at `position` reads of the variables,
-    /// `held` giving each variable set before it with the one text it holds
-    /// there (`None` where it holds none known), `set` whether one is set:
-    /// the text of each variable it reads by its name, its scope's or a
-    /// block's around it, and of each session variable, that holds one; and
-    /// the values of `bound`, those the caller binds to markers, it reads.
+    /// `text` giving the one text a variable set before it holds there
+    /// (`None` where it holds none known), `set` whether one is set: the
+    /// text of each variable it reads by its name, its scope's or a block's
+    /// around it, and of each session variable, that holds one; and the
+    /// values of `bound`, those the caller binds to markers, it reads.
     pub fn values_at(
         &self,
         position: u32,
-        held: impl Iterator<Item = (VarId, Option<String>)>,
+        text: impl Fn(VarId) -> Option<String>,
         set: impl Fn(VarId) -> bool,
         bound: &std::collections::BTreeMap<IdentKey, ir::statement_values::BoundValue>,
     ) -> (
@@ -180,15 +180,16 @@ impl ScriptPrepass {
         let local = self.scope_at(position);
         let scope_of = |key: &IdentKey| self.scope_read_at(key, position, local);
         let variables = &self.static_keys.variables;
-        let mut values: std::collections::BTreeMap<_, _> = held
-            .filter_map(|(id, text)| {
-                let (scope, key) = variables.key(id.0)?;
-                let session = *scope == VariableScope::Session;
-                let reaches = |scope| self.declared.may_reach(scope, position);
-                if !session && (!reaches(scope) || *scope != scope_of(key)) {
+        let mut values: std::collections::BTreeMap<_, _> = self
+            .scopes_around(position)
+            .into_iter()
+            .flat_map(|scope| variables.in_scope(scope).map(move |held| (scope, held)))
+            .filter_map(|(scope, (id, key))| {
+                let session = scope == VariableScope::Session;
+                if !session && scope != scope_of(key) {
                     return None;
                 }
-                Some(((session, key.clone()), text?))
+                Some(((session, key.clone()), text(id)?))
             })
             .collect();
         let is_set = |key: &IdentKey| {
@@ -198,6 +199,21 @@ impl ScriptPrepass {
         };
         let read = self.markers_at(bound, position, is_set, &mut values);
         (values, read)
+    }
+
+    /// The scopes whose variables the statement starting at `position` may
+    /// read: the session's, its batch's, and each routine's and block's
+    /// around it.
+    fn scopes_around(&self, position: u32) -> std::collections::BTreeSet<VariableScope> {
+        let routines = self.routine_order.around(position);
+        [
+            VariableScope::Session,
+            VariableScope::Batch(self.batch_at(position)),
+        ]
+        .into_iter()
+        .chain(routines.map(|(routine, _)| VariableScope::Routine(routine.start)))
+        .chain(self.declared.blocks_around(position))
+        .collect()
     }
 
     /// Where the variable the statement starting at `position`, whose own
@@ -583,14 +599,11 @@ impl ScriptPrepass {
             .and_then(|statement| statement.parent);
         while let Some(place) = at {
             let holder = self.statements.get(place)?;
-            if matches!(
-                holder.body,
-                Some(
-                    facts::EnclosingKind::Procedure { .. }
-                        | facts::EnclosingKind::Function { .. }
-                        | facts::EnclosingKind::Trigger { .. }
-                )
-            ) {
+            if holder
+                .body
+                .as_ref()
+                .is_some_and(|body| body.is_a_routines())
+            {
                 return Some(place);
             }
             at = holder.parent;

@@ -180,6 +180,25 @@ enum ScopeKind {
     Comprehension,
 }
 
+impl ScopeKind {
+    /// Whether a function defined in it sees its names.
+    fn seen_from_functions(self) -> bool {
+        match self {
+            ScopeKind::Module | ScopeKind::Function | ScopeKind::Comprehension => true,
+            ScopeKind::Class => false,
+        }
+    }
+
+    /// Whether an assignment in it binds its name there: a comprehension
+    /// binds its own targets alone, and `:=` the scope's around it.
+    fn holds_assignments(self) -> bool {
+        match self {
+            ScopeKind::Module | ScopeKind::Function | ScopeKind::Class => true,
+            ScopeKind::Comprehension => false,
+        }
+    }
+}
+
 /// A scope: its kind, the names local to it (a function's), and every value
 /// bound to each name anywhere in it.
 struct Scope {
@@ -350,7 +369,7 @@ impl<'a> Walker<'a> {
         self.frames
             .iter()
             .map(|frame| frame.scope)
-            .filter(|&scope| self.scopes[scope].kind != ScopeKind::Class)
+            .filter(|&scope| self.scopes[scope].kind.seen_from_functions())
             .collect()
     }
 
@@ -423,7 +442,7 @@ impl<'a> Walker<'a> {
         let Some(index) = self
             .frames
             .iter()
-            .rposition(|frame| self.scopes[frame.scope].kind != ScopeKind::Comprehension)
+            .rposition(|frame| self.scopes[frame.scope].kind.holds_assignments())
         else {
             return;
         };

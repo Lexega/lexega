@@ -87,7 +87,11 @@ impl SessionContext {
                 .unknown
                 .iter()
                 .copied()
-                .filter(|part| matches!(part, SessionPart::Database) && db.is_none())
+                .filter(|part| match part {
+                    SessionPart::Database => db.is_none(),
+                    // The object's own.
+                    SessionPart::Schema => false,
+                })
                 .collect(),
             db: db.or_else(|| self.db.clone()),
             schema,

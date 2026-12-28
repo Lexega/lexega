@@ -7,8 +7,8 @@ use crate::name_shapes::reads_whole;
 use lexega_syntax::ast::{AlterDomainAction, AstGrantShape, AstRevokeShape, AstUnloadSource};
 use lexega_syntax::dialect;
 use lexega_syntax::{
-    format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe_with_dialect, AstStmt,
-    DialectRef, FormatterConfig, Span,
+    format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe_with_dialect, AstQuery,
+    AstStmt, DialectRef, FormatterConfig, Span,
 };
 
 fn one_statement(sql: &str, dialect: &DialectRef) -> AstStmt {
@@ -641,7 +641,10 @@ fn redshift_unload_reads_its_query_where_it_is_written() {
     for form in forms {
         let sql = form.replace(['«', '»'], "");
         let query = unload_query(&sql).unwrap_or_else(|| panic!("{sql}: query not read"));
-        assert!(matches!(query, AstStmt::Select(_)), "{sql}: {query:?}");
+        assert!(
+            matches!(query, AstStmt::Query(AstQuery::Select(_))),
+            "{sql}: {query:?}"
+        );
     }
 }
 

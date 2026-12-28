@@ -314,15 +314,8 @@ pub(super) fn project_function_body(
         .returns
         .as_deref()
         .map(|returned| expressions.value(returned, of));
-    let terminal_returns = returns
-        .as_ref()
-        .map(project_terminal_returns)
-        .unwrap_or_default();
-    let arg_count = arguments.len() as u32;
-    let terminal_flows = terminal_returns
-        .iter()
-        .map(|t| classify_mask_terminal_flow(t, arg_count))
-        .collect();
+    let (terminal_returns, terminal_flows) =
+        returned_values(returns.as_ref(), &arguments, expressions);
     FunctionBodyFacts {
         arguments,
         returns,

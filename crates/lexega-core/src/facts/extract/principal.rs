@@ -4,7 +4,7 @@
 //! Facts of users, roles and logins: their sources, kinds and options.
 
 use crate::facts::algebra::AlgebraFacts;
-use crate::facts::ddl::{DdlAction, DdlFacts, DdlOptions};
+use crate::facts::ddl::{DdlFacts, DdlOptions};
 use crate::facts::identity::{IdentName, ObjectRef, TableRef, WrittenText};
 use crate::facts::script_context::ScriptContext;
 use crate::facts::statement::{StatementFacts, StatementKind};
@@ -161,12 +161,7 @@ pub fn derive_facts_from_principal_plan(
     // collapses to `Generic` (its rules discriminate via
     // `ddl.principal.kind: login` / `kind: mssql_create_login`).
     let object_kind = plan.object_kind;
-    let action = match plan.action {
-        crate::ir::ddl_plan::DdlAction::Create => DdlAction::Create,
-        crate::ir::ddl_plan::DdlAction::Alter => DdlAction::Alter,
-        crate::ir::ddl_plan::DdlAction::Drop => DdlAction::Drop,
-        _ => DdlAction::Create,
-    };
+    let action = super::project_ir_ddl_action(plan.action);
     let target = plan.target.as_ref().map(|t| {
         ObjectRef::new(
             object_kind,

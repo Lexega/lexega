@@ -771,6 +771,8 @@ pub struct AstFunctionRoutine {
     /// Databricks function whose type follows from its body, a PostgreSQL
     /// function with `OUT` parameters).
     pub returns: Option<AstReturnsClause>,
+    /// The table variable that clause declares.
+    pub returned_table: Option<AstReturnedTable>,
     /// The body's language: SQL (the default), or the one a `LANGUAGE`
     /// clause names. A body in another language is not SQL, whatever the
     /// parser made of its text.
@@ -801,6 +803,170 @@ pub struct AstFunctionClass {
     /// The words of `USING` the parser read no file from (`USING JAR`
     /// with no URI).
     pub unread: Option<UnreadText>,
+}
+
+/// A routine a statement defines, as its header says it
+/// ([`AstStmt::routine`]).
+#[derive(Debug, Clone, Copy)]
+pub struct AstRoutineStatement<'a> {
+    pub form: AstRoutineForm<'a>,
+    /// Its name.
+    pub name: Span,
+    /// Its parameters, in order; none where the statement writes none, or
+    /// where the parser keeps their list as text.
+    pub params: &'a [AstProcedureParam],
+    pub verb: AstDefinitionVerb,
+    /// Its `OR <word>` clause.
+    pub or_clause: Option<&'a AstOrClause>,
+    /// Its header's options, in the order written.
+    pub characteristics: &'a [AstRoutineCharacteristic],
+    /// The rights its body runs with, where the header says.
+    pub execute_as: Option<&'a ExecuteAsMode>,
+    /// The schemas its own `SET search_path` lists.
+    pub search_path: Option<&'a [Span]>,
+    /// Its body's text, where the statement holds it as one.
+    pub body: Option<&'a AstRoutineBody>,
+    /// Its body's statements, where they are read as more than one.
+    pub statements: &'a [AstStmt],
+}
+
+impl<'a> AstRoutineStatement<'a> {
+    /// The statements of its SQL body: its block, or each of them.
+    pub fn body_statements(self) -> impl Iterator<Item = &'a AstStmt> {
+        let block = self.body.and_then(|body| body.stmt.as_deref());
+        block.into_iter().chain(self.statements)
+    }
+}
+
+/// The statement that defines a routine ([`AstRoutineStatement::form`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstRoutineForm<'a> {
+    Procedure(&'a AstCreateProcedureStmt),
+    Function(&'a AstCreateFunctionStmt),
+    /// BigQuery `CREATE TABLE FUNCTION`.
+    TableFunction(&'a AstCreateTableFunctionStmt),
+    /// Snowflake `CREATE DATA METRIC FUNCTION`.
+    MetricFunction(&'a AstCreateDataMetricFunction),
+    /// `CREATE EXTERNAL FUNCTION`: another service holds its code.
+    ExternalFunction(&'a AstCreateExternalFunction),
+    /// MySQL `CREATE FUNCTION … SONAME`: a library holds its code.
+    LoadableFunction(&'a AstMysqlCreateLoadableFunction),
+    MssqlTrigger(&'a AstCreateMssqlTrigger),
+    MysqlTrigger(&'a AstCreateMysqlTrigger),
+}
+
+impl<'a> AstRoutineStatement<'a> {
+    /// Whether its code is not SQL: written in another language, or kept by a
+    /// class, a library or a service.
+    pub fn is_foreign(self) -> bool {
+        let foreign = |language: &AstRoutineLanguage| match language {
+            AstRoutineLanguage::Sql => false,
+            AstRoutineLanguage::Other(_) => true,
+        };
+        match self.form {
+            AstRoutineForm::Procedure(create) => foreign(&create.language),
+            AstRoutineForm::Function(create) => match &create.definition {
+                AstFunctionDefinition::Routine(routine) => foreign(&routine.language),
+                AstFunctionDefinition::Class(_) => true,
+            },
+            AstRoutineForm::ExternalFunction(_) | AstRoutineForm::LoadableFunction(_) => true,
+            AstRoutineForm::TableFunction(_)
+            | AstRoutineForm::MetricFunction(_)
+            | AstRoutineForm::MssqlTrigger(_)
+            | AstRoutineForm::MysqlTrigger(_) => false,
+        }
+    }
+
+    /// `form`, named `name`, with a header that says nothing more.
+    fn named(form: AstRoutineForm<'a>, name: Span) -> Self {
+        AstRoutineStatement {
+            form,
+            name,
+            params: &[],
+            verb: AstDefinitionVerb::Create,
+            or_clause: None,
+            characteristics: &[],
+            execute_as: None,
+            search_path: None,
+            body: None,
+            statements: &[],
+        }
+    }
+
+    pub(super) fn procedure(create: &'a AstCreateProcedureStmt) -> Self {
+        AstRoutineStatement {
+            params: &create.params,
+            verb: create.verb,
+            or_clause: create.or_clause.as_ref(),
+            characteristics: &create.characteristics,
+            execute_as: create.execute_as_mode.as_ref(),
+            search_path: create.search_path.as_deref(),
+            body: create.code.body(),
+            statements: create.code.statements(),
+            ..Self::named(AstRoutineForm::Procedure(create), create.name_span)
+        }
+    }
+
+    pub(super) fn function(create: &'a AstCreateFunctionStmt) -> Self {
+        let named = AstRoutineStatement {
+            verb: create.verb,
+            or_clause: create.or_clause.as_ref(),
+            ..Self::named(AstRoutineForm::Function(create), create.name_span)
+        };
+        match &create.definition {
+            AstFunctionDefinition::Routine(routine) => AstRoutineStatement {
+                params: &routine.params,
+                characteristics: &routine.characteristics,
+                execute_as: routine.execute_as_mode.as_ref(),
+                search_path: routine.search_path.as_deref(),
+                body: routine.code.body(),
+                statements: routine.code.statements(),
+                ..named
+            },
+            AstFunctionDefinition::Class(_) => named,
+        }
+    }
+
+    pub(super) fn table_function(create: &'a AstCreateTableFunctionStmt) -> Self {
+        AstRoutineStatement {
+            params: &create.params,
+            or_clause: create.or_clause.as_ref(),
+            ..Self::named(AstRoutineForm::TableFunction(create), create.name_span)
+        }
+    }
+
+    pub(super) fn metric_function(create: &'a AstCreateDataMetricFunction) -> Self {
+        AstRoutineStatement {
+            params: &create.params,
+            or_clause: create.or_clause.as_ref(),
+            body: create.body.as_ref(),
+            ..Self::named(AstRoutineForm::MetricFunction(create), create.name_span)
+        }
+    }
+
+    pub(super) fn external_function(create: &'a AstCreateExternalFunction) -> Self {
+        AstRoutineStatement {
+            or_clause: create.or_clause.as_ref(),
+            ..Self::named(AstRoutineForm::ExternalFunction(create), create.name_span)
+        }
+    }
+
+    pub(super) fn loadable_function(create: &'a AstMysqlCreateLoadableFunction) -> Self {
+        Self::named(AstRoutineForm::LoadableFunction(create), create.name)
+    }
+
+    pub(super) fn mssql_trigger(create: &'a AstCreateMssqlTrigger) -> Self {
+        AstRoutineStatement {
+            verb: create.verb,
+            or_clause: create.or_clause.as_ref(),
+            execute_as: create.execute_as_mode.as_ref(),
+            ..Self::named(AstRoutineForm::MssqlTrigger(create), create.name_span)
+        }
+    }
+
+    pub(super) fn mysql_trigger(create: &'a AstCreateMysqlTrigger) -> Self {
+        Self::named(AstRoutineForm::MysqlTrigger(create), create.name_span)
+    }
 }
 
 impl AstCreateFunctionStmt {
@@ -857,6 +1023,14 @@ pub struct AstReturnsClause {
     pub type_span: Span,
     /// What the clause says one call returns.
     pub kind: AstFunctionReturns,
+}
+
+/// The table variable a T-SQL function fills and returns: `RETURNS @t TABLE
+/// (…)`.
+#[derive(Debug, Clone)]
+pub struct AstReturnedTable {
+    pub name: Span,
+    pub elements: AstTableElements,
 }
 
 #[derive(Debug, Clone)]

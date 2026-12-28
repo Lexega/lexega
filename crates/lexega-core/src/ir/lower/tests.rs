@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 use super::*;
-use crate::ast::AstStmt;
+use crate::ast::{AstQuery, AstStmt};
 use crate::catalog::{CatalogIndex, RelationsAt};
 use crate::context::node_metadata::{IdentKey, TableRef};
 use crate::dialect::SyntaxMeaning;
@@ -15,8 +15,8 @@ use crate::ir::plan::{
     AggregateCall, AssignedValue, Assignment, ChangesInformation, ComputedItem, ConflictAction,
     CreateAsKind, CreateSideOptionKind, CreateTableFormKind, CteBinding, CteBody, DemandedColumn,
     FilterKind, GeneratedColumn, GroupKey, GroupingSet, GroupingSets, GroupingSpec, InsertSource,
-    JoinKind, JoinMerges, LimitKind, MergeAction, MergeBranch, MergeStarColumn, PivotValues,
-    ProjectExpr, ProjectItem, ProjectStar, RelPlan, ResolvedFunc, ReturnedMerge, ReturnedStar,
+    JoinKind, JoinMerges, LimitKind, MergeAction, MergeBranch, MergeStarColumn, MergedRead,
+    PivotValues, ProjectExpr, ProjectItem, ProjectStar, RelPlan, ResolvedFunc, ReturnedStar,
     ReturnedStarRange, Returning, ReturningItem, ScanModifier, ScanTableHintKind, SetOpKind,
     SetPairingKind, SlotColumn, SortKey, StarQualifier, TimeTravel, UsingColumn, WindowCall,
 };
@@ -1271,7 +1271,7 @@ fn conflict_update_returning(src: &str) -> (Vec<ColumnId>, Vec<ColumnId>, Vec<Co
 
 /// The declared columns, the returned merges and what the one
 /// `RETURNING` item reads, for an `INSERT`.
-fn insert_returning(plan: &RelPlan) -> (&[ColumnId], &[ReturnedMerge], Vec<ColumnId>) {
+fn insert_returning(plan: &RelPlan) -> (&[ColumnId], &[MergedRead], Vec<ColumnId>) {
     let RelPlan::Insert {
         target_columns,
         returned_merges,
@@ -2052,7 +2052,7 @@ struct Upsert<'p> {
     updated: Vec<ColumnId>,
     /// The conflict action's `WHERE`.
     action_where: Option<&'p ScalarExpr>,
-    merges: &'p [ReturnedMerge],
+    merges: &'p [MergedRead],
     returning: &'p Option<Returning>,
 }
 
@@ -4354,7 +4354,7 @@ fn qualified_correlated_ref_keeps_outer_source_provenance() {
     let stmt = parse_one(src);
 
     let select_node = match &stmt {
-        AstStmt::Select(s) => s.node_id,
+        AstStmt::Query(AstQuery::Select(s)) => s.node_id,
         other => panic!("expected Select stmt, got {:?}", other),
     };
 
@@ -9994,7 +9994,7 @@ fn statement_fragments_lower_to_jinja_fragment_refs() {
     // we accept that as a separate code path; this test
     // asserts the lowering propagates whatever the AST has.
     let ast_count = match &stmt {
-        AstStmt::Select(s) => s.statement_fragments.len(),
+        AstStmt::Query(AstQuery::Select(s)) => s.statement_fragments.len(),
         _ => 0,
     };
     assert_eq!(facts.jinja_fragments.len(), ast_count);
@@ -11461,7 +11461,7 @@ fn an_outer_name_is_the_wrappers_output() {
         let [define] = body.define.as_slice() else {
             panic!("expected one definition, got {body:#?}");
         };
-        let body_reads = [&measure.expr, &define.predicate, &body.partition_by[0]]
+        let body_reads = [&measure.expr, &define.predicate, &body.partition_by[0].expr]
             .into_iter()
             .flat_map(pattern_and_column_reads)
             .collect::<Vec<_>>();
@@ -11515,7 +11515,7 @@ fn a_wrapper_body_reads_no_name_the_block_cached() {
     let RelPlan::MatchRecognize { body, input, .. } = right.as_ref() else {
         panic!("expected a MatchRecognize on the right, got {right:#?}");
     };
-    let [key] = columns_read(&body.partition_by[0])[..] else {
+    let [key] = columns_read(&body.partition_by[0].expr)[..] else {
         panic!("expected the partition key to read one column: {body:#?}");
     };
     assert_ne!(key, using[0].merged, "{plan:#?}");
@@ -16501,7 +16501,7 @@ fn a_returned_item_is_named_by_its_alias_its_column_or_its_text() {
     );
     assert_eq!(
         display_names(&returned_outputs(&plan), &bindings),
-        vec!["E", "NAME", "ID", "upper(email)", "id + 1"],
+        vec!["E", "name", "id", "upper(email)", "id + 1"],
         "{plan:#?}"
     );
     // A select item with no alias is named by its text too.
@@ -16518,7 +16518,7 @@ fn a_returned_item_is_named_by_its_alias_its_column_or_its_text() {
     );
     assert_eq!(
         display_names(&returned_outputs(&plan), &bindings),
-        vec!["NAME", "ID"],
+        vec!["name", "id"],
         "{plan:#?}"
     );
 }
@@ -16541,7 +16541,7 @@ fn a_data_modifying_cte_has_a_slot_for_each_item_it_returns() {
         assert_eq!(binding.slot_columns, slots, "{src}\n{plan:#?}");
         assert_eq!(
             display_names(&binding.output_columns, &bindings),
-            vec!["NAME", "ID"],
+            vec!["name", "id"],
             "{src}"
         );
         // The reference lists both, and the query reads them there.
@@ -16571,7 +16571,7 @@ fn a_declared_list_renames_what_a_data_modifying_cte_returns() {
     let cases: [(&str, &[&str], usize); 3] = [
         ("w(a, b)", &["A", "B"], 2),
         // Columns past the names keep the body's.
-        ("w(a)", &["A", "EMAIL"], 2),
+        ("w(a)", &["A", "email"], 2),
         // A name past the items is no column of the body.
         ("w(a, b, c)", &["A", "B", "C"], 3),
     ];
@@ -16745,8 +16745,8 @@ fn star_over_binding(src: &str) -> (Vec<String>, Vec<String>, Vec<Option<usize>>
 fn a_star_over_a_data_modifying_cte_lists_an_item_with_no_alias_in_its_place() {
     let _folding = crate::ir::normalize::default_folding();
     let cases: [(&str, &[&str]); 3] = [
-        ("upper(email), id", &["upper(email)", "ID"]),
-        ("id, upper(name), email", &["ID", "upper(name)", "EMAIL"]),
+        ("upper(email), id", &["upper(email)", "id"]),
+        ("id, upper(name), email", &["id", "upper(name)", "email"]),
         ("id + 1, id + 1", &["id + 1", "id + 1"]),
     ];
     for (list, names) in cases {
@@ -16760,17 +16760,11 @@ fn a_star_over_a_data_modifying_cte_lists_an_item_with_no_alias_in_its_place() {
         let positions: Vec<Option<usize>> = (0..names.len()).map(Some).collect();
         assert_eq!(reads, &positions, "{list}");
         assert!(complete, "{list}");
-        // A binding over a query that selects the same list reads
-        // alike, its names in the case they are written in.
+        // A binding over a query that selects the same list reads alike.
         let selected = star_over_binding(&format!(
             "WITH w AS (SELECT {list} FROM users WHERE id = 1) SELECT * FROM w"
         ));
-        let upper = |names: &[String]| -> Vec<String> {
-            names.iter().map(|name| name.to_uppercase()).collect()
-        };
-        assert_eq!(upper(&selected.0), upper(binding), "{list}");
-        assert_eq!(upper(&selected.1), upper(reference), "{list}");
-        assert_eq!((&selected.2, selected.3), (reads, *complete), "{list}");
+        assert_eq!(selected, returned, "{list}");
     }
 }
 
@@ -17590,8 +17584,15 @@ fn a_returned_star_of_an_expression_lists_no_column_of_a_source() {
     else {
         panic!("expected an UPDATE with a RETURNING list, got {plan:#?}");
     };
-    let (listed, star) = items_of_the_star(&list.items);
-    assert!(listed.is_empty(), "{list:#?}");
+    // The value is read, by an item that is no column of the rows.
+    let [ReturningItem::Expr {
+        expr: ScalarExpr::Column { .. },
+        alias: None,
+        output: None,
+    }, ReturningItem::Star(star)] = list.items.as_slice()
+    else {
+        panic!("expected the value read and its star, got {list:#?}");
+    };
     assert_eq!(star.range, ReturnedStarRange::Unresolved);
     assert!(!star.complete);
     let violations = crate::ir::plan_identity::check_plan_identity(&plan, &bindings);
@@ -17850,7 +17851,7 @@ fn a_position_read_through_a_data_modifying_cte_is_the_item_at_that_position() {
     );
     let (_, body) = with_scope(&plan);
     let (read, columns) = one_read_of_the_reference(body);
-    assert_eq!(display_names(columns, &bindings), vec!["ID", "EMAIL"]);
+    assert_eq!(display_names(columns, &bindings), vec!["id", "email"]);
     assert_eq!(read, columns[1], "{plan:#?}");
     // A list that holds a star fixes no position: the first column
     // is not the one item the list names.
@@ -17868,7 +17869,10 @@ fn a_position_read_through_a_data_modifying_cte_is_the_item_at_that_position() {
 fn of_two_returned_items_of_one_name_a_reference_reads_the_first() {
     let _folding = crate::ir::normalize::default_folding();
     let postgres = crate::dialect::postgres();
-    for list in ["email AS id, id", "id, email AS id"] {
+    for (list, written) in [
+        ("email AS id, id", ["ID", "id"]),
+        ("id, email AS id", ["id", "ID"]),
+    ] {
         let src =
             format!("WITH w AS (DELETE FROM users WHERE id = 1 RETURNING {list}) SELECT id FROM w");
         let (plan, bindings) = lower_as(&src, postgres.as_ref());
@@ -17889,7 +17893,7 @@ fn of_two_returned_items_of_one_name_a_reference_reads_the_first() {
         let (names, _, reads, complete) = star_over_binding(&format!(
             "WITH w AS (DELETE FROM users WHERE id = 1 RETURNING {list}) SELECT * FROM w"
         ));
-        assert_eq!(names, vec!["ID", "ID"], "{list}");
+        assert_eq!(names, written, "{list}");
         assert_eq!(reads, vec![Some(0), Some(1)], "{list}");
         assert!(complete, "{list}");
     }
@@ -17929,7 +17933,7 @@ fn a_plan_nested_in_a_query_reads_what_a_data_modifying_cte_returns() {
     let (_, demanded) = projected_reference(subquery);
     assert!(demanded.is_empty(), "{plan:#?}");
     let (read, columns) = one_read_of_the_reference(subquery);
-    assert_eq!(display_names(columns, &bindings), vec!["ID", "EMAIL"]);
+    assert_eq!(display_names(columns, &bindings), vec!["id", "email"]);
     assert_eq!(read, columns[1], "{plan:#?}");
     let violations = crate::ir::plan_identity::check_plan_identity(&plan, &bindings);
     assert!(violations.is_empty(), "{violations:?}");
@@ -19981,9 +19985,9 @@ fn a_using_name_reads_in_each_side_what_a_bare_read_there_holds() {
     let _folding = crate::ir::normalize::default_folding();
     let users = "analytics.public.users u";
     // What the left and the right column of the join's one `USING`
-    // name are: a table's column, a listed one, or no source's, and
-    // then absent from the catalog where the side reads a table. A
-    // column of no source is no column of its side's input.
+    // name are: a table's column, or one a derived table lists, each with
+    // whether the catalog says it is there. A side that is one source is
+    // charged with a name it lacks, as a block's only source is.
     let sides = |from: &str| {
         let sql = format!("SELECT 1 FROM {from} USING (email)");
         let (plan, catalog_ctx, bindings) = lower_with_catalog_tables(&sql, THREE_TABLES);
@@ -20001,51 +20005,51 @@ fn a_using_name_reads_in_each_side_what_a_bare_read_there_holds() {
         let [column] = using.as_slice() else {
             panic!("expected one USING column, got {using:#?}");
         };
-        let kind = |id: ColumnId| match bindings.get(id).map(|binding| &binding.origin) {
-            Some(ColumnOrigin::Table { .. }) => "table",
-            Some(ColumnOrigin::Computed { .. }) => "listed",
-            Some(ColumnOrigin::Unattributed { .. }) => match catalog_ctx.column_in_catalog(id) {
-                Some(false) => "absent",
-                Some(true) | None => "no source",
-            },
-            Some(
-                ColumnOrigin::Merged { .. }
-                | ColumnOrigin::SetOp { .. }
-                | ColumnOrigin::OuterRef { .. }
-                | ColumnOrigin::RecursiveRef { .. }
-                | ColumnOrigin::Variable { .. },
-            )
-            | None => "other",
+        assert_eq!(violations, Vec::new(), "{sql}");
+        let kind = |id: ColumnId| {
+            let source = match bindings.get(id).map(|binding| &binding.origin) {
+                Some(ColumnOrigin::Table { .. }) => "table",
+                Some(ColumnOrigin::Computed { .. }) => "listed",
+                Some(
+                    ColumnOrigin::Unattributed { .. }
+                    | ColumnOrigin::Merged { .. }
+                    | ColumnOrigin::SetOp { .. }
+                    | ColumnOrigin::OuterRef { .. }
+                    | ColumnOrigin::RecursiveRef { .. }
+                    | ColumnOrigin::Variable { .. },
+                )
+                | None => "other",
+            };
+            (source, catalog_ctx.column_in_catalog(id))
         };
-        let found = (kind(column.left), kind(column.right));
-        let undefined = match found {
-            ("table" | "listed", "table" | "listed") => Vec::new(),
-            _ => vec![crate::ir::plan_identity::IdentityCheck::UsingDefined],
-        };
-        assert_eq!(violations, undefined, "{sql}");
-        found
+        (kind(column.left), kind(column.right))
     };
+    let there = ("table", Some(true));
+    let absent = ("table", Some(false));
     // A side that cannot have the name: a table the catalog knows
     // without it, a derived table that lists every column it has.
     for (from, expected) in [
         (
             format!("analytics.public.accounts k JOIN {users}"),
-            ("absent", "table"),
+            (absent, there),
         ),
         (
             format!("(SELECT id FROM analytics.public.users) d JOIN {users}"),
-            ("no source", "table"),
+            (("listed", Some(false)), there),
         ),
         (
             format!("{users} JOIN analytics.public.accounts k"),
-            ("table", "absent"),
+            (there, absent),
         ),
         // A side that has it, or could.
         (
             format!("(SELECT id, email FROM analytics.public.users) d JOIN {users}"),
-            ("listed", "table"),
+            (("listed", None), there),
         ),
-        (format!("elsewhere e JOIN {users}"), ("table", "table")),
+        (
+            format!("elsewhere e JOIN {users}"),
+            (("table", None), there),
+        ),
     ] {
         assert_eq!(sides(&from), expected, "{from}");
     }
@@ -20925,13 +20929,17 @@ fn a_name_a_star_over_a_merging_join_does_not_list_is_no_column_of_the_body() {
 }
 
 #[test]
-fn a_star_over_rows_wider_than_their_alias_list_is_not_complete() {
+fn a_star_over_rows_wider_than_their_alias_list_lists_each_in_its_place() {
     let _folding = crate::ir::normalize::default_folding();
+    // The columns past the list have a place and no name that is known.
     let (plan, bindings) = lower_with_bindings("SELECT * FROM (VALUES (1, 'a', 'b')) v(x)");
-    assert_eq!(placed(&plan, &bindings), (upper(&["x"]), true), "{plan:#?}");
+    assert_eq!(
+        placed(&plan, &bindings),
+        (upper(&["x", "", ""]), false),
+        "{plan:#?}"
+    );
     let star = the_star(&plan);
-    assert!(!star.complete && star.unplaced == 0, "{plan:#?}");
-    // Every column named: the star is complete.
+    assert!(star.complete && star.unplaced == 0, "{plan:#?}");
     let (plan, bindings) = lower_with_bindings("SELECT * FROM (VALUES (1, 'a')) v(x, y)");
     assert_eq!(placed(&plan, &bindings), (upper(&["x", "y"]), false));
     assert!(the_star(&plan).complete);

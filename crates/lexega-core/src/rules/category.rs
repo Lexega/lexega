@@ -25,6 +25,8 @@ const POLICY_FIELDS: &[&str] = &[
     "masking_policy_added",
     "masking_policy_removed",
     "aggregation_policy_removed",
+    "privacy_policy_added",
+    "privacy_policy_dropped",
     "drop_all_row_access_policies",
 ];
 

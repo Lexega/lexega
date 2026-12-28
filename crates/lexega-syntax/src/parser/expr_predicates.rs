@@ -633,8 +633,8 @@ impl<'a> Parser<'a> {
                 None
             };
 
-            // Parse lower bound (at additive precedence to avoid grabbing AND)
-            let lower = self.parse_expr_bp(40)?;
+            // Parse lower bound (above comparison and AND)
+            let lower = self.parse_expr_bp(31)?;
 
             // Expect AND
             let and_token_id = self.current_token_id();
@@ -650,7 +650,7 @@ impl<'a> Parser<'a> {
             }
 
             // Parse upper bound
-            let upper = self.parse_expr_bp(40)?;
+            let upper = self.parse_expr_bp(31)?;
 
             let span = Span {
                 start: expr.span().start,

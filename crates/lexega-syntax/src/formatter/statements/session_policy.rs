@@ -8,7 +8,6 @@
 //! - `ALTER SESSION POLICY [IF EXISTS] name { RENAME TO | SET | UNSET }`
 //! - `DROP SESSION POLICY [IF EXISTS] name`
 
-use crate::ast::AstOrWord;
 use crate::ast::{
     AstAlterSessionPolicy, AstAlterSessionPolicyActionKind, AstCreateSessionPolicy,
     AstDropSessionPolicy, CreatePolicyProperty,
@@ -47,23 +46,7 @@ pub fn format_create_session_policy(
         // CREATE keyword
         printer.push_keyword_token_id(s.create_keyword);
 
-        // OR REPLACE (individual keyword tokens)
-        if let Some(or_kw) = s.or_keyword {
-            printer.space();
-            printer.push_keyword_token_id(or_kw);
-            if let Some(replace_kw) = s.replace_keyword {
-                printer.space();
-                printer.push_keyword_token_id(replace_kw);
-            }
-        }
-        // OR ALTER, as written
-        if let Some(or_alter) = stmt
-            .or_clause
-            .filter(|clause| clause.word == AstOrWord::Alter)
-        {
-            printer.space();
-            printer.push_keywords_span(or_alter.span);
-        }
+        printer.push_or_clause(stmt.or_clause);
 
         // SESSION keyword
         printer.space();
@@ -104,13 +87,7 @@ pub fn format_create_session_policy(
 
     // Fallback: span-based
     printer.push_keyword_span(stmt.create_span);
-    if let Some(or_clause) = stmt.or_clause {
-        printer.space();
-        match or_clause.word {
-            AstOrWord::Replace => printer.push_span(or_clause.span),
-            AstOrWord::Alter | AstOrWord::Refresh => printer.push_keywords_span(or_clause.span),
-        }
-    }
+    printer.push_or_clause(stmt.or_clause);
     printer.space();
     printer.push_span(stmt.session_span);
     printer.space();

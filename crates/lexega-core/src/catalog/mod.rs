@@ -2379,6 +2379,25 @@ pub enum RelationOrigin {
     Written,
 }
 
+impl RelationOrigin {
+    /// Whether its column list is what the catalog lists, with what the
+    /// statements change of it.
+    pub fn is_the_catalogs(self) -> bool {
+        match self {
+            Self::Catalogued => true,
+            Self::Made | Self::Written => false,
+        }
+    }
+
+    /// Whether its column list grows by each column a write names.
+    pub fn grows_by_writes(self) -> bool {
+        match self {
+            Self::Written => true,
+            Self::Made | Self::Catalogued => false,
+        }
+    }
+}
+
 /// What a statement does to the relations a schema or database holds.
 #[derive(Debug, Clone)]
 #[doc(hidden)]
@@ -3527,13 +3546,7 @@ pub fn extract_tables_from_policy_body(policy_body: &str) -> Vec<CatalogObjectNa
                     // Need to handle the lifetime - use the alt_sql
                     let mut tables = Vec::new();
                     for stmt in &s.stmts {
-                        if let crate::ast::AstStmt::Select(select) = stmt {
-                            extract_tables_from_select_recursive(
-                                select.as_ref(),
-                                &alt_sql,
-                                &mut tables,
-                            );
-                        }
+                        extract_tables_from_query(stmt, &alt_sql, &mut tables);
                     }
                     return tables;
                 }
@@ -3546,12 +3559,56 @@ pub fn extract_tables_from_policy_body(policy_body: &str) -> Vec<CatalogObjectNa
     let mut tables = Vec::new();
 
     for stmt in &script.stmts {
-        if let crate::ast::AstStmt::Select(select) = stmt {
-            extract_tables_from_select_recursive(select.as_ref(), source, &mut tables);
-        }
+        extract_tables_from_query(stmt, source, &mut tables);
     }
 
     tables
+}
+
+/// Extract table references from a query, in any form.
+fn extract_tables_from_query(
+    query: &crate::ast::AstStmt,
+    source: &str,
+    tables: &mut Vec<CatalogObjectName>,
+) {
+    if let Some(query) = query.as_query() {
+        extract_tables_from_query_form(query, source, tables);
+    }
+}
+
+fn extract_tables_from_query_form(
+    query: &crate::ast::AstQuery,
+    source: &str,
+    tables: &mut Vec<CatalogObjectName>,
+) {
+    use crate::ast::{AstPipeInput, AstQuery};
+    // A query nested deeper than the stack lets the analyzer walk is not
+    // read.
+    let Some(_frame) = crate::ir::lower::enter_nested() else {
+        return;
+    };
+    match query {
+        AstQuery::Select(select) => extract_tables_from_select_recursive(select, source, tables),
+        AstQuery::Set(set) => {
+            for query in set.queries() {
+                extract_tables_from_query_form(query, source, tables);
+            }
+        }
+        AstQuery::Values(_) => {
+            let rows = query.row_lists();
+            for value in rows.iter().filter_map(|row| row.values()).flatten() {
+                extract_tables_from_expr(value, source, tables);
+            }
+        }
+        AstQuery::Pipe(pipe) => match &pipe.input {
+            AstPipeInput::Query(input) => extract_tables_from_query_form(input, source, tables),
+            AstPipeInput::From { items, .. } => {
+                for item in items {
+                    extract_tables_from_from_item(item, source, tables);
+                }
+            }
+        },
+    }
 }
 
 /// Recursively extract table references from a SELECT statement.
@@ -3571,12 +3628,19 @@ fn extract_tables_from_select_recursive(
     }
 
     // Check projection items for scalar subqueries
-    if let crate::ast::AstProjectionKind::Columns(ref items) = select.projection.kind {
-        for item in items {
-            if let crate::ast::ProjectionItemKind::SelectItem(ref select_item) = item.kind {
-                extract_tables_from_expr(&select_item.expr, source, tables);
+    match &select.projection.kind {
+        crate::ast::AstProjectionKind::Columns(items) => {
+            for item in items {
+                match &item.kind {
+                    crate::ast::ProjectionItemKind::SelectItem(item) => {
+                        extract_tables_from_expr(&item.expr, source, tables);
+                    }
+                    // A policy's body is stored as SQL: no template is in it.
+                    crate::ast::ProjectionItemKind::JinjaBlock(_) => {}
+                }
             }
         }
+        crate::ast::AstProjectionKind::Star(_) => {}
     }
 
     // Check HAVING clause
@@ -3662,9 +3726,7 @@ fn extract_tables_from_table_ref(
         }
         // Check for subquery (derived table)
         crate::ast::AstTableSource::Subquery(subquery) => {
-            if let crate::ast::AstStmt::Select(select) = &subquery.query {
-                extract_tables_from_select_recursive(select.as_ref(), source, tables);
-            }
+            extract_tables_from_query(&subquery.query, source, tables);
         }
         // Check for table function
         crate::ast::AstTableSource::TableFunction(function) => {
@@ -3705,24 +3767,18 @@ fn extract_tables_from_expr(
     };
     match expr {
         AstExpr::ExistsSubquery { subquery, .. } | AstExpr::ScalarSubquery { subquery, .. } => {
-            if let crate::ast::AstStmt::Select(select) = subquery.as_ref() {
-                extract_tables_from_select_recursive(select.as_ref(), source, tables);
-            }
+            extract_tables_from_query(subquery, source, tables);
         }
         AstExpr::InSubquery {
             subquery,
             expr: inner,
             ..
         } => {
-            if let crate::ast::AstStmt::Select(select) = subquery.as_ref() {
-                extract_tables_from_select_recursive(select.as_ref(), source, tables);
-            }
+            extract_tables_from_query(subquery, source, tables);
             extract_tables_from_expr(inner, source, tables);
         }
         AstExpr::QuantifiedSubquery { subquery, left, .. } => {
-            if let crate::ast::AstStmt::Select(select) = subquery.as_ref() {
-                extract_tables_from_select_recursive(select.as_ref(), source, tables);
-            }
+            extract_tables_from_query(subquery, source, tables);
             extract_tables_from_expr(left, source, tables);
         }
         AstExpr::QuantifiedArray { left, array, .. }

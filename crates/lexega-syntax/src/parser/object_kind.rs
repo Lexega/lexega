@@ -286,6 +286,7 @@ const OTHER_PHRASES: &[&[&str]] = &[
     &["DATABASE", "SCOPED", "CREDENTIAL"],
     &["EVENT", "NOTIFICATION"],
     &["EVENT", "SESSION"],
+    &["EVENT", "TRIGGER"],
     &["EXTERNAL", "DATA", "SOURCE"],
     &["EXTERNAL", "FILE", "FORMAT"],
     &["EXTERNAL", "LANGUAGE"],

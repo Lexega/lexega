@@ -268,6 +268,97 @@ type JoinModifiers = (
     u32,
 );
 
+/// Whether the argument of a `TABLE(…)` in a FROM clause is a value that holds
+/// a table's name, not a call or a name that gives the rows itself.
+fn is_a_name_value(argument: &AstExpr) -> bool {
+    use crate::ast::AstLiteral;
+    match argument {
+        AstExpr::Parenthesized { expr, .. } => is_a_name_value(expr),
+        AstExpr::Literal { literal, .. } => match literal {
+            AstLiteral::String { .. }
+            | AstLiteral::StringWithJinja { .. }
+            | AstLiteral::Adjacent { .. } => true,
+            AstLiteral::Number { .. }
+            | AstLiteral::Money { .. }
+            | AstLiteral::Null { .. }
+            | AstLiteral::Boolean { .. }
+            | AstLiteral::Interval { .. } => false,
+        },
+        // What a variable, or a part of one, holds, and a value an operator
+        // makes.
+        AstExpr::SessionVarRef { .. }
+        | AstExpr::PositionRef { .. }
+        | AstExpr::ArraySubscript { .. }
+        | AstExpr::ObjectFieldColon { .. }
+        | AstExpr::ObjectFieldBracket { .. }
+        | AstExpr::ObjectFieldDot { .. }
+        | AstExpr::ScriptingVarRef { .. }
+        | AstExpr::Placeholder { .. }
+        | AstExpr::BinaryOp { .. }
+        | AstExpr::OperatorChain { .. }
+        | AstExpr::Case { .. }
+        | AstExpr::Cast { .. }
+        | AstExpr::TryCast { .. }
+        | AstExpr::SafeCast { .. }
+        | AstExpr::TypeCast { .. }
+        | AstExpr::TypedStringLiteral { .. }
+        | AstExpr::Trim { .. }
+        | AstExpr::Substring { .. }
+        | AstExpr::Collate { .. } => true,
+        // A table function, a name of rows (a RESULTSET), a query, or a
+        // template that writes one of them.
+        AstExpr::FunctionCall { .. }
+        | AstExpr::MethodCall { .. }
+        | AstExpr::StaticMethodCall { .. }
+        | AstExpr::TvfWithSchema { .. }
+        | AstExpr::Ident { .. }
+        | AstExpr::IdentifierName { .. }
+        | AstExpr::ScalarSubquery { .. }
+        | AstExpr::SubqueryArg { .. }
+        | AstExpr::DbtRef { .. }
+        | AstExpr::DbtSource { .. }
+        | AstExpr::DbtVar { .. }
+        | AstExpr::DbtConfig { .. }
+        | AstExpr::DbtThis { .. }
+        | AstExpr::JinjaPlaceholder { .. }
+        | AstExpr::JinjaConditional { .. } => false,
+        // No name: a truth value, a number, or a value of many.
+        AstExpr::InList { .. }
+        | AstExpr::InUnnest { .. }
+        | AstExpr::GraphMatch { .. }
+        | AstExpr::InSubquery { .. }
+        | AstExpr::LogicalChain { .. }
+        | AstExpr::ExistsSubquery { .. }
+        | AstExpr::Spread { .. }
+        | AstExpr::Array { .. }
+        | AstExpr::Object { .. }
+        | AstExpr::WindowFn { .. }
+        | AstExpr::WindowExpr { .. }
+        | AstExpr::QuantifiedSubquery { .. }
+        | AstExpr::QuantifiedArray { .. }
+        | AstExpr::QualifiedStar { .. }
+        | AstExpr::UnqualifiedStar { .. }
+        | AstExpr::Prior { .. }
+        | AstExpr::ConnectByRoot { .. }
+        | AstExpr::IsNull { .. }
+        | AstExpr::IsPredicate { .. }
+        | AstExpr::IsDistinctFrom { .. }
+        | AstExpr::Like { .. }
+        | AstExpr::SimilarTo { .. }
+        | AstExpr::Extract { .. }
+        | AstExpr::Position { .. }
+        | AstExpr::MatchAgainst { .. }
+        | AstExpr::FullTextPredicate { .. }
+        | AstExpr::Between { .. }
+        | AstExpr::RowConstructor { .. }
+        | AstExpr::ArraySlice { .. }
+        | AstExpr::NextValueFor { .. }
+        | AstExpr::QualifiedStarFromExpr { .. }
+        | AstExpr::AtTimeZone { .. }
+        | AstExpr::Error { .. } => false,
+    }
+}
+
 impl<'a> Parser<'a> {
     /// Parse Databricks/Spark-style lateral view generator syntax written as
     /// a FROM item after a comma:
@@ -1967,10 +2058,7 @@ impl<'a> Parser<'a> {
         // Example: FROM {% if prod %}production{% else %}development{% endif %}.orders
         let peek_kind = self.peek_jinja_block_kind();
         if let Some(kind) = peek_kind {
-            if matches!(
-                kind,
-                crate::ast::JinjaBlockKind::If | crate::ast::JinjaBlockKind::For
-            ) {
+            if kind.wraps_sql() {
                 // Parse table name as Jinja conditional expression wrapped in an AstObjectRef
                 let result = self.parse_jinja_wrapped_table_reference(select_span, lateral)?;
                 return Ok(result.map(Box::new));
@@ -2099,20 +2187,10 @@ impl<'a> Parser<'a> {
                     (end, None)
                 };
 
-                // `TABLE(…)` over a string, a variable or a parameter marker
-                // names a table, as `IDENTIFIER(…)` does (Snowflake: "a
-                // synonym for IDENTIFIER(...)" in a FROM clause).
-                if let Some(argument) = func_expr_opt.as_ref().filter(|call| {
-                    matches!(
-                        call,
-                        AstExpr::Literal {
-                            literal: crate::ast::AstLiteral::String { .. },
-                            ..
-                        } | AstExpr::SessionVarRef { .. }
-                            | AstExpr::ScriptingVarRef { .. }
-                            | AstExpr::Placeholder { .. }
-                    )
-                }) {
+                // `TABLE(…)` over a value names a table, as `IDENTIFIER(…)`
+                // does (Snowflake: "a synonym for IDENTIFIER(...)" in a FROM
+                // clause).
+                if let Some(argument) = func_expr_opt.as_ref().filter(|it| is_a_name_value(it)) {
                     let span = Span {
                         start: start_span,
                         end: end_span,
@@ -4276,14 +4354,8 @@ impl<'a> Parser<'a> {
                 }
             };
 
-            let typed = matches!(
-                kind,
-                crate::ast::AstJoinKind::Inner
-                    | crate::ast::AstJoinKind::LeftOuter
-                    | crate::ast::AstJoinKind::RightOuter
-                    | crate::ast::AstJoinKind::FullOuter
-            );
-            let join_hint = (typed && !is_bare_join && !apply)
+            let conditioned = kind.takes_a_hint_and_a_condition();
+            let join_hint = (conditioned && !is_bare_join && !apply)
                 .then(|| self.join_hint_at(self.idx))
                 .flatten();
             if join_hint.is_some() {
@@ -4391,13 +4463,7 @@ impl<'a> Parser<'a> {
             let mut fragments_after = Vec::new();
             if !expect_apply
                 && !fragments_between
-                && matches!(
-                    kind,
-                    crate::ast::AstJoinKind::Inner
-                        | crate::ast::AstJoinKind::LeftOuter
-                        | crate::ast::AstJoinKind::RightOuter
-                        | crate::ast::AstJoinKind::FullOuter
-                )
+                && conditioned
                 && self.peek().is_some_and(|tok| {
                     matches!(
                         tok.kind,

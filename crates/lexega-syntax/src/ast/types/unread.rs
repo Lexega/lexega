@@ -63,6 +63,16 @@ impl HoldsUnread for Result<AstUnloadSource, UnreadText> {
 }
 
 // The source a load reads; where it did not parse, its text.
+impl HoldsUnread for Result<AstCursorSource, UnreadText> {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            // The query is a statement, which answers for its own.
+            Ok(AstCursorSource::Query(_) | AstCursorSource::ResultSet(_)) => {}
+            Err(text) => text.push_unread(out),
+        }
+    }
+}
+
 impl HoldsUnread for Result<AstLoadSource, UnreadText> {
     fn push_unread(&self, out: &mut Vec<Span>) {
         match self {
@@ -149,6 +159,7 @@ impl HoldsUnread for AstCreateDataMetricFunction {
 
 impl HoldsUnread for AstFunctionRoutine {
     fn push_unread(&self, out: &mut Vec<Span>) {
+        self.returned_table.push_unread(out);
         self.header_unread.push_unread(out);
         self.code.push_unread(out);
     }
@@ -165,6 +176,18 @@ impl HoldsUnread for AstCreateProcedureStmt {
     fn push_unread(&self, out: &mut Vec<Span>) {
         self.header_unread.push_unread(out);
         self.code.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstReturnedTable {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.elements.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateType {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.elements.push_unread(out);
     }
 }
 
@@ -307,6 +330,15 @@ impl HoldsUnread for AstCreateTableConstraint {
     }
 }
 
+impl HoldsUnread for AstTableElements {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.columns.push_unread(out);
+        self.constraints.push_unread(out);
+        self.like_elements.push_unread(out);
+        self.periods.push_unread(out);
+    }
+}
+
 impl HoldsUnread for AstTableLikeItem {
     fn push_unread(&self, out: &mut Vec<Span>) {
         self.unread.push_unread(out);
@@ -331,6 +363,36 @@ impl HoldsUnread for AstInsert {
     fn push_unread(&self, out: &mut Vec<Span>) {
         if let Some(bulk) = &self.bulk {
             bulk.push_unread(out);
+        }
+    }
+}
+
+impl HoldsUnread for AstMerge {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.clauses.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstMergeClause {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstMergeActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstMergeActionKind::Unread(text) => text.push_unread(out),
+            AstMergeActionKind::DoNothing { .. }
+            | AstMergeActionKind::UpdateAllByName { .. }
+            | AstMergeActionKind::UpdateSetStar { .. }
+            | AstMergeActionKind::UpdateSet { .. }
+            | AstMergeActionKind::Delete { .. }
+            | AstMergeActionKind::InsertAllByName { .. }
+            | AstMergeActionKind::InsertStar { .. }
+            | AstMergeActionKind::InsertRow { .. }
+            | AstMergeActionKind::InsertValues { .. }
+            | AstMergeActionKind::InsertDefaultValues { .. } => {}
         }
     }
 }
@@ -458,8 +520,16 @@ impl HoldsUnread for AstCreateView {
     }
 }
 
+impl HoldsUnread for AstCreateForeignTable {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.elements.push_unread(out);
+        self.unread.push_unread(out);
+    }
+}
+
 impl HoldsUnread for AstCreateDynamicTable {
     fn push_unread(&self, out: &mut Vec<Span>) {
+        self.elements.push_unread(out);
         if let Some(query) = &self.query {
             push_query_unread(query, out);
         }
@@ -468,6 +538,9 @@ impl HoldsUnread for AstCreateDynamicTable {
 
 impl HoldsUnread for AstCreateExternalTable {
     fn push_unread(&self, out: &mut Vec<Span>) {
+        self.elements.push_unread(out);
+        self.partition_columns.push_unread(out);
+        self.unread.push_unread(out);
         if let Some(query) = &self.as_query {
             push_query_unread(query, out);
         }

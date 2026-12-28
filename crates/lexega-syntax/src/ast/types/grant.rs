@@ -11,6 +11,16 @@ use crate::lexer::Span;
 // GRANT / REVOKE
 // ============================================================================
 
+/// A statement that says who may do what, or who owns what
+/// ([`crate::ast::AstStmt::privilege`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstPrivilegeStatement<'a> {
+    Grant(&'a AstGrant),
+    Revoke(&'a AstRevoke),
+    Deny(&'a AstDeny),
+    AlterAuthorization(&'a AstAlterAuthorization),
+}
+
 /// `GRANT ...` statement.
 #[derive(Debug, Clone)]
 pub struct AstGrant {
@@ -19,8 +29,6 @@ pub struct AstGrant {
     /// Span of the leading `GRANT` keyword.
     pub keyword_span: Span,
     pub shape: AstGrantShape,
-    /// Trailing semicolon token when GRANT appears in scripting/Jinja context.
-    pub semicolon_token: Option<crate::cst::TokenId>,
 }
 
 /// `DENY ...` statement — MSSQL T-SQL.
@@ -53,8 +61,6 @@ pub struct AstDeny {
     pub cascade: Option<Span>,
     /// `AS <principal>` delegation clause.
     pub grantor: Option<AstGrantor>,
-    /// Trailing semicolon token when DENY appears in scripting/Jinja context.
-    pub semicolon_token: Option<crate::cst::TokenId>,
 }
 
 /// `ON [class::]securable` clause within a DENY. `keyword_span` covers the
@@ -115,8 +121,6 @@ pub struct AstRevoke {
     pub shape: AstRevokeShape,
     /// Trailing `RESTRICT` / `CASCADE` modifier.
     pub cascade_mode: Option<AstCascadeMode>,
-    /// Trailing semicolon token when REVOKE appears in scripting/Jinja context.
-    pub semicolon_token: Option<crate::cst::TokenId>,
 }
 
 /// Top-level GRANT shape.
@@ -364,8 +368,8 @@ pub enum AstGrantObject {
         name_span: Span,
         /// `(<arg-types>)` for FUNCTION / PROCEDURE / DATA METRIC FUNCTION.
         function_signature: Option<AstFunctionSignature>,
-        /// SQL Server's class written before `::`, where it is one no kind
-        /// types ([`AstSecurableClass`]).
+        /// SQL Server's class of the securable; `None` for a class
+        /// [`AstSecurableClass`] does not list, and in other dialects.
         class: Option<AstSecurableClass>,
     },
     /// `ON ALL <plural> IN { DATABASE | SCHEMA } <scope>`: `kind` is the
@@ -435,9 +439,9 @@ pub struct AstFunctionArgType {
     pub span: Span,
 }
 
-/// A class of SQL Server securable written before `::` that no
-/// [`AstObjectKind`] types (`LOGIN::`, `SERVER ROLE::`, `CERTIFICATE::`), as
-/// the parser's class table reads its words.
+/// A class of SQL Server securable (`LOGIN::`, `SERVER ROLE::`,
+/// `CERTIFICATE::`), as the parser's class table reads the words before
+/// `::`; `Object` where none is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AstSecurableClass {
     ApplicationRole,
@@ -446,19 +450,26 @@ pub enum AstSecurableClass {
     AvailabilityGroup,
     Certificate,
     Contract,
+    Database,
     DatabaseScopedCredential,
     Endpoint,
+    ExternalLanguage,
+    ExternalLibrary,
     FulltextCatalog,
     FulltextStoplist,
     Login,
     MessageType,
+    Object,
     RemoteServiceBinding,
+    Role,
     Route,
+    Schema,
     SearchPropertyList,
     ServerRole,
     Service,
     SymmetricKey,
     Type,
+    User,
     XmlSchemaCollection,
 }
 
@@ -812,6 +823,135 @@ impl AstObjectKind {
             | AstObjectKind::DataMetricFunction
             | AstObjectKind::TableFunction => true,
             AstObjectKind::User
+            | AstObjectKind::Role
+            | AstObjectKind::Table
+            | AstObjectKind::View
+            | AstObjectKind::MaterializedView
+            | AstObjectKind::DynamicTable
+            | AstObjectKind::ExternalTable
+            | AstObjectKind::IcebergTable
+            | AstObjectKind::HybridTable
+            | AstObjectKind::Schema
+            | AstObjectKind::Database
+            | AstObjectKind::Warehouse
+            | AstObjectKind::Share
+            | AstObjectKind::Application
+            | AstObjectKind::ApplicationPackage
+            | AstObjectKind::Account
+            | AstObjectKind::Integration
+            | AstObjectKind::ResourceMonitor
+            | AstObjectKind::ComputePool
+            | AstObjectKind::ExternalVolume
+            | AstObjectKind::IamRole
+            | AstObjectKind::SchemaObject
+            | AstObjectKind::Connection
+            | AstObjectKind::FailoverGroup
+            | AstObjectKind::ReplicationGroup
+            | AstObjectKind::Stage
+            | AstObjectKind::FileFormat
+            | AstObjectKind::Sequence
+            | AstObjectKind::Synonym
+            | AstObjectKind::Stream
+            | AstObjectKind::Task
+            | AstObjectKind::Pipe
+            | AstObjectKind::Tag
+            | AstObjectKind::Secret
+            | AstObjectKind::Service
+            | AstObjectKind::Streamlit
+            | AstObjectKind::Alert
+            | AstObjectKind::NetworkRule
+            | AstObjectKind::SemanticView
+            | AstObjectKind::MaskingPolicy
+            | AstObjectKind::RowAccessPolicy
+            | AstObjectKind::AggregationPolicy
+            | AstObjectKind::AuthenticationPolicy
+            | AstObjectKind::PasswordPolicy
+            | AstObjectKind::NetworkPolicy
+            | AstObjectKind::SessionPolicy
+            | AstObjectKind::ProjectionPolicy
+            | AstObjectKind::Catalog
+            | AstObjectKind::Volume
+            | AstObjectKind::ExternalLocation
+            | AstObjectKind::StorageCredential
+            | AstObjectKind::ServiceCredential
+            | AstObjectKind::Metastore
+            | AstObjectKind::Listing
+            | AstObjectKind::Notebook
+            | AstObjectKind::Workspace
+            | AstObjectKind::Agent
+            | AstObjectKind::CortexExtension
+            | AstObjectKind::CortexSearchService
+            | AstObjectKind::Dataset
+            | AstObjectKind::DbtProject
+            | AstObjectKind::DcmProject
+            | AstObjectKind::EventTable
+            | AstObjectKind::Experiment
+            | AstObjectKind::Gateway
+            | AstObjectKind::GitRepository
+            | AstObjectKind::ImageRepository
+            | AstObjectKind::InteractiveTable
+            | AstObjectKind::JoinPolicy
+            | AstObjectKind::MaintenancePolicy
+            | AstObjectKind::McpServer
+            | AstObjectKind::ExternalMcpServer
+            | AstObjectKind::Model
+            | AstObjectKind::ModelMonitor
+            | AstObjectKind::OnlineFeatureTable
+            | AstObjectKind::PackagesPolicy
+            | AstObjectKind::PrivacyPolicy
+            | AstObjectKind::RestrictedSessionScope
+            | AstObjectKind::Snapshot
+            | AstObjectKind::ClassInstance
+            | AstObjectKind::SnapshotPolicy
+            | AstObjectKind::SnapshotSet
+            | AstObjectKind::StorageLifecyclePolicy
+            | AstObjectKind::ApplicationService
+            | AstObjectKind::ArtifactRepository
+            | AstObjectKind::Contact
+            | AstObjectKind::OrganizationProfile
+            | AstObjectKind::ManagedAccount
+            | AstObjectKind::SecurityIntegration
+            | AstObjectKind::CatalogIntegration
+            | AstObjectKind::Trigger
+            | AstObjectKind::Index
+            | AstObjectKind::Type
+            | AstObjectKind::Domain
+            | AstObjectKind::Extension
+            | AstObjectKind::Statistics
+            | AstObjectKind::Publication
+            | AstObjectKind::Subscription
+            | AstObjectKind::Rule
+            | AstObjectKind::Tablespace
+            | AstObjectKind::Variable
+            | AstObjectKind::Column
+            | AstObjectKind::ExternalMetadata
+            | AstObjectKind::StreamingTable
+            | AstObjectKind::ForeignCatalog
+            | AstObjectKind::ForeignSchema
+            | AstObjectKind::ForeignTable
+            | AstObjectKind::ModelService
+            | AstObjectKind::ModelProviderService
+            | AstObjectKind::McpService
+            | AstObjectKind::AgentService
+            | AstObjectKind::Skill
+            | AstObjectKind::Provider
+            | AstObjectKind::Recipient
+            | AstObjectKind::Credential
+            | AstObjectKind::Other { .. } => false,
+        }
+    }
+
+    /// Whether a `DROP` of this kind may name a procedure, whose argument
+    /// list with no `IN` or `OUT` may count the `OUT` ones: PostgreSQL's
+    /// `DROP ROUTINE` reads it as `DROP PROCEDURE` does, `DROP FUNCTION` does
+    /// not.
+    pub fn may_name_a_procedure(&self) -> bool {
+        match self {
+            AstObjectKind::Procedure | AstObjectKind::Routine => true,
+            AstObjectKind::Function
+            | AstObjectKind::DataMetricFunction
+            | AstObjectKind::TableFunction
+            | AstObjectKind::User
             | AstObjectKind::Role
             | AstObjectKind::Table
             | AstObjectKind::View

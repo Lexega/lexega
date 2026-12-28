@@ -613,6 +613,17 @@ pub enum AstMssqlSecurityObjectKind {
     Credential,
 }
 
+impl AstMssqlSecurityObjectKind {
+    /// Whether a name follows its keywords: a database has one master key and
+    /// one encryption key.
+    pub(crate) fn is_named(&self) -> bool {
+        match self {
+            Self::MasterKey | Self::DatabaseEncryptionKey => false,
+            Self::SymmetricKey | Self::AsymmetricKey | Self::Certificate | Self::Credential => true,
+        }
+    }
+}
+
 /// MSSQL `EXEC[UTE]` statement — procedure invocation or dynamic SQL execution.
 ///
 /// Three main forms:

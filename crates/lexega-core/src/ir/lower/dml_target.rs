@@ -349,28 +349,30 @@ impl<'src> LowerCtx<'src> {
             .map(|table| self.known_on_path(table))
     }
 
+    /// The name, as written, of the column the target `expr` of an assignment
+    /// or of a column list writes: the name its reference ends in
+    /// ([`assigned_reference`]), or the column's where it writes a field of
+    /// one. `None` for a target that is no column reference.
+    pub(super) fn written_column_name(&self, expr: &AstExpr) -> Option<String> {
+        let column_ref = assigned_reference(expr)?.column_ref;
+        Some(self.field_written_column(column_ref).unwrap_or_else(|| {
+            slice_span(self.source, column_ref.name.span)
+                .unwrap_or("")
+                .to_string()
+        }))
+    }
+
     /// Allocate the [`ColumnId`] an assignment target writes, with the
-    /// name it writes: the name the column reference `expr` ends in
-    /// ([`assigned_reference`]). A target that is no column reference
-    /// writes a column of no name. `span` is the assignment's.
+    /// name it writes ([`Self::written_column_name`]). A target that is no
+    /// column reference writes a column of no name. `span` is the
+    /// assignment's.
     pub(super) fn bind_assignment_column(
         &mut self,
         expr: &AstExpr,
         span: Span,
     ) -> Result<(IdentKey, ColumnId), LowerError> {
-        // The column is named as written, as a listed column of an INSERT
-        // is; a field's column where the target writes a field of one.
-        let (key, written) =
-            if let Some(AstExpr::Ident { column_ref, .. }) = assigned_reference(expr) {
-                let written = self.field_written_column(column_ref).unwrap_or_else(|| {
-                    slice_span(self.source, column_ref.name.span)
-                        .unwrap_or("")
-                        .to_string()
-                });
-                (IdentKey::new_as(&written, NameKind::Column), written)
-            } else {
-                (IdentKey::new_as("", NameKind::Column), String::new())
-            };
+        let written = self.written_column_name(expr).unwrap_or_default();
+        let key = IdentKey::new_as(&written, NameKind::Column);
         let id = self.alloc_synthetic(span, ColumnName::Written(written));
         Ok((key, id))
     }
@@ -404,7 +406,7 @@ impl<'src> LowerCtx<'src> {
         reference: &AstExpr,
         target_node: crate::ast::NodeId,
     ) -> bool {
-        let Some(AstExpr::Ident { column_ref, .. }) = assigned_reference(reference) else {
+        let Some(AssignedReference { column_ref, .. }) = assigned_reference(reference) else {
             return false;
         };
         match (&column_ref.name.kind, &column_ref.qualifier) {
@@ -423,7 +425,17 @@ impl<'src> LowerCtx<'src> {
                         depth == 0
                             && (node == target_node || Some(node) == self.target_row_source())
                     }
-                    None => self.field_written_column(column_ref).is_some(),
+                    None => match crate::ir::normalize::dialect_in_force().columns_hold_fields() {
+                        true => self.field_written_column(column_ref).is_some(),
+                        // A server may compare the target's name without case.
+                        false => self.dml_targets.iter().any(|target| {
+                            target.node == target_node
+                                && target
+                                    .name
+                                    .as_str()
+                                    .eq_ignore_ascii_case(read_under.as_str())
+                        }),
+                    },
                 }
             }
         }
@@ -448,6 +460,9 @@ impl<'src> LowerCtx<'src> {
         &self,
         column_ref: &crate::ast::AstColumnRef,
     ) -> Option<(String, Vec<String>)> {
+        if !crate::ir::normalize::dialect_in_force().columns_hold_fields() {
+            return None;
+        }
         let qualifier = column_ref.qualifier.as_ref()?;
         if self
             .qualified_source(&self.qualifier_alias(qualifier.span))
@@ -504,11 +519,19 @@ impl<'src> LowerCtx<'src> {
                 };
             }
         }
-        match assigned_reference(reference) {
-            Some(AstExpr::Ident { column_ref, .. }) => self
-                .written_field_path(column_ref)
-                .map_or(WrittenPart::Whole, |(_, path)| WrittenPart::Field(path)),
-            Some(_) | None => WrittenPart::Whole,
+        let Some(written) = assigned_reference(reference) else {
+            return WrittenPart::Whole;
+        };
+        let path = self.written_field_path(written.column_ref);
+        let mut path = path.map(|(_, path)| path).unwrap_or_default();
+        path.extend(written.fields.iter().filter_map(|field| {
+            let field = slice_span(self.source, *field)?;
+            let named = crate::ir::span_extract::string_literal_value(field);
+            Some(named.unwrap_or_else(|| field.to_string()))
+        }));
+        match path.is_empty() {
+            true => WrittenPart::Whole,
+            false => WrittenPart::Field(path),
         }
     }
 
@@ -659,14 +682,47 @@ impl<'src> LowerCtx<'src> {
             .zip(target_row)
             .and_then(|(from, node)| from.joined_source(node));
         if let Some(row) = row {
-            let cte_row = matches!(row, RelPlan::CteRef { .. })
-                && matches!(
-                    self.meaning.cte_write_target,
-                    CteWriteTarget::WritesThroughCte
-                );
-            return (matches!(row, RelPlan::DerivedTable { .. }) || cte_row)
-                .then(|| self.rows_of(row))
-                .flatten();
+            let of_a_query = match row {
+                RelPlan::DerivedTable { .. } => true,
+                RelPlan::CteRef { .. } => match self.meaning.cte_write_target {
+                    CteWriteTarget::WritesThroughCte => true,
+                    CteWriteTarget::NotStated => false,
+                },
+                // A table is written itself, and the rows of no other source
+                // are a table's.
+                RelPlan::Scan { .. }
+                | RelPlan::ModelRef { .. }
+                | RelPlan::Values { .. }
+                | RelPlan::TableFunction { .. }
+                | RelPlan::Lockstep { .. }
+                | RelPlan::TableSample { .. }
+                | RelPlan::Pivot { .. }
+                | RelPlan::Unpivot { .. }
+                | RelPlan::MatchRecognize { .. }
+                | RelPlan::Unnest { .. }
+                | RelPlan::ConnectBy { .. }
+                | RelPlan::Join { .. }
+                | RelPlan::Project { .. }
+                | RelPlan::Filter { .. }
+                | RelPlan::Aggregate { .. }
+                | RelPlan::Window { .. }
+                | RelPlan::SetOp { .. }
+                | RelPlan::Sort { .. }
+                | RelPlan::Limit { .. }
+                | RelPlan::WithScope { .. }
+                | RelPlan::Insert { .. }
+                | RelPlan::Update { .. }
+                | RelPlan::Delete { .. }
+                | RelPlan::Merge { .. }
+                | RelPlan::MultiInsert { .. }
+                | RelPlan::Explain { .. }
+                | RelPlan::CreateAsQuery { .. }
+                | RelPlan::CreateTableForm { .. }
+                | RelPlan::InvalidInput { .. }
+                | RelPlan::ParseRecovery { .. }
+                | RelPlan::Opaque { .. } => false,
+            };
+            return of_a_query.then(|| self.rows_of(row)).flatten();
         }
         if !through_cte {
             return None;
@@ -785,7 +841,7 @@ impl<'src> LowerCtx<'src> {
         let Some(reference) = assigned_reference(reference) else {
             return Ok(None);
         };
-        let ScalarExpr::Column { column, .. } = self.lower_expr(reference, None)? else {
+        let Some(column) = self.lower_expr(reference.expr, None)?.own_column() else {
             return Ok(None);
         };
         let holder = match self.allocator.bindings().get(column).map(|b| &b.origin) {

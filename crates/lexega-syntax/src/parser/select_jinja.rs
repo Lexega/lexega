@@ -143,7 +143,15 @@ impl<'a> Parser<'a> {
                 // parse_jinja_for_condition handles parsing the variables and iterable separately
                 self.parse_jinja_for_condition()
             }
-            _ => None, // No condition for else, endif, endfor
+            JinjaBlockKind::Elif
+            | JinjaBlockKind::Else
+            | JinjaBlockKind::EndIf
+            | JinjaBlockKind::EndFor
+            | JinjaBlockKind::Set
+            | JinjaBlockKind::EndSet
+            | JinjaBlockKind::Docs
+            | JinjaBlockKind::EndDocs
+            | JinjaBlockKind::EndOther => None,
         };
 
         // Expect closing %}
@@ -168,11 +176,7 @@ impl<'a> Parser<'a> {
         );
 
         // Determine what closes this block
-        let closing_kind = match opening_kind {
-            JinjaBlockKind::If => JinjaBlockKind::EndIf,
-            JinjaBlockKind::For => JinjaBlockKind::EndFor,
-            _ => return None, // Only if/for supported as openers
-        };
+        let closing_kind = opening_kind.closed_by()?;
 
         // Parse any Jinja statements (like {% set %}) before projection items
         let then_statements = self.parse_jinja_statements_before_items(&[
@@ -506,20 +510,16 @@ impl<'a> Parser<'a> {
         );
 
         // Determine what closes this block
-        let closing_kind = match opening_kind {
-            JinjaBlockKind::If => JinjaBlockKind::EndIf,
-            JinjaBlockKind::For => JinjaBlockKind::EndFor,
-            _ => {
-                return Err(ParseError::new(
-                    opening.span,
-                    ParseErrorKind::InvalidSyntax {
-                        message: format!(
-                            "Unsupported Jinja block type in expression context: {:?}",
-                            opening_kind
-                        ),
-                    },
-                ));
-            }
+        let Some(closing_kind) = opening_kind.closed_by() else {
+            return Err(ParseError::new(
+                opening.span,
+                ParseErrorKind::InvalidSyntax {
+                    message: format!(
+                        "Unsupported Jinja block type in expression context: {:?}",
+                        opening_kind
+                    ),
+                },
+            ));
         };
 
         // Parse the "then" branch body
@@ -711,9 +711,7 @@ impl<'a> Parser<'a> {
             if let Some(tok) = self.peek() {
                 // Check for nested Jinja blocks (not elif/else/closing)
                 if let Some(kind) = self.peek_jinja_block_kind() {
-                    if matches!(kind, JinjaBlockKind::If | JinjaBlockKind::For)
-                        && kind != closing_kind
-                    {
+                    if kind.wraps_sql() {
                         // Nested control block - body is too complex, use unparsed
                         self.idx = save_idx;
                         return self.parse_jinja_body_unparsed(opening_kind, closing_kind);
@@ -838,7 +836,7 @@ impl<'a> Parser<'a> {
                 }
 
                 // Check for elif/else at depth 0 (our level)
-                if depth == 0 && matches!(kind, JinjaBlockKind::Elif | JinjaBlockKind::Else) {
+                if depth == 0 && kind.is_branch() {
                     // Found elif/else - capture span up to here
                     let end = tok.span.start;
                     return Ok(Some(JinjaBody::Unparsed(Span { start, end })));
@@ -946,10 +944,8 @@ impl<'a> Parser<'a> {
         use crate::ast::{JinjaTableNameBlock, JinjaTableNameElifBranch, JinjaTableNameElseBranch};
 
         // Determine closing kind
-        let closing_kind = match opening_kind {
-            JinjaBlockKind::If => JinjaBlockKind::EndIf,
-            JinjaBlockKind::For => JinjaBlockKind::EndFor,
-            _ => return Ok(None),
+        let Some(closing_kind) = opening_kind.closed_by() else {
+            return Ok(None);
         };
 
         // 1. Consume opening delimiter ({% if condition %})
@@ -1162,13 +1158,7 @@ impl<'a> Parser<'a> {
         while let Some(_tok) = self.peek() {
             // Check if we've hit a branch delimiter
             if let Some(kind) = self.peek_jinja_block_kind() {
-                if matches!(
-                    kind,
-                    JinjaBlockKind::Elif
-                        | JinjaBlockKind::Else
-                        | JinjaBlockKind::EndIf
-                        | JinjaBlockKind::EndFor
-                ) {
+                if kind.ends_sql() {
                     break;
                 }
             }

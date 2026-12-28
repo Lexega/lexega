@@ -5,21 +5,23 @@
 //! travel, `CHANGES`, sampling, `WITH OFFSET` and table hints.
 
 use super::*;
-use crate::ast::{AstExpr, AstLiteral, AstObjectRef, AstTableHintKind, AstTableRef};
+use crate::ast::{AstExpr, AstLiteral, AstObjectRef, AstTableHintKind, AstTableRef, AstWritten};
 use crate::context::node_metadata::IdentKey;
 use crate::error::ExpectInvariant;
 use crate::ir::column::{ColumnId, ColumnName};
 use crate::ir::normalize::NameKind;
 use crate::ir::plan::{
     AfterMatchSkip, AggregateCall, AllRowsMode, ChangesClause, ChangesInformation,
-    MatchRecognizeBody, MatchRecognizeDefine, MatchRecognizeMeasure, MeasureModifier,
-    NullTreatment, PivotValues, RelPlan, ResolvedFunc, RowsPerMatch, SampleKeyword, SampleSize,
-    ScanTableHint, ScanTableHintKind, SortKey, TableSample, TimeTravel, UnpivotColumn, WithOffset,
+    MatchPartitionKey, MatchRecognizeBody, MatchRecognizeDefine, MatchRecognizeMeasure,
+    MeasureModifier, NullTreatment, PivotItem, PivotValues, RelPlan, ResolvedFunc, RowsPerMatch,
+    SampleKeyword, SampleSize, ScanTableHint, ScanTableHintKind, SortKey, TableSample, TargetHints,
+    TimeTravel, UnpivotColumn, WithOffset,
 };
 use crate::ir::scalar::{Lit, ScalarExpr};
 use crate::ir::slice_span;
 use crate::ir::strict::{CatalogLookupKind, OpaqueReason};
 use crate::lexer::Span;
+use std::collections::BTreeSet;
 
 /// A part of the name of a column a pivot makes.
 pub(super) enum PivotNamePart {
@@ -27,6 +29,85 @@ pub(super) enum PivotNamePart {
     ValueAlias(Span),
     /// Text the dialect derives.
     Text(String),
+}
+
+/// What an entry of a `PIVOT`'s `IN` list is, for the name of its column.
+pub(super) enum PivotValueKind {
+    Null,
+    Boolean(bool),
+    /// A number, as written.
+    Number(String),
+    /// A string's text.
+    Text(String),
+    /// `DATE '…'`: the text.
+    Date(String),
+    /// A bare name: T-SQL's `[2020]`, an enum's constant.
+    Name(String),
+    /// A value of each pivoted column.
+    Tuple,
+    /// Any other expression.
+    Other,
+}
+
+impl PivotValueKind {
+    /// The text of a string.
+    fn string(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Null
+            | Self::Boolean(_)
+            | Self::Number(_)
+            | Self::Date(_)
+            | Self::Name(_)
+            | Self::Tuple
+            | Self::Other => None,
+        }
+    }
+
+    fn is_tuple(&self) -> bool {
+        match self {
+            Self::Tuple => true,
+            Self::Null
+            | Self::Boolean(_)
+            | Self::Number(_)
+            | Self::Text(_)
+            | Self::Date(_)
+            | Self::Name(_)
+            | Self::Other => false,
+        }
+    }
+
+    /// Whether the value's own text is its name in BigQuery, not one made of
+    /// it.
+    fn names_itself(&self) -> bool {
+        match self {
+            Self::Null | Self::Text(_) | Self::Name(_) => true,
+            Self::Boolean(_) | Self::Number(_) | Self::Date(_) | Self::Tuple | Self::Other => false,
+        }
+    }
+
+    /// The name BigQuery makes of the value by its type ("PIVOT operator").
+    /// `None` where a type needs an alias, or its name is not stated.
+    fn typed_name(&self) -> Option<String> {
+        match self {
+            Self::Null => Some("NULL".to_string()),
+            Self::Boolean(true) => Some("TRUE".to_string()),
+            Self::Boolean(false) => Some("FALSE".to_string()),
+            Self::Number(written) => {
+                let (sign, digits) = match written.strip_prefix('-') {
+                    Some(digits) => ("minus_", digits.trim_start()),
+                    None => ("_", written.as_str()),
+                };
+                digits
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'.')
+                    .then(|| format!("{sign}{}", digits.replace('.', "_point_")))
+            }
+            Self::Text(text) | Self::Name(text) => Some(text.clone()),
+            Self::Date(date) => Some(format!("_{}", date.replace('-', "_"))),
+            Self::Tuple | Self::Other => None,
+        }
+    }
 }
 
 /// Whether `name` is written as one name, no part before it.
@@ -68,13 +149,15 @@ impl<'src> LowerCtx<'src> {
         // Helper: every fallible step routes through this so the
         // saved FROM scope is always restored before returning.
         let body_result: Result<MatchRecognizeBody, LowerError> = (|| {
-            let partition_by = match mr.partition_by.as_ref() {
-                Some(items) => items
-                    .iter()
-                    .map(|e| self.lower_expr_or_opaque_local(e, None))
-                    .collect::<Result<Vec<_>, _>>()?,
-                None => Vec::new(),
-            };
+            let mut partition_by = Vec::new();
+            for key in mr.partition_by.iter().flatten() {
+                let expr = self.lower_expr_or_opaque_local(key, None)?;
+                // A computed key is a column with no name the page states.
+                let output = expr.own_column().unwrap_or_else(|| {
+                    self.alloc_computed_col(from_item_node, key.span(), ColumnName::default())
+                });
+                partition_by.push(MatchPartitionKey { expr, output });
+            }
 
             let order_by: Vec<SortKey> = match mr.order_by.as_ref() {
                 Some(ob) => {
@@ -242,6 +325,7 @@ impl<'src> LowerCtx<'src> {
                 pattern,
                 define,
                 symbols,
+                unnamed_reads: Vec::new(),
                 raw_span: mr.span,
             })
         })();
@@ -250,36 +334,7 @@ impl<'src> LowerCtx<'src> {
         self.leave_wrapper_body(block_names);
         let body = body_result?;
 
-        // ── output_columns ────────────────────────────────────────
-        //
-        //   * AllRows*: inner schema pass-through, then measures.
-        //   * OneRow:   partition-key underlying ColumnIds (when
-        //               each is a bare `ScalarExpr::Column`), then
-        //               measures.  Non-trivial partition exprs
-        //               cannot contribute a passthrough id; they
-        //               are represented in the body but do not
-        //               surface as output columns.
-        let mut output_columns: Vec<ColumnId> = match body.rows_per_match {
-            RowsPerMatch::AllRows(_) => inner.wrapped_columns(),
-            RowsPerMatch::OneRow => body
-                .partition_by
-                .iter()
-                .filter_map(|e| match e {
-                    ScalarExpr::Column { column, .. } => Some(*column),
-                    _ => None,
-                })
-                .collect(),
-        };
-        for m in &body.measures {
-            output_columns.push(m.output);
-        }
-
-        // Empty `output_columns` would collapse downstream lineage.
-        // Fall back to the inner schema (a conservative
-        // approximation).
-        if output_columns.is_empty() {
-            output_columns = inner.wrapped_columns();
-        }
+        let output_columns = crate::ir::schema::columns_a_match_yields(&inner, &body);
 
         debug_assert!(
             {
@@ -293,9 +348,15 @@ impl<'src> LowerCtx<'src> {
             RowsPerMatch::OneRow => {
                 self.one_row_matches.insert(from_item_node);
             }
-            // Every row of the input passes through, with its columns.
-            RowsPerMatch::AllRows(_) => {}
+            // Every row of the input passes through, with its columns: of a
+            // table whose columns the catalog declares, each of them.
+            RowsPerMatch::AllRows(_) => {
+                if is_table_source(&inner) {
+                    self.register_declared_columns(from_item_node, span);
+                }
+            }
         }
+        self.unnamed_reads.entry(from_item_node).or_default();
         Ok(RelPlan::MatchRecognize {
             input: Box::new(inner),
             body,
@@ -332,72 +393,45 @@ impl<'src> LowerCtx<'src> {
         let block_names = self.enter_wrapper_body(&inner);
 
         let lowered = (|| {
-            // Lower each aggregate using its own agg frame. The pivot
-            // aggregates are independent single-call frames.
             let mut aggregates: Vec<AggregateCall> = Vec::with_capacity(piv.aggregates.len());
-            for agg_item in &piv.aggregates {
+            let mut items: Vec<PivotItem> = Vec::with_capacity(piv.aggregates.len());
+            for written in &piv.aggregates {
                 self.push_agg_frame();
-                // Lower the aggregate expression; it will be pushed into the frame.
-                let _out = self.lower_expr(&agg_item.expr, None)?;
-                let mut frame = self.pop_agg_frame();
-                if frame.len() == 1 {
-                    aggregates.push(frame.remove(0));
-                } else if frame.is_empty() {
-                    // The expression lowered but was not aggregate-shaped —
-                    // record it as a no-arg unresolved aggregate.
-                    let raw_text = slice_span(self.source, agg_item.expr.span())
-                        .unwrap_or("?")
-                        .to_string();
-                    let output = self.alloc_synthetic(
-                        agg_item.expr.span(),
-                        ColumnName::Written(raw_text.clone()),
-                    );
-                    self.allocator.name_text_at(output, agg_item.expr.span());
-                    aggregates.push(AggregateCall {
-                        func: ResolvedFunc::unresolved(&raw_text, None, agg_item.expr.span()),
-                        args: vec![],
-                        named_args: vec![],
-                        distinct: false,
-                        // PIVOT aggregates have no APPROXIMATE modifier.
-                        approximate: false,
-                        filter: None,
-                        arg_order: vec![],
-                        within_group_order: vec![],
-                        null_treatment: NullTreatment::Default,
-                        output,
-                        span: agg_item.expr.span(),
-                        limit: None,
-                        having: None,
-                    });
-                } else {
-                    // Multiple aggregates collected from one item — treat
-                    // as the first one for now (the others are nested and
-                    // should be rare in practice).
-                    aggregates.push(frame.remove(0));
-                }
+                let lowered = self.lower_expr(&written.expr, None);
+                let mut collected = self.pop_agg_frame();
+                let from = aggregates.len();
+                let lowered = lowered?;
+                let value = match collected.as_slice() {
+                    // No aggregate the catalog knows: the clause takes nothing
+                    // else, so what is written is one.
+                    [] => {
+                        collected.push(self.pivot_aggregate(lowered, written.expr.span()));
+                        None
+                    }
+                    [only] if lowered.own_column() == Some(only.output) => None,
+                    [_, ..] => Some(lowered),
+                };
+                aggregates.append(&mut collected);
+                items.push(PivotItem {
+                    calls: from..aggregates.len(),
+                    span: written.expr.span(),
+                    value,
+                });
             }
 
-            // pivot_column: prefer a real source column id so lineage can
-            // resolve dependencies to leaf sources instead of synthetic ids.
-            let pivot_col_id = {
-                let key = match piv.for_column.as_ref() {
-                    AstExpr::Ident { column_ref, .. } => self.column_at(column_ref.name.span),
-                    other => self.column_at(other.span()),
-                };
-                if let Some(id) = self.resolve_from_scope(None, &key) {
-                    id
-                } else {
-                    let lowered_for_expr = self.lower_expr_no_aggs(&piv.for_column, None)?;
-                    match lowered_for_expr {
-                        ScalarExpr::Column { column, .. } => column,
-                        _ => {
-                            // Fallback for non-column FOR expressions that do not
-                            // have a direct source-column identity.
-                            self.alloc_computed_col(from_item_node, piv.span, key)
-                        }
-                    }
-                }
-            };
+            let named = piv
+                .for_column
+                .row_elements(self.source)
+                .unwrap_or_else(|| vec![&piv.for_column]);
+            let mut pivot_columns = Vec::with_capacity(named.len());
+            for column in named {
+                // No dialect takes more than a column here: of anything else, the
+                // columns it reads are the ones taken.
+                let lowered = self.lower_expr_no_aggs(column, None)?;
+                let mut read = std::collections::HashSet::new();
+                crate::ir::schema::collect_columns_from_scalar(&lowered, &mut read);
+                pivot_columns.extend(read.into_iter().collect::<BTreeSet<_>>());
+            }
 
             let pivot_values = self.lower_pivot_in_values(&piv.in_values, piv.span)?;
 
@@ -409,11 +443,11 @@ impl<'src> LowerCtx<'src> {
             // One output column per pivot value × aggregate. Three
             // architecturally distinct shapes:
             //
-            //   - `ValueList(vs)`: arity is `aggregates.len() *
-            //     vs.len()`, each slot named from `(value, agg_alias)`.
+            //   - `ValueList(vs)`: arity is `items.len() * vs.len()`, each
+            //     slot named from `(value, agg_alias)`.
             //   - `Subquery(plan)`: the inline subquery's projection
             //     has a statically-known schema; arity is
-            //     `aggregates.len() * plan.output_schema().len()`.
+            //     `items.len() * plan.output_schema().len()`.
             //   - `Any { .. }`: catalog-data gap (distinct values of
             //     the pivot column not in plan). Strict modes emit
             //     `CatalogMissing { kind: PivotAnyDistinctValues }`;
@@ -424,7 +458,7 @@ impl<'src> LowerCtx<'src> {
             let pivot_node = from_item_node;
             let output_columns: Vec<ColumnId> = match &pivot_values {
                 PivotValues::ValueList(vals) => {
-                    let agg_count = aggregates.len().max(1);
+                    let agg_count = items.len().max(1);
                     let count = vals.len().saturating_mul(agg_count);
                     // Derive per-column display name from the pivot
                     // value's semantic identifier surface and (when
@@ -435,7 +469,9 @@ impl<'src> LowerCtx<'src> {
                     // CTE body exposes.
                     let ast_values = match &piv.in_values {
                         crate::ast::AstPivotInValues::ValueList(vs) => Some(vs),
-                        _ => None,
+                        crate::ast::AstPivotInValues::OpaqueList(_)
+                        | crate::ast::AstPivotInValues::Any(_)
+                        | crate::ast::AstPivotInValues::Subquery(_) => None,
                     };
                     (0..count)
                         .map(|idx| {
@@ -447,8 +483,9 @@ impl<'src> LowerCtx<'src> {
                                 .get(a_idx)
                                 .and_then(|a| a.alias.as_ref())
                                 .map(|ident| ident.span);
-                            let (display, written_at) =
-                                self.pivot_column_name(value, aggregate, agg_count);
+                            let (display, written_at) = self
+                                .pivot_column_name(value, aggregate, agg_count)
+                                .unwrap_or_default();
                             let column = self.alloc_computed_col(
                                 pivot_node,
                                 pivot_span,
@@ -471,7 +508,7 @@ impl<'src> LowerCtx<'src> {
                     // user-visible names downstream; we only care
                     // about arity here.
                     let inner_arity = plan.output_schema().len();
-                    let agg_count = aggregates.len().max(1);
+                    let agg_count = items.len().max(1);
                     let count = inner_arity.saturating_mul(agg_count);
                     (0..count)
                         .map(|_| {
@@ -511,13 +548,16 @@ impl<'src> LowerCtx<'src> {
             if is_table_source(&inner) {
                 self.register_declared_columns(from_item_node, piv.span);
             }
+            self.unnamed_reads.entry(from_item_node).or_default();
 
             Ok(RelPlan::Pivot {
                 input: Box::new(inner),
                 aggregates,
-                pivot_column: pivot_col_id,
+                items,
+                pivot_columns,
                 pivot_values,
                 output_columns,
+                unnamed_reads: Vec::new(),
                 default_on_null,
                 node_id: from_item_node,
                 span: piv.span,
@@ -529,20 +569,51 @@ impl<'src> LowerCtx<'src> {
         lowered
     }
 
+    /// What `written`, at `span`, is as an aggregate of a pivot: the call it
+    /// is, or one of its text over it.
+    fn pivot_aggregate(&mut self, written: ScalarExpr, span: Span) -> AggregateCall {
+        let text = slice_span(self.source, span).unwrap_or("?").to_string();
+        let output = self.alloc_synthetic(span, ColumnName::Written(text.clone()));
+        self.allocator.name_text_at(output, span);
+        let call = written
+            .into_call()
+            .unwrap_or_else(|other| crate::ir::scalar::FunctionCall {
+                func: ResolvedFunc::unresolved(&text, None, span),
+                args: vec![other],
+                named_args: Vec::new(),
+                distinct: false,
+            });
+        AggregateCall {
+            func: call.func,
+            args: call.args,
+            named_args: call.named_args,
+            distinct: call.distinct,
+            approximate: false,
+            filter: None,
+            arg_order: Vec::new(),
+            within_group_order: Vec::new(),
+            null_treatment: NullTreatment::Default,
+            output,
+            span,
+            limit: None,
+            having: None,
+        }
+    }
+
     /// The name of the column a pivot makes for `value` and the aggregate
     /// whose alias is written at `aggregate`, of `aggregates` in all, as
     /// the dialect names it ([`crate::dialect::PivotColumnNames`]), and
     /// where the statement writes that name: the value's alias, where the
-    /// name is that alias alone.
+    /// name is that alias alone. `None` where the name is not known.
     pub(super) fn pivot_column_name(
         &self,
         value: Option<&crate::ast::AstPivotValue>,
         aggregate: Option<Span>,
         aggregates: usize,
-    ) -> (String, Option<Span>) {
+    ) -> Option<(String, Option<Span>)> {
         let text = |span: Span| slice_span(self.source, span).unwrap_or("").to_string();
         let parts: Vec<PivotNamePart> = self
-            .pivot_name_parts(value, aggregate, aggregates)
+            .pivot_name_parts(value, aggregate, aggregates)?
             .into_iter()
             .filter(|part| match part {
                 PivotNamePart::ValueAlias(_) => true,
@@ -561,7 +632,7 @@ impl<'src> LowerCtx<'src> {
             })
             .collect::<Vec<_>>()
             .join("_");
-        (name, written_at)
+        Some((name, written_at))
     }
 
     /// The parts of [`Self::pivot_column_name`], joined by `_`.
@@ -570,43 +641,26 @@ impl<'src> LowerCtx<'src> {
         value: Option<&crate::ast::AstPivotValue>,
         aggregate: Option<Span>,
         aggregates: usize,
-    ) -> Vec<PivotNamePart> {
+    ) -> Option<Vec<PivotNamePart>> {
         use crate::dialect::PivotColumnNames;
         let text = |span: Span| slice_span(self.source, span).unwrap_or("").to_string();
         let aggregate_alias = PivotNamePart::Text(aggregate.map(text).unwrap_or_default());
         let value_alias = value.and_then(|v| v.alias.as_ref()).map(|a| a.span);
-        // A string value's text, its quotes off.
-        let string_value = value.and_then(|v| {
-            let AstExpr::Literal { literal, .. } = v.value.as_ref() else {
-                return None;
-            };
-            match literal {
-                AstLiteral::String { span } => {
-                    Some(crate::ir::span_extract::literal_value_or_text(
-                        slice_span(self.source, *span).unwrap_or(""),
-                    ))
-                }
-                AstLiteral::Number { .. }
-                | AstLiteral::Money { .. }
-                | AstLiteral::Adjacent { .. }
-                | AstLiteral::StringWithJinja { .. }
-                | AstLiteral::Boolean { .. }
-                | AstLiteral::Null { .. }
-                | AstLiteral::Interval { .. } => None,
-            }
-        });
+        let kind = value.map(|v| self.pivot_value_kind(&v.value));
+        let string_value = kind.as_ref().and_then(PivotValueKind::string);
         // The value's own name: its alias, a string's text, else as written.
-        let value_name = || match value_alias {
-            Some(span) => PivotNamePart::ValueAlias(span),
-            None => PivotNamePart::Text(
-                string_value
-                    .clone()
-                    .or_else(|| value.map(|v| text(v.value.span())))
-                    .unwrap_or_default(),
-            ),
+        // A tuple's is stated nowhere.
+        let value_name = || match (value_alias, string_value) {
+            (Some(span), _) => Some(PivotNamePart::ValueAlias(span)),
+            (None, Some(string)) => Some(PivotNamePart::Text(string.to_string())),
+            (None, None) => {
+                let written = value.map(|v| text(v.value.span())).unwrap_or_default();
+                let known = !kind.as_ref().is_some_and(PivotValueKind::is_tuple);
+                known.then_some(PivotNamePart::Text(written))
+            }
         };
-        match self.meaning.pivot_column_names {
-            PivotColumnNames::QuotedValue => match (value_alias, &string_value) {
+        Some(match self.meaning.pivot_column_names {
+            PivotColumnNames::QuotedValue => match (value_alias, string_value) {
                 (None, Some(string)) => {
                     let suffix = match aggregate {
                         Some(span) => format!(
@@ -619,58 +673,71 @@ impl<'src> LowerCtx<'src> {
                     let name = format!("'{string}{suffix}'").replace('"', "\"\"");
                     vec![PivotNamePart::Text(format!("\"{name}\""))]
                 }
-                (Some(_), _) | (None, None) => vec![value_name(), aggregate_alias],
+                (Some(_), _) | (None, None) => vec![value_name()?, aggregate_alias],
             },
             PivotColumnNames::ValueThenAggregates => match aggregates > 1 {
-                true => vec![value_name(), aggregate_alias],
-                false => vec![value_name()],
+                true => vec![value_name()?, aggregate_alias],
+                false => vec![value_name()?],
             },
             PivotColumnNames::AliasedValueThenAggregate => match value_alias {
                 Some(alias) => vec![PivotNamePart::ValueAlias(alias), aggregate_alias],
-                None => vec![value_name()],
+                None => vec![value_name()?],
             },
-            PivotColumnNames::AggregateThenValue => vec![aggregate_alias, value_name()],
+            PivotColumnNames::AggregateThenTypedValue => {
+                let value = match (value_alias, &kind) {
+                    (Some(alias), _) => PivotNamePart::ValueAlias(alias),
+                    (None, Some(kind)) if aggregate.is_none() || kind.names_itself() => {
+                        PivotNamePart::Text(kind.typed_name()?)
+                    }
+                    // No page says what a prefix and `_2020` make together.
+                    (None, Some(_)) => return None,
+                    (None, None) => return None,
+                };
+                vec![aggregate_alias, value]
+            }
             PivotColumnNames::NotStated => {
-                let value = match value_alias {
-                    Some(alias) => PivotNamePart::ValueAlias(alias),
-                    None => PivotNamePart::Text(
-                        value
-                            .map(|v| self.pivot_value_display_name(v))
-                            .unwrap_or_default(),
-                    ),
+                let value = match (value_alias, string_value) {
+                    (None, Some(string)) => {
+                        PivotNamePart::Text(format!("\"{}\"", string.replace('"', "\"\"")))
+                    }
+                    (Some(_), _) | (None, None) => value_name()?,
                 };
                 vec![value, aggregate_alias]
             }
-        }
+        })
     }
 
-    pub(super) fn pivot_value_display_name(&self, value: &crate::ast::AstPivotValue) -> String {
-        if let Some(alias) = value.alias.as_ref() {
-            return slice_span(self.source, alias.span)
-                .unwrap_or("")
-                .to_string();
+    /// What the entry `value` of a pivot's `IN` list is.
+    fn pivot_value_kind(&self, value: &AstExpr) -> PivotValueKind {
+        let text = |span: Span| slice_span(self.source, span).unwrap_or("");
+        if value.row_elements(self.source).is_some() {
+            return PivotValueKind::Tuple;
         }
-
-        match value.value.as_ref() {
-            AstExpr::Literal {
-                literal: AstLiteral::String { span },
-                ..
-            }
-            | AstExpr::Literal {
-                literal: AstLiteral::StringWithJinja { span },
-                ..
-            } => self.quoted_identifier_from_sql_string(*span),
-            _ => slice_span(self.source, value.value.span())
-                .unwrap_or("")
-                .to_string(),
+        if let Some((type_name, written)) = value.typed_literal() {
+            let written = crate::ir::span_extract::literal_value_or_text(text(written));
+            return match text(type_name).eq_ignore_ascii_case("DATE") {
+                true => PivotValueKind::Date(written),
+                false => PivotValueKind::Other,
+            };
         }
-    }
-
-    pub(super) fn quoted_identifier_from_sql_string(&self, span: Span) -> String {
-        let raw = slice_span(self.source, span).unwrap_or("");
-        let value = crate::ir::span_extract::literal_value_or_text(raw);
-        let escaped = value.replace('"', "\"\"");
-        format!("\"{escaped}\"")
+        match value.written() {
+            Some(AstWritten::Literal(literal)) => match literal {
+                AstLiteral::String { span } => PivotValueKind::Text(
+                    crate::ir::span_extract::literal_value_or_text(text(*span)),
+                ),
+                AstLiteral::Number { span } => PivotValueKind::Number(text(*span).to_string()),
+                AstLiteral::Boolean { span } => {
+                    PivotValueKind::Boolean(text(*span).eq_ignore_ascii_case("TRUE"))
+                }
+                AstLiteral::Null { .. } => PivotValueKind::Null,
+                AstLiteral::Money { .. }
+                | AstLiteral::Adjacent { .. }
+                | AstLiteral::StringWithJinja { .. }
+                | AstLiteral::Interval { .. } => PivotValueKind::Other,
+            },
+            Some(AstWritten::Name(name)) => PivotValueKind::Name(text(name.name.span).to_string()),
+            Some(AstWritten::Variable) | None => PivotValueKind::Other,
+        }
     }
 
     /// Lower `AstPivotInValues` to `PivotValues`.
@@ -688,13 +755,14 @@ impl<'src> LowerCtx<'src> {
                     // as an identifier it is still no column of the
                     // input: it is held as the string literal of the name
                     // the identifier denotes, without its delimiters.
-                    let named = if let AstExpr::Ident { column_ref, .. } = v.value.as_ref() {
-                        column_ref
-                            .qualifier
-                            .is_none()
-                            .then_some(column_ref.name.span)
-                    } else {
-                        None
+                    let named = match v.value.written() {
+                        Some(AstWritten::Name(name)) if name.qualifier.is_none() => {
+                            Some(name.name.span)
+                        }
+                        Some(
+                            AstWritten::Name(_) | AstWritten::Literal(_) | AstWritten::Variable,
+                        )
+                        | None => None,
                     };
                     out.push(match named {
                         Some(span) => {
@@ -973,6 +1041,58 @@ impl<'src> LowerCtx<'src> {
             alias_span: with_offset.alias.as_ref().map(|alias| alias.span),
             span: with_offset.span,
         }
+    }
+
+    /// The hints `target`, a write's target that is no source of its own,
+    /// gives.
+    pub(super) fn lower_target_hints(&self, target: &crate::ast::AstTableRef) -> TargetHints {
+        TargetHints {
+            table: target
+                .table_hints
+                .as_deref()
+                .map(|clause| self.lower_scan_table_hints(clause))
+                .unwrap_or_default(),
+            index: self.lower_index_hints(target),
+        }
+    }
+
+    /// The MySQL index hints written on `tr`.
+    pub(super) fn lower_index_hints(
+        &self,
+        tr: &crate::ast::AstTableRef,
+    ) -> Vec<crate::ir::plan::IndexHint> {
+        tr.index_hints
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .map(|hint| crate::ir::plan::IndexHint {
+                kind: match hint.kind {
+                    crate::ast::AstIndexHintKind::Use => crate::ir::plan::IndexHintKind::Use,
+                    crate::ast::AstIndexHintKind::Force => crate::ir::plan::IndexHintKind::Force,
+                    crate::ast::AstIndexHintKind::Ignore => crate::ir::plan::IndexHintKind::Ignore,
+                },
+                scope: hint.scope.map(|(scope, _)| match scope {
+                    crate::ast::AstIndexHintScope::Join => crate::ir::plan::IndexHintScope::Join,
+                    crate::ast::AstIndexHintScope::OrderBy => {
+                        crate::ir::plan::IndexHintScope::OrderBy
+                    }
+                    crate::ast::AstIndexHintScope::GroupBy => {
+                        crate::ir::plan::IndexHintScope::GroupBy
+                    }
+                }),
+                indexes: hint
+                    .index_name_spans
+                    .iter()
+                    .map(|span| {
+                        (
+                            slice_span(self.source, *span).unwrap_or("").to_string(),
+                            *span,
+                        )
+                    })
+                    .collect(),
+                span: hint.span,
+            })
+            .collect()
     }
 
     /// Lower T-SQL table-hint clause into typed scan-hint entries.

@@ -116,7 +116,7 @@ pub(super) fn ast_binop_to_comparison_op(
         | RegexNotMatch | RegexNotMatchI | LeftShift | RightShift | BitwiseXor | BitwiseXorPg
         | BitwiseAnd | BitwiseOr | Exponent | BitwiseNot | Positive | Assign | QueryMatch
         | JsonExistsAny | JsonExistsAll | StartsWith | Overlaps | SquareRoot | AbsoluteValue
-        | SoundsLike | MemberOf | BinaryCast => None,
+        | SoundsLike | MemberOf | BinaryCast | JsonDeletePath | Other(_) | OtherPrefix(_) => None,
     }
 }
 
@@ -195,6 +195,9 @@ pub(crate) fn classify_binary_operator(op: BinaryOperator) -> BinOpClass {
         Overlaps => BinOpClass::Kind(K::Overlaps),
         SoundsLike => BinOpClass::Kind(K::SoundsLike),
         MemberOf => BinOpClass::Kind(K::MemberOf),
+        JsonDeletePath => BinOpClass::Kind(K::JsonDeletePath),
+        Other(name) => BinOpClass::Kind(K::Other(name)),
+        OtherPrefix(name) => BinOpClass::Prefix(U::Other(name)),
         BitwiseNot => BinOpClass::Prefix(U::BitwiseNot),
         Positive => BinOpClass::Prefix(U::Plus),
         SquareRoot => BinOpClass::Prefix(U::SquareRoot),
@@ -703,10 +706,14 @@ impl<'src> LowerCtx<'src> {
             }
             AstGroupByVariant::JinjaPlaceholder(_) => (with, None),
         };
-        let quantifier = gb.quantifier.map(|quantifier| quantifier.kind);
-        let distinct = matches!(quantifier, Some(AstGroupByQuantifierKind::Distinct));
-        let every_group = matches!(quantifier, Some(AstGroupByQuantifierKind::All))
-            && crate::ir::normalize::dialect_in_force().group_by_all_keeps_every_group();
+        let (distinct, every_group) = match gb.quantifier.map(|quantifier| quantifier.kind) {
+            Some(AstGroupByQuantifierKind::Distinct) => (true, false),
+            Some(AstGroupByQuantifierKind::All) => {
+                let dialect = crate::ir::normalize::dialect_in_force();
+                (false, dialect.group_by_all_keeps_every_group())
+            }
+            None => (false, false),
+        };
         let says_more = operator.is_some() || distinct || every_group;
         says_more.then_some(crate::ir::plan::WrittenGrouping {
             operator,
@@ -724,16 +731,10 @@ impl<'src> LowerCtx<'src> {
         item: &crate::ast::AstOrderItem,
         expr: ScalarExpr,
     ) -> SortKey {
-        let collation = if let AstExpr::Collate { collation, .. } = &item.expr {
-            Some((
-                slice_span(self.source, *collation)
-                    .unwrap_or("")
-                    .to_string(),
-                *collation,
-            ))
-        } else {
-            None
-        };
+        let collation = item.expr.collation().map(|collation| {
+            let written = slice_span(self.source, collation).unwrap_or("");
+            (written.to_string(), collation)
+        });
         let expr = match expr {
             ScalarExpr::UnaryOp {
                 op: crate::ir::scalar::UnaryOpKind::Collate,
@@ -884,11 +885,11 @@ impl<'src> LowerCtx<'src> {
             // writes whole after its qualifier (`t.{{ c }}`) is read by its
             // name as written.
             AstExpr::Ident { column_ref, .. }
-                if column_ref.name.templated.as_ref().is_some_and(|name| {
-                    name.pieces
-                        .iter()
-                        .any(|piece| matches!(piece, crate::ast::AstNamePiece::Word(_)))
-                }) =>
+                if column_ref
+                    .name
+                    .templated
+                    .as_ref()
+                    .is_some_and(|name| name.pieces.iter().any(|piece| piece.is_word())) =>
             {
                 Err(LowerError::opaque(
                     column_ref.name.span,
@@ -897,10 +898,10 @@ impl<'src> LowerCtx<'src> {
             }
             AstExpr::Ident { column_ref, .. } => {
                 let lowered = self.lower_column_ref(column_ref, aliases);
-                if let (Some(marker), ScalarExpr::Column { column, .. }) =
-                    (column_ref.outer_join_marker, &lowered)
+                if let (Some(marker), Some(column)) =
+                    (column_ref.outer_join_marker, lowered.own_column())
                 {
-                    self.outer_join_marks.push((*column, marker));
+                    self.outer_join_marks.push((column, marker));
                 }
                 Ok(lowered)
             }
@@ -985,59 +986,14 @@ impl<'src> LowerCtx<'src> {
                         // Parser currently represents prefix NOT as BinaryOp
                         // with a dummy left operand; preserve semantics by
                         // lowering to UnaryOp on the right operand.
-                        let arg = Box::new(self.lower_expr(right, aliases)?);
-                        // Canonicalize `NOT (x = ANY ...)` / `NOT (x IN ...)`
-                        // by folding the negation into the QuantifiedCmp's
-                        // typed `negated` field. Downstream consumers see the
-                        // canonical single-shape representation regardless of
-                        // whether the user wrote `NOT IN`, `<> ALL`, or parens.
-                        if let ScalarExpr::QuantifiedCmp {
-                            op,
-                            quantifier,
-                            negated,
-                            left: q_left,
-                            right: q_right,
-                            span: q_span,
-                        } = *arg
-                        {
-                            return Ok(ScalarExpr::QuantifiedCmp {
-                                op,
-                                quantifier,
-                                negated: !negated,
-                                left: q_left,
-                                right: q_right,
-                                span: q_span,
-                            });
-                        }
-                        // As a quantified comparison of a row.
-                        if let ScalarExpr::RowCmp {
-                            op,
-                            quantifier: quantifier @ Some(_),
-                            negated,
-                            left: row,
-                            left_span,
-                            subquery,
-                            correlates_with,
-                            subquery_span,
-                            span: q_span,
-                        } = *arg
-                        {
-                            return Ok(ScalarExpr::RowCmp {
-                                op,
-                                quantifier,
-                                negated: !negated,
-                                left: row,
-                                left_span,
-                                subquery,
-                                correlates_with,
-                                subquery_span,
-                                span: q_span,
-                            });
-                        }
-                        Ok(ScalarExpr::UnaryOp {
-                            op: crate::ir::scalar::UnaryOpKind::Not,
-                            arg,
-                            span: *span,
+                        Ok(match self.lower_expr(right, aliases)?.negated() {
+                            // One shape however the negation is written.
+                            Ok(negated) => negated,
+                            Err(arg) => ScalarExpr::UnaryOp {
+                                op: crate::ir::scalar::UnaryOpKind::Not,
+                                arg: Box::new(arg),
+                                span: *span,
+                            },
                         })
                     }
                     BinOpClass::Prefix(op) => {

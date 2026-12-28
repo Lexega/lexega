@@ -37,7 +37,10 @@ impl StrictMode {
 
     /// True if opaque fallbacks should cause an error.
     pub fn forbids_opaque(self) -> bool {
-        !matches!(self, StrictMode::Permissive)
+        match self {
+            StrictMode::Permissive => false,
+            StrictMode::Strict | StrictMode::Pedantic => true,
+        }
     }
 }
 

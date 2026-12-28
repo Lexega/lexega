@@ -316,10 +316,7 @@ impl BindingTable {
         let Some(binding) = self.entries.get_mut(&id) else {
             return;
         };
-        if !matches!(
-            binding.origin,
-            ColumnOrigin::Computed { .. } | ColumnOrigin::Merged { .. }
-        ) {
+        if !binding.origin.is_made() {
             return;
         }
         if binding.explicit_alias.is_some() {
@@ -637,6 +634,36 @@ pub enum ColumnOrigin {
         field: Option<ColumnKey>,
         span: Span,
     },
+}
+
+impl ColumnOrigin {
+    /// How the statement reads the column, one of a table's.
+    pub fn table_column(&self) -> Option<&WrittenColumn> {
+        match self {
+            ColumnOrigin::Table { column, .. } => Some(column),
+            ColumnOrigin::Computed { .. }
+            | ColumnOrigin::Merged { .. }
+            | ColumnOrigin::SetOp { .. }
+            | ColumnOrigin::OuterRef { .. }
+            | ColumnOrigin::RecursiveRef { .. }
+            | ColumnOrigin::Unattributed { .. }
+            | ColumnOrigin::Variable { .. } => None,
+        }
+    }
+
+    /// Whether the query makes the column, by an expression or by merging
+    /// two, so that it has no name but one the query gives it.
+    pub fn is_made(&self) -> bool {
+        match self {
+            ColumnOrigin::Computed { .. } | ColumnOrigin::Merged { .. } => true,
+            ColumnOrigin::Table { .. }
+            | ColumnOrigin::SetOp { .. }
+            | ColumnOrigin::OuterRef { .. }
+            | ColumnOrigin::RecursiveRef { .. }
+            | ColumnOrigin::Unattributed { .. }
+            | ColumnOrigin::Variable { .. } => false,
+        }
+    }
 }
 
 #[cfg(test)]

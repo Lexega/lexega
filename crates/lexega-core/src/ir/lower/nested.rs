@@ -5,9 +5,10 @@
 //! scopes of a statement's clauses, and remembered and merged names.
 
 use super::*;
-use crate::ast::{AstExpr, AstStmt};
+use crate::ast::{AstExpr, AstQuery, AstStmt};
 use crate::context::node_metadata::IdentKey;
 use crate::ir::column::ColumnId;
+use crate::ir::dynamic_sql::StatementRef;
 use crate::ir::plan::RelPlan;
 use crate::ir::scalar::ScalarExpr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -71,6 +72,14 @@ impl<'src> LowerCtx<'src> {
         stmt: &AstStmt,
     ) -> Result<RelPlan, LowerError> {
         self.lower_stmt_in_frame(stmt, false, None)
+    }
+
+    /// [`Self::lower_stmt_in_fresh_scope`] of a query.
+    pub(super) fn lower_query_in_fresh_scope(
+        &mut self,
+        query: &AstQuery,
+    ) -> Result<RelPlan, LowerError> {
+        self.in_nested_frame(false, None, |this| this.lower_query_with_own_names(query))
     }
 
     /// As [`Self::lower_stmt_in_fresh_scope`], for the body of a FROM
@@ -326,12 +335,34 @@ impl<'src> LowerCtx<'src> {
         &mut self,
         stmt: &AstStmt,
     ) -> Result<RelPlan, LowerError> {
+        self.naming_parameters(stmt, |this| {
+            this.with_own_names(|this| this.lower_stmt(stmt))
+        })
+    }
+
+    /// [`Self::lower_stmt_with_own_names`] of a query.
+    pub(super) fn lower_query_with_own_names(
+        &mut self,
+        query: &AstQuery,
+    ) -> Result<RelPlan, LowerError> {
+        self.naming_parameters(query, |this| {
+            this.with_own_names(|this| this.lower_query(query))
+        })
+    }
+
+    /// Run `lower` with what `stmt`, the block being entered, reads of the
+    /// parameters' names known.
+    fn naming_parameters<'s, T>(
+        &mut self,
+        stmt: impl Into<StatementRef<'s>>,
+        lower: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         let names_parameters = !self.object_parameters.is_empty();
         if names_parameters {
-            let reads = self.parameter_names_read_in(stmt);
+            let reads = self.parameter_names_read_in(stmt.into());
             self.parameter_name_reads.push(reads);
         }
-        let lowered = self.with_own_names(|this| this.lower_stmt(stmt));
+        let lowered = lower(self);
         if names_parameters {
             self.parameter_name_reads.pop();
         }
@@ -340,7 +371,7 @@ impl<'src> LowerCtx<'src> {
 
     /// What `stmt`, the query of the block being entered, reads by qualifier
     /// of the names of the policy's or the function's parameters.
-    fn parameter_names_read_in(&self, stmt: &AstStmt) -> QualifiedReads {
+    fn parameter_names_read_in(&self, stmt: StatementRef<'_>) -> QualifiedReads {
         let mut reads = Vec::new();
         crate::ir::dynamic_sql::statement_column_reads(stmt, &mut |read| {
             let Some(qualifier) = &read.qualifier else {

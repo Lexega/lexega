@@ -5,7 +5,8 @@
 
 use super::*;
 use crate::ast::{
-    AstCte, AstSelect, AstSetOpKind, AstSetSelect, AstStmt, AstTableRef, AstWithClause, CteItem,
+    AstCte, AstQuery, AstSelect, AstSetOpKind, AstSetSelect, AstStmt, AstTableRef, AstWithClause,
+    CteItem,
 };
 use crate::context::node_metadata::IdentKey;
 use crate::error::ExpectInvariant;
@@ -47,6 +48,16 @@ impl<'a> CteParts<'a> {
             query: &cte.query,
             span: cte.span,
         }
+    }
+
+    /// Its body where that is queries joined by a last `UNION`: the shape a
+    /// recursive one has, its anchor before that operator and its step after.
+    fn union(&self) -> Option<&'a AstSetSelect> {
+        let AstStmt::Query(AstQuery::Set(set)) = self.query else {
+            return None;
+        };
+        let last = set.rest.last()?;
+        matches!(last.op, AstSetOpKind::Union).then_some(set)
     }
 }
 
@@ -106,6 +117,17 @@ impl<'src> LowerCtx<'src> {
         sel: &AstSelect,
         with_clause: &AstWithClause,
     ) -> Result<RelPlan, LowerError> {
+        self.under_with(with_clause, sel.span, |this| this.lower_select_body(sel))
+    }
+
+    /// The query `lower` gives with the CTEs `with_clause` names in scope,
+    /// as a [`RelPlan::WithScope`] of `span`.
+    pub(super) fn under_with(
+        &mut self,
+        with_clause: &AstWithClause,
+        span: crate::lexer::Span,
+        lower: impl FnOnce(&mut Self) -> Result<RelPlan, LowerError>,
+    ) -> Result<RelPlan, LowerError> {
         let recursive = with_clause.recursive_span.is_some();
         self.cte_scopes.push(HashMap::new());
 
@@ -115,8 +137,7 @@ impl<'src> LowerCtx<'src> {
         let result: Result<RelPlan, LowerError> = (|| {
             let mut ctes: Vec<CteBinding> = Vec::with_capacity(with_clause.ctes.len());
             self.register_ctes(with_clause, &mut ctes)?;
-            let body = self.lower_select_body(sel)?;
-            let span = sel.span;
+            let body = lower(self)?;
             Ok(RelPlan::WithScope {
                 ctes,
                 body: Box::new(body),
@@ -163,7 +184,26 @@ impl<'src> LowerCtx<'src> {
                     // slots and a sibling CteRef resolve onto
                     // the wrong binding.
                     let scope = self.alloc_scope();
-                    let binding = self.lower_cte(CteParts::of(cte), scope, recursive)?;
+                    let parts = CteParts::of(cte);
+                    // The tables a `WITH` inside the parentheses of a
+                    // recursive union names are read by its anchor and by
+                    // its step: they stand beside it, under names only it
+                    // reads.
+                    let own = match recursive {
+                        true => parts.union().and_then(|set| set.with_clause.as_deref()),
+                        false => None,
+                    };
+                    let binding = match own {
+                        Some(own) => {
+                            self.cte_scopes.push(HashMap::new());
+                            let binding = self
+                                .register_ctes(own, ctes)
+                                .and_then(|()| self.lower_cte(parts, scope, recursive));
+                            self.cte_scopes.pop();
+                            binding?
+                        }
+                        None => self.lower_cte(parts, scope, recursive)?,
+                    };
                     // The plan holds no recursion limit, search order or
                     // cycle check of a CTE.
                     if cte.recursion_limit.is_some() || cte.search.is_some() || cte.cycle.is_some()
@@ -232,7 +272,7 @@ impl<'src> LowerCtx<'src> {
         keyword_free: bool,
     ) -> Result<UnionCte, LowerError> {
         let Some(last) = set.rest.last() else {
-            let body = self.lower_stmt_in_fresh_scope(&set.first)?;
+            let body = self.lower_query_in_fresh_scope(&set.first)?;
             return Ok(UnionCte::Plain(body));
         };
         let before = before_last(set);
@@ -258,7 +298,7 @@ impl<'src> LowerCtx<'src> {
             Some((op, pairing, left)) => {
                 self.branches_as_one(left, *op, pairing, before.node_id(), before.span())
             }
-            None => self.lower_stmt_in_fresh_scope(&before)?,
+            None => self.lower_query_in_fresh_scope(&before)?,
         };
         // The body is not known closed before its step is lowered, so
         // a star in the step never enumerates a reference to it.
@@ -367,7 +407,7 @@ impl<'src> LowerCtx<'src> {
                     Err(e) => Err(e),
                 }
             }
-            None => self.lower_stmt_in_fresh_scope(&last.query),
+            None => self.lower_query_in_fresh_scope(&last.query),
         };
         let step = match lowered_step {
             Ok(step) => step,
@@ -528,26 +568,23 @@ impl<'src> LowerCtx<'src> {
         // recursive only where the step read it.
         let keyword_free = !parent_recursive
             && !crate::ir::normalize::dialect_in_force().cte_recursion_needs_keyword();
-        let recursive_union_shape = (parent_recursive || keyword_free)
-            && matches!(
-                cte.query,
-                AstStmt::SetSelect(s)
-                    if s.rest.last().is_some_and(|last| matches!(last.op, AstSetOpKind::Union))
-                        && (parent_recursive || strip_leftmost_with_clause(s).is_none())
-            );
-
-        let lowered_body = if recursive_union_shape {
-            let set = match cte.query {
-                AstStmt::SetSelect(s) => s,
-                // The match above guarantees this branch.
-                _ => unreachable!("recursive_union_shape implies SetSelect"),
-            };
-            match self.lower_union_cte(cte, set, scope, declared_columns.clone(), keyword_free)? {
-                UnionCte::Recursive(binding) => return Ok(*binding),
-                UnionCte::Plain(body) => Some(body),
+        let union = cte
+            .union()
+            .filter(|set| parent_recursive || (keyword_free && set.with_clause.is_none()));
+        let lowered_body = match union {
+            Some(set) => {
+                match self.lower_union_cte(
+                    cte,
+                    set,
+                    scope,
+                    declared_columns.clone(),
+                    keyword_free,
+                )? {
+                    UnionCte::Recursive(binding) => return Ok(*binding),
+                    UnionCte::Plain(body) => Some(body),
+                }
             }
-        } else {
-            None
+            None => None,
         };
 
         if parent_recursive {

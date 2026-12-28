@@ -83,7 +83,7 @@ impl<'src> LowerCtx<'src> {
             let column = self.alloc_table_col(node, &written, span);
             self.from_scope.push(FromScopeEntry {
                 source_alias: Some(alias.clone()),
-                column_name: name,
+                column_name: Some(name),
                 column_id: column,
                 source: Some(node),
                 item: Some(node),
@@ -242,6 +242,33 @@ impl<'src> LowerCtx<'src> {
             },
         ));
         Err(LowerError::opaque(p.span, OpaqueReason::NonSelectTopLevel))
+    }
+
+    /// A projection policy at `span` with the body it is created with or
+    /// given.
+    pub(super) fn lower_projection_policy(
+        &mut self,
+        name: Span,
+        body: Option<&crate::ast::AstExpr>,
+        node_id: crate::ast::NodeId,
+        span: Span,
+    ) -> Result<RelPlan, LowerError> {
+        let policy_name = self.ident_at(name, crate::dialect::NameKind::Relation);
+        let body = match body {
+            Some(body) => Some(
+                self.lower_object_value(body, node_id, of_parameters(&[]))?
+                    .0,
+            ),
+            None => None,
+        };
+        self.policy_facts = Some(crate::ir::policy_facts::PolicyStatementFacts::Projection(
+            crate::ir::policy_facts::ProjectionPolicyBody {
+                span,
+                policy_name,
+                body,
+            },
+        ));
+        Err(LowerError::opaque(span, OpaqueReason::NonSelectTopLevel))
     }
 
     pub(super) fn lower_create_pg_policy(

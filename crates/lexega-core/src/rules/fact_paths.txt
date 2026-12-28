@@ -1623,7 +1623,7 @@ order_by >OrderByClause
 scope_id
 source_span.end
 source_span.start
-within_group >Expression
+within_group ?>Expression
 @AlertAlterAction
 kind =AlertAlterActionType
 @AlwaysTruePredicate
@@ -3018,6 +3018,8 @@ call.schema.raw
 call.source_span.end
 call.source_span.start
 call.stages >StageArgument
+clause =StatementClause
+clause_noun
 column.catalog_tags >CatalogTag
 column.data_type.element_type *
 column.data_type.fields >DataTypeField
@@ -3114,6 +3116,7 @@ data_type.xml_schema.collection.unknown.position
 data_type.xml_schema.collection.written
 data_type.xml_schema.content =XmlContent
 direction
+edit =ClauseEdit
 function
 function.normalized
 function.raw
@@ -3441,6 +3444,7 @@ output.table.unknown.parts =NamePart
 output.table.unknown.position
 output.table.written
 output.taint_labels
+parts
 policy.kind =ObjectKind
 policy.name.canonical
 policy.name.database.normalized
@@ -7035,6 +7039,7 @@ left.table.unknown.parts =NamePart
 left.table.unknown.position
 left.table.written
 left.taint_labels
+matches_nulls
 right.catalog_tags >CatalogTag
 right.data_type.element_type *
 right.data_type.fields >DataTypeField
@@ -9005,7 +9010,7 @@ column.table.written
 column.taint_labels
 constraints.arms >ConstraintCase
 nullable
-sources >ColumnReference
+sources ?>ColumnReference
 taint_tags >CatalogTag
 @PartitionFacts
 bound.from
@@ -10792,7 +10797,7 @@ properties.keys =ProcedurePropertyKey
 alias.normalized
 alias.raw
 complete
-direct_sources >ColumnReference
+direct_sources ?>ColumnReference
 expr.binary_op.escape *
 expr.binary_op.left *
 expr.binary_op.op
@@ -11196,6 +11201,8 @@ expr.window.frame.start.offset *
 expr.window.function
 expr.window.order_by >OrderByClause
 expr.window.partition_by >Expression
+implied_name.normalized
+implied_name.raw
 kind.excluded >Identifier
 kind.kind
 kind.renames >StarRename
@@ -11226,7 +11233,7 @@ nullability.reason
 nullability_from =DeclaredFrom
 source_span.end
 source_span.start
-sources >ColumnReference
+sources ?>ColumnReference
 taint_labels
 value_exposure =ValueExposure
 @ProviderAlterAction
@@ -12485,6 +12492,14 @@ threshold
 @RoleAttributeFacts
 kind =RoleAttributeKindFacts
 negated
+@RoleGrantImpactFacts
+affected_users
+child_role.normalized
+child_role.raw
+downstream_roles
+inherited_privileges
+parent_role.normalized
+parent_role.raw
 @RoleOption
 option =RoleOptionKind
 value
@@ -16301,6 +16316,7 @@ ddl.mssql_set_option.isolation_level =MssqlIsolationLevel
 ddl.mssql_set_option.option_kind =MsSqlSetOptionType
 ddl.mssql_set_option.value =MsSqlSetOptionValue
 ddl.mysql_load_data.cloud_scheme =CloudVendor
+ddl.mysql_load_data.duplicate_rows =ConflictHandling
 ddl.mysql_load_data.infile_path
 ddl.mysql_load_data.local
 ddl.network_rule.mode
@@ -16746,6 +16762,36 @@ ddl.table.partition_of.parent.unknown.position
 ddl.table.partition_of.parent.written
 ddl.table.partitions >PartitionFacts
 ddl.table.periods >PeriodFacts
+ddl.table.privacy_policy_added.canonical
+ddl.table.privacy_policy_added.database.normalized
+ddl.table.privacy_policy_added.database.raw
+ddl.table.privacy_policy_added.name.normalized
+ddl.table.privacy_policy_added.name.raw
+ddl.table.privacy_policy_added.schema.normalized
+ddl.table.privacy_policy_added.schema.raw
+ddl.table.privacy_policy_added.server.normalized
+ddl.table.privacy_policy_added.server.raw
+ddl.table.privacy_policy_added.source_span.end
+ddl.table.privacy_policy_added.source_span.start
+ddl.table.privacy_policy_added.unknown.cause
+ddl.table.privacy_policy_added.unknown.parts =NamePart
+ddl.table.privacy_policy_added.unknown.position
+ddl.table.privacy_policy_added.written
+ddl.table.privacy_policy_dropped.canonical
+ddl.table.privacy_policy_dropped.database.normalized
+ddl.table.privacy_policy_dropped.database.raw
+ddl.table.privacy_policy_dropped.name.normalized
+ddl.table.privacy_policy_dropped.name.raw
+ddl.table.privacy_policy_dropped.schema.normalized
+ddl.table.privacy_policy_dropped.schema.raw
+ddl.table.privacy_policy_dropped.server.normalized
+ddl.table.privacy_policy_dropped.server.raw
+ddl.table.privacy_policy_dropped.source_span.end
+ddl.table.privacy_policy_dropped.source_span.start
+ddl.table.privacy_policy_dropped.unknown.cause
+ddl.table.privacy_policy_dropped.unknown.parts =NamePart
+ddl.table.privacy_policy_dropped.unknown.position
+ddl.table.privacy_policy_dropped.written
 ddl.table.properties >Setting
 ddl.table.read_only
 ddl.table.renamed
@@ -16796,6 +16842,7 @@ ddl.table.storage_lifecycle_policy.unknown.cause
 ddl.table.storage_lifecycle_policy.unknown.parts =NamePart
 ddl.table.storage_lifecycle_policy.unknown.position
 ddl.table.storage_lifecycle_policy.written
+ddl.table.storage_lifecycle_policy_removed
 ddl.table.stored_as.class
 ddl.table.stored_as.format.normalized
 ddl.table.stored_as.format.raw
@@ -17243,13 +17290,13 @@ policy.unset_tags >Identifier
 policy.variant.agent_restricted_session_scope
 policy.variant.allowed_ip_lists >IpListEntry
 policy.variant.allowed_network_rules >ObjectReference
-policy.variant.allowed_secondary_roles >Identifier
+policy.variant.allowed_secondary_roles ?>Identifier
 policy.variant.applies_to >Identifier
 policy.variant.arguments >PolicyArgument
 policy.variant.authentication_methods =AuthMethod
 policy.variant.blocked_ip_lists >IpListEntry
 policy.variant.blocked_network_rules >ObjectReference
-policy.variant.blocked_secondary_roles >Identifier
+policy.variant.blocked_secondary_roles ?>Identifier
 policy.variant.body.binary_op.escape *
 policy.variant.body.binary_op.left *
 policy.variant.body.binary_op.op
@@ -18065,6 +18112,7 @@ policy.variant.check_predicate.body_terminal_returns >Expression
 policy.variant.client_types =ClientType
 policy.variant.command =PostgresPolicyCommand
 policy.variant.complexity_classes =PasswordCharacterClass
+policy.variant.default_result =PolicyDefaultResult
 policy.variant.exempt_other_policies
 policy.variant.had_add_action
 policy.variant.had_body_change
@@ -18589,6 +18637,7 @@ privilege.role_grant_impact.downstream_roles
 privilege.role_grant_impact.inherited_privileges
 privilege.role_grant_impact.parent_role.normalized
 privilege.role_grant_impact.parent_role.raw
+privilege.role_grant_impacts >RoleGrantImpactFacts
 privilege.role_options >RoleOption
 privilege.table_variant.kind
 privilege.target.kind =ObjectKind
@@ -24727,14 +24776,14 @@ column.raw
 column_taint_labels
 complete
 default
-direct_sources >ColumnReference
+direct_sources ?>ColumnReference
 fields >Identifier
 method.normalized
 method.raw
 slice
 source_span.end
 source_span.start
-sources >ColumnReference
+sources ?>ColumnReference
 table.canonical
 table.database.normalized
 table.database.raw
@@ -25242,6 +25291,10 @@ safe
 %ChangesInformation
 default
 append_only
+%ClauseEdit
+added
+removed
+changed
 %ClauseSite
 having
 qualify
@@ -25427,6 +25480,7 @@ removed
 %DroppedObjectType
 table
 view
+stream
 %DynamicSqlArgKind
 literal
 variable
@@ -25964,6 +26018,11 @@ dialect_specific_function
 unresolved_catalog_reference
 cross_database_reference
 procedural_reference
+%PolicyDefaultResult
+restricts
+permits
+is_null
+not_known
 %PolicyState
 on
 off
@@ -26195,6 +26254,62 @@ schema
 %SignerKind
 certificate
 asymmetric_key
+%StatementClause
+time_travel
+changes
+only
+streaming
+partitions
+read_options
+row_schema
+credential
+semantic_request
+resample
+input_partitions
+sample
+star
+star_columns
+distinct_on
+select_as
+row_locks
+result_format
+into_variables
+distribution
+select_options
+privacy
+grouping_sets
+nearest
+set_pairing
+nulls_order
+collation
+limit_form
+offset
+target_function
+written_columns
+insert_by_name
+insert_source
+on_conflict
+overwrite
+overriding_identity
+schema_evolution
+row_cap
+returned
+current_of
+deleted_tables
+merge_duplicates
+insert_branches
+insert_first
+explain_analyze
+xml_namespaces
+recursive_union
+cte_options
+unnested
+pivot
+unpivot
+match_recognize
+start_with
+connect_by
+hints
 %StatementType
 select
 set_select

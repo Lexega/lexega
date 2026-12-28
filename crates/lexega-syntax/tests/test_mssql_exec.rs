@@ -539,7 +539,10 @@ fn statement_kinds(sql: &str) -> Vec<String> {
                 !matches!(stmt, AstStmt::OpaqueContent { .. }),
                 "{sql}: {stmt:?}"
             );
-            format!("{stmt:?}")
+            let tree = format!("{stmt:?}");
+            // A query is named by its own kind.
+            tree.strip_prefix("Query(")
+                .unwrap_or(&tree)
                 .split(['(', ' ', '{'])
                 .next()
                 .unwrap_or_default()

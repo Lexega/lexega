@@ -12,7 +12,7 @@
 //!   4. ALTER ADD COLUMN full attribute tail (UNSIGNED/ZEROFILL/NOT NULL/...)
 //!      stays within the statement
 
-use lexega_syntax::ast::AstStmt;
+use lexega_syntax::ast::{AstQuery, AstStmt};
 use lexega_syntax::dialect::{mysql, snowflake};
 use lexega_syntax::{format_sql_with_config, parse_sql_with_dialect, FormatterConfig};
 
@@ -426,7 +426,7 @@ fn adjacent_strings_are_one_literal_where_the_dialect_joins_them() {
     let first_item = |sql: &str, dialect: &str| {
         let dialect = lexega_syntax::dialect_from_name(dialect).expect("dialect");
         let script = parse_sql_with_dialect(sql, dialect.as_ref()).expect("parses");
-        let Some(AstStmt::Select(select)) = script.stmts.first() else {
+        let Some(AstStmt::Query(AstQuery::Select(select))) = script.stmts.first() else {
             panic!("{sql}: {:?}", script.stmts);
         };
         let AstProjectionKind::Columns(items) = &select.projection.kind else {
@@ -478,7 +478,7 @@ fn mysql_select_options_are_no_columns() {
     };
     let items = |sql: &str| -> (Vec<String>, Vec<(String, Option<String>)>) {
         let script = parse_sql_with_dialect(sql, &*mysql()).expect("parses");
-        let Some(AstStmt::Select(select)) = script.stmts.first() else {
+        let Some(AstStmt::Query(AstQuery::Select(select))) = script.stmts.first() else {
             panic!("{sql}: {:?}", script.stmts);
         };
         let AstProjectionKind::Columns(items) = &select.projection.kind else {
@@ -550,7 +550,7 @@ fn mysql_do_and_values_row_are_read() {
 
     let sql = "VALUES ROW(1, 'one'), ROW(2, 'two')";
     let script = parse_sql_with_dialect(sql, &*mysql()).expect("parses");
-    let [AstStmt::ValuesQuery(values)] = script.stmts.as_slice() else {
+    let [AstStmt::Query(AstQuery::Values(values))] = script.stmts.as_slice() else {
         panic!("{:?}", script.stmts);
     };
     assert_eq!(values.values.rows.len(), 2);

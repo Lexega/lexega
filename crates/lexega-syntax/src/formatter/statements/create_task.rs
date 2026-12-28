@@ -120,9 +120,8 @@ pub fn format_create_task(
                     // Format the parsed statement based on its type
                     use crate::ast::AstStmt;
                     match parsed_stmt.as_ref() {
-                        AstStmt::Select(_) | AstStmt::SetSelect(_) => {
-                            use crate::formatter::statements::select::format_select;
-                            format_select(printer, parsed_stmt.as_ref())?;
+                        AstStmt::Query(query) => {
+                            crate::formatter::statements::select::format_query(printer, query)?;
                         }
                         AstStmt::Insert(insert) => {
                             use crate::formatter::statements::dml::format_insert;

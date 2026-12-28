@@ -7,8 +7,8 @@
 //! the test pins parser/formatter coverage.
 
 use lexega_syntax::{
-    format_sql_with_config, parse_sql_with_dialect, span_to_line_col, AstStmt, CommaStyle,
-    FormatterConfig, MsSqlDialect,
+    format_sql_with_config, parse_sql_with_dialect, span_to_line_col, AstQuery, AstStmt,
+    CommaStyle, FormatterConfig, MsSqlDialect,
 };
 
 const INPUT: &str = include_str!("fixtures/mssql_golden_gnarly.sql");
@@ -107,9 +107,15 @@ fn test_mssql_semicolonless_select_go_boundary() {
         script.stmts.len() >= 5,
         "Expected fixture to contain at least 5 statements"
     );
-    assert!(matches!(script.stmts[0], AstStmt::Select(_)));
+    assert!(matches!(
+        script.stmts[0],
+        AstStmt::Query(AstQuery::Select(_))
+    ));
     assert!(matches!(script.stmts[1], AstStmt::GoBatchSeparator { .. }));
-    assert!(matches!(script.stmts[2], AstStmt::Select(_)));
+    assert!(matches!(
+        script.stmts[2],
+        AstStmt::Query(AstQuery::Select(_))
+    ));
 }
 
 #[test]
@@ -118,7 +124,10 @@ fn test_mssql_semicolonless_create_view_query_boundary() {
         .expect("semicolonless MSSQL boundary fixture should parse");
 
     assert!(matches!(script.stmts[3], AstStmt::CreateView(_)));
-    assert!(matches!(script.stmts[4], AstStmt::Select(_)));
+    assert!(matches!(
+        script.stmts[4],
+        AstStmt::Query(AstQuery::Select(_))
+    ));
 }
 
 fn kinds(sql: &str) -> Vec<&'static str> {
@@ -127,7 +136,7 @@ fn kinds(sql: &str) -> Vec<&'static str> {
         .stmts
         .iter()
         .map(|stmt| {
-            if matches!(stmt, AstStmt::Select(_)) {
+            if matches!(stmt, AstStmt::Query(AstQuery::Select(_))) {
                 "select"
             } else if matches!(stmt, AstStmt::Update(_)) {
                 "update"
@@ -1301,7 +1310,7 @@ fn a_select_item_alias_written_first_is_the_items_alias() {
         ),
     ] {
         let parsed = parse_sql_with_dialect(sql, &MsSqlDialect).unwrap_or_else(|e| panic!("{e}"));
-        let AstStmt::Select(select) = &parsed.stmts[0] else {
+        let AstStmt::Query(AstQuery::Select(select)) = &parsed.stmts[0] else {
             panic!("{sql}: not a SELECT");
         };
         let AstProjectionKind::Columns(items) = &select.projection.kind else {

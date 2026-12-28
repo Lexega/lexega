@@ -101,8 +101,6 @@ pub struct AstInsert {
 
     // Snowflake extensions
     pub overwrite: bool, // INSERT OVERWRITE
-    /// Optional semicolon token ID when INSERT appears in scripting context
-    pub semicolon_token: Option<crate::cst::TokenId>,
 
     // PostgreSQL: OVERRIDING { SYSTEM | USER } VALUE
     /// Span covering "OVERRIDING SYSTEM VALUE" or "OVERRIDING USER VALUE"
@@ -339,6 +337,18 @@ pub enum AstInsertSourceKind {
     Bulk,
 }
 
+impl AstInsertSourceKind {
+    /// Whether MySQL's name for the row inserted (`AS new [(a, …)]`) may
+    /// follow it: after `VALUES (…)` and after `SET a = 1, …`, not after a
+    /// query.
+    pub(crate) fn takes_row_alias(&self) -> bool {
+        match self {
+            Self::Values | Self::SetAssignments => true,
+            Self::Unknown | Self::Query | Self::DefaultValues | Self::Execute | Self::Bulk => false,
+        }
+    }
+}
+
 /// T-SQL `INSERT BULK name (column_definition, …) [WITH (option, …)]`: the
 /// statement a bulk-load client (bcp, `SqlBulkCopy`) sends before the rows.
 #[derive(Debug, Clone)]
@@ -389,8 +399,8 @@ pub struct AstMultiInsertWhenClause {
     pub node_id: crate::ast::NodeId,
     /// Span covering the WHEN keyword.
     pub when_span: Span,
-    /// Span covering the condition expression up to THEN.
-    pub condition_span: Option<Span>,
+    /// The condition a row must meet, up to THEN.
+    pub condition: Box<AstExpr>,
     /// Span covering the THEN keyword.
     pub then_span: Span,
     /// INTO clauses that belong to this WHEN.
@@ -497,8 +507,6 @@ pub struct AstUpdate {
     pub with_clause: Option<AstWithClause>,
     /// T-SQL `OPTION (…)` query hints, each kept as written.
     pub option_clauses: Vec<AstQueryOptions>,
-    /// Optional semicolon token ID when UPDATE appears in scripting context
-    pub semicolon_token: Option<crate::cst::TokenId>,
 }
 
 #[derive(Debug, Clone)]
@@ -558,8 +566,6 @@ pub struct AstDelete {
     pub with_clause: Option<AstWithClause>,
     /// T-SQL `OPTION (…)` query hints, each kept as written.
     pub option_clauses: Vec<AstQueryOptions>,
-    /// Optional semicolon token ID when DELETE appears in scripting context
-    pub semicolon_token: Option<crate::cst::TokenId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -609,10 +615,12 @@ pub enum AstMergeActionKind {
         /// The columns `EXCEPT (…)` leaves out.
         except: Vec<Span>,
     },
-    /// BigQuery `INSERT ROW`: every column of the source row, in order,
-    /// into the target's columns in order. `insert_span` covers both words.
+    /// BigQuery `INSERT [(columns)] ROW`: every column of the source row, in
+    /// order, into the columns listed, or the target's in order.
+    /// `insert_span` covers the action.
     InsertRow {
         insert_span: Span,
+        columns: Vec<AstExpr>,
     },
     InsertValues {
         insert_span: Span,          // INSERT (...) VALUES (...)
@@ -629,6 +637,8 @@ pub enum AstMergeActionKind {
     InsertDefaultValues {
         insert_span: Span,
     },
+    /// An action the parser does not read, up to the next `WHEN` clause.
+    Unread(UnreadText),
 }
 
 #[derive(Debug, Clone)]
@@ -711,8 +721,6 @@ pub struct AstMerge {
     /// branches: matched target rows are updated from the source, unmatched
     /// source rows inserted, and duplicate matched target rows deleted.
     pub remove_duplicates_span: Option<Span>,
-    /// Optional semicolon token ID when MERGE appears in scripting context
-    pub semicolon_token: Option<crate::cst::TokenId>,
 }
 
 /// T-SQL `OUTPUT … [INTO target [(cols)]]` of an INSERT / UPDATE / DELETE /
@@ -732,8 +740,9 @@ pub struct AstOutputClause {
     pub items: Vec<AstReturningItem>,
 }
 
-/// What MySQL's `CREATE TABLE … {IGNORE | REPLACE} AS query` does with a
-/// row that duplicates a unique key.
+/// What MySQL's `CREATE TABLE … {IGNORE | REPLACE} AS query` and `LOAD DATA
+/// … {IGNORE | REPLACE} INTO TABLE t` do with a row that duplicates a unique
+/// key.
 #[derive(Debug, Clone, Copy)]
 pub enum AstDuplicateRows {
     /// `IGNORE`: the row is dropped.

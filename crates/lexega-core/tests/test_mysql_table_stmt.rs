@@ -14,7 +14,7 @@
 //!   3. Composition (UNION / subquery / INSERT / CTAS)
 //!   4. Dialect gating + query-bearing (analyzed, not opaque)
 
-use lexega_core::ast::{AstProjectionKind, AstStmt};
+use lexega_core::ast::{AstProjectionKind, AstQuery, AstStmt};
 use lexega_core::dialect::{mysql, snowflake};
 use lexega_core::{format_sql_with_config, parse_sql_with_dialect, FormatterConfig};
 
@@ -132,7 +132,7 @@ fn test_roundtrip_ctas_table() {
 #[test]
 fn test_table_is_select_with_star_and_marker() {
     match single("TABLE t1 ORDER BY id LIMIT 5;") {
-        AstStmt::Select(s) => {
+        AstStmt::Query(AstQuery::Select(s)) => {
             assert!(
                 s.table_syntax_span.is_some(),
                 "TABLE form must carry the table_syntax_span marker"
@@ -152,7 +152,7 @@ fn test_table_is_select_with_star_and_marker() {
 #[test]
 fn test_plain_select_has_no_table_marker() {
     match single("SELECT * FROM t1;") {
-        AstStmt::Select(s) => assert!(s.table_syntax_span.is_none()),
+        AstStmt::Query(AstQuery::Select(s)) => assert!(s.table_syntax_span.is_none()),
         other => panic!("expected Select, got {}", stmt_name(&other)),
     }
 }
@@ -163,10 +163,10 @@ fn test_plain_select_has_no_table_marker() {
 
 #[test]
 fn test_union_table_is_set_select() {
-    assert_eq!(
-        stmt_name(&single("SELECT a FROM t2 UNION TABLE t1;")),
-        "SetSelect"
-    );
+    assert!(matches!(
+        single("SELECT a FROM t2 UNION TABLE t1;"),
+        AstStmt::Query(AstQuery::Set(_))
+    ));
 }
 
 #[test]
@@ -185,10 +185,10 @@ fn test_ctas_table_is_create_table() {
 #[test]
 fn test_subquery_table_is_select() {
     // Outer is a Select; the (TABLE t1) derived table parsed without shearing.
-    assert_eq!(
-        stmt_name(&single("SELECT * FROM (TABLE t1) AS x;")),
-        "Select"
-    );
+    assert!(matches!(
+        single("SELECT * FROM (TABLE t1) AS x;"),
+        AstStmt::Query(AstQuery::Select(_))
+    ));
 }
 
 // ============================================================================

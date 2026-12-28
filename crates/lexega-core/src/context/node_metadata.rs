@@ -304,7 +304,7 @@ impl TableRef {
     /// The reference, a name of `scope`, placed in `session`
     /// ([`crate::ir::ddl_plan::NameScope::place`]): the parts it leaves out
     /// filled as its scope places them, the schema of the system's own relation
-    /// for a name of one ([`Self::system_schema`]), and where one of them is a
+    /// for a name of one (`Self::system_schema`), and where one of them is a
     /// part the session does not know, the reference names no table the check
     /// knows.
     pub fn place_in(
@@ -1973,6 +1973,15 @@ pub enum PredicateOp {
         op: crate::ir::scalar::ComparisonOp,
         quantifier: PredicateQuantifier,
     },
+    /// `IS NOT DISTINCT FROM`, `<=>` where `equal`; `IS DISTINCT FROM`
+    /// otherwise, which holds of NULL and any other value.
+    NullSafe { equal: bool },
+    /// `IS TRUE`, `IS FALSE`; `IS NOT TRUE`, `IS NOT FALSE` where
+    /// `negated`, which hold of NULL. A number other than zero is true.
+    Truth { value: bool, negated: bool },
+    /// A test, or a comparison with no constant, that is NULL where the
+    /// column is, so no row it keeps holds NULL there (`LIKE`, `a = b`).
+    Strict,
 }
 
 /// Quantifier head for [`PredicateOp::Quantified`]. `ANY` and `SOME`
@@ -2005,6 +2014,15 @@ impl std::fmt::Display for PredicateOp {
             Self::Quantified { op, quantifier } => {
                 write!(f, "{} {}", op.as_sql_str(), quantifier.as_sql_str())
             }
+            Self::NullSafe { equal: true } => f.write_str("IS NOT DISTINCT FROM"),
+            Self::NullSafe { equal: false } => f.write_str("IS DISTINCT FROM"),
+            Self::Truth { value, negated } => f.write_str(match (negated, value) {
+                (false, true) => "IS TRUE",
+                (false, false) => "IS FALSE",
+                (true, true) => "IS NOT TRUE",
+                (true, false) => "IS NOT FALSE",
+            }),
+            Self::Strict => f.write_str("STRICT"),
         }
     }
 }
@@ -2033,6 +2051,25 @@ impl std::str::FromStr for PredicateOp {
             ">=" => Ok(Self::Compare(ComparisonOp::GtEq)),
             "IS NULL" => Ok(Self::IsNull),
             "IS NOT NULL" => Ok(Self::IsNotNull),
+            "IS NOT DISTINCT FROM" => Ok(Self::NullSafe { equal: true }),
+            "IS DISTINCT FROM" => Ok(Self::NullSafe { equal: false }),
+            "IS TRUE" => Ok(Self::Truth {
+                value: true,
+                negated: false,
+            }),
+            "IS FALSE" => Ok(Self::Truth {
+                value: false,
+                negated: false,
+            }),
+            "IS NOT TRUE" => Ok(Self::Truth {
+                value: true,
+                negated: true,
+            }),
+            "IS NOT FALSE" => Ok(Self::Truth {
+                value: false,
+                negated: true,
+            }),
+            "STRICT" => Ok(Self::Strict),
             "IN" => Ok(Self::In),
             "NOT IN" => Ok(Self::NotIn),
             "BETWEEN" => Ok(Self::Between),
@@ -2109,8 +2146,7 @@ pub enum OperandStanding {
     /// `BETWEEN` is read as are an operand's two conjuncts where the
     /// `BETWEEN` is the operand.
     Conjunct { count: u32 },
-    /// It lies under a `NOT` inside the operand, or in a conjunct of it
-    /// that is no atom.
+    /// It lies in a conjunct of the operand that is no atom.
     Within,
 }
 
@@ -2123,14 +2159,6 @@ impl OrOperand {
             OperandStanding::Conjunct { .. } | OperandStanding::Within => OperandStanding::Within,
         };
         Self { standing, ..self }
-    }
-
-    /// Where an expression stands under a `NOT` standing here.
-    pub(crate) fn within(self) -> Self {
-        Self {
-            standing: OperandStanding::Within,
-            ..self
-        }
     }
 }
 
@@ -2186,16 +2214,8 @@ pub struct PredicateFact {
     /// every `OR`. Never serialised, and not compared.
     #[serde(skip)]
     pub disjunct: Option<OrOperand>,
-    /// NOT-subtree isolation depth. Zero for atoms emitted outside any
-    /// NOT context; non-zero unique per NOT subtree so the constraint-
-    /// detection algebra can treat each NOT as opaque (e.g. `NOT NOT X
-    /// AND Y` does not collapse the inner `X` into the outer
-    /// constraint set, by deliberate conservatism — see
-    /// `tests/test_pred_contra_not.rs::no_false_positive_double_not`).
-    /// Kept separate from `or_branch_id` so the diff layer's
-    /// `PredicateFact` multiset equality — which keys on
-    /// `or_branch_id` to discriminate OR-branches — is not confused
-    /// by NOT-bumping. Excluded from `PartialEq` for the same reason.
+    /// Zero: a `NOT` around an atom is read into its operator, so no atom
+    /// stands apart under one.
     #[serde(default)]
     pub not_isolation_id: u32,
     /// Scope identifier - predicates in different CTEs/subqueries have different scope IDs.
@@ -2224,11 +2244,9 @@ pub struct PredicateFact {
     /// atoms or BETWEEN with non-literal bounds. See [`BetweenBounds`].
     #[serde(default)]
     pub between_bounds: Option<BetweenBounds>,
-    /// Whether this predicate is inside a NOT context.
-    /// `NOT(status = 'X')` records the inner `status = 'X'` with `is_negated = true`.
-    /// Used by cross-CTE contradiction detection: a negated predicate that matches
-    /// the CTE's constraint value IS a contradiction (excludes all CTE output),
-    /// while a negated predicate with a DIFFERENT value is harmless (redundant exclusion).
+    /// Whether the atom is the negation of what its operator states. An atom
+    /// extracted from a condition has the negation in its operator
+    /// (`NOT (status = 'X')` is `<>`), and is false.
     #[serde(default)]
     pub is_negated: bool,
     /// Whether this comparison is reflexive: the same column compared
@@ -2261,12 +2279,19 @@ pub struct PredicateFact {
     /// reads the whole column. Never serialised.
     #[serde(skip)]
     pub field_path: crate::ir::scalar::FieldPath,
+
+    /// The type the atom casts the column or field to (`a::INT = 1`), whose
+    /// value is another than the column's; `None` where it compares it as
+    /// stored. Never serialised.
+    #[serde(skip)]
+    pub cast: Option<crate::ir::scalar::SqlType>,
 }
 
 impl PartialEq for PredicateFact {
     fn eq(&self, other: &Self) -> bool {
         self.column == other.column
             && self.field_path == other.field_path
+            && self.cast == other.cast
             && self.variable == other.variable
             && self.operator == other.operator
             && self.literal_value == other.literal_value
@@ -2288,12 +2313,51 @@ impl PartialEq for PredicateFact {
 }
 
 impl PredicateFact {
+    /// The atom `operator` states of `column` at `span`: an operand of an
+    /// `AND` of the statement's own `WHERE`, its value and its place left
+    /// for the caller.
+    pub fn atom(column: ColumnRef, operator: PredicateOp, span: crate::lexer::Span) -> Self {
+        Self {
+            column,
+            operator,
+            literal_value: None,
+            rhs_text: None,
+            has_temporal: false,
+            has_subquery: false,
+            subquery_column: None,
+            subquery_table: None,
+            function_calls: Vec::new(),
+            context: PredicateContext::Where,
+            logical_operator: Some(LogicalOperator::And),
+            or_branch_id: 0,
+            disjunct: None,
+            not_isolation_id: 0,
+            scope_id: 0,
+            join_scope_id: 0,
+            in_list_values: None,
+            between_bounds: None,
+            is_negated: false,
+            is_reflexive: false,
+            span,
+            column_id: None,
+            variable: None,
+            field_path: crate::ir::scalar::FieldPath::empty(),
+            cast: None,
+        }
+    }
+
+    /// The column, where the atom tests all of it as stored.
+    pub fn whole_column(&self) -> Option<crate::ir::column::ColumnId> {
+        self.column_id
+            .filter(|_| self.field_path.is_empty() && self.cast.is_none())
+    }
+
     /// Return a copy of this fact in **negation-canonical form**:
     /// when `is_negated == true`, fold the negation into the
     /// operator by inverting it (`Eq` → `NotEq`, `Lt` → `GtEq`,
     /// `IsNull` → `IsNotNull`, `In` → `NotIn`, etc.) and clear the
-    /// `is_negated` flag. Quantified operators do not have a typed
-    /// inverse vocabulary and pass through unchanged.
+    /// `is_negated` flag. The negation of a quantified comparison is the
+    /// opposite comparison with the other quantifier.
     ///
     /// Used by the IR diff engine's WHERE-predicate set-equality
     /// check to recognize `NOT (a cmp b)` and `a inv-cmp b` as
@@ -2303,22 +2367,40 @@ impl PredicateFact {
         if !self.is_negated {
             return self.clone();
         }
-        let inverted = match self.operator {
-            PredicateOp::Compare(op) => Some(PredicateOp::Compare(op.negated())),
-            PredicateOp::IsNull => Some(PredicateOp::IsNotNull),
-            PredicateOp::IsNotNull => Some(PredicateOp::IsNull),
-            PredicateOp::In => Some(PredicateOp::NotIn),
-            PredicateOp::NotIn => Some(PredicateOp::In),
-            PredicateOp::Between => Some(PredicateOp::NotBetween),
-            PredicateOp::NotBetween => Some(PredicateOp::Between),
-            PredicateOp::Quantified { .. } => None,
-        };
-        let mut out = self.clone();
-        if let Some(op) = inverted {
-            out.operator = op;
-            out.is_negated = false;
+        Self {
+            operator: self.operator.negated(),
+            is_negated: false,
+            ..self.clone()
         }
-        out
+    }
+}
+
+impl PredicateOp {
+    /// The operator that holds where this one is false.
+    pub fn negated(self) -> Self {
+        match self {
+            Self::Compare(op) => Self::Compare(op.negated()),
+            Self::IsNull => Self::IsNotNull,
+            Self::IsNotNull => Self::IsNull,
+            Self::In => Self::NotIn,
+            Self::NotIn => Self::In,
+            Self::Between => Self::NotBetween,
+            Self::NotBetween => Self::Between,
+            Self::Quantified { op, quantifier } => Self::Quantified {
+                op: op.negated(),
+                quantifier: match quantifier {
+                    PredicateQuantifier::Any => PredicateQuantifier::All,
+                    PredicateQuantifier::All => PredicateQuantifier::Any,
+                },
+            },
+            Self::NullSafe { equal } => Self::NullSafe { equal: !equal },
+            Self::Truth { value, negated } => Self::Truth {
+                value,
+                negated: !negated,
+            },
+            // NULL where the test is, negated or not.
+            Self::Strict => Self::Strict,
+        }
     }
 }
 

@@ -10,6 +10,7 @@
 //! (`policy_plan.rs`, `integration_plan.rs`, `lower.rs`), the single layer
 //! that needs the typed value.
 
+use crate::ast::AstLiteral;
 use crate::context::node_metadata::TableRef;
 use crate::ir::utils::slice_span;
 use crate::ir::SessionContext;
@@ -40,11 +41,30 @@ pub(crate) fn string_literal_values(spans: &[Span], source: &str) -> Vec<String>
 /// The joined value of adjacent string literals a dialect reads as one
 /// (`'a' 'b'` is `ab`), each part decoded as [`extract_string_literal_value`]
 /// decodes it. `None` where a part is no closed string literal.
-pub(crate) fn joined_string_literal_value(parts: &[Span], source: &str) -> Option<String> {
+pub fn joined_string_literal_value(parts: &[Span], source: &str) -> Option<String> {
     parts
         .iter()
         .map(|part| extract_string_literal_value(*part, source))
         .collect()
+}
+
+/// The text a string literal writes, adjacent ones joined, as written where a
+/// part is no closed literal. `None` for a literal of another type, and for a
+/// string a template writes a part of.
+pub(crate) fn string_literal_text(literal: &AstLiteral, source: &str) -> Option<String> {
+    let written = || super::utils::slice_span(source, literal.span()).unwrap_or("");
+    match literal {
+        AstLiteral::String { .. } => Some(literal_value_or_text(written())),
+        AstLiteral::Adjacent { parts } => Some(
+            joined_string_literal_value(parts, source).unwrap_or_else(|| written().to_string()),
+        ),
+        AstLiteral::Number { .. }
+        | AstLiteral::Money { .. }
+        | AstLiteral::StringWithJinja { .. }
+        | AstLiteral::Boolean { .. }
+        | AstLiteral::Null { .. }
+        | AstLiteral::Interval { .. } => None,
+    }
 }
 
 /// [`joined_string_literal_value`] written as one single-quoted literal that

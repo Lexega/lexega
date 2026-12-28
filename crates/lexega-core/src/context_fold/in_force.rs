@@ -200,7 +200,7 @@ pub fn dropped_routines(
     if !drop.object_kind.is_routine() {
         return None;
     }
-    let both_ways = drop.object_kind == ast::AstObjectKind::Procedure
+    let both_ways = drop.object_kind.may_name_a_procedure()
         && match dialect.unmarked_procedure_drop() {
             dialect::UnmarkedProcedureDrop::Signature => false,
             dialect::UnmarkedProcedureDrop::SignatureOrEveryType => true,

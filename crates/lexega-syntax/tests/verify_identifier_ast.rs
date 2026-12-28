@@ -3,7 +3,7 @@
 
 /// Verification tests for IDENTIFIER() enhanced parsing
 /// Ensures proper formatter support for dynamic object references
-use lexega_syntax::{parse_stmt_from_str, AstStmt};
+use lexega_syntax::{parse_stmt_from_str, AstQuery, AstStmt};
 
 #[test]
 fn test_identifier_with_string_literal() {
@@ -11,7 +11,7 @@ fn test_identifier_with_string_literal() {
     let sql = "SELECT * FROM IDENTIFIER('my_table')";
     let stmt = parse_stmt_from_str(sql).expect("Should parse IDENTIFIER with string literal");
 
-    if let AstStmt::Select(select) = &stmt {
+    if let AstStmt::Query(AstQuery::Select(select)) = &stmt {
         if let Some(table_ref) = select.from.first() {
             // Check that identifier_arg is populated
             assert!(
@@ -42,7 +42,7 @@ fn test_identifier_with_session_variable() {
     let sql = "SELECT * FROM IDENTIFIER($table_name)";
     let stmt = parse_stmt_from_str(sql).expect("Should parse IDENTIFIER with session var");
 
-    if let AstStmt::Select(select) = &stmt {
+    if let AstStmt::Query(AstQuery::Select(select)) = &stmt {
         if let Some(table_ref) = select.from.first() {
             assert!(
                 table_ref
@@ -72,7 +72,7 @@ fn test_identifier_with_scripting_variable() {
     let sql = "SELECT * FROM IDENTIFIER(:table_name)";
     let stmt = parse_stmt_from_str(sql).expect("Should parse IDENTIFIER with scripting var");
 
-    if let AstStmt::Select(select) = &stmt {
+    if let AstStmt::Query(AstQuery::Select(select)) = &stmt {
         if let Some(table_ref) = select.from.first() {
             // Check if parsed or fell back to span
             if table_ref
@@ -104,7 +104,7 @@ fn test_identifier_with_bind_variable() {
     let sql = "SELECT * FROM IDENTIFIER(?)";
     let stmt = parse_stmt_from_str(sql).expect("Should parse IDENTIFIER with bind var");
 
-    if let AstStmt::Select(select) = &stmt {
+    if let AstStmt::Query(AstQuery::Select(select)) = &stmt {
         if let Some(table_ref) = select.from.first() {
             // Check if parsed or fell back to span
             if table_ref
@@ -148,7 +148,7 @@ fn test_identifier_qualified_name() {
     let sql = "SELECT * FROM IDENTIFIER('my_db.my_schema.my_table')";
     let stmt = parse_stmt_from_str(sql).expect("Should parse IDENTIFIER with qualified name");
 
-    if let AstStmt::Select(select) = &stmt {
+    if let AstStmt::Query(AstQuery::Select(select)) = &stmt {
         if let Some(table_ref) = select.from.first() {
             assert!(
                 table_ref
@@ -178,7 +178,7 @@ fn test_identifier_with_alias() {
     let sql = "SELECT * FROM IDENTIFIER(:table_name) AS t";
     let stmt = parse_stmt_from_str(sql).expect("Should parse IDENTIFIER with alias");
 
-    if let AstStmt::Select(select) = &stmt {
+    if let AstStmt::Query(AstQuery::Select(select)) = &stmt {
         if let Some(table_ref) = select.from.first() {
             // Alias should always be preserved regardless of argument parsing
             assert!(table_ref.alias.is_some(), "alias should be preserved");
@@ -208,7 +208,7 @@ fn test_identifier_span_still_valid() {
     let sql = "SELECT * FROM IDENTIFIER('test')";
     let stmt = parse_stmt_from_str(sql).expect("Should parse");
 
-    if let AstStmt::Select(select) = &stmt {
+    if let AstStmt::Query(AstQuery::Select(select)) = &stmt {
         if let Some(table_ref) = select.from.first() {
             // Span should be valid
             assert!(

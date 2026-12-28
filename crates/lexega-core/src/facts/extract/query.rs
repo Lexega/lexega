@@ -1379,7 +1379,7 @@ pub(super) fn project_function_calls(
     ctx: &CatalogCtx<'_>,
     clauses: &[(Span, ClauseSite)],
 ) -> Vec<crate::facts::query::FunctionCallEvent> {
-    use crate::ir::visitor::{walk_rel_plan, walk_scalar_expr, RelPlanVisitor};
+    use crate::ir::visitor::{CallOver, RelPlanVisitor};
 
     struct Calls<'c> {
         ctx: &'c CatalogCtx<'c>,
@@ -1435,28 +1435,11 @@ pub(super) fn project_function_calls(
     }
 
     impl<'a> RelPlanVisitor<'a> for Calls<'_> {
-        fn visit_rel_plan(&mut self, plan: &'a RelPlan) {
-            if let RelPlan::Window { windows, .. } = plan {
-                for call in windows {
-                    self.users_call(&call.func, call.span);
-                }
+        fn visit_call(&mut self, func: &'a ResolvedFunc, over: CallOver, span: Span) {
+            match over {
+                CallOver::Arguments => self.call(func, span),
+                CallOver::Group | CallOver::Window => self.users_call(func, span),
             }
-            if let RelPlan::Aggregate { aggregates, .. } = plan {
-                for call in aggregates {
-                    self.users_call(&call.func, call.span);
-                }
-            }
-            walk_rel_plan(self, plan);
-        }
-
-        fn visit_scalar_expr(&mut self, expr: &'a ScalarExpr) {
-            if let ScalarExpr::FuncCall { func, span, .. } = expr {
-                self.call(func, *span);
-            }
-            if let ScalarExpr::WindowFn { call, span } = expr {
-                self.users_call(&call.func, *span);
-            }
-            walk_scalar_expr(self, expr);
         }
     }
 

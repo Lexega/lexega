@@ -27,7 +27,7 @@ fn test_call_with_comments() {
 
 #[test]
 fn a_call_with_no_name_to_read_is_one_unparsed_statement() {
-    use lexega_syntax::{parse_sql, verify_formatting_safe, AstStmt};
+    use lexega_syntax::{parse_sql, verify_formatting_safe, AstQuery, AstStmt};
     // `ILIKE` and `UNION` are words Snowflake reserves and `1` is a number:
     // none of them is a name.
     for sql in ["CALL ilike(1)", "CALL union(1, 2);", "CALL 1"] {
@@ -69,7 +69,7 @@ fn a_call_with_no_name_to_read_is_one_unparsed_statement() {
         .collect();
     assert_eq!(written, ["CALL ilike(1);", "SELECT 2"]);
     assert!(
-        matches!(script.stmts[1], AstStmt::Select(_)),
+        matches!(script.stmts[1], AstStmt::Query(AstQuery::Select(_))),
         "{:?}",
         script.stmts
     );
@@ -142,7 +142,7 @@ fn a_call_argument_written_name_colon_equals_value_names_its_parameter() {
 
 #[test]
 fn a_call_whose_argument_does_not_parse_holds_its_argument_list_unread() {
-    use lexega_syntax::{parse_sql, verify_formatting_safe, AstStmt};
+    use lexega_syntax::{parse_sql, verify_formatting_safe, AstQuery, AstStmt};
     for (sql, list) in [
         ("CALL p(password => 'x', y => );", "password => 'x', y =>"),
         ("CALL p(y => , password := 'x');", "y => , password := 'x'"),
@@ -187,7 +187,7 @@ fn a_call_whose_argument_does_not_parse_holds_its_argument_list_unread() {
     assert!(
         matches!(
             script.stmts.as_slice(),
-            [AstStmt::Call { .. }, AstStmt::Select(_)]
+            [AstStmt::Call { .. }, AstStmt::Query(AstQuery::Select(_))]
         ),
         "{:?}",
         script.stmts

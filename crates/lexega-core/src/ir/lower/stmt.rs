@@ -4,15 +4,46 @@
 //! Lowering a statement by its kind, and the facts lowering hands back.
 
 use super::*;
-use crate::ast::{AstSelect, AstStmt};
+use crate::ast::{AstQuery, AstSelect, AstStmt};
+use crate::ir::lower_dispatch::{lowering_of, Lowering};
 use crate::ir::plan::RelPlan;
 use crate::ir::slice_span;
 use crate::ir::strict::OpaqueReason;
 
 impl<'src> LowerCtx<'src> {
-    pub(super) fn lower_stmt(&mut self, stmt: &AstStmt) -> Result<RelPlan, LowerError> {
+    /// Lower a query of any kind. A `WITH` before it names tables all of it
+    /// reads.
+    pub(super) fn lower_query(&mut self, query: &AstQuery) -> Result<RelPlan, LowerError> {
         // A query nested in others deeper than the stack lets the analyzer
         // walk makes the statement opaque.
+        let Some(_frame) = enter_nested() else {
+            return Err(LowerError::opaque(
+                query.span(),
+                OpaqueReason::NestingTooDeep {
+                    depth: nested_depth(),
+                },
+            ));
+        };
+        let saved = std::mem::replace(&mut self.current_stmt_node, query.node_id());
+        let result = self.lower_query_kind(query);
+        self.current_stmt_node = saved;
+        result
+    }
+
+    #[inline(always)]
+    fn lower_query_kind(&mut self, query: &AstQuery) -> Result<RelPlan, LowerError> {
+        match query {
+            AstQuery::Select(select) => self.lower_select(select),
+            AstQuery::Set(set) => self.lower_set_select(set),
+            AstQuery::Values(values) => self.lower_values_query(values),
+            // A pipe query is the select blocks its operators fold into.
+            AstQuery::Pipe(pipe) => self.lower_pipe_query(pipe),
+        }
+    }
+
+    pub(super) fn lower_stmt(&mut self, stmt: &AstStmt) -> Result<RelPlan, LowerError> {
+        // A statement nested in others deeper than the stack lets the analyzer
+        // walk is opaque.
         let Some(_frame) = enter_nested() else {
             return Err(LowerError::opaque(
                 stmt.span(),
@@ -27,182 +58,72 @@ impl<'src> LowerCtx<'src> {
         let saved = std::mem::replace(&mut self.current_stmt_node, stmt.node_id());
         // A target `stmt` names is readable until `stmt` ends.
         let enclosing_targets = self.dml_targets.len();
-        let result = match stmt {
-            AstStmt::Select(sel) => self.lower_select(sel),
-            AstStmt::Perform(p) => self.lower_stmt(&p.query),
-            AstStmt::MssqlReceive(receive) => self.lower_receive(receive),
-            AstStmt::SetSelect(set) => self.lower_set_select(set),
-            AstStmt::Insert(ins) => self.lower_insert(ins),
-            AstStmt::ReplaceInto(rep) => self.lower_replace_into(rep),
-            AstStmt::Update(upd) => self.lower_update(upd),
-            AstStmt::Delete(del) => self.lower_delete(del),
-            AstStmt::Merge(mrg) => self.lower_merge(mrg),
-            AstStmt::MultiInsert(mi) => self.lower_multi_insert(mi),
-            AstStmt::Explain(ex) => self.lower_explain(ex),
-            // Standalone `VALUES (...), (...), ...` query (PostgreSQL /
-            // ANSI SQL). Has no FROM clause; produces a row stream
-            // directly from inline literal tuples. Lowers to
-            // `RelPlan::Values`, optionally wrapped in `Sort` / `Limit`.
-            AstStmt::ValuesQuery(v) => self.lower_values_query(v),
-            // A pipe query is the select blocks its operators fold into.
-            AstStmt::PipeQuery(pipe) => self.lower_pipe_query(pipe),
-            AstStmt::CreateView(cv) => self.lower_create_view(cv),
-            AstStmt::CreateTable(ct) => self.lower_create_table(ct),
-            AstStmt::CreateDynamicTable(cdt) => self.lower_create_dynamic_table(cdt),
-            // Policy DDL arms: build a synthetic binding
-            // scope, lower embedded predicates against it, populate
-            // `self.policy_facts`, and return `Opaque` for the
-            // relational shape (policy DDL has no row stream).
-            AstStmt::CreateRowAccessPolicy(p) => self.lower_create_row_access_policy(p),
-            AstStmt::AlterRowAccessPolicy(p) => self.lower_alter_row_access_policy(p),
-            AstStmt::CreateMaskingPolicy(p) => self.lower_create_masking_policy(p),
-            AstStmt::AlterMaskingPolicy(p) => self.lower_alter_masking_policy(p),
-            AstStmt::CreatePgPolicy(p) => self.lower_create_pg_policy(p),
-            AstStmt::AlterPgPolicy(p) => self.lower_alter_pg_policy(p),
-            // A query psql's `\gexec` sends is read as the query.
-            AstStmt::PsqlGexec(gexec) => self.lower_stmt(&gexec.query),
-            // The query an unload, an export, a cache or a directory write
-            // reads (a table's is `SELECT * FROM` it).
-            AstStmt::CopyIntoLocation {
-                source: Ok(source), ..
+        let result = match lowering_of(stmt) {
+            Lowering::Query(query) => self.lower_query_kind(query),
+            Lowering::Perform(perform) => self.lower_query(&perform.query),
+            Lowering::Receive(receive) => self.lower_receive(receive),
+            Lowering::Insert(insert) => self.lower_insert(insert),
+            Lowering::ReplaceInto(replace) => self.lower_replace_into(replace),
+            Lowering::MultiInsert(insert) => self.lower_multi_insert(insert),
+            Lowering::Update(update) => self.lower_update(update),
+            Lowering::Delete(delete) => self.lower_delete(delete),
+            Lowering::Merge(merge) => self.lower_merge(merge),
+            Lowering::Explain(explain) => self.lower_explain(explain),
+            Lowering::View(view) => self.lower_create_view(view),
+            Lowering::AlterView(view, definition, query) => {
+                self.lower_alter_view(view, definition, query)
             }
-            | AstStmt::Unload {
-                source: Ok(source), ..
-            } => match source {
-                crate::ast::AstUnloadSource::Subquery(query)
-                | crate::ast::AstUnloadSource::Table { query, .. } => self.lower_stmt(query),
-            },
-            AstStmt::BqExportData(export) => self.lower_stmt(&export.query),
-            // The query a Cortex search service indexes.
-            AstStmt::CreateCortexSearchService(service) => match &service.query {
-                Some(Ok(query)) => self.lower_stmt(query),
-                Some(Err(_)) | None => Err(LowerError::opaque(
-                    stmt.span(),
-                    OpaqueReason::NonSelectTopLevel,
-                )),
-            },
-            AstStmt::CopyIntoTable {
-                node_id,
-                span,
-                table_name,
-                load,
-                ..
-            } => self.lower_load(LoadParts {
-                table_name,
-                columns: &load.columns,
-                columns_span: load.columns_span,
-                column_match: load.column_match,
-                source: &load.source,
-                validate_span: load.validate_span,
-                schema_evolution_span: load.schema_evolution_span,
-                node_id: *node_id,
-                span: *span,
-            }),
-            AstStmt::CacheTable(cache) => match &cache.query {
-                Some(query) => self.lower_stmt(query),
-                None => Err(LowerError::opaque(
-                    stmt.span(),
-                    OpaqueReason::NonSelectTopLevel,
-                )),
-            },
-            // A Databricks `CACHE SELECT` reads its query, and a directory
-            // write the rows it writes.
-            AstStmt::DbxCommand(command) => {
-                use crate::ast::AstDbxCommandKind as K;
-                match &command.kind {
-                    K::CacheSelect { query } => self.lower_stmt(query),
-                    K::InsertDirectory {
-                        source: Some(query),
-                        ..
-                    } => self.lower_stmt(query),
-                    K::InsertDirectory { source: None, .. }
-                    | K::Tag { .. }
-                    | K::CreateWidget { .. }
-                    | K::RemoveWidget { .. }
-                    | K::ClearCache
-                    | K::ConvertToDelta { .. }
-                    | K::Reorg { .. }
-                    | K::Sync { .. }
-                    | K::Generate { .. }
-                    | K::CreateBloomFilterIndex { .. }
-                    | K::DropBloomFilterIndex { .. }
-                    | K::CreateRecipient { .. }
-                    | K::AlterRecipient { .. }
-                    | K::AlterProvider { .. }
-                    | K::Analyze { .. }
-                    | K::FsckRepair { .. }
-                    | K::RepairPrivileges { .. }
-                    | K::LoadData { .. }
-                    | K::CreatePolicy { .. }
-                    | K::DropPolicy { .. }
-                    | K::ListResources { .. }
-                    | K::AddResource { .. } => Err(LowerError::opaque(
-                        stmt.span(),
-                        OpaqueReason::NonSelectTopLevel,
-                    )),
-                }
+            Lowering::Table(table) => self.lower_create_table(table),
+            Lowering::DynamicTable(table) => self.lower_create_dynamic_table(table),
+            // Policy DDL: build a synthetic binding scope, lower embedded
+            // predicates against it, populate `self.policy_facts`, and
+            // return `Opaque` for the relational shape (policy DDL has no
+            // row stream).
+            Lowering::CreateRowAccessPolicy(p) => self.lower_create_row_access_policy(p),
+            Lowering::AlterRowAccessPolicy(p) => self.lower_alter_row_access_policy(p),
+            Lowering::CreateMaskingPolicy(p) => self.lower_create_masking_policy(p),
+            Lowering::AlterMaskingPolicy(p) => self.lower_alter_masking_policy(p),
+            Lowering::CreateProjectionPolicy(p) => self.lower_projection_policy(
+                p.policy_name_span,
+                p.body_expr.as_deref(),
+                p.node_id,
+                p.span,
+            ),
+            Lowering::AlterProjectionPolicy(p) => {
+                use crate::ast::AstAlterProjectionPolicyActionKind as K;
+                let body = match &p.action.kind {
+                    K::SetBody { body_expr, .. } => body_expr.as_deref(),
+                    K::RenameTo { .. }
+                    | K::SetTag { .. }
+                    | K::UnsetTag { .. }
+                    | K::SetComment { .. }
+                    | K::UnsetComment { .. } => None,
+                };
+                self.lower_projection_policy(p.name_span, body, p.node_id, p.span)
             }
-            // PostgreSQL `COPY (<query>) TO ...` — the subquery
-            // form recurses into the inner query so its `tables_read`
-            // surfaces through the IR fold. The `COPY <table> FROM
-            // ...` table form has no relational body and stays in
-            // the Ddl arm of `crate::ir::lower_stmt` (it routes
-            // through `lower_ddl_stmt` for the BulkLoad shape).
-            AstStmt::PgCopy(c) => match &c.subject {
-                crate::ast::PgCopySubject::Query(_, inner) => self.lower_stmt(inner),
-                crate::ast::PgCopySubject::Table(_) => Err(LowerError::opaque(
-                    stmt.span(),
-                    OpaqueReason::NonSelectTopLevel,
-                )),
-            },
-            // Snowflake Scripting `DECLARE c CURSOR FOR <query>` and
-            // `LET c CURSOR FOR <query>` wrap a parsed inner query:
-            // recurse into it so the wrapper's IR fold surfaces the
-            // cursor query's tables / predicates / taint through.
-            AstStmt::DeclareCursor { query, .. } => self.lower_stmt(query),
-            // The value a `RETURN` gives, and those a `SET` assigns: one
-            // row of them.
-            AstStmt::Return {
-                expr: Some(expr),
-                node_id,
-                span,
-                ..
-            } => self.lower_expression_row(&[(expr.as_ref(), "return")], *node_id, *span),
-            AstStmt::SetVariable {
-                variable_names,
-                values,
-                node_id,
-                span,
-                ..
-            } => {
+            Lowering::CreatePgPolicy(p) => self.lower_create_pg_policy(p),
+            Lowering::AlterPgPolicy(p) => self.lower_alter_pg_policy(p),
+            Lowering::Load(load) => self.lower_load(load),
+            Lowering::Held(query) => self.lower_stmt(query),
+            Lowering::Return(value) => {
+                self.lower_expression_row(&[(value, "return")], stmt.node_id(), stmt.span())
+            }
+            Lowering::Set { names, values } => {
                 let source = self.source;
                 let named: Vec<(&crate::ast::AstExpr, &str)> = values
                     .iter()
                     .enumerate()
                     .map(|(i, value)| {
-                        let name = variable_names
+                        let name = names
                             .get(i)
                             .and_then(|n| slice_span(source, n.span))
                             .unwrap_or("");
                         (value, name)
                     })
                     .collect();
-                self.lower_expression_row(&named, *node_id, *span)
+                self.lower_expression_row(&named, stmt.node_id(), stmt.span())
             }
-            AstStmt::LetCursor {
-                parsed_query: Some(query),
-                ..
-            } => self.lower_stmt(query),
-            // What a condition tests, a loop counts between or a call passes,
-            // where it reads or calls something: one row of them.
-            AstStmt::If(_)
-            | AstStmt::CaseStmt(_)
-            | AstStmt::While(_)
-            | AstStmt::Repeat(_)
-            | AstStmt::For(_)
-            | AstStmt::MssqlIf(_)
-            | AstStmt::MssqlWhile(_)
-            | AstStmt::Call { .. } => {
+            Lowering::Values => {
                 let values = crate::ir::dynamic_sql::values_that_read(stmt);
                 if values.is_empty() {
                     return Err(LowerError::opaque(
@@ -214,16 +135,7 @@ impl<'src> LowerCtx<'src> {
                     values.into_iter().map(|value| (value, "")).collect();
                 self.lower_expression_row(&row, stmt.node_id(), stmt.span())
             }
-            // `ALTER VIEW … AS query` restates the view; any other ALTER
-            // VIEW stays in the Ddl arm.
-            AstStmt::AlterView(av) => match av.parsed_definition() {
-                Some((definition, query)) => self.lower_alter_view(av, definition, query),
-                None => Err(LowerError::opaque(
-                    stmt.span(),
-                    OpaqueReason::NonSelectTopLevel,
-                )),
-            },
-            _ => Err(LowerError::opaque(
+            Lowering::Apart(_) => Err(LowerError::opaque(
                 stmt.span(),
                 OpaqueReason::NonSelectTopLevel,
             )),

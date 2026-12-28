@@ -491,7 +491,7 @@ impl RoutineTouches {
                 crate::dialect::NameKind::Relation,
             ));
             match &change.change {
-                PropertyChangeKind::Rename { to } => {
+                PropertyChangeKind::Rename { to } | PropertyChangeKind::Swap { with: to } => {
                     self.tables.insert(IdentKey::new_as(
                         &to.name,
                         crate::dialect::NameKind::Relation,

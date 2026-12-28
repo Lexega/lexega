@@ -11,7 +11,7 @@
 /// - LEAD(expr [, offset [, default]]): 1 to 3 arguments
 /// - FIRST_VALUE(expr), LAST_VALUE(expr): Exactly 1 argument
 use lexega_core::{
-    ast::{AstExpr, AstSelectItem, AstStmt, ProjectionItemKind},
+    ast::{AstExpr, AstQuery, AstSelectItem, AstStmt, ProjectionItemKind},
     parse_sql,
 };
 
@@ -35,7 +35,7 @@ fn test_row_number_no_args() {
     assert_eq!(script.stmts.len(), 1);
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {
@@ -60,7 +60,7 @@ fn test_row_number_with_partition_and_order() {
 
     // Validate the window spec
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { window, .. } => {
@@ -93,7 +93,7 @@ fn test_ntile_with_constant() {
     assert_eq!(script.stmts.len(), 1);
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {
@@ -135,7 +135,7 @@ fn test_ntile_with_partition_and_order() {
 
     // Validate AST structure
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, window, .. } => {
@@ -163,7 +163,7 @@ fn test_rank_no_args() {
     let script = parse_sql(src).expect("RANK() should parse");
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {
@@ -185,7 +185,7 @@ fn test_dense_rank_no_args() {
     let script = parse_sql(src).expect("DENSE_RANK() should parse");
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {
@@ -211,7 +211,7 @@ fn test_lag_one_arg() {
     let script = parse_sql(src).expect("LAG with 1 arg should parse");
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {
@@ -233,7 +233,7 @@ fn test_lag_two_args() {
     let script = parse_sql(src).expect("LAG with 2 args should parse");
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {
@@ -255,7 +255,7 @@ fn test_lag_three_args() {
     let script = parse_sql(src).expect("LAG with 3 args should parse");
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {
@@ -277,7 +277,7 @@ fn test_lead_one_arg() {
     let script = parse_sql(src).expect("LEAD with 1 arg should parse");
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {
@@ -299,7 +299,7 @@ fn test_lead_two_args() {
     let script = parse_sql(src).expect("LEAD with 2 args should parse");
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {
@@ -321,7 +321,7 @@ fn test_lead_three_args() {
     let script = parse_sql(src).expect("LEAD with 3 args should parse");
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {
@@ -347,7 +347,7 @@ fn test_first_value_one_arg() {
     let script = parse_sql(src).expect("FIRST_VALUE with 1 arg should parse");
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {
@@ -369,7 +369,7 @@ fn test_last_value_one_arg() {
     let script = parse_sql(src).expect("LAST_VALUE with 1 arg should parse");
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {
@@ -395,7 +395,7 @@ fn test_sum_over_with_one_arg() {
     let script = parse_sql(src).expect("SUM OVER should parse");
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {
@@ -417,7 +417,7 @@ fn test_avg_over_with_one_arg() {
     let script = parse_sql(src).expect("AVG OVER should parse");
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {
@@ -439,7 +439,7 @@ fn test_count_star_over() {
     let script = parse_sql(src).expect("COUNT(*) OVER should parse");
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 match &as_select_item(&cols[0]).expr {
                     AstExpr::WindowFn { args, .. } => {

@@ -196,21 +196,6 @@ impl Placing<'_> {
     /// analyzed text; and the template line and the macro that wrote it
     /// where a template was rendered.
     pub(super) fn place(&self, evidence: &mut analyzer::RiskEvidence, offset: usize) {
-        let analyzer::RiskEvidence::RuleMatch {
-            line_number,
-            column_number,
-            rendered_line_number,
-            rendered_column_number,
-            template_line_number,
-            is_generated,
-            macro_name,
-            location,
-            position,
-            ..
-        } = evidence
-        else {
-            return;
-        };
         let offset = self.in_text(offset);
         let (template_line, written) = self.written_at(offset);
         let at = lexer::token::Span {
@@ -219,20 +204,20 @@ impl Placing<'_> {
         };
         let resolved = self.lines.resolve_span(at, self.source_map);
         let analyzed = self.lines.position(self.text, offset);
-        *line_number = Some(written.line);
-        *column_number = Some(written.column);
-        *rendered_line_number = Some(resolved.rendered_line);
-        *rendered_column_number = Some(analyzed.column);
-        *template_line_number = template_line;
-        *is_generated = Some(resolved.is_generated);
-        *macro_name = resolved.macro_name;
-        *location = Some(format!(
+        evidence.line_number = Some(written.line);
+        evidence.column_number = Some(written.column);
+        evidence.rendered_line_number = Some(resolved.rendered_line);
+        evidence.rendered_column_number = Some(analyzed.column);
+        evidence.template_line_number = template_line;
+        evidence.is_generated = Some(resolved.is_generated);
+        evidence.macro_name = resolved.macro_name;
+        evidence.location = Some(format!(
             "{}:{}:{}",
             self.source_file.unwrap_or_default(),
             written.line,
             written.column
         ));
-        *position = Some(written);
+        evidence.position = Some(written);
     }
 }
 
@@ -267,7 +252,7 @@ pub(super) fn rule_finding_to_report_finding(
         .and_then(|sp| fold.role_at(sp.start))
         .map(|r| r.raw.clone());
 
-    let mut witness = analyzer::RiskEvidence::RuleMatch {
+    let mut witness = analyzer::RiskEvidence {
         finding_type: "v1_fact".to_string(),
         resolution_status: None,
         rule_id: finding.rule_id.clone(),
@@ -297,15 +282,7 @@ pub(super) fn rule_finding_to_report_finding(
     }
     // The line user-facing reports show: the template line where a render
     // maps one, else the line of the analyzed text.
-    let display_line = match &witness {
-        analyzer::RiskEvidence::RuleMatch {
-            line_number,
-            template_line_number,
-            ..
-        } => template_line_number.or(*line_number),
-        analyzer::RiskEvidence::TableReference { .. }
-        | analyzer::RiskEvidence::PredicateInfo { .. } => None,
-    };
+    let display_line = witness.template_line_number.or(witness.line_number);
     let evidence = vec![witness];
 
     let analysis = analyzer::AnalysisFinding {
@@ -315,7 +292,7 @@ pub(super) fn rule_finding_to_report_finding(
         finding_type: "v1_fact".to_string(),
         findings_merged: None,
         // Count entries in our local `evidence` Vec (always 1 pre-dedup —
-        // each rule fire produces one `RiskEvidence::RuleMatch`). The
+        // each rule fire produces one `RiskEvidence`). The
         // post-dedup pass in `deduplicate()` overrides this to the
         // deduplicated count when findings aggregate. We deliberately do
         // NOT use `finding.evidence.witnesses.len()` here — that's the
@@ -419,25 +396,14 @@ pub(crate) fn finding_order(
     type Witness = (Option<usize>, Option<usize>, Option<usize>, Option<usize>);
     fn witnesses(finding: &analyzer::RuleMatch) -> impl Iterator<Item = Witness> + '_ {
         let analyzer::RuleMatch::Analysis(finding) = finding;
-        finding
-            .evidence
-            .iter()
-            .filter_map(|evidence| match evidence {
-                analyzer::RiskEvidence::RuleMatch {
-                    line_number,
-                    column_number,
-                    rendered_line_number,
-                    rendered_column_number,
-                    ..
-                } => Some((
-                    *line_number,
-                    *column_number,
-                    *rendered_line_number,
-                    *rendered_column_number,
-                )),
-                analyzer::RiskEvidence::TableReference { .. }
-                | analyzer::RiskEvidence::PredicateInfo { .. } => None,
-            })
+        finding.evidence.iter().map(|evidence| {
+            (
+                evidence.line_number,
+                evidence.column_number,
+                evidence.rendered_line_number,
+                evidence.rendered_column_number,
+            )
+        })
     }
 
     b.risk_level()
@@ -507,16 +473,8 @@ pub(super) fn quoted_comments(
 /// evidence that has both.
 pub(crate) fn reported_position(finding: &analyzer::RuleMatch) -> Option<(usize, usize)> {
     let analyzer::RuleMatch::Analysis(finding) = finding;
-    finding.evidence.iter().find_map(|evidence| match evidence {
-        analyzer::RiskEvidence::RuleMatch {
-            rendered_line_number: Some(line),
-            rendered_column_number: Some(column),
-            ..
-        } => Some((*line, *column)),
-        analyzer::RiskEvidence::RuleMatch { .. }
-        | analyzer::RiskEvidence::TableReference { .. }
-        | analyzer::RiskEvidence::PredicateInfo { .. } => None,
-    })
+    let mut places = finding.evidence.iter();
+    places.find_map(analyzer::RiskEvidence::analyzed_at)
 }
 
 /// `spans`, looked up by position: of two alike, the first answers.
@@ -746,11 +704,7 @@ mod finding_order_tests {
             findings
                 .iter()
                 .flat_map(|analyzer::RuleMatch::Analysis(finding)| &finding.evidence)
-                .map(|evidence| match evidence {
-                    analyzer::RiskEvidence::RuleMatch { column_number, .. } => *column_number,
-                    analyzer::RiskEvidence::TableReference { .. }
-                    | analyzer::RiskEvidence::PredicateInfo { .. } => None,
-                })
+                .map(|evidence| evidence.column_number)
                 .collect()
         };
         let written = columns(&findings);

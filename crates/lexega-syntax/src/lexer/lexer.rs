@@ -9,8 +9,8 @@ use crate::dialect::{
 };
 use crate::error::ExpectInvariant;
 use crate::lexer::token::{
-    IdentifierKind, Keyword, LiteralKind, Operator, Punctuation, Span, Token, TokenKind, Trivia,
-    TriviaKind,
+    ExpressionPart, IdentifierKind, Keyword, LiteralKind, Operator, Punctuation, Span, Token,
+    TokenKind, Trivia, TriviaKind,
 };
 
 /// Compile-time perfect hash map for SQL keyword lookup.
@@ -269,6 +269,16 @@ enum LexMode {
     DollarBody,
 }
 
+impl LexMode {
+    /// Whether the lexer stands inside a template's tag, where brackets nest.
+    fn in_a_tag(self) -> bool {
+        match self {
+            LexMode::JinjaExpr | LexMode::JinjaStmt => true,
+            LexMode::Sql | LexMode::DollarBody => false,
+        }
+    }
+}
+
 pub struct Lexer<'src> {
     source: &'src str,
     /// SQL dialect controlling keyword/operator behavior.
@@ -280,6 +290,11 @@ pub struct Lexer<'src> {
     pos: usize,
     /// Current lexing mode (None = SQL, Some = inside Jinja delimiters).
     mode: LexMode,
+    /// Whether an operator may come next: a value ended at the last token, or
+    /// it opens `OPERATOR(…)`. A `?` there is one, and elsewhere a placeholder.
+    operator_next: bool,
+    /// Whether the last token is the word `OPERATOR`.
+    after_operator_word: bool,
     /// Tracks if any {% %} tokens were encountered during lexing.
     /// Tracks if we're inside a SQL string that was interrupted by Jinja.
     /// When true, a `'` should be treated as closing/continuing the string, not starting a new one.
@@ -385,6 +400,8 @@ impl<'src> Lexer<'src> {
             jinja: crate::lexer::JinjaDelimiters::Blocks,
             pos: 0,
             mode: LexMode::Sql,
+            operator_next: false,
+            after_operator_word: false,
             in_interrupted_string: false,
             jinja_brace_depth: 0,
             jinja_expr_unbalanced: false,
@@ -1121,7 +1138,7 @@ impl<'src> Lexer<'src> {
 
     pub fn next_token(&mut self) -> Token {
         // Dispatch based on current lexing mode
-        match self.mode {
+        let token = match self.mode {
             LexMode::Sql => {
                 let mut token = self.next_sql_token();
                 self.read_copy_rows(&mut token);
@@ -1129,7 +1146,107 @@ impl<'src> Lexer<'src> {
             }
             LexMode::DollarBody => self.next_dollar_body_token(),
             LexMode::JinjaExpr | LexMode::JinjaStmt => self.next_jinja_token(),
+        };
+        // Read for PostgreSQL's operators alone.
+        if self.dialect.supports_postgres_operator_symbols() {
+            let text = token.lexeme(self.source);
+            self.operator_next =
+                self.operator_may_follow(&token) || self.after_operator_word && text == "(";
+            self.after_operator_word = text.eq_ignore_ascii_case("OPERATOR");
         }
+        token
+    }
+
+    /// Whether an operator may follow `token`: a value ends there, or the
+    /// name of an operator's schema. A word that is no reserved one may be a
+    /// column's name.
+    fn operator_may_follow(&self, token: &Token) -> bool {
+        match token.kind.part() {
+            ExpressionPart::Value | ExpressionPart::Placeholder | ExpressionPart::Dot => true,
+            ExpressionPart::Word => {
+                let word = token.lexeme(self.source);
+                let value = ["NULL", "TRUE", "FALSE", "END"]
+                    .iter()
+                    .any(|value| word.eq_ignore_ascii_case(value));
+                value || !self.dialect.is_reserved_keyword(word)
+            }
+            ExpressionPart::Operator | ExpressionPart::Neither => false,
+        }
+    }
+
+    /// Where the text being read ends: the dollar-quoted body's, or the
+    /// source's.
+    fn text_end(&self) -> usize {
+        self.dollar_bodies
+            .last()
+            .map_or(self.source.len(), |(end, _)| *end)
+    }
+
+    /// Widens `token` to the whole operator its text starts, where a run of
+    /// operator characters is one (PostgreSQL). Left as they are: a `?`
+    /// where a value starts, a name the engine replaces (`=@extschema@`), and
+    /// a sign or an `@` against an operator, which no operator of
+    /// PostgreSQL's or its extensions ends in: `a!=-1`, `id=@id`.
+    fn read_whole_operator(&mut self, token: &mut Token) {
+        if !self.dialect.supports_postgres_operator_symbols() {
+            return;
+        }
+        let starts_one = match token.kind.part() {
+            ExpressionPart::Operator => true,
+            ExpressionPart::Placeholder => self.operator_next,
+            ExpressionPart::Value
+            | ExpressionPart::Word
+            | ExpressionPart::Dot
+            | ExpressionPart::Neither => false,
+        };
+        let (start, read) = (token.span.start as usize, self.pos);
+        let Some(text) = self
+            .source
+            .get(start..self.text_end())
+            .filter(|_| starts_one)
+        else {
+            return;
+        };
+        // Only the characters of the operator are looked at: a script of many
+        // operators is read in one pass.
+        let run = text.get(..crate::dialect::postgres_operator_len(text));
+        let cut = run
+            .unwrap_or_default()
+            .char_indices()
+            .skip(1)
+            .find(|&(at, c)| {
+                c == '?'
+                    || text
+                        .get(at..)
+                        .is_some_and(|rest| self.dialect.substituted_name(rest).is_some())
+            });
+        let text = cut.map_or(text, |(at, _)| text.get(..at).unwrap_or(text));
+        let end = start + crate::dialect::postgres_operator_len(text);
+        // MySQL's null-safe `=`; in PostgreSQL an extension's.
+        if self.source.get(start..end) == Some("<=>") {
+            token.kind = TokenKind::Operator(Operator::Other);
+        }
+        let Some(rest) = self.source.get(read..end).filter(|rest| !rest.is_empty()) else {
+            return;
+        };
+        let written = self.source.get(start..read).unwrap_or_default();
+        let compares = ["=", "<>", "!=", "<", "<=", ">", ">="].contains(&written);
+        let operator = self.source.get(start..end).unwrap_or_default();
+        let signed = matches!(rest, "+" | "-") && !matches!(operator, "#-" | "?-");
+        if signed || compares && rest == "@" {
+            return;
+        }
+        while self.pos < end {
+            self.bump();
+        }
+        token.span.end = self.current_pos();
+        token.kind = if operator == "#-" {
+            TokenKind::Operator(Operator::HashMinus)
+        } else if crate::ast::OperatorName::of(operator).is_some() {
+            TokenKind::Operator(Operator::Other)
+        } else {
+            TokenKind::Unknown
+        };
     }
 
     /// Lex one token inside a dollar-quoted body (`LexMode::DollarBody`). The
@@ -1337,11 +1454,11 @@ impl<'src> Lexer<'src> {
                     self.lex_jinja_comment(leading_trivia)
                 } else {
                     // Not Jinja, treat as symbol/operator
-                    self.lex_symbol_or_operator(leading_trivia, start)
+                    self.lex_symbol(leading_trivia, start)
                 }
             } else {
                 // Not Jinja, treat as symbol/operator
-                self.lex_symbol_or_operator(leading_trivia, start)
+                self.lex_symbol(leading_trivia, start)
             }
         } else if ch == '"' {
             // Dialect-aware: double-quote is an identifier in Snowflake/PostgreSQL,
@@ -1417,7 +1534,7 @@ impl<'src> Lexer<'src> {
                 self.lex_string(leading_trivia)
             }
         } else {
-            self.lex_symbol_or_operator(leading_trivia, start)
+            self.lex_symbol(leading_trivia, start)
         };
 
         // Collect trailing trivia (up to newline) and attach to token.
@@ -1471,7 +1588,7 @@ impl<'src> Lexer<'src> {
             }
             // Single } - treat as punctuation (for dict literals)
             // Decrement brace depth when closing a dict/set
-            if self.mode != LexMode::Sql && self.jinja_brace_depth > 0 {
+            if self.mode.in_a_tag() && self.jinja_brace_depth > 0 {
                 self.jinja_brace_depth -= 1;
             } else if self.mode == LexMode::JinjaExpr {
                 self.jinja_expr_unbalanced = true;
@@ -1826,7 +1943,7 @@ impl<'src> Lexer<'src> {
 
         if ch == '[' {
             // Track bracket depth in Jinja mode (for lists)
-            if self.mode != LexMode::Sql {
+            if self.mode.in_a_tag() {
                 self.jinja_brace_depth += 1;
             }
             self.bump();
@@ -1843,7 +1960,7 @@ impl<'src> Lexer<'src> {
 
         if ch == ']' {
             // Decrement bracket depth in Jinja mode
-            if self.mode != LexMode::Sql && self.jinja_brace_depth > 0 {
+            if self.mode.in_a_tag() && self.jinja_brace_depth > 0 {
                 self.jinja_brace_depth -= 1;
             }
             self.bump();
@@ -1900,7 +2017,7 @@ impl<'src> Lexer<'src> {
         // Curly braces for dictionary literals: { }
         if ch == '{' {
             // Increment brace depth when opening a dict/set in Jinja mode
-            if self.mode != LexMode::Sql {
+            if self.mode.in_a_tag() {
                 self.jinja_brace_depth += 1;
             }
             self.bump();
@@ -3421,6 +3538,13 @@ impl<'src> Lexer<'src> {
         }
     }
 
+    /// The symbol at the current character, an operator whole.
+    fn lex_symbol(&mut self, leading_trivia: Vec<Trivia>, start: u32) -> Token {
+        let mut token = self.lex_symbol_or_operator(leading_trivia, start);
+        self.read_whole_operator(&mut token);
+        token
+    }
+
     fn lex_symbol_or_operator(&mut self, leading_trivia: Vec<Trivia>, start: u32) -> Token {
         let ch = self
             .peek_char()
@@ -4164,6 +4288,7 @@ impl<'src> Lexer<'src> {
             }
         } else if ch == '?'
             && self.dialect.supports_postgres_operator_symbols()
+            && self.operator_next
             && matches!(self.peek_next_char(), Some('|' | '&'))
         {
             // Any or all of the keys exist: `?|`, `?&`

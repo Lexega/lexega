@@ -301,51 +301,49 @@ fn turns_on(action: ast::PgAlterTableTriggerStateAction) -> bool {
 /// SERVER` ("ALL: Indicates that all triggers defined at the scope of the
 /// ON clause are disabled").
 pub(super) fn table_trigger_states(stmt: &ast::AstStmt, sql: &str) -> Vec<(TriggerScope, bool)> {
-    if let ast::AstStmt::MssqlTriggerState(s) = stmt {
-        match s.triggers {
-            ast::MssqlTriggerList::All => {}
-            ast::MssqlTriggerList::Named(_) => return Vec::new(),
-        }
-        let enables = match s.action {
-            ast::MssqlTriggerStateAction::Enable => true,
-            ast::MssqlTriggerStateAction::Disable => false,
-        };
-        let scope = match &s.scope {
-            ast::MssqlTriggerScope::Object(on) => {
-                written_identity(sql, on.span).map(TriggerScope::Table)
-            }
-            ast::MssqlTriggerScope::Database => Some(TriggerScope::Database),
-            ast::MssqlTriggerScope::AllServer => Some(TriggerScope::Server),
-        };
-        return scope.map(|scope| (scope, enables)).into_iter().collect();
-    }
-    if let ast::AstStmt::AlterTable(s) = stmt {
-        let Some(table) = written_identity(sql, s.name.span) else {
-            return Vec::new();
-        };
-        return s
-            .trigger_states()
-            .filter(|(_, target)| match target {
-                ast::PgAlterTableTriggerStateTarget::All
-                | ast::PgAlterTableTriggerStateTarget::User => true,
-                ast::PgAlterTableTriggerStateTarget::Named(_) => false,
-            })
-            .map(|(action, _)| (TriggerScope::Table(table.clone()), turns_on(action)))
-            .collect();
-    }
-    if let ast::AstStmt::PgAlterTableTriggerState(s) = stmt {
-        match s.target {
+    let of_table =
+        |table: lexer::Span, action, target: &ast::PgAlterTableTriggerStateTarget| match target {
             ast::PgAlterTableTriggerStateTarget::All
-            | ast::PgAlterTableTriggerStateTarget::User => {}
-            ast::PgAlterTableTriggerStateTarget::Named(_) => return Vec::new(),
+            | ast::PgAlterTableTriggerStateTarget::User => {
+                let scope = written_identity(sql, table).map(TriggerScope::Table)?;
+                Some((scope, turns_on(action)))
+            }
+            ast::PgAlterTableTriggerStateTarget::Named(_) => None,
+        };
+    let one = match stmt.trigger_switch() {
+        Some(ast::AstTriggerSwitch::Mssql(switch)) => {
+            let enables = match switch.action {
+                ast::MssqlTriggerStateAction::Enable => true,
+                ast::MssqlTriggerStateAction::Disable => false,
+            };
+            let scope = match (&switch.triggers, &switch.scope) {
+                (ast::MssqlTriggerList::Named(_), _) => None,
+                (ast::MssqlTriggerList::All, ast::MssqlTriggerScope::Object(on)) => {
+                    written_identity(sql, on.span).map(TriggerScope::Table)
+                }
+                (ast::MssqlTriggerList::All, ast::MssqlTriggerScope::Database) => {
+                    Some(TriggerScope::Database)
+                }
+                (ast::MssqlTriggerList::All, ast::MssqlTriggerScope::AllServer) => {
+                    Some(TriggerScope::Server)
+                }
+            };
+            scope.map(|scope| (scope, enables))
         }
-        let enables = turns_on(s.action);
-        return written_identity(sql, s.table_name)
-            .map(|table| (TriggerScope::Table(table), enables))
-            .into_iter()
-            .collect();
-    }
-    Vec::new()
+        Some(ast::AstTriggerSwitch::Postgres(switch)) => {
+            of_table(switch.table_name, switch.action, &switch.target)
+        }
+        None => {
+            let Some(alter) = stmt.altered_table() else {
+                return Vec::new();
+            };
+            let states = alter.trigger_states();
+            return states
+                .filter_map(|(action, target)| of_table(alter.name.span, action, target))
+                .collect();
+        }
+    };
+    one.into_iter().collect()
 }
 
 /// The name T-SQL's `sp_rename` gives an object, its `newname` `text`: one
@@ -1169,10 +1167,10 @@ impl BodyStatement {
                     ..Self::default()
                 }
             }
-            ast::AstStmt::Select(_)
-            | ast::AstStmt::SetSelect(_)
-            | ast::AstStmt::ValuesQuery(_)
-            | ast::AstStmt::PipeQuery(_)
+            ast::AstStmt::Query(ast::AstQuery::Select(_))
+            | ast::AstStmt::Query(ast::AstQuery::Set(_))
+            | ast::AstStmt::Query(ast::AstQuery::Values(_))
+            | ast::AstStmt::Query(ast::AstQuery::Pipe(_))
             | ast::AstStmt::OpaqueContent { .. }
             | ast::AstStmt::GoBatchSeparator { .. }
             | ast::AstStmt::SqlcmdCommand { .. }

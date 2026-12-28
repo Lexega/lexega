@@ -533,6 +533,17 @@ pub enum IrTableKind {
     Unknown,
 }
 
+impl IrTableKind {
+    /// Whether the relation gives rows a query of its own makes: its columns
+    /// are of other relations. Of an unknown kind nothing says so.
+    pub fn is_view(self) -> bool {
+        match self {
+            Self::View | Self::MaterializedView => true,
+            Self::Table | Self::ExternalTable | Self::Temporary | Self::Unknown => false,
+        }
+    }
+}
+
 impl IndexedCatalogContext {
     pub fn new() -> Self {
         Self::default()

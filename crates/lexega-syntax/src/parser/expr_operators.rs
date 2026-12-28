@@ -14,7 +14,6 @@
 //! Reference: <https://docs.snowflake.com/en/sql-reference/operators>
 
 use crate::ast::{AstChainOperator, AstExpr, AstLiteral, AstQuantifier, BinaryOperator};
-use crate::dialect::WordOperator;
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Punctuation, Span, Token, TokenKind};
 use crate::parser::core::{track_depth, Parser};
@@ -32,8 +31,7 @@ pub(crate) struct CompoundAssignment {
     pub(crate) span: Span,
 }
 use crate::parser::expr::{
-    compound_predicate_binding_power, flatten_logical_chains, infix_binding_power,
-    is_expr_terminator, ChainLevel,
+    compound_predicate_binding_power, infix_binding_power, is_expr_terminator, ChainLevel,
 };
 
 impl<'a> Parser<'a> {
@@ -210,6 +208,11 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The operator `tok` writes, by its name.
+    fn named_operator(&self, tok: &Token) -> Option<crate::ast::BinaryOperator> {
+        crate::ast::OperatorName::of(tok.lexeme(self.source)).map(crate::ast::BinaryOperator::Other)
+    }
+
     pub(crate) fn token_to_binary_operator(
         &self,
         tok: &Token,
@@ -223,15 +226,12 @@ impl<'a> Parser<'a> {
             TokenKind::Operator(Operator::Minus) => Some(BinaryOperator::Minus),
             TokenKind::Operator(Operator::Star) => Some(BinaryOperator::Multiply),
             TokenKind::Operator(Operator::Slash) => Some(BinaryOperator::Divide),
-            TokenKind::Operator(Operator::Percent)
-            | TokenKind::Identifier {
-                word_operator: Some(WordOperator::Modulo),
-                ..
-            } => Some(BinaryOperator::Modulo),
+            TokenKind::Operator(Operator::Percent) => Some(BinaryOperator::Modulo),
+            // An operator written as a word
             TokenKind::Identifier {
-                word_operator: Some(WordOperator::IntegerDivide),
+                word_operator: Some(word),
                 ..
-            } => Some(BinaryOperator::IntegerDivide),
+            } => word.between_operands(),
 
             // Comparison operators (normalize aliases)
             TokenKind::Operator(Operator::Eq | Operator::EqEq) => Some(BinaryOperator::Equal),
@@ -254,10 +254,6 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Or) => Some(BinaryOperator::Or),
             TokenKind::Keyword(Keyword::Not) => Some(BinaryOperator::Not),
             TokenKind::Operator(Operator::AmpAmpAnd) => Some(BinaryOperator::LogicalAnd),
-            TokenKind::Identifier {
-                word_operator: Some(WordOperator::Xor),
-                ..
-            } => Some(BinaryOperator::Xor),
 
             // || operator: dialect-dependent semantics
             TokenKind::Operator(Operator::PipePipe) => {
@@ -319,6 +315,13 @@ impl<'a> Parser<'a> {
             TokenKind::Operator(Operator::Amp) => Some(BinaryOperator::BitwiseAnd),
             TokenKind::Operator(Operator::Bar) => Some(BinaryOperator::BitwiseOr),
             TokenKind::Operator(Operator::Power) => Some(BinaryOperator::Exponent),
+            TokenKind::Operator(Operator::HashMinus) => Some(BinaryOperator::JsonDeletePath),
+            TokenKind::Operator(Operator::Other) => self.named_operator(tok),
+            TokenKind::Operator(Operator::At)
+                if self.dialect.supports_postgres_operator_symbols() =>
+            {
+                self.named_operator(tok)
+            }
 
             _ => None,
         }
@@ -2162,12 +2165,8 @@ impl<'a> Parser<'a> {
 
     /// Parse an expression, returning a Result with error information.
     /// This is the main public entry point for expression parsing.
-    ///
-    /// After parsing, flattens chains of OR/AND operations into LogicalChain
-    /// to prevent stack overflow on deeply nested boolean expressions.
     pub(crate) fn parse_expr(&mut self) -> ParseResult<AstExpr> {
-        let expr = self.parse_expr_in_mode()?;
-        Ok(flatten_logical_chains(expr))
+        self.parse_expr_in_mode()
     }
 
     // ========================================================================
@@ -2377,17 +2376,14 @@ impl<'a> Parser<'a> {
             // A word the dialect also writes a binary operator with is that
             // operator only before an operand. Where the expression ends
             // after it, it is a name: an alias.
-            if matches!(
-                tok.kind,
-                TokenKind::Identifier {
-                    word_operator: Some(
-                        WordOperator::Xor | WordOperator::IntegerDivide | WordOperator::Modulo
-                    ),
-                    ..
-                }
-            ) && !self
-                .peek_ahead(1)
-                .is_some_and(|next| !is_expr_terminator(next, 0))
+            let word = match tok.kind {
+                TokenKind::Identifier { word_operator, .. } => word_operator,
+                _ => None,
+            };
+            if word.is_some_and(|word| word.between_operands().is_some())
+                && !self
+                    .peek_ahead(1)
+                    .is_some_and(|next| !is_expr_terminator(next, 0))
             {
                 break;
             }
@@ -2563,13 +2559,11 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `left <operator> right`, the operator written over `op_span` from the
-    /// token `op_token` on.
     /// `left operator right`, where `left` starts at `start`. `run` is the
     /// level of the run of operators `left` is, where the caller's loop
-    /// built it: an operator of that level extends the run, which is an
-    /// [`AstExpr::OperatorChain`] from its third operand. Returns the
-    /// expression and the level of the run it is.
+    /// built it: an operator of that level extends the run, which is one
+    /// chain from its third operand ([`ChainLevel`]). Returns the expression
+    /// and the level of the run it is.
     fn binary_operation(
         &mut self,
         left: AstExpr,
@@ -2582,6 +2576,26 @@ impl<'a> Parser<'a> {
         let level = ChainLevel::of(operator.operator);
         let extends = level.is_some() && run == level;
         let expr = match left {
+            AstExpr::LogicalChain {
+                node_id,
+                operator: joins,
+                mut operands,
+                mut operator_syntax_ids,
+                span,
+            } if extends => {
+                operands.push(Box::new(right));
+                operator_syntax_ids.push(operator.syntax_id);
+                AstExpr::LogicalChain {
+                    node_id,
+                    operator: joins,
+                    operands,
+                    operator_syntax_ids,
+                    span: Span {
+                        start: span.start,
+                        end,
+                    },
+                }
+            }
             AstExpr::OperatorChain {
                 node_id,
                 mut operands,
@@ -2607,21 +2621,34 @@ impl<'a> Parser<'a> {
                 syntax_id,
                 right: second,
                 span,
-            } if extends => AstExpr::OperatorChain {
-                node_id,
-                operands: vec![first, second, Box::new(right)],
-                operators: vec![
-                    AstChainOperator {
-                        operator: first_operator,
-                        syntax_id,
-                    },
-                    operator,
-                ],
-                span: Span {
+            } if extends => {
+                let operands = vec![first, second, Box::new(right)];
+                let span = Span {
                     start: span.start,
                     end,
-                },
-            },
+                };
+                match level.and_then(ChainLevel::logical) {
+                    Some(joins) => AstExpr::LogicalChain {
+                        node_id,
+                        operator: joins,
+                        operands,
+                        operator_syntax_ids: vec![syntax_id, operator.syntax_id],
+                        span,
+                    },
+                    None => AstExpr::OperatorChain {
+                        node_id,
+                        operands,
+                        operators: vec![
+                            AstChainOperator {
+                                operator: first_operator,
+                                syntax_id,
+                            },
+                            operator,
+                        ],
+                        span,
+                    },
+                }
+            }
             left => AstExpr::BinaryOp {
                 node_id: self.id_gen.next(),
                 left: Box::new(left),
@@ -2696,7 +2723,12 @@ impl<'a> Parser<'a> {
             .tokens
             .get(i)
             .filter(|t| matches!(t.kind, TokenKind::Operator(_) | TokenKind::Placeholder))
-            .and_then(|t| self.token_to_binary_operator(t))?;
+            .and_then(|t| match t.lexeme(self.source) {
+                "~~" => Some(BinaryOperator::Like),
+                "~~*" => Some(BinaryOperator::ILike),
+                "!~~" | "!~~*" => self.named_operator(t),
+                _ => self.token_to_binary_operator(t),
+            })?;
         self.tokens
             .get(i + 1)
             .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::RParen)))

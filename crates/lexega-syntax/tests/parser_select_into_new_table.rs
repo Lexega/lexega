@@ -25,9 +25,9 @@ fn parse_select_with_dialect(sql: &str, dialect_name: &str) -> AstSelect {
         .next()
         .expect("at least one statement");
     match stmt {
-        AstStmt::Select(s) => s.as_ref().clone(),
+        AstStmt::Query(AstQuery::Select(s)) => s.as_ref().clone(),
         other => panic!(
-            "expected AstStmt::Select, got variant: {:?}",
+            "expected AstQuery::Select, got variant: {:?}",
             std::mem::discriminant(&other)
         ),
     }
@@ -256,7 +256,7 @@ fn snowflake_select_into_multiple_scripting_vars() {
 fn body_selects(sql: &str, dialect_name: &str) -> (usize, Vec<AstSelect>) {
     // Statements holding no SELECT (DECLARE, RETURN) are passed over.
     fn walk(stmt: &AstStmt, out: &mut Vec<AstSelect>) {
-        if let AstStmt::Select(s) = stmt {
+        if let AstStmt::Query(AstQuery::Select(s)) = stmt {
             out.push(s.as_ref().clone());
         } else if let AstStmt::Block(b) = stmt {
             for s in b.decls.iter().chain(&b.body) {

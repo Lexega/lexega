@@ -8,8 +8,9 @@ use super::*;
 use crate::context::node_metadata::IdentKey;
 use crate::ir::column::{ColumnId, ColumnOrigin};
 use crate::ir::normalize::NameKind;
-use crate::ir::plan::{ProjectItem, RelPlan, SlotColumn};
+use crate::ir::plan::{ProjectItem, RelPlan, RowsPerMatch, SlotColumn};
 use crate::ir::scalar::{ScalarExpr, ScopeId};
+use crate::ir::schema::columns_a_match_yields;
 use crate::lexer::Span;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -23,9 +24,8 @@ impl<'src> LowerCtx<'src> {
     /// name under the same alias (or no alias), the first-seen
     /// entry wins the unqualified lookup in [`Self::lower_column_ref`].
     ///
-    /// Only columns whose [`ColumnBinding::display_name`] is
-    /// non-empty are recorded — an empty display name means the
-    /// column is anonymous and cannot be referenced by name.
+    /// A column whose [`ColumnBinding::display_name`] is empty is recorded
+    /// with no name: none finds it.
     pub(super) fn populate_from_scope(&mut self, from_plan: &RelPlan) {
         self.from_scope.clear();
         self.collect_scope_entries(from_plan, None);
@@ -53,7 +53,7 @@ impl<'src> LowerCtx<'src> {
     }
 
     /// Walk a FROM-side `RelPlan` subtree, registering each source it
-    /// holds and appending one [`FromScopeEntry`] per named output
+    /// holds and appending one [`FromScopeEntry`] per output
     /// column. A `Scan` is addressed by its alias and its table's name,
     /// a `CteRef` by its alias and the CTE's name, a `ModelRef` by its
     /// alias and the model's own name (the last segment of its
@@ -105,20 +105,7 @@ impl<'src> LowerCtx<'src> {
                 ..
             } => {
                 let registered = self.register_source(*node_id, alias.clone(), None);
-                // A row wider than the alias list has columns no name
-                // reaches: a star does not enumerate the source, and its
-                // named columns stay the first ones.
-                let all_named = columns.iter().all(|column| {
-                    self.allocator
-                        .bindings()
-                        .get(*column)
-                        .is_some_and(|binding| !binding.display_name.is_empty())
-                });
-                if !all_named {
-                    self.placed_columns.insert(*node_id, columns.clone());
-                }
-                let source = all_named.then_some(*node_id);
-                self.append_scope_columns(columns, override_alias.or(registered), source);
+                self.append_scope_columns(columns, override_alias.or(registered), Some(*node_id));
                 self.mark_read_through(start, *node_id);
             }
             RelPlan::CteRef {
@@ -204,7 +191,7 @@ impl<'src> LowerCtx<'src> {
             // block, whose columns no source lists.
             RelPlan::MatchRecognize {
                 input,
-                output_columns,
+                body,
                 node_id,
                 ..
             } => {
@@ -216,12 +203,28 @@ impl<'src> LowerCtx<'src> {
                 let start = self.from_scope.len();
                 self.collect_wrapper_input(input, alias.clone());
                 let input_entries = self.from_scope.split_off(start);
+                self.unnamed_columns.remove(node_id);
                 self.from_aliases = aliases;
                 self.from_source_order = order;
-                self.append_wrapper_columns(output_columns, alias, &input_entries);
+                let mut yielded = columns_a_match_yields(input, body);
+                let own = yielded.split_off(yielded.len() - body.measures.len());
+                // The declared columns of a table under the match that it
+                // passes, which the table's scan lists, before its measures.
+                let declared = match body.rows_per_match {
+                    RowsPerMatch::AllRows(_) => self.declared_columns_under(input, *node_id),
+                    RowsPerMatch::OneRow => Vec::new(),
+                };
+                let passed: Vec<ColumnId> = declared
+                    .iter()
+                    .copied()
+                    .filter(|column| !yielded.contains(column))
+                    .collect();
+                self.append_wrapper_columns(&yielded, alias.clone(), &input_entries);
+                self.append_scope_columns(&passed, alias.clone(), Some(*node_id));
+                self.append_scope_columns(&own, alias, None);
                 self.mark_wrapped(start);
                 self.mark_read_through(start, *node_id);
-                let placed = self.record_wrapper_positions(*node_id, plan, &[]);
+                let placed = self.record_wrapper_positions(*node_id, plan, &declared);
                 self.name_wrapper_columns(start, *node_id, &placed);
             }
             RelPlan::ConnectBy { output_columns, .. } => {
@@ -229,7 +232,7 @@ impl<'src> LowerCtx<'src> {
             }
             RelPlan::Pivot {
                 input,
-                pivot_column,
+                pivot_columns,
                 aggregates,
                 output_columns,
                 node_id,
@@ -246,11 +249,8 @@ impl<'src> LowerCtx<'src> {
                 let start = self.from_scope.len();
                 self.collect_wrapper_input(input, override_alias.clone());
                 let input_entries = self.from_scope.split_off(start);
-                let mut drop = std::collections::HashSet::new();
-                drop.insert(*pivot_column);
-                for agg in aggregates {
-                    crate::ir::schema::collect_columns_from_aggregate_args(agg, &mut drop);
-                }
+                self.unnamed_columns.remove(node_id);
+                let drop = crate::ir::schema::columns_a_pivot_takes(pivot_columns, aggregates);
                 let pass_through: Vec<ColumnId> = input
                     .wrapped_columns()
                     .into_iter()
@@ -277,7 +277,9 @@ impl<'src> LowerCtx<'src> {
                     .collect();
                 let lister = (!open).then_some(*node_id);
                 self.append_scope_columns(&grouped, override_alias.clone(), lister);
-                self.append_scope_columns(output_columns, override_alias, None);
+                if !open {
+                    self.append_scope_columns(output_columns, override_alias, None);
+                }
                 self.mark_wrapped(start);
                 self.mark_read_through(start, *node_id);
                 let placed = self.record_wrapper_positions(*node_id, plan, &declared);
@@ -313,6 +315,7 @@ impl<'src> LowerCtx<'src> {
                 }
                 let start = self.from_scope.len();
                 self.collect_wrapper_input(input, override_alias.clone());
+                self.unnamed_columns.remove(node_id);
                 self.from_scope
                     .retain_from(start, |e| !drop.contains(&e.column_id));
                 // The declared columns of a table under the unpivot that it
@@ -406,6 +409,23 @@ impl<'src> LowerCtx<'src> {
                 );
             }
         }
+        self.note_unnamed_columns(start);
+    }
+
+    /// Records, for each FROM item the scope entries from `start` on are read
+    /// through, the columns it lists whose names are not known.
+    fn note_unnamed_columns(&mut self, start: usize) {
+        for entry in self.from_scope.iter().skip(start) {
+            let Some(item) = entry.item else {
+                continue;
+            };
+            if entry.column_name.is_none() {
+                let unnamed = self.unnamed_columns.entry(item).or_default();
+                if !unnamed.contains(&entry.column_id) {
+                    unnamed.push(entry.column_id);
+                }
+            }
+        }
     }
 
     /// Walk `input`, the input of a `PIVOT`, `UNPIVOT` or
@@ -458,7 +478,7 @@ impl<'src> LowerCtx<'src> {
         (!self.open_references.contains(&reference)).then_some(reference)
     }
 
-    /// Append a named entry per column of `columns`, each listed by
+    /// Append an entry per column of `columns`, each listed by
     /// `source`.
     pub(super) fn append_scope_columns(
         &mut self,
@@ -566,7 +586,7 @@ impl<'src> LowerCtx<'src> {
         }
     }
 
-    /// Append a named entry per column of a wrapper over a FROM item,
+    /// Append an entry per column of a wrapper over a FROM item,
     /// each listed by the source that lists it among `input`'s entries.
     pub(super) fn append_wrapper_columns(
         &mut self,
@@ -593,10 +613,8 @@ impl<'src> LowerCtx<'src> {
         let Some(binding) = self.allocator.bindings().get(id) else {
             return;
         };
-        if binding.display_name.is_empty() {
-            return;
-        }
-        let column_name = binding.display_name.key();
+        let named = !binding.display_name.is_empty();
+        let column_name = named.then(|| binding.display_name.key());
         self.from_scope.push(FromScopeEntry {
             source_alias,
             column_name,
@@ -811,6 +829,9 @@ impl<'src> LowerCtx<'src> {
                         .and_then(|table_ref| self.catalog_declares(table_ref, name)),
                 }
             };
+            // One of its columns has a name that is not known.
+            let declared =
+                declared.filter(|has| *has || !self.unnamed_columns.contains_key(source));
             match declared {
                 None if could.is_some() => several_could = true,
                 None => could = Some(*source),
@@ -827,15 +848,20 @@ impl<'src> LowerCtx<'src> {
         }
     }
 
-    /// Whether `source` lists every column it has and stands under no
-    /// `PIVOT` whose value columns the plan cannot name: a `CteRef` or
-    /// `DerivedTable` whose body places every column it has, each a
-    /// column of the reference, a `VALUES` list whose every column is
-    /// named, or an item a `MATCH_RECOGNIZE` giving one row per match
-    /// wraps.
+    /// Whether `source` lists every column it has, by its name: a name it
+    /// does not list is no column of it.
     pub(super) fn lists_every_column(&self, source: crate::ast::NodeId) -> bool {
+        self.lists_every_place(source) && !self.unnamed_columns.contains_key(&source)
+    }
+
+    /// Whether `source` lists every column it has, whether or not it knows
+    /// each one's name, and stands under no `PIVOT` whose value columns the
+    /// plan cannot count: a `CteRef` or `DerivedTable` whose body places
+    /// every column it has, each a column of the reference, a `VALUES` list,
+    /// or an item a `MATCH_RECOGNIZE` giving one row per match wraps.
+    pub(super) fn lists_every_place(&self, source: crate::ast::NodeId) -> bool {
         (self.listing_references.contains(&source)
-            || self.named_values.contains(&source)
+            || self.values_sources.contains(&source)
             || self.one_row_matches.contains(&source))
             && !self.open_pivots.contains(&source)
     }

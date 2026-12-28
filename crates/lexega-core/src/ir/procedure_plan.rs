@@ -25,7 +25,7 @@
 use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AstAlterProcedure, AstAlterProcedureActionKind, AstCreateMssqlTrigger, AstCreateMysqlTrigger,
-    AstCreateProcedureStmt, AstDefinitionVerb, AstDrop, AstStmt, ExecuteAsMode, NodeId,
+    AstCreateProcedureStmt, AstDefinitionVerb, AstDrop, AstQuery, AstStmt, ExecuteAsMode, NodeId,
 };
 use crate::context::node_metadata::IdentKey;
 use crate::ir::dynamic_sql::{
@@ -178,7 +178,7 @@ pub enum ProcedurePropertyKeyIr {
 /// `AstStmt::OpaqueContent` over the whole body, or the tolerant parse's
 /// `Error`, counted as a statement not analysed).
 pub(crate) fn parsed_body(body: Option<&AstStmt>) -> Option<&AstStmt> {
-    body.filter(|b| !matches!(b, AstStmt::OpaqueContent { .. } | AstStmt::Error { .. }))
+    body.filter(|body| !body.is_unread())
 }
 
 /// Lower a typed [`AstCreateProcedureStmt`] into a [`ProcedurePlan`].
@@ -194,7 +194,11 @@ pub fn lower_create_procedure_to_procedure_plan(
     // shouldn't be lost when the body is opaque.
     let body_stmt = parsed_body(s.code.body().and_then(|body| body.stmt.as_deref()));
     let body_statements = s.code.statements();
-    let parameters = parameter_keys(s.params.iter().map(|p| p.name_span), source);
+    let parameters = parameter_keys(
+        &s.params,
+        source,
+        &*crate::ir::normalize::dialect_in_force(),
+    );
     let runs_as = s.execute_as_mode.or_else(|| {
         crate::ir::normalize::dialect_in_force()
             .procedure_runs_as_owner_by_default()
@@ -679,11 +683,11 @@ fn collect_body_statement_kinds(
         // ───────── Non-body-bearing leaves ─────────
         // Listed exhaustively so the closed-enum contract remains
         // compiler-enforced.
-        AstStmt::Select(_)
+        AstStmt::Query(AstQuery::Select(_))
         | AstStmt::Perform(_)
-        | AstStmt::SetSelect(_)
-        | AstStmt::ValuesQuery(_)
-        | AstStmt::PipeQuery(_)
+        | AstStmt::Query(AstQuery::Set(_))
+        | AstStmt::Query(AstQuery::Values(_))
+        | AstStmt::Query(AstQuery::Pipe(_))
         | AstStmt::ReplaceInto(_)
         | AstStmt::MultiInsert(_)
         | AstStmt::Update(_)
@@ -1030,24 +1034,10 @@ fn collect_body_statement_kinds(
             *count += 1;
         }
     }
-    // Every body it holds but that of a procedure, function or trigger
-    // defined in this one.
+    // Every body that runs where the statement does.
     for body in stmt.bodies() {
-        match body.role {
-            crate::ast::BodyRole::Routine if defines_reported_routine(stmt) => continue,
-            crate::ast::BodyRole::Routine
-            | crate::ast::BodyRole::ExceptionHandler
-            | crate::ast::BodyRole::Declarations
-            | crate::ast::BodyRole::Block
-            | crate::ast::BodyRole::Pipe
-            | crate::ast::BodyRole::Branch
-            | crate::ast::BodyRole::Else
-            | crate::ast::BodyRole::Loop
-            | crate::ast::BodyRole::LoopQuery
-            | crate::ast::BodyRole::Catch
-            | crate::ast::BodyRole::HandlerAction
-            | crate::ast::BodyRole::Query
-            | crate::ast::BodyRole::InsertExec => {}
+        if body.holder.runs_apart() {
+            continue;
         }
         for s in body.stmts {
             collect_body_statement_kinds(
@@ -1062,18 +1052,6 @@ fn collect_body_statement_kinds(
             );
         }
     }
-}
-
-/// Whether `stmt` defines a procedure, function or trigger, whose body is
-/// its own and not that of a routine holding it.
-pub(crate) fn defines_reported_routine(stmt: &AstStmt) -> bool {
-    matches!(
-        stmt,
-        AstStmt::CreateProcedure(_)
-            | AstStmt::CreateFunction(_)
-            | AstStmt::CreateMssqlTrigger(_)
-            | AstStmt::CreateMysqlTrigger(_)
-    )
 }
 
 /// The target `name` names, each part as written; a name the parser did

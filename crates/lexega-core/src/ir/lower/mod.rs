@@ -120,7 +120,7 @@ use super::column_registry::ColumnRegistry;
 use super::dynamic_sql::{variable_key, SessionVariables};
 use super::model_catalog::ModelCatalog;
 use super::plan::{
-    AggregateCall, FrameBound, ProjectItem, RelPlan, ReturnedMerge, SetColumnMode, SlotColumn,
+    AggregateCall, FrameBound, MergedRead, ProjectItem, RelPlan, SetColumnMode, SlotColumn,
     SortKey, StarExclude, StarRename, StarReplace, WindowCall, WindowFrame,
 };
 use super::scalar::{Lit, NonValueArg, ScalarExpr, ScopeId, VariableColumn};
@@ -157,10 +157,12 @@ mod wrap;
 
 pub(crate) use self::cte::*;
 use self::demand::*;
+pub(in crate::ir) use self::dml::LoadParts;
 use self::dml::*;
 pub(crate) use self::expr::*;
 pub(crate) use self::function::makes_array_of_rows;
 use self::function::*;
+pub use self::function::{item_name, ItemName};
 use self::group::*;
 pub(crate) use self::item_keys::*;
 use self::join::*;
@@ -1137,9 +1139,9 @@ pub(crate) struct LowerCtx<'src> {
     /// Node ids of the references that list every column their body
     /// has: a name such a reference does not list is no column of it.
     listing_references: BTreeSet<crate::ast::NodeId>,
-    /// Node ids of the `VALUES` lists in FROM whose every column is
-    /// named: a name such a list does not give is no column of it.
-    named_values: BTreeSet<crate::ast::NodeId>,
+    /// Node ids of the `VALUES` lists in FROM: each lists every column it
+    /// has.
+    values_sources: BTreeSet<crate::ast::NodeId>,
     /// The scopes of the CTEs a FROM item has read by name.
     cte_reads: BTreeSet<ScopeId>,
     /// Node ids of the FROM items a `MATCH_RECOGNIZE` giving one row per
@@ -1275,6 +1277,13 @@ pub(crate) struct LowerCtx<'src> {
     /// The FROM items whose `PIVOT` yields value columns the plan cannot
     /// name: its `IN` list is `ANY`, a subquery or templated.
     open_pivots: BTreeSet<crate::ast::NodeId>,
+    /// The columns a FROM item lists whose names are not known: that of a
+    /// tuple in a `PIVOT`'s `IN` list without an alias, a computed key of a
+    /// `MATCH_RECOGNIZE`. A name the item does not list may be one's.
+    unnamed_columns: BTreeMap<crate::ast::NodeId, Vec<ColumnId>>,
+    /// What a name read of a `PIVOT` or `MATCH_RECOGNIZE` that lists several
+    /// such columns, and none of the name, reads.
+    unnamed_reads: BTreeMap<crate::ast::NodeId, Vec<(IdentKey, MergedRead)>>,
     /// How a position names a column of a FROM item, by the item's
     /// node. An item not recorded has no order the plan fixes: a
     /// position names its column `$n`.
@@ -1697,6 +1706,17 @@ enum UnqualifiedColumnResolution {
     Ambiguous,
 }
 
+impl UnqualifiedColumnResolution {
+    /// The one source known to have the column. One that only could have it
+    /// ([`Self::Only`]) is none.
+    fn known_source(self) -> Option<crate::ast::NodeId> {
+        match self {
+            Self::Unique(node) => Some(node),
+            Self::None | Self::Only(_) | Self::Absent | Self::Ambiguous => None,
+        }
+    }
+}
+
 /// One entry in [`LowerCtx::from_scope`]: a column made visible by
 /// the current SELECT's FROM clause. Populated by
 /// [`LowerCtx::collect_scope_entries`] from the fully-lowered FROM
@@ -1713,7 +1733,9 @@ enum UnqualifiedColumnResolution {
 #[derive(Debug, Clone)]
 struct FromScopeEntry {
     source_alias: Option<IdentKey>,
-    column_name: IdentKey,
+    /// `None` where the column's name is not known: a star lists it, no
+    /// name finds it.
+    column_name: Option<IdentKey>,
     column_id: ColumnId,
     /// The source that lists the column, for a star to enumerate; `None`
     /// for a column an operator over the sources defines, and for a
@@ -1741,19 +1763,23 @@ struct FromScope {
 
 impl FromScope {
     fn push(&mut self, entry: FromScopeEntry) {
-        self.by_name
-            .entry(entry.column_name.clone())
-            .or_default()
-            .push(self.entries.len());
+        if let Some(name) = &entry.column_name {
+            self.by_name
+                .entry(name.clone())
+                .or_default()
+                .push(self.entries.len());
+        }
         self.entries.push(entry);
     }
 
     fn pop(&mut self) -> Option<FromScopeEntry> {
         let entry = self.entries.pop()?;
-        if let Some(indexes) = self.by_name.get_mut(&entry.column_name) {
-            indexes.pop();
-            if indexes.is_empty() {
-                self.by_name.remove(&entry.column_name);
+        if let Some(name) = &entry.column_name {
+            if let Some(indexes) = self.by_name.get_mut(name) {
+                indexes.pop();
+                if indexes.is_empty() {
+                    self.by_name.remove(name);
+                }
             }
         }
         Some(entry)
@@ -1790,7 +1816,7 @@ impl FromScope {
     fn rename_from(&mut self, start: usize, names: &HashMap<ColumnId, IdentKey>) {
         for mut entry in self.split_off(start) {
             if let Some(name) = names.get(&entry.column_id) {
-                entry.column_name = name.clone();
+                entry.column_name = Some(name.clone());
             }
             self.push(entry);
         }
@@ -1866,7 +1892,8 @@ impl<'a> ScopePart<'a> {
 /// A column a star may make an item of.
 struct StarCandidate {
     column: StarColumn,
-    name: IdentKey,
+    /// `None` where it is not known.
+    name: Option<IdentKey>,
     display: ColumnName,
     /// The source that lists the column, where a star enumerates it.
     source: Option<crate::ast::NodeId>,
@@ -2061,6 +2088,16 @@ enum StarPlace {
     /// At no place the plan records: an operator over the sources
     /// defines it.
     Unrecorded,
+}
+
+impl StarPlace {
+    /// The FROM source the column is among the columns of.
+    fn source(self) -> Option<crate::ast::NodeId> {
+        match self {
+            StarPlace::Of(source) => Some(source),
+            StarPlace::Merged { .. } | StarPlace::Unrecorded => None,
+        }
+    }
 }
 
 /// An enclosing block as it stood in the clause the nested block is
@@ -2469,7 +2506,7 @@ struct ProposedRow {
     /// Whether the `RETURNING` list is being lowered.
     returning: bool,
     /// The merges the `RETURNING` list has read so far, by name.
-    merges: Vec<(IdentKey, ReturnedMerge)>,
+    merges: Vec<(IdentKey, MergedRead)>,
 }
 
 /// What the `RETURNING` list of a `MERGE` reads under a name its branches
@@ -2484,7 +2521,7 @@ struct MergingRow {
     /// The columns each branch writes, by name: none for a `DELETE`.
     branches: Vec<Vec<(IdentKey, ColumnId)>>,
     /// The merges the list has read so far, by name.
-    merges: Vec<(IdentKey, ReturnedMerge)>,
+    merges: Vec<(IdentKey, MergedRead)>,
 }
 
 /// What a bare name reads as one of a row alias's column names.
@@ -2954,7 +2991,7 @@ impl<'src> LowerCtx<'src> {
             star_read_references: BTreeMap::new(),
             model_known_columns: BTreeMap::new(),
             listing_references: BTreeSet::new(),
-            named_values: BTreeSet::new(),
+            values_sources: BTreeSet::new(),
             cte_reads: BTreeSet::new(),
             one_row_matches: BTreeSet::new(),
             unordered_references: BTreeSet::new(),
@@ -2992,6 +3029,8 @@ impl<'src> LowerCtx<'src> {
             lateral_join_rights: BTreeSet::new(),
             apply_join_rights: BTreeSet::new(),
             open_pivots: BTreeSet::new(),
+            unnamed_columns: BTreeMap::new(),
+            unnamed_reads: BTreeMap::new(),
             positional: HashMap::new(),
             star_passages: HashMap::new(),
             itemized_bodies: BTreeSet::new(),

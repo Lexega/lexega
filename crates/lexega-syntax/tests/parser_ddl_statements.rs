@@ -6,7 +6,7 @@
 use lexega_syntax::ast::{AstAlterTaskActionKind, AstAlterWarehouseActionKind};
 use lexega_syntax::parse_sql;
 use lexega_syntax::parse_stmt_from_str;
-use lexega_syntax::{dialect, parse_sql_with_dialect, AstStmt, Span};
+use lexega_syntax::{dialect, parse_sql_with_dialect, AstQuery, AstStmt, Span};
 
 // CREATE TABLE with table type modifiers
 
@@ -162,7 +162,7 @@ fn statements_and_names(
     src: &str,
     dialect: &dyn lexega_syntax::dialect::Dialect,
 ) -> Vec<(String, Option<String>)> {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     let text = |span: Option<lexega_syntax::lexer::Span>| {
         span.map(|s| src[s.start as usize..s.end as usize].to_string())
     };
@@ -196,7 +196,7 @@ fn statements_and_names(
                         }),
                 ),
             ),
-            AstStmt::Select(_) => ("SELECT".to_string(), None),
+            AstStmt::Query(AstQuery::Select(_)) => ("SELECT".to_string(), None),
             AstStmt::Update(_) => ("UPDATE".to_string(), None),
             AstStmt::CreateTable(_) => ("CREATE TABLE".to_string(), None),
             other => (format!("{other:?}").chars().take(20).collect(), None),
@@ -325,13 +325,13 @@ fn a_stage_or_policy_option_list_ends_where_a_statement_starts() {
 /// Each statement `src` parses to under `dialect`: its text, or the kind
 /// of a `SELECT` or `INSERT`. `src` also round-trips through the formatter.
 fn statement_texts(src: &str, dialect: &lexega_syntax::dialect::DialectRef) -> Vec<String> {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     let texts = lexega_syntax::parse_sql_with_dialect(src, &**dialect)
         .expect("parses")
         .stmts
         .iter()
         .map(|stmt| match stmt {
-            AstStmt::Select(_) => "SELECT".to_string(),
+            AstStmt::Query(AstQuery::Select(_)) => "SELECT".to_string(),
             AstStmt::Insert(_) => "INSERT".to_string(),
             other => src[other.span().start as usize..other.span().end as usize].to_string(),
         })
@@ -1572,7 +1572,7 @@ fn a_tsql_fetch_reads_its_orientation_and_ends_with_its_variables() {
 
 #[test]
 fn a_postgres_fetch_and_move_read_their_direction() {
-    use lexega_syntax::ast::{AstFetchCount as C, AstFetchOrientation as O, AstStmt};
+    use lexega_syntax::ast::{AstFetchCount as C, AstFetchOrientation as O, AstQuery, AstStmt};
     let pg = lexega_syntax::dialect::postgres();
     let text = |src: &str, span: lexega_syntax::lexer::Span| {
         src[span.start as usize..span.end as usize].to_string()
@@ -1684,7 +1684,10 @@ fn a_postgres_fetch_and_move_read_their_direction() {
     }
     // `move` written as a name is a name.
     let script = lexega_syntax::parse_sql_with_dialect("SELECT move FROM t", &*pg).expect("parses");
-    assert!(matches!(script.stmts.as_slice(), [AstStmt::Select(_)]));
+    assert!(matches!(
+        script.stmts.as_slice(),
+        [AstStmt::Query(AstQuery::Select(_))]
+    ));
 }
 
 #[test]
@@ -1940,14 +1943,14 @@ fn a_literal_assigned_to_a_variable_named_for_a_secret_is_recorded_as_a_secret()
 
 #[test]
 fn fetch_is_a_bare_column_alias_only_where_the_dialect_does_not_reserve_it() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     let src = "SELECT 1 fetch";
     for dialect in [
         lexega_syntax::dialect::snowflake(),
         lexega_syntax::dialect::databricks(),
     ] {
         let script = lexega_syntax::parse_sql_with_dialect(src, &*dialect).expect("parses");
-        let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+        let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
             panic!("{}: {:?}", dialect.name(), script.stmts);
         };
         assert_eq!(select.span.end as usize, src.len(), "{}", dialect.name());
@@ -1958,7 +1961,7 @@ fn fetch_is_a_bare_column_alias_only_where_the_dialect_does_not_reserve_it() {
         lexega_syntax::dialect::mysql(),
     ] {
         let script = lexega_syntax::parse_sql_with_dialect(src, &*dialect).expect("parses");
-        let Some(AstStmt::Select(select)) = script.stmts.first() else {
+        let Some(AstStmt::Query(AstQuery::Select(select))) = script.stmts.first() else {
             panic!("{}: {:?}", dialect.name(), script.stmts);
         };
         assert_eq!(
@@ -1972,7 +1975,7 @@ fn fetch_is_a_bare_column_alias_only_where_the_dialect_does_not_reserve_it() {
 
 #[test]
 fn a_word_the_dialect_does_not_reserve_is_a_bare_column_alias() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     // The first label: Snowflake reserves START.
     let cases = [
         (lexega_syntax::dialect::mysql(), "start", "end"),
@@ -1988,7 +1991,7 @@ fn a_word_the_dialect_does_not_reserve_is_a_bare_column_alias() {
     for (dialect, first, word) in cases {
         let src = format!("SELECT MIN(id) {first}, MAX(id) {word} FROM users");
         let script = lexega_syntax::parse_sql_with_dialect(&src, &*dialect).expect("parses");
-        let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+        let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
             panic!("{}: {src}: {:?}", dialect.name(), script.stmts);
         };
         assert_eq!(
@@ -2002,14 +2005,14 @@ fn a_word_the_dialect_does_not_reserve_is_a_bare_column_alias() {
 
 #[test]
 fn a_postgresql_keyword_that_needs_no_as_is_a_bare_column_label() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     use lexega_syntax::Dialect;
     let pg = lexega_syntax::dialect::postgres();
     let one_select = |dialect: &dyn Dialect, src: &str| {
         let script = lexega_syntax::parse_sql_with_dialect(src, dialect).expect("parses");
         matches!(
             script.stmts.as_slice(),
-            [AstStmt::Select(select)] if select.span.end as usize == src.len()
+            [AstStmt::Query(AstQuery::Select(select))] if select.span.end as usize == src.len()
         )
     };
     for word in [
@@ -2061,7 +2064,7 @@ fn only_postgresql_answers_bare_column_labels_apart_from_identifiers() {
 
 #[test]
 fn a_statement_word_the_database_does_not_reserve_is_a_bare_column_label() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     use lexega_syntax::{Dialect, MySqlDialect, SnowflakeDialect};
     // Snowflake does not reserve TRUNCATE, MySQL does not reserve DO; both
     // reserve DELETE, INSERT, SELECT and DROP.
@@ -2088,7 +2091,7 @@ fn a_statement_word_the_database_does_not_reserve_is_a_bare_column_label() {
         ),
     ] {
         let script = lexega_syntax::parse_sql_with_dialect(src, &*dialect).expect("parses");
-        let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+        let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
             panic!("one query: {src}: {:?}", script.stmts);
         };
         assert_eq!(select.span.end as usize, src.len(), "{src}");
@@ -2169,7 +2172,7 @@ fn a_keyword_s_answers_are_the_vendor_s_published_class() {
 
 #[test]
 fn a_keyword_the_database_does_not_reserve_is_a_select_item_s_bare_label() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     for (dialect, word) in [
         (lexega_syntax::dialect::snowflake(), "merge"),
         (lexega_syntax::dialect::snowflake(), "view"),
@@ -2180,7 +2183,7 @@ fn a_keyword_the_database_does_not_reserve_is_a_select_item_s_bare_label() {
     ] {
         let src = format!("SELECT MAX(id) {word} FROM users");
         let script = lexega_syntax::parse_sql_with_dialect(&src, &*dialect).expect("parses");
-        let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+        let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
             panic!("one query: {src}: {:?}", script.stmts);
         };
         assert_eq!(select.span.end as usize, src.len(), "{src}");
@@ -2451,7 +2454,7 @@ fn a_query_many_secret_named_variables_take_is_masked_once() {
 
 #[test]
 fn a_row_limiting_fetch_stays_the_query_clause_in_every_dialect() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     let cases = [
         (
             lexega_syntax::dialect::postgres(),
@@ -2528,7 +2531,7 @@ fn a_row_limiting_fetch_stays_the_query_clause_in_every_dialect() {
     for (dialect, src, clause) in cases {
         let script = lexega_syntax::parse_sql_with_dialect(src, &*dialect).expect("parses");
         assert_eq!(script.stmts.len(), 1, "{src}: {:?}", script.stmts);
-        let AstStmt::Select(select) = &script.stmts[0] else {
+        let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
             panic!("{src}: {:?}", script.stmts);
         };
         let span = select.fetch_clause_span.expect("a FETCH clause");
@@ -2543,7 +2546,7 @@ fn a_row_limiting_fetch_stays_the_query_clause_in_every_dialect() {
 
 #[test]
 fn a_row_limiting_fetch_count_is_any_expression() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     let cases = [
         (
             lexega_syntax::dialect::postgres(),
@@ -2594,7 +2597,7 @@ fn a_row_limiting_fetch_count_is_any_expression() {
     for (dialect, src, clause) in cases {
         let script = lexega_syntax::parse_sql_with_dialect(src, &*dialect).expect("parses");
         assert_eq!(script.stmts.len(), 1, "{src}: {:?}", script.stmts);
-        let AstStmt::Select(select) = &script.stmts[0] else {
+        let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
             panic!("{src}: {:?}", script.stmts);
         };
         let span = select.fetch_clause_span.expect("a FETCH clause");
@@ -2608,7 +2611,7 @@ fn a_row_limiting_fetch_count_is_any_expression() {
 
 #[test]
 fn a_fetch_nested_in_a_fetch_count_is_read_once() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     // (dialect, one level wrapping `{}`, the outer query's clause around `{}`)
     let shapes = [
         (
@@ -2637,7 +2640,7 @@ fn a_fetch_nested_in_a_fetch_count_is_read_once() {
             let started = std::time::Instant::now();
             let script = lexega_syntax::parse_sql_with_dialect(&src, &*dialect).expect("parses");
             let elapsed = started.elapsed();
-            let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+            let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
                 panic!("{}: {:?}", dialect.name(), script.stmts);
             };
             let span = select.fetch_clause_span.expect("a FETCH clause");
@@ -2656,10 +2659,10 @@ fn a_fetch_nested_in_a_fetch_count_is_read_once() {
 
 #[test]
 fn a_snowflake_block_query_with_a_bound_fetch_count_is_read_whole() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     let snowflake = lexega_syntax::dialect::snowflake();
     let name = |src: &str, stmt: &AstStmt| match stmt {
-        AstStmt::Select(select) => match select.fetch_clause_span {
+        AstStmt::Query(AstQuery::Select(select)) => match select.fetch_clause_span {
             Some(s) => format!("SELECT {}", &src[s.start as usize..s.end as usize]),
             None => "SELECT".to_string(),
         },
@@ -3968,7 +3971,7 @@ fn created_table(
     src: &str,
     dialect: &dyn lexega_syntax::dialect::Dialect,
 ) -> (Option<Vec<String>>, Option<String>, usize, bool) {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     let script = lexega_syntax::parse_sql_with_dialect(src, dialect).expect("parses");
     let [AstStmt::CreateTable(table)] = script.stmts.as_slice() else {
         let kinds: Vec<String> = script
@@ -3988,7 +3991,7 @@ fn created_table(
     let argument = table.name.identifier_arg().map(|arg| text(arg.span()));
     let query = matches!(
         table.ctas_query.as_ref(),
-        Some(Ok(q)) if matches!(**q, AstStmt::Select(_) | AstStmt::SetSelect(_))
+        Some(Ok(q)) if matches!(**q, AstStmt::Query(AstQuery::Select(_)) | AstStmt::Query(AstQuery::Set(_)))
     );
     (parts, argument, table.columns.len(), query)
 }
@@ -4969,7 +4972,7 @@ fn undrop_names_a_table_or_a_materialized_view_by_name_or_by_id() {
 
 #[test]
 fn databricks_show_describe_history_and_explain_forms_are_read() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     let databricks = lexega_syntax::dialect::databricks();
     let config = lexega_syntax::FormatterConfig {
         dialect: databricks.clone(),
@@ -5055,7 +5058,10 @@ fn databricks_show_describe_history_and_explain_forms_are_read() {
             panic!("{sql}: not read as EXPLAIN");
         };
         assert!(explain.options_span.is_some(), "{sql}");
-        assert!(matches!(*explain.inner_stmt, AstStmt::Select(_)), "{sql}");
+        assert!(
+            matches!(*explain.inner_stmt, AstStmt::Query(AstQuery::Select(_))),
+            "{sql}"
+        );
     }
 }
 
@@ -6162,11 +6168,15 @@ fn a_snapshot_flow_reads_its_queries() {
     };
     assert!(matches!(
         query.as_deref(),
-        Ok(lexega_syntax::AstStmt::Select(_))
+        Ok(lexega_syntax::AstStmt::Query(
+            lexega_syntax::AstQuery::Select(_)
+        ))
     ));
     assert!(matches!(
         version.as_ref().map(|v| v.as_deref()),
-        Some(Ok(lexega_syntax::AstStmt::Select(_)))
+        Some(Ok(lexega_syntax::AstStmt::Query(
+            lexega_syntax::AstQuery::Select(_)
+        )))
     ));
     assert!(stmt.unread().is_empty());
     let sql = "CREATE FLOW f AS AUTO CDC INTO snap FROM SNAPSHOT (SELECT FROM WHERE) KEYS (k)";
@@ -6597,7 +6607,10 @@ fn a_semicolon_inside_parentheses_does_not_end_the_statement() {
     let stmts = statements(sql);
     assert_eq!(stmts.len(), 2, "{sql}: {stmts:?}");
     assert_eq!(unknown_task_action(sql, &stmts[0]), "FROBNICATE (a; b)");
-    assert!(matches!(stmts[1], AstStmt::Select(_)), "{sql}: {stmts:?}");
+    assert!(
+        matches!(stmts[1], AstStmt::Query(AstQuery::Select(_))),
+        "{sql}: {stmts:?}"
+    );
 }
 
 #[test]
@@ -6606,7 +6619,10 @@ fn a_parenthesis_that_never_closes_ends_at_the_semicolon() {
     let stmts = statements(sql);
     assert_eq!(stmts.len(), 2, "{sql}: {stmts:?}");
     assert_eq!(unknown_task_action(sql, &stmts[0]), "FROBNICATE (a");
-    assert!(matches!(stmts[1], AstStmt::Select(_)), "{sql}: {stmts:?}");
+    assert!(
+        matches!(stmts[1], AstStmt::Query(AstQuery::Select(_))),
+        "{sql}: {stmts:?}"
+    );
 }
 
 #[test]

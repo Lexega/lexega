@@ -6,12 +6,12 @@
 
 use crate::facts::reasoning::ScriptFold;
 use crate::families::calls::{
-    each_procedure, routine_calls, split_calls, statement_calls_at, StatementCalls,
+    each_procedure, function_calls_at, routine_calls, split_calls, statement_calls_at, BodyCalls,
 };
 use crate::families::ddl_family::{ddl_family, DdlFamily, FamilyReader, Stub};
 use crate::families::evaluate::StatementFactsSink;
 use crate::families::nested_in;
-use crate::families::query::{unload_query_facts, with_expressions, QueryReading};
+use crate::families::query::{held_query_facts, with_expressions, QueryReading};
 use crate::flatten::collect_declare_handlers;
 use crate::relations::effects::{procedure_rename, ProcedureRename};
 use crate::routines::{documented_routine, documented_routine_named};
@@ -34,6 +34,16 @@ fn extend_facts<Made: IntoIterator<Item = facts::StatementFacts>>(
     project: impl FnOnce() -> Made,
 ) {
     out.extend(project());
+}
+
+/// Whether `stmt`, the query an unload reads, reads a source; one not read
+/// as a query may.
+fn reads_a_source(stmt: &ast::AstStmt) -> bool {
+    if let ast::AstStmt::Query(query) = stmt {
+        query.reads_a_source()
+    } else {
+        true
+    }
 }
 
 /// The facts the DDL families derive for `stmt`, read with `ddl`, onto
@@ -71,6 +81,9 @@ pub(crate) fn ddl_statement_facts(
     if only.is_some_and(|reader| family.reader() != reader) {
         return;
     }
+    // Read alone, the DDL families take the query a statement holds too: the
+    // query family's record, which else gives it, does not join theirs.
+    let ddl_alone = only == Some(FamilyReader::Ddl);
     if !family.unread().is_empty() {
         if let Some(sink) = facts_out.as_deref_mut() {
             sink.record_read_in_part(stmt.span());
@@ -82,20 +95,17 @@ pub(crate) fn ddl_statement_facts(
             // A COPY INTO <location> or an UNLOAD: the columns its source
             // unloads out of the warehouse, each classified as the query it
             // reads is.
-            if let ast::AstStmt::CopyIntoLocation {
-                source: Ok(src), ..
-            }
-            | ast::AstStmt::Unload {
-                source: Ok(src), ..
-            } = stmt
-            {
-                let exported = unload_query_facts(src, query)
-                    .and_then(|read| read.query)
-                    .map(|read| script_reasoning.exported_columns(&read))
-                    .unwrap_or_default();
+            if let Some(Ok(src)) = stmt.unloads() {
+                let read = held_query_facts(src.query(), query);
                 if let Some(stage) = facts.ddl.as_mut().and_then(|d| d.stage.as_mut()) {
-                    stage.exported_columns = exported;
+                    let filtered = read.as_ref().is_some_and(|read| read.has_where);
+                    stage.unbounded_export = reads_a_source(src.query()) && !filtered;
+                    stage.exported_columns = read
+                        .as_ref()
+                        .map(|read| script_reasoning.exported_columns(read))
+                        .unwrap_or_default();
                 }
+                facts.query = read.filter(|_| ddl_alone);
             }
             facts
         }),
@@ -118,7 +128,7 @@ pub(crate) fn ddl_statement_facts(
                     facts::extract::derive_facts_from_table_plan(&plan, expressions)
                 });
                 // `SELECT … INTO new_table` is a query: its kind is `select`.
-                if matches!(stmt, ast::AstStmt::Select(_)) {
+                if stmt.into_new_table().is_some() {
                     facts.kind = facts::StatementKind::Select;
                 }
                 // A column holds no NULL where the dialect implies it of a key
@@ -143,8 +153,7 @@ pub(crate) fn ddl_statement_facts(
                 // CREATE states its own. A `TRUNCATE` or a `DROP` of a list acts on
                 // temporary tables alone where each it lists is one.
                 let start = stmt.span().start;
-                let creates =
-                    matches!(stmt, ast::AstStmt::CreateTable(_) | ast::AstStmt::Select(_));
+                let creates = plan.action == ir::table_plan::TableAction::Create;
                 let targets = plan.tables();
                 let made_temporary = !creates
                     && !targets.is_empty()
@@ -203,20 +212,18 @@ pub(crate) fn ddl_statement_facts(
                 push_facts(out, || {
                     let mut facts =
                         facts::extract::derive_facts_from_view_ddl_plan(&plan, kind, sql);
-                    if let (
-                        facts::extract::ViewDdlKind::DropView
-                        | facts::extract::ViewDdlKind::DropMaterializedView,
-                        Some(ddl),
-                    ) = (kind, facts.ddl.as_mut())
-                    {
+                    if let Some(ddl) = facts.ddl.as_mut().filter(|_| takes_away(kind.action())) {
                         drop_effect(&mut ddl.options, query.meaning.drop_table_dependents, false);
                     }
                     // The view lowers through the generic DdlPlan, so the MySQL
                     // security-context prelude (DEFINER / SQL SECURITY) and the
                     // action of an ALTER are projected straight from the AST here
                     // and attached to `ddl.view`.
-                    if let ast::AstStmt::CreateView(cv) = stmt {
-                        if let Some(ddl) = facts.ddl.as_mut() {
+                    let Some(ddl) = facts.ddl.as_mut() else {
+                        return facts;
+                    };
+                    match stmt.view_statement() {
+                        Some(ast::AstViewStatement::Create(cv)) => {
                             let (view, nested) =
                                 with_expressions(stmt, query, nested_before, |expressions| {
                                     let view = facts::extract::project_view_prelude_facts(
@@ -228,22 +235,20 @@ pub(crate) fn ddl_statement_facts(
                             ddl.view = view;
                             facts.nested_queries.extend(nested);
                         }
-                    }
-                    if let ast::AstStmt::AlterView(av) = stmt {
-                        if let Some(ddl) = facts.ddl.as_mut() {
+                        Some(ast::AstViewStatement::Alter(av)) => {
                             let (view, new_owner) =
                                 facts::extract::project_alter_view_facts(av, sql);
                             ddl.view = Some(view);
                             ddl.new_owner = new_owner;
                         }
-                    }
-                    if let ast::AstStmt::AlterMaterializedView(mv) = stmt {
-                        if let Some(ddl) = facts.ddl.as_mut() {
+                        Some(ast::AstViewStatement::AlterMaterialized(mv)) => {
                             let (view, new_owner) =
                                 facts::extract::project_alter_materialized_view_facts(mv, sql);
                             ddl.view = Some(view);
                             ddl.new_owner = new_owner;
                         }
+                        // A drop says all of it in its plan.
+                        None => {}
                     }
                     facts
                 });
@@ -915,7 +920,19 @@ pub(crate) fn ddl_statement_facts(
             };
             if let Some(plan) = ir::lower_ddl_stmt(stmt, &inputs) {
                 push_facts(out, || {
-                    facts::extract::derive_facts_from_bq_ddl_plan(&plan, kind, sql)
+                    let mut facts = facts::extract::derive_facts_from_bq_ddl_plan(&plan, kind, sql);
+                    // The query an export writes out, or a model is trained on.
+                    let held = if let ast::AstStmt::BqExportData(export) = stmt {
+                        Some(&*export.query)
+                    } else if let ast::AstStmt::BqCreateModel(model) = stmt {
+                        model.query.as_deref()
+                    } else {
+                        None
+                    };
+                    if let Some(held) = held.filter(|_| ddl_alone) {
+                        facts.query = held_query_facts(held, query);
+                    }
+                    facts
                 });
             }
         }
@@ -1563,6 +1580,38 @@ pub(crate) fn ddl_statement_facts(
     }
 }
 
+/// Whether a statement of `action` leaves its object no longer there.
+fn takes_away(action: facts::ddl::DdlAction) -> bool {
+    match action.effect() {
+        facts::ddl::DdlEffect::TakesAway => true,
+        facts::ddl::DdlEffect::Makes
+        | facts::ddl::DdlEffect::Changes
+        | facts::ddl::DdlEffect::PutsBack
+        | facts::ddl::DdlEffect::Uses => false,
+    }
+}
+
+/// Onto the record of `stmt` among `families` and `query`, what the functions
+/// its expressions call run of their arguments.
+pub(crate) fn attach_function_calls(
+    stmt: &ast::AstStmt,
+    ddl: &DdlReading<'_>,
+    script_reasoning: &dyn facts::reasoning::ScriptReasoning,
+    families: &mut [facts::StatementFacts],
+    query: &mut Option<facts::StatementFacts>,
+) {
+    let calls = function_calls_at(stmt, ddl, script_reasoning.dynamic_sql());
+    if calls.is_empty() {
+        return;
+    }
+    let Some(record) = families.first_mut().or(query.as_mut()) else {
+        return;
+    };
+    record
+        .dynamic_sql_calls
+        .extend(calls.iter().map(facts::extract::project_dynamic_sql_call));
+}
+
 /// The facts of a function `plan`, the plan of `stmt`: the sinks a
 /// function's body reaches in the routines it calls are its body's, as a
 /// procedure's are.
@@ -1573,14 +1622,14 @@ fn function_facts(
     nested_before: usize,
     script_reasoning: &dyn facts::reasoning::ScriptReasoning,
 ) -> facts::StatementFacts {
-    if let ast::AstStmt::CreateFunction(s) = stmt {
-        let body = ir::procedure_plan::parsed_body(s.body().and_then(|body| body.stmt.as_deref()));
-        if let Some(shape) = plan.create_body.as_mut() {
-            for body in body.into_iter().chain(s.statements()) {
-                shape
-                    .dynamic_sql_calls
-                    .extend(script_reasoning.inter_procedural_calls(body, s.params()));
-            }
+    let routine = stmt.routine().zip(plan.create_body.as_mut());
+    if let Some((routine, shape)) = routine {
+        let block = routine.body.and_then(|body| body.stmt.as_deref());
+        let block = ir::procedure_plan::parsed_body(block);
+        for body in block.into_iter().chain(routine.statements) {
+            shape
+                .dynamic_sql_calls
+                .extend(script_reasoning.inter_procedural_calls(body, routine.params));
         }
     }
     with_expressions(stmt, query, nested_before, |expressions| {
@@ -1598,13 +1647,12 @@ fn procedure_facts(
     sql: &str,
     script_reasoning: &dyn facts::reasoning::ScriptReasoning,
 ) -> facts::StatementFacts {
-    if let ast::AstStmt::CreateProcedure(s) = stmt {
-        let block = s.code.body().and_then(|body| body.stmt.as_deref());
-        for body in block.into_iter().chain(s.code.statements()) {
-            let inter_proc = script_reasoning.inter_procedural_calls(body, &s.params);
-            if let Some(body_shape) = plan.create_body.as_mut() {
-                body_shape.dynamic_sql_calls.extend(inter_proc);
-            }
+    let routine = stmt.routine().zip(plan.create_body.as_mut());
+    if let Some((routine, shape)) = routine {
+        for body in routine.body_statements() {
+            shape
+                .dynamic_sql_calls
+                .extend(script_reasoning.inter_procedural_calls(body, routine.params));
         }
     }
     facts::extract::derive_facts_from_procedure_plan(&plan, sql)
@@ -1748,7 +1796,7 @@ pub(crate) struct DdlReading<'a> {
     /// The dynamic-SQL calls each statement in a procedure, function or
     /// trigger body makes, by the statement's span: its arguments read as
     /// that body assigns its variables, as the routine's own facts read them.
-    pub(super) routine_calls: std::collections::HashMap<(u32, u32), StatementCalls>,
+    pub(super) routine_calls: std::collections::HashMap<(u32, u32), BodyCalls>,
 }
 
 impl<'a> DdlReading<'a> {

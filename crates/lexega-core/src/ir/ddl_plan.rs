@@ -659,98 +659,442 @@ impl DdlPlan {
         self.span
     }
 
-    /// Project this DDL plan's typed `(action, object)` discriminator
-    /// to the matching public
-    /// [`crate::facts::statement::StatementKind`].
-    ///
-    /// Returns `None` for `(action, object)` pairs the diff/facts
-    /// engines don't yet have a [`StatementKind`](crate::facts::statement::StatementKind) variant for —
-    /// callers treat `None` as "kind is opaque, suppress kind-keyed
-    /// projections" rather than as an error. Expand additively as new
-    /// pair-emission needs arise.
+    /// The statement kind the plan's action on its object is. `None` where
+    /// several kinds are, or none: a kind that a dialect alone has
+    /// (`mssql_drop_login`) is the statement's facts' to tell.
     pub fn statement_kind(&self) -> Option<crate::facts::statement::StatementKind> {
-        use crate::facts::identity::ObjectKind as O;
         use crate::facts::statement::StatementKind as K;
-        use DdlAction as A;
-        // SHOW carries a populated `show` sibling regardless of object kind;
-        // DESCRIBE shares the verb but has no sibling and stays Opaque.
-        if matches!(self.action, A::Inspect) && self.show.is_some() {
-            return Some(K::Show);
+        let on = StatementsOn::of(self.object_kind);
+        match self.action {
+            DdlAction::Create => on.create,
+            DdlAction::Alter => on.alter,
+            DdlAction::Drop => on.drop,
+            DdlAction::Execute => on.execute,
+            DdlAction::Truncate => Some(K::Truncate),
+            DdlAction::Comment => Some(K::Comment),
+            DdlAction::Refresh => Some(K::Refresh),
+            DdlAction::Grant => Some(K::Grant),
+            // `DESCRIBE` shares the action and has no `show`.
+            DdlAction::Inspect => self.show.as_ref().map(|_| K::Show),
+            DdlAction::Rename
+            | DdlAction::Revoke
+            | DdlAction::Configure
+            | DdlAction::Maintenance
+            | DdlAction::Lock
+            | DdlAction::ControlFlow
+            | DdlAction::Transaction
+            | DdlAction::BulkLoad
+            | DdlAction::Export
+            | DdlAction::Backup
+            | DdlAction::Restore => None,
         }
-        let kind = match (self.action, &self.object_kind) {
-            (A::Create, O::Table) => K::CreateTable,
-            (A::Alter, O::Table) => K::AlterTable,
-            (A::Drop, O::Table) => K::DropTable,
-            (A::Truncate, O::Table) => K::Truncate,
-            (A::Create, O::View) => K::CreateView,
-            (A::Alter, O::View) => K::AlterView,
-            (A::Drop, O::View) => K::DropView,
-            (A::Create, O::MaterializedView) => K::CreateMaterializedView,
-            (A::Alter, O::MaterializedView) => K::AlterMaterializedView,
-            (A::Drop, O::MaterializedView) => K::DropMaterializedView,
-            (A::Create, O::DynamicTable) => K::CreateDynamicTable,
-            (A::Alter, O::DynamicTable) => K::AlterDynamicTable,
-            (A::Drop, O::DynamicTable) => K::DropDynamicTable,
-            (A::Create, O::Procedure) => K::CreateProcedure,
-            (A::Alter, O::Procedure) => K::AlterProcedure,
-            (A::Drop, O::Procedure) => K::DropProcedure,
-            (A::Create, O::Function) => K::CreateFunction,
-            (A::Alter, O::Function) => K::AlterFunction,
-            (A::Drop, O::Function) => K::DropFunction,
-            (A::Create, O::Trigger) => K::CreateTrigger,
-            (A::Alter, O::Trigger) => K::AlterTrigger,
-            (A::Drop, O::Trigger) => K::DropTrigger,
-            (A::Create, O::Schema) => K::CreateSchema,
-            (A::Alter, O::Schema) => K::AlterSchema,
-            (A::Drop, O::Schema) => K::DropSchema,
-            (A::Create, O::Database) => K::CreateDatabase,
-            (A::Alter, O::Database) => K::AlterDatabase,
-            (A::Drop, O::Database) => K::DropDatabase,
-            (A::Create, O::Index) => K::CreateIndex,
-            (A::Alter, O::Index) => K::AlterIndex,
-            (A::Create, O::Synonym) => K::CreateSynonym,
-            (A::Create, O::Stage) => K::CreateStage,
-            (A::Alter, O::Stage) => K::AlterStage,
-            (A::Drop, O::Stage) => K::DropStage,
-            (A::Create, O::Task) => K::CreateTask,
-            (A::Alter, O::Task) => K::AlterTask,
-            (A::Drop, O::Task) => K::DropTask,
-            (A::Execute, O::Task) => K::ExecuteTask,
-            (A::Create, O::Warehouse) => K::CreateWarehouse,
-            (A::Alter, O::Warehouse) => K::AlterWarehouse,
-            (A::Drop, O::Warehouse) => K::DropWarehouse,
-            (A::Create, O::Pipe) => K::CreatePipe,
-            (A::Alter, O::Pipe) => K::AlterPipe,
-            (A::Drop, O::Pipe) => K::DropPipe,
-            (A::Create, O::Flow) => K::CreateFlow,
-            (A::Create, O::Stream) => K::CreateStream,
-            (A::Alter, O::Stream) => K::AlterStream,
-            (A::Drop, O::Stream) => K::DropStream,
-            (A::Create, O::Role) => K::CreateRole,
-            (A::Alter, O::Role) => K::AlterRole,
-            (A::Drop, O::Role) => K::DropRole,
-            (A::Create, O::User) => K::CreateUser,
-            (A::Alter, O::User) => K::AlterUser,
-            (A::Drop, O::User) => K::DropUser,
-            (A::Create, O::Group) => K::CreateGroup,
-            (A::Alter, O::Group) => K::AlterGroup,
-            (A::Alter, O::Account) => K::AlterAccount,
-            (A::Create, O::Share) => K::CreateShare,
-            (A::Alter, O::Share) => K::AlterShare,
-            (A::Create, O::Datashare) => K::CreateDatashare,
-            (A::Alter, O::Datashare) => K::AlterDatashare,
-            (A::Create, O::ExternalSchema) => K::CreateExternalSchema,
-            (A::Create, O::SecurityIntegration) => K::CreateSecurityIntegration,
-            (A::Alter, O::SecurityIntegration) => K::AlterSecurityIntegration,
-            (A::Create, O::CatalogIntegration) => K::CreateCatalogIntegration,
-            (A::Create, O::McpServer) => K::CreateMcpServer,
-            (A::Create, O::ExternalMcpServer) => K::CreateExternalMcpServer,
-            (A::Alter, O::CatalogIntegration) => K::AlterCatalogIntegration,
-            (A::Alter, O::ReplicationGroup) => K::AlterReplicationGroup,
-            (A::Alter, O::FailoverGroup) => K::AlterFailoverGroup,
-            _ => return None,
+    }
+}
+
+/// The kinds of the statements that make, change, drop and run an object of
+/// one kind; `None` where no kind of its own is.
+struct StatementsOn {
+    create: Option<crate::facts::statement::StatementKind>,
+    alter: Option<crate::facts::statement::StatementKind>,
+    drop: Option<crate::facts::statement::StatementKind>,
+    execute: Option<crate::facts::statement::StatementKind>,
+}
+
+impl StatementsOn {
+    fn of(object: ObjectKind) -> Self {
+        use crate::facts::statement::StatementKind as K;
+        use ObjectKind as O;
+        let on = |create, alter, drop| StatementsOn {
+            create,
+            alter,
+            drop,
+            execute: None,
         };
-        Some(kind)
+        match object {
+            O::Table => on(
+                Some(K::CreateTable),
+                Some(K::AlterTable),
+                Some(K::DropTable),
+            ),
+            O::View => on(Some(K::CreateView), Some(K::AlterView), Some(K::DropView)),
+            O::MaterializedView => on(
+                Some(K::CreateMaterializedView),
+                Some(K::AlterMaterializedView),
+                Some(K::DropMaterializedView),
+            ),
+            O::DynamicTable => on(
+                Some(K::CreateDynamicTable),
+                Some(K::AlterDynamicTable),
+                Some(K::DropDynamicTable),
+            ),
+            O::ExternalTable => on(
+                Some(K::CreateExternalTable),
+                Some(K::AlterExternalTable),
+                Some(K::DropExternalTable),
+            ),
+            O::Schema => on(
+                Some(K::CreateSchema),
+                Some(K::AlterSchema),
+                Some(K::DropSchema),
+            ),
+            O::Database => on(
+                Some(K::CreateDatabase),
+                Some(K::AlterDatabase),
+                Some(K::DropDatabase),
+            ),
+            O::Tag => on(Some(K::CreateTag), Some(K::AlterTag), Some(K::DropTag)),
+            O::Procedure => on(
+                Some(K::CreateProcedure),
+                Some(K::AlterProcedure),
+                Some(K::DropProcedure),
+            ),
+            O::Function => on(
+                Some(K::CreateFunction),
+                Some(K::AlterFunction),
+                Some(K::DropFunction),
+            ),
+            O::Routine => on(None, Some(K::AlterRoutine), Some(K::DropRoutine)),
+            O::Trigger => on(
+                Some(K::CreateTrigger),
+                Some(K::AlterTrigger),
+                Some(K::DropTrigger),
+            ),
+            O::Stage => on(
+                Some(K::CreateStage),
+                Some(K::AlterStage),
+                Some(K::DropStage),
+            ),
+            O::FileFormat => on(
+                Some(K::CreateFileFormat),
+                Some(K::AlterFileFormat),
+                Some(K::DropFileFormat),
+            ),
+            O::Pipe => on(Some(K::CreatePipe), Some(K::AlterPipe), Some(K::DropPipe)),
+            O::Flow => on(Some(K::CreateFlow), None, None),
+            O::Stream => on(
+                Some(K::CreateStream),
+                Some(K::AlterStream),
+                Some(K::DropStream),
+            ),
+            O::ApiIntegration => on(
+                Some(K::CreateApiIntegration),
+                Some(K::AlterApiIntegration),
+                Some(K::DropApiIntegration),
+            ),
+            O::StorageIntegration => on(
+                Some(K::CreateStorageIntegration),
+                Some(K::AlterStorageIntegration),
+                Some(K::DropStorageIntegration),
+            ),
+            O::ExternalAccessIntegration => on(
+                Some(K::CreateExternalAccessIntegration),
+                Some(K::AlterExternalAccessIntegration),
+                Some(K::DropExternalAccessIntegration),
+            ),
+            O::NotificationIntegration => on(
+                Some(K::CreateNotificationIntegration),
+                Some(K::AlterNotificationIntegration),
+                Some(K::DropNotificationIntegration),
+            ),
+            O::SecurityIntegration => on(
+                Some(K::CreateSecurityIntegration),
+                Some(K::AlterSecurityIntegration),
+                Some(K::DropSecurityIntegration),
+            ),
+            O::CatalogIntegration => on(
+                Some(K::CreateCatalogIntegration),
+                Some(K::AlterCatalogIntegration),
+                Some(K::DropCatalogIntegration),
+            ),
+            O::Warehouse => on(
+                Some(K::CreateWarehouse),
+                Some(K::AlterWarehouse),
+                Some(K::DropWarehouse),
+            ),
+            O::Task => StatementsOn {
+                execute: Some(K::ExecuteTask),
+                ..on(Some(K::CreateTask), Some(K::AlterTask), Some(K::DropTask))
+            },
+            O::Alert => on(
+                Some(K::CreateAlert),
+                Some(K::AlterAlert),
+                Some(K::DropAlert),
+            ),
+            O::NetworkRule => on(
+                Some(K::CreateNetworkRule),
+                Some(K::AlterNetworkRule),
+                Some(K::DropNetworkRule),
+            ),
+            O::ResourceMonitor => on(
+                Some(K::CreateResourceMonitor),
+                Some(K::AlterResourceMonitor),
+                Some(K::DropResourceMonitor),
+            ),
+            O::Secret => on(
+                Some(K::CreateSecret),
+                Some(K::AlterSecret),
+                Some(K::DropSecret),
+            ),
+            O::Sequence => on(
+                Some(K::CreateSequence),
+                Some(K::AlterSequence),
+                Some(K::DropSequence),
+            ),
+            O::Role => on(Some(K::CreateRole), Some(K::AlterRole), Some(K::DropRole)),
+            O::User => on(Some(K::CreateUser), Some(K::AlterUser), Some(K::DropUser)),
+            O::Share => on(
+                Some(K::CreateShare),
+                Some(K::AlterShare),
+                Some(K::DropShare),
+            ),
+            O::Recipient => on(
+                Some(K::DbxCreateRecipient),
+                Some(K::DbxAlterRecipient),
+                None,
+            ),
+            O::Provider => on(None, Some(K::DbxAlterProvider), None),
+            O::Account => on(
+                Some(K::CreateAccount),
+                Some(K::AlterAccount),
+                Some(K::DropAccount),
+            ),
+            O::MaskingPolicy => on(
+                Some(K::CreateMaskingPolicy),
+                Some(K::AlterMaskingPolicy),
+                Some(K::DropMaskingPolicy),
+            ),
+            O::RowAccessPolicy => on(
+                Some(K::CreateRowAccessPolicy),
+                Some(K::AlterRowAccessPolicy),
+                Some(K::DropRowAccessPolicy),
+            ),
+            O::NetworkPolicy => on(
+                Some(K::CreateNetworkPolicy),
+                Some(K::AlterNetworkPolicy),
+                Some(K::DropNetworkPolicy),
+            ),
+            O::SessionPolicy => on(
+                Some(K::CreateSessionPolicy),
+                Some(K::AlterSessionPolicy),
+                Some(K::DropSessionPolicy),
+            ),
+            O::PasswordPolicy => on(
+                Some(K::CreatePasswordPolicy),
+                Some(K::AlterPasswordPolicy),
+                Some(K::DropPasswordPolicy),
+            ),
+            O::AggregationPolicy => on(
+                Some(K::CreateAggregationPolicy),
+                Some(K::AlterAggregationPolicy),
+                Some(K::DropAggregationPolicy),
+            ),
+            O::ProjectionPolicy => on(
+                Some(K::CreateProjectionPolicy),
+                Some(K::AlterProjectionPolicy),
+                Some(K::DropProjectionPolicy),
+            ),
+            O::JoinPolicy => on(
+                Some(K::CreateJoinPolicy),
+                Some(K::AlterJoinPolicy),
+                Some(K::DropJoinPolicy),
+            ),
+            O::DataMetricFunction => on(
+                Some(K::CreateDataMetricFunction),
+                None,
+                Some(K::DropDataMetricFunction),
+            ),
+            O::ReplicationGroup => on(
+                Some(K::CreateReplicationGroup),
+                Some(K::AlterReplicationGroup),
+                Some(K::DropReplicationGroup),
+            ),
+            O::AuthenticationPolicy => on(
+                Some(K::CreateAuthenticationPolicy),
+                Some(K::AlterAuthenticationPolicy),
+                Some(K::DropAuthenticationPolicy),
+            ),
+            O::PgExtension => on(
+                Some(K::PgCreateExtension),
+                Some(K::PgAlterExtension),
+                Some(K::PgDropExtension),
+            ),
+            O::PgDomain => on(
+                Some(K::PgCreateDomain),
+                Some(K::PgAlterDomain),
+                Some(K::PgDropDomain),
+            ),
+            O::PgType => on(
+                Some(K::PgCreateType),
+                Some(K::PgAlterType),
+                Some(K::PgDropType),
+            ),
+            O::PgPublication => on(
+                Some(K::PgCreatePublication),
+                Some(K::PgAlterPublication),
+                Some(K::PgDropPublication),
+            ),
+            O::PgSubscription => on(
+                Some(K::PgCreateSubscription),
+                Some(K::PgAlterSubscription),
+                Some(K::PgDropSubscription),
+            ),
+            O::PgRule => on(
+                Some(K::PgCreateRule),
+                Some(K::PgAlterRule),
+                Some(K::PgDropRule),
+            ),
+            O::BqModel => on(
+                Some(K::BqCreateModel),
+                Some(K::BqAlterModel),
+                Some(K::BqDropModel),
+            ),
+            O::Catalog => on(
+                Some(K::CreateCatalog),
+                Some(K::AlterCatalog),
+                Some(K::DropCatalog),
+            ),
+            O::Volume => on(
+                Some(K::CreateVolume),
+                Some(K::AlterVolume),
+                Some(K::DropVolume),
+            ),
+            O::ExternalLocation => on(
+                Some(K::CreateExternalLocation),
+                Some(K::AlterExternalLocation),
+                Some(K::DropExternalLocation),
+            ),
+            O::StorageCredential => on(
+                Some(K::CreateStorageCredential),
+                Some(K::AlterStorageCredential),
+                Some(K::DropStorageCredential),
+            ),
+            O::Datashare => on(Some(K::CreateDatashare), Some(K::AlterDatashare), None),
+            O::Index => on(
+                Some(K::CreateIndex),
+                Some(K::AlterIndex),
+                Some(K::PgDropIndex),
+            ),
+            O::Statistics => on(
+                Some(K::CreateStatistics),
+                Some(K::AlterStatistics),
+                Some(K::DropStatistics),
+            ),
+            O::Group => on(Some(K::CreateGroup), Some(K::AlterGroup), None),
+            O::ExternalSchema => on(Some(K::CreateExternalSchema), None, None),
+            O::FailoverGroup => on(
+                Some(K::CreateFailoverGroup),
+                Some(K::AlterFailoverGroup),
+                Some(K::DropFailoverGroup),
+            ),
+            O::Synonym => on(Some(K::CreateSynonym), None, None),
+            O::Listing => on(
+                Some(K::CreateListing),
+                Some(K::AlterListing),
+                Some(K::DropListing),
+            ),
+            O::Notebook => on(
+                Some(K::CreateNotebook),
+                Some(K::AlterNotebook),
+                Some(K::DropNotebook),
+            ),
+            O::CortexSearchService => on(
+                Some(K::CreateCortexSearchService),
+                Some(K::AlterCortexSearchService),
+                Some(K::DropCortexSearchService),
+            ),
+            O::GitRepository => on(
+                Some(K::CreateGitRepository),
+                Some(K::AlterGitRepository),
+                Some(K::DropGitRepository),
+            ),
+            O::ImageRepository => on(
+                Some(K::CreateImageRepository),
+                Some(K::AlterImageRepository),
+                Some(K::DropImageRepository),
+            ),
+            O::McpServer => on(Some(K::CreateMcpServer), None, Some(K::DropMcpServer)),
+            O::ExternalMcpServer => on(
+                Some(K::CreateExternalMcpServer),
+                None,
+                Some(K::DropExternalMcpServer),
+            ),
+            O::Snapshot => on(
+                Some(K::CreateSnapshot),
+                Some(K::AlterSnapshot),
+                Some(K::DropSnapshot),
+            ),
+            O::ClassInstance => on(Some(K::CreateClassInstance), None, None),
+            O::Contact => on(
+                Some(K::CreateContact),
+                Some(K::AlterContact),
+                Some(K::DropContact),
+            ),
+            O::Application => on(
+                Some(K::CreateApplication),
+                Some(K::AlterApplication),
+                Some(K::DropApplication),
+            ),
+            O::ApplicationPackage => on(
+                Some(K::CreateApplicationPackage),
+                Some(K::AlterApplicationPackage),
+                Some(K::DropApplicationPackage),
+            ),
+            O::ComputePool => on(
+                Some(K::CreateComputePool),
+                Some(K::AlterComputePool),
+                Some(K::DropComputePool),
+            ),
+            O::Connection => on(
+                Some(K::CreateConnection),
+                Some(K::AlterConnection),
+                Some(K::DropConnection),
+            ),
+            O::Service => on(
+                Some(K::CreateService),
+                Some(K::AlterService),
+                Some(K::DropService),
+            ),
+            O::Streamlit => on(
+                Some(K::CreateStreamlit),
+                Some(K::AlterStreamlit),
+                Some(K::DropStreamlit),
+            ),
+            O::SemanticView => on(
+                Some(K::CreateSemanticView),
+                Some(K::AlterSemanticView),
+                Some(K::DropSemanticView),
+            ),
+            O::StoragePath
+            | O::AccessPolicy
+            | O::Session
+            | O::ServiceCredential
+            | O::Metastore
+            | O::AnyFile
+            | O::AnonymousFunction
+            | O::Workspace
+            | O::Agent
+            | O::CortexExtension
+            | O::Dataset
+            | O::DbtProject
+            | O::DcmProject
+            | O::Experiment
+            | O::Gateway
+            | O::MaintenancePolicy
+            | O::Model
+            | O::ModelMonitor
+            | O::PackagesPolicy
+            | O::PrivacyPolicy
+            | O::RestrictedSessionScope
+            | O::SnapshotPolicy
+            | O::SnapshotSet
+            | O::StorageLifecyclePolicy
+            | O::ApplicationService
+            | O::ArtifactRepository
+            | O::OrganizationProfile
+            | O::ExternalVolume
+            | O::Integration
+            | O::Generic => on(None, None, None),
+        }
     }
 }
 
@@ -868,6 +1212,25 @@ pub enum DdlSchemaMutation {
     NamesUnread,
 }
 
+impl DdlSchemaMutation {
+    /// Whether the object, or the one it is swapped with, goes by another
+    /// name after it.
+    pub fn gives_another_name(&self) -> bool {
+        match self {
+            Self::RenameTo { .. } | Self::SwapWith { .. } => true,
+            Self::AddColumn { .. }
+            | Self::DropColumn { .. }
+            | Self::RenameColumn { .. }
+            | Self::PlaceColumn { .. }
+            | Self::SetColumnTags { .. }
+            | Self::UnsetColumnTags { .. }
+            | Self::SetColumnType { .. }
+            | Self::ColumnsUnread
+            | Self::NamesUnread => false,
+        }
+    }
+}
+
 /// Where a column goes among a table's columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColumnPlacement {
@@ -935,6 +1298,34 @@ pub enum DdlAction {
     Backup,
     /// `RESTORE DATABASE` / `RESTORE LOG` — data-protection import.
     Restore,
+}
+
+impl DdlAction {
+    /// Whether a statement of this action leaves its object no longer there.
+    pub fn takes_away(self) -> bool {
+        match self {
+            Self::Drop => true,
+            Self::Create
+            | Self::Alter
+            | Self::Rename
+            | Self::Truncate
+            | Self::Comment
+            | Self::Refresh
+            | Self::Grant
+            | Self::Revoke
+            | Self::Execute
+            | Self::Configure
+            | Self::Inspect
+            | Self::Maintenance
+            | Self::Lock
+            | Self::ControlFlow
+            | Self::Transaction
+            | Self::BulkLoad
+            | Self::Export
+            | Self::Backup
+            | Self::Restore => false,
+        }
+    }
 }
 
 /// Database-object target of a DDL statement.
@@ -1150,9 +1541,9 @@ pub struct DdlOptions {
     /// facts projection can distinguish "explicit RESTRICT" from
     /// "neither keyword present".
     pub restrict: bool,
-    /// MySQL `LOAD DATA … REPLACE`: a row loaded that meets a row held on
-    /// a unique key replaces it, the row held deleted first.
-    pub replaces_duplicates: bool,
+    /// MySQL `LOAD DATA … REPLACE | IGNORE`: what becomes of a row loaded
+    /// that meets a row held on a unique key.
+    pub duplicates: Option<crate::ast::AstDuplicateRows>,
     /// Databricks `REFRESH … FULL`.
     pub full_refresh: bool,
     /// Databricks `LOAD DATA … OVERWRITE`.
@@ -1419,17 +1810,10 @@ impl CloneOrigin {
     }
 }
 
-/// A value written as one literal, decoded, and where;
-/// a typed literal's (`TIMESTAMP '…'`) is its string's. `None` for any
-/// other expression.
+/// A value written as one literal, or as a cast of one, decoded, and where
+/// ([`crate::ast::AstExpr::literal_span`]). `None` for any other expression.
 pub(crate) fn written_literal(expr: &crate::ast::AstExpr, text: &str) -> Option<(String, Span)> {
-    let span = if let crate::ast::AstExpr::TypedStringLiteral { value_span, .. } = expr {
-        *value_span
-    } else if matches!(expr, crate::ast::AstExpr::Literal { .. }) {
-        expr.span()
-    } else {
-        return None;
-    };
+    let span = expr.literal_span()?;
     crate::ir::utils::slice_span(text, span).map(|written| {
         (
             crate::ir::span_extract::literal_value_or_name(written.trim()),
@@ -1480,23 +1864,28 @@ pub(crate) fn time_travel_form<'a>(
             at_before_form(&at_before.kind, at_before.is_before, at_before.span)
         }
         C::ForSystemTime(system_time) => {
-            let (range, values) = match &system_time.range {
-                AstSystemTimeRange::AsOf(value) => (TimeRange::AsOf, vec![value.as_ref()]),
-                AstSystemTimeRange::FromTo(start, end) => {
-                    (TimeRange::FromTo, vec![start.as_ref(), end.as_ref()])
-                }
-                AstSystemTimeRange::Between(start, end) => {
-                    (TimeRange::Between, vec![start.as_ref(), end.as_ref()])
-                }
-                AstSystemTimeRange::ContainedIn(start, end) => {
-                    (TimeRange::ContainedIn, vec![start.as_ref(), end.as_ref()])
-                }
-                AstSystemTimeRange::All => (TimeRange::All, Vec::new()),
+            let period = |start: &'a crate::ast::AstExpr, end: &'a crate::ast::AstExpr| {
+                (None, Some(TimePoint::Timestamp), vec![start, end])
             };
-            // `AS OF` is a point in time; the others are periods.
+            let (range, (position, point, values)) = match &system_time.range {
+                AstSystemTimeRange::AsOf(value) => (
+                    TimeRange::AsOf,
+                    (
+                        Some(TimePosition::At),
+                        Some(TimePoint::Timestamp),
+                        vec![value.as_ref()],
+                    ),
+                ),
+                AstSystemTimeRange::FromTo(start, end) => (TimeRange::FromTo, period(start, end)),
+                AstSystemTimeRange::Between(start, end) => (TimeRange::Between, period(start, end)),
+                AstSystemTimeRange::ContainedIn(start, end) => {
+                    (TimeRange::ContainedIn, period(start, end))
+                }
+                AstSystemTimeRange::All => (TimeRange::All, (None, None, Vec::new())),
+            };
             TimeTravelForm {
-                position: (range == TimeRange::AsOf).then_some(TimePosition::At),
-                point: (range != TimeRange::All).then_some(TimePoint::Timestamp),
+                position,
+                point,
                 range: Some(range),
                 values,
                 span: system_time.span,

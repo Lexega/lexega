@@ -179,7 +179,7 @@ pub(crate) fn table_property(
     value_span: Option<Span>,
     unset: bool,
 ) -> IrTableProperty {
-    use crate::facts::ddl::{SettingValueKind, ValueKind};
+    use crate::facts::ddl::SettingValueKind;
     let written = source
         .get(key_span.start as usize..key_span.end as usize)
         .unwrap_or("");
@@ -187,72 +187,11 @@ pub(crate) fn table_property(
         .trim_matches(|c| matches!(c, '\'' | '"' | '`'))
         .to_string();
     let value = value.map(|expr| {
-        let span = expr.span();
-        let raw = source
-            .get(span.start as usize..span.end as usize)
-            .unwrap_or("");
-        let (shape, _, number) = crate::facts::extract::value_shape(expr, source);
-        let boolean = matches!(
-            expr,
-            crate::ast::AstExpr::Literal {
-                literal: crate::ast::AstLiteral::Boolean { .. },
-                ..
-            }
-        );
-        let (kind, text) = match (boolean, shape) {
-            (true, _) => (SettingValueKind::Boolean, Some(raw.to_string())),
-            (false, ValueKind::StringLiteral) => (
-                SettingValueKind::String,
-                Some(super::span_extract::literal_value_or_text(raw)),
-            ),
-            (false, ValueKind::Number) => (
-                SettingValueKind::Number,
-                number.map(|_| raw.trim().to_string()),
-            ),
-            (false, ValueKind::Null) => (SettingValueKind::Null, None),
-            // A bare word as written (`CHARACTER SET utf8mb4`); a bind
-            // marker writes no value.
-            (false, ValueKind::Variable) => (
-                SettingValueKind::Name,
-                matches!(expr, crate::ast::AstExpr::Ident { .. }).then(|| raw.trim().to_string()),
-            ),
-            // A typed literal as written, its type kept (`TIMESTAMP '…'`,
-            // an interval); any other expression has no literal text.
-            (false, ValueKind::Other) => (
-                SettingValueKind::Other,
-                matches!(
-                    expr,
-                    crate::ast::AstExpr::TypedStringLiteral { .. }
-                        | crate::ast::AstExpr::Literal {
-                            literal: crate::ast::AstLiteral::Interval { .. },
-                            ..
-                        }
-                )
-                .then(|| raw.trim().to_string()),
-            ),
-        };
-        // An interval literal's length.
-        let hours = if let crate::ast::AstExpr::Literal {
-            literal:
-                crate::ast::AstLiteral::Interval {
-                    value,
-                    leading,
-                    trailing,
-                    ..
-                },
-            ..
-        } = expr
-        {
-            crate::facts::extract::interval_literal_value(source, *value, *leading, *trailing)
-                .as_ref()
-                .and_then(crate::facts::extract::hours_of)
-        } else {
-            None
-        };
+        let (kind, text, hours) = property_literal(source, expr);
         IrPropertyValue {
             kind,
             text,
-            span,
+            span: expr.span(),
             hours,
         }
     });
@@ -272,6 +211,62 @@ pub(crate) fn table_property(
         key_span,
         unset,
         value,
+    }
+}
+
+/// What `value`, a property's, writes: its kind; its text, a string's without
+/// its quotes, any other literal's and a bare word's as written; the length in
+/// hours of an interval, where it is fixed. No text for an expression, a bind
+/// marker, and a string a template fills in.
+fn property_literal(
+    source: &str,
+    value: &crate::ast::AstExpr,
+) -> (
+    crate::facts::ddl::SettingValueKind,
+    Option<String>,
+    Option<f64>,
+) {
+    use crate::ast::{AstLiteral, AstWritten};
+    use crate::facts::ddl::SettingValueKind as Kind;
+    let raw = |span: Span| {
+        let written = crate::ir::utils::slice_span(source, span);
+        written.map(|written| written.trim().to_string())
+    };
+    if value.typed_literal().is_some() {
+        return (Kind::Other, raw(value.span()), None);
+    }
+    let literal = match value.written() {
+        Some(AstWritten::Literal(literal)) => literal,
+        Some(AstWritten::Name(name)) => return (Kind::Name, raw(name.span()), None),
+        Some(AstWritten::Variable) => return (Kind::Name, None, None),
+        None => return (Kind::Other, None, None),
+    };
+    let written = raw(literal.span());
+    match literal {
+        AstLiteral::String { .. } | AstLiteral::Adjacent { .. } => (
+            Kind::String,
+            super::span_extract::string_literal_text(literal, source),
+            None,
+        ),
+        AstLiteral::Number { .. } => {
+            let finite = |text: &String| text.parse::<f64>().is_ok_and(f64::is_finite);
+            (Kind::Number, written.filter(finite), None)
+        }
+        AstLiteral::Money { .. } => (Kind::Number, None, None),
+        AstLiteral::Boolean { .. } => (Kind::Boolean, written, None),
+        AstLiteral::Null { .. } => (Kind::Null, None, None),
+        AstLiteral::StringWithJinja { .. } => (Kind::Other, None, None),
+        AstLiteral::Interval {
+            value,
+            leading,
+            trailing,
+            ..
+        } => {
+            let length =
+                crate::facts::extract::interval_literal_value(source, *value, *leading, *trailing);
+            let hours = length.as_ref().and_then(crate::facts::extract::hours_of);
+            (Kind::Other, written, hours)
+        }
     }
 }
 
@@ -794,6 +789,11 @@ pub struct TableAlterFlags {
     pub masking_policy_added: bool,
     pub masking_policy_removed: bool,
     pub aggregation_policy_removed: bool,
+    /// The privacy policy `ADD PRIVACY POLICY` puts on the table.
+    pub privacy_policy_added: Option<TableTarget>,
+    /// The one `DROP PRIVACY POLICY` takes off it.
+    pub privacy_policy_dropped: Option<TableTarget>,
+    pub storage_lifecycle_policy_removed: bool,
     pub tag_set: bool,
     pub tag_unset: bool,
 }
@@ -880,15 +880,9 @@ pub fn lower_create_table_to_table_plan(s: &AstCreateTable, source: &str) -> Tab
         target: Some(target_from_name(source, &s.name)),
         options: TableOptions {
             disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
-            temporary: matches!(
-                s.persistence,
-                Some(
-                    crate::ast::AstTablePersistence::Temporary
-                        | crate::ast::AstTablePersistence::Volatile
-                )
-            ),
+            temporary: s.persistence.is_some_and(|kind| kind.is_temporary()),
             volatile: s.persistence == Some(crate::ast::AstTablePersistence::Volatile),
-            transient: s.persistence == Some(crate::ast::AstTablePersistence::Transient),
+            transient: s.persistence.is_some_and(|kind| kind.is_transient()),
             unlogged: s.persistence == Some(crate::ast::AstTablePersistence::Unlogged),
             scoped: s.scoped_span.is_some(),
             if_exists: false,
@@ -1081,10 +1075,12 @@ pub fn lower_create_table_to_table_plan(s: &AstCreateTable, source: &str) -> Tab
                         name,
                         data_type: column.data_type_span,
                         data_type_read: column.data_type.clone(),
-                        not_null: column.not_null,
-                        primary_key: column.constraints.iter().any(|own| {
-                            matches!(own.kind, crate::ast::AstConstraintKind::PrimaryKey { .. })
-                        }) || table_key_names(s, name, source),
+                        not_null: column.not_null || kept_not_null(s, column, name, source),
+                        primary_key: column
+                            .constraints
+                            .iter()
+                            .any(|own| own.kind.primary_key().is_some())
+                            || table_key_names(s, name, source),
                         default: column.default_expr_span.is_some(),
                         generated: column.virtual_expr_span.is_some(),
                         identity: column.identity_or_autoincrement_span.is_some(),
@@ -1149,33 +1145,40 @@ fn column_option(source: &str, column: &crate::ast::AstCreateTableColumn, key: &
 
 /// Whether a table `PRIMARY KEY (…)` of `s` names the column at `name`.
 fn table_key_names(s: &AstCreateTable, name: Span, source: &str) -> bool {
-    let column = crate::dialect::normalize_identifier_as(
-        crate::ir::utils::slice_span(source, name).unwrap_or_default(),
-        crate::dialect::NameKind::Column,
-    );
-    s.constraints.iter().any(|constraint| {
-        constraint
-            .details
-            .as_ref()
-            .is_some_and(|details| match &details.kind {
-                crate::ast::AstConstraintKind::PrimaryKey { columns, .. } => {
-                    columns.iter().any(|key| {
-                        crate::dialect::normalize_identifier_as(
-                            crate::ir::utils::slice_span(source, *key).unwrap_or_default(),
-                            crate::dialect::NameKind::Column,
-                        ) == column
-                    })
-                }
-                crate::ast::AstConstraintKind::Unique { .. }
-                | crate::ast::AstConstraintKind::ForeignKey { .. }
-                | crate::ast::AstConstraintKind::Check { .. }
-                | crate::ast::AstConstraintKind::Exclude { .. }
-                | crate::ast::AstConstraintKind::NotNull { .. }
-                | crate::ast::AstConstraintKind::Default { .. }
-                | crate::ast::AstConstraintKind::Connection { .. }
-                | crate::ast::AstConstraintKind::Expect { .. } => false,
-            })
-    })
+    let details = s.constraints.iter().filter_map(|own| own.details.as_ref());
+    let mut keys = details
+        .filter_map(|details| details.kind.primary_key())
+        .flatten();
+    keys.any(|key| same_column(*key, name, source))
+}
+
+/// Whether a constraint of `s` or of its `column`, named at `name`, keeps the
+/// column from holding NULL. A primary key's is the dialect's to say.
+fn kept_not_null(
+    s: &AstCreateTable,
+    column: &crate::ast::AstCreateTableColumn,
+    name: Span,
+    source: &str,
+) -> bool {
+    let table = s.constraints.iter().filter_map(|own| own.details.as_ref());
+    column
+        .constraints
+        .iter()
+        .chain(table)
+        .filter(|constraint| constraint.kind.primary_key().is_none())
+        .flat_map(|constraint| super::lower_ddl::columns_kept_not_null(constraint, None))
+        .any(|kept| same_column(kept, name, source))
+}
+
+/// Whether the names written at `a` and `b` name one column.
+fn same_column(a: Span, b: Span, source: &str) -> bool {
+    let key = |span| {
+        crate::dialect::normalize_identifier_as(
+            crate::ir::utils::slice_span(source, span).unwrap_or_default(),
+            crate::dialect::NameKind::Column,
+        )
+    };
+    key(a) == key(b)
 }
 
 /// Lower a typed [`AstAlterTable`] into a [`TablePlan`].
@@ -1682,8 +1685,6 @@ fn classify_alter_action(
         | K::DropSearchOptimization { .. }
         | K::SetDataMetricSchedule { .. }
         | K::UnsetDataMetricSchedule { .. }
-        | K::AddStorageLifecyclePolicy { .. }
-        | K::DropStorageLifecyclePolicy { .. }
         | K::SetOptions { .. }
         | K::SetDefaultCollate { .. }
         | K::DropPrimaryKey { .. }
@@ -1711,6 +1712,12 @@ fn classify_alter_action(
             | crate::ast::AstAlteredNullability::Kept => {}
         },
         K::AlterColumnDropNotNull { .. } => flags.not_null_dropped = true,
+        K::AddStorageLifecyclePolicy {
+            policy_name_span, ..
+        } => {
+            attrs.storage_lifecycle_policy = Some(target_from_span(source, *policy_name_span));
+        }
+        K::DropStorageLifecyclePolicy { .. } => flags.storage_lifecycle_policy_removed = true,
         K::NamedAction {
             kind,
             name_span,
@@ -1723,6 +1730,12 @@ fn classify_alter_action(
             }
             crate::ast::AstNamedTableAction::AppendFrom => {
                 flags.appended_from = name_span.map(|span| target_from_span(source, span));
+            }
+            crate::ast::AstNamedTableAction::AddPrivacyPolicy => {
+                flags.privacy_policy_added = name_span.map(|span| target_from_span(source, span));
+            }
+            crate::ast::AstNamedTableAction::DropPrivacyPolicy => {
+                flags.privacy_policy_dropped = name_span.map(|span| target_from_span(source, span));
             }
             crate::ast::AstNamedTableAction::SetLocation => {
                 flags.location_set = true;
@@ -1749,7 +1762,6 @@ fn classify_alter_action(
             | crate::ast::AstNamedTableAction::DropPartition
             | crate::ast::AstNamedTableAction::DropPeriod
             | crate::ast::AstNamedTableAction::DropSystemVersioning
-            | crate::ast::AstNamedTableAction::DropPrivacyPolicy
             | crate::ast::AstNamedTableAction::IdentifierFields
             | crate::ast::AstNamedTableAction::DropSnapshotName
             | crate::ast::AstNamedTableAction::AddPrimaryKey

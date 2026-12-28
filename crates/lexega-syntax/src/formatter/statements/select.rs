@@ -4,9 +4,9 @@
 //! SELECT statement formatter
 
 use crate::ast::{
-    AstExpr, AstGroupBy, AstOrderBy, AstProjection, AstProjectionKind, AstSelect, AstSelectAlias,
-    AstStmt, AstTableFunctionForm, AstTableRef, AstTableSource, AstTop, AstWithClause, FromItem,
-    FromItemKind, ProjectionItem, ProjectionItemKind,
+    AstExpr, AstGroupBy, AstOrderBy, AstProjection, AstProjectionKind, AstQuery, AstSelect,
+    AstSelectAlias, AstStmt, AstTableFunctionForm, AstTableRef, AstTableSource, AstTop,
+    AstWithClause, FromItem, FromItemKind, ProjectionItem, ProjectionItemKind,
 };
 use crate::error::ExpectInvariant;
 use crate::formatter::printer::Printer;
@@ -70,24 +70,11 @@ fn count_effective_projection_items(items: &[Box<ProjectionItem>]) -> usize {
         .sum()
 }
 
-/// Format a SELECT statement (dispatcher for AstStmt)
-/// Accepts AstStmt to handle both plain SELECT and set operations (UNION/INTERSECT/EXCEPT)
+/// Format a query, or a write that stands where a query does: the body of a
+/// CTE (`WITH d AS (DELETE …)`).
 pub fn format_select(printer: &mut Printer, stmt: &AstStmt) -> Result<(), FormatterError> {
-    // MySQL `TABLE tbl [ORDER BY ...] [LIMIT ...]` surface form — re-emit
-    // verbatim from the span; the synthetic `SELECT *` projection that makes
-    // it analyzable is never formatted. This is the single chokepoint for
-    // formatting any SELECT (top-level, subquery, set-op operand, CTE body).
-    if let AstStmt::Select(select) = stmt {
-        if select.table_syntax_span.is_some() {
-            printer.push_span(select.span);
-            return Ok(());
-        }
-    }
     match stmt {
-        AstStmt::Select(select) => format_select_inner(printer, select),
-        AstStmt::SetSelect(set_select) => super::set_select::format_set_select(printer, set_select),
-        AstStmt::PipeQuery(pipe) => format_pipe_query(printer, pipe),
-        // Writable CTEs: DML statements can appear as CTE query bodies
+        AstStmt::Query(query) => format_query(printer, query),
         AstStmt::Insert(insert) => super::dml::format_insert(printer, insert),
         AstStmt::Update(update) => super::dml::format_update(printer, update),
         AstStmt::Delete(delete) => super::dml::format_delete(printer, delete),
@@ -97,6 +84,58 @@ pub fn format_select(printer: &mut Printer, stmt: &AstStmt) -> Result<(), Format
             Ok(())
         }
     }
+}
+
+/// Format a query of any kind.
+pub(crate) fn format_query(printer: &mut Printer, query: &AstQuery) -> Result<(), FormatterError> {
+    // MySQL `TABLE tbl [ORDER BY ...] [LIMIT ...]` surface form — re-emit
+    // verbatim from the span; the synthetic `SELECT *` projection that makes
+    // it analyzable is never formatted. This is the single chokepoint for
+    // formatting any SELECT (top-level, subquery, set-op operand, CTE body).
+    match query {
+        AstQuery::Select(select) if select.table_syntax_span.is_some() => {
+            printer.push_span(select.span);
+            Ok(())
+        }
+        AstQuery::Select(select) => format_select_inner(printer, select),
+        AstQuery::Set(set) => super::set_select::format_set_select(printer, set),
+        AstQuery::Pipe(pipe) => format_pipe_query(printer, pipe),
+        // As written.
+        AstQuery::Values(_) => {
+            printer.push_span(query.span());
+            Ok(())
+        }
+    }
+}
+
+/// What a query starts with, in the order written: its `WITH`, ended by
+/// `end`, and the `(`s of `parens`. The `WITH` stands before the parentheses
+/// or inside them.
+pub(crate) fn format_query_start(
+    printer: &mut Printer,
+    with: Option<&AstWithClause>,
+    parens: Option<crate::syntax::SyntaxSubqueryId>,
+    end: impl Fn(&mut Printer),
+) -> Result<(), FormatterError> {
+    let opens = parens
+        .and_then(|id| printer.get_subquery(id))
+        .map(|parens| parens.span.start);
+    let (before, inside) = match (with, opens) {
+        (Some(with), Some(opens)) if with.span.start > opens => (None, Some(with)),
+        (with, _) => (with, None),
+    };
+    if let Some(with) = before {
+        format_with_clause(printer, with)?;
+        end(printer);
+    }
+    if let Some(id) = parens {
+        push_open_parens(printer, id);
+    }
+    if let Some(with) = inside {
+        format_with_clause(printer, with)?;
+        end(printer);
+    }
+    Ok(())
 }
 
 /// Format a SELECT statement (internal implementation)
@@ -122,28 +161,12 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
         // Emit any leading comments attached to this SELECT statement (V2 gap-based)
         printer.emit_comments_before(start);
 
-        // The WITH clause, before the parentheses or inside them.
-        let with_inside = match (&select.with_clause, parens) {
-            (Some(with_clause), Some(parens)) => with_clause.span.start > parens.span.start,
-            (Some(_), None) | (None, Some(_)) | (None, None) => false,
-        };
-        if let Some(ref with_clause) = select.with_clause {
-            if !with_inside {
-                format_with_clause(printer, with_clause)?;
-                printer.newline();
-            }
-        }
-
-        // Emit opening paren if this SELECT is parenthesized (e.g., in set operations)
-        if let Some(paren_id) = select.paren_syntax_id {
-            push_open_parens(printer, paren_id);
-        }
-        if let Some(ref with_clause) = select.with_clause {
-            if with_inside {
-                format_with_clause(printer, with_clause)?;
-                printer.newline();
-            }
-        }
+        format_query_start(
+            printer,
+            select.with_clause.as_deref(),
+            select.paren_syntax_id,
+            |printer| printer.newline(),
+        )?;
 
         // SELECT keyword
         printer.push_keyword_span(select.select_span);
@@ -304,12 +327,7 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
         // The INTO, where it was written: PL/pgSQL may write it before the
         // select list, MySQL after the FROM's clauses or the locking clause.
         let into_place = select_into_place(select);
-        if let (Some(into), Some(IntoPlace::BeforeList)) =
-            (select.into_target.as_deref(), into_place)
-        {
-            printer.push(" ");
-            format_select_into(printer, into)?;
-        }
+        format_into_at(printer, select, into_place, IntoPlace::BeforeList)?;
 
         if multiline_projection {
             printer.newline();
@@ -326,12 +344,7 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
         // INTO after the select list: `INTO :var1, :var2` (Snowflake /
         // MySQL / Oracle), `INTO [TEMP] tbl` (MSSQL / PostgreSQL), MySQL's
         // `INTO OUTFILE 'f'`.
-        if let (Some(into), Some(IntoPlace::AfterList)) =
-            (select.into_target.as_deref(), into_place)
-        {
-            printer.push(" ");
-            format_select_into(printer, into)?;
-        }
+        format_into_at(printer, select, into_place, IntoPlace::AfterList)?;
 
         // FROM clause
         if !select.from.is_empty() {
@@ -354,7 +367,7 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
             let search_after = select
                 .from
                 .last()
-                .map(|t| get_from_item_span(t).end)
+                .map(|t| t.span().end)
                 .unwrap_or(select.select_span.end);
             format_where_clause_tracked(printer, where_clause, search_after)?;
         }
@@ -389,7 +402,7 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
                 .filter(|_| connect_by_first)
                 .map(|c| c.span.end)
                 .or_else(|| select.where_clause.as_ref().map(|c| c.span.end))
-                .or_else(|| select.from.last().map(|t| get_from_item_span(t).end))
+                .or_else(|| select.from.last().map(|t| t.span().end))
                 .unwrap_or(select.select_span.end);
             format_group_by_clause_tracked(printer, group_by, search_after)?;
         }
@@ -403,7 +416,7 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
                 .as_ref()
                 .map(|g| g.span.end)
                 .or_else(|| select.where_clause.as_ref().map(|c| c.span.end))
-                .or_else(|| select.from.last().map(|t| get_from_item_span(t).end))
+                .or_else(|| select.from.last().map(|t| t.span().end))
                 .unwrap_or(select.select_span.end);
             format_having_clause_tracked(printer, having, search_after)?;
         }
@@ -418,7 +431,7 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
                 .map(|c| c.span.end)
                 .or_else(|| select.group_by.as_ref().map(|g| g.span.end))
                 .or_else(|| select.where_clause.as_ref().map(|c| c.span.end))
-                .or_else(|| select.from.last().map(|t| get_from_item_span(t).end))
+                .or_else(|| select.from.last().map(|t| t.span().end))
                 .unwrap_or(select.select_span.end);
             format_qualify_clause_tracked(printer, qualify, search_after)?;
         }
@@ -464,7 +477,7 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
                 .or_else(|| select.having.as_ref().map(|c| c.span.end))
                 .or_else(|| select.group_by.as_ref().map(|g| g.span.end))
                 .or_else(|| select.where_clause.as_ref().map(|c| c.span.end))
-                .or_else(|| select.from.last().map(|t| get_from_item_span(t).end))
+                .or_else(|| select.from.last().map(|t| t.span().end))
                 .unwrap_or(select.select_span.end);
             format_order_by_clause_tracked(printer, order_by, search_after)?;
         }
@@ -490,7 +503,7 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
             .or_else(|| select.having.as_ref().map(|c| c.span.end))
             .or_else(|| select.group_by.as_ref().map(|g| g.span.end))
             .or_else(|| select.where_clause.as_ref().map(|c| c.span.end))
-            .or_else(|| select.from.last().map(|t| get_from_item_span(t).end))
+            .or_else(|| select.from.last().map(|t| t.span().end))
             .unwrap_or(select.select_span.end);
         format_limit_offset_tail(
             printer,
@@ -505,12 +518,7 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
         )?;
 
         // MySQL's INTO after FROM/WHERE/LIMIT, before the locking clause.
-        if let (Some(into), Some(IntoPlace::AfterFrom)) =
-            (select.into_target.as_deref(), into_place)
-        {
-            printer.newline_if_needed();
-            format_select_into(printer, into)?;
-        }
+        format_into_at(printer, select, into_place, IntoPlace::AfterFrom)?;
 
         // Format FOR UPDATE/SHARE locking clauses if present
         if let Some(ref for_locking) = select.for_update {
@@ -557,12 +565,7 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
         }
 
         // MySQL's INTO after the locking clause.
-        if let (Some(into), Some(IntoPlace::AfterLocking)) =
-            (select.into_target.as_deref(), into_place)
-        {
-            printer.newline_if_needed();
-            format_select_into(printer, into)?;
-        }
+        format_into_at(printer, select, into_place, IntoPlace::AfterLocking)?;
 
         // MSSQL FOR JSON / FOR XML clause (raw span pass-through)
         if let Some(for_json_xml) = select.for_json_xml {
@@ -579,11 +582,6 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
         // Emit closing paren if this SELECT is parenthesized (e.g., in set operations)
         if let Some(paren_id) = select.paren_syntax_id {
             push_close_parens(printer, paren_id, select.outer_tail.as_deref())?;
-        }
-
-        // Emit semicolon if captured from scripting context
-        if let Some(semi_id) = select.semicolon_token {
-            printer.push_token_id(semi_id);
         }
 
         Ok(())
@@ -2157,7 +2155,7 @@ fn select_into_place(select: &crate::ast::AstSelect) -> Option<IntoPlace> {
     let after_from = select
         .from
         .first()
-        .map(get_from_item_span)
+        .map(|item| item.span())
         .is_some_and(|from_span| start > from_span.start);
     Some(if after_from {
         IntoPlace::AfterFrom
@@ -2167,6 +2165,27 @@ fn select_into_place(select: &crate::ast::AstSelect) -> Option<IntoPlace> {
 }
 
 /// A SELECT's `INTO …`, from its keyword.
+/// The INTO of `select`, written at `written`, where the layout reaches `at`.
+fn format_into_at(
+    printer: &mut Printer,
+    select: &crate::ast::AstSelect,
+    written: Option<IntoPlace>,
+    at: IntoPlace,
+) -> Result<(), FormatterError> {
+    let Some(into) = select
+        .into_target
+        .as_deref()
+        .filter(|_| written == Some(at))
+    else {
+        return Ok(());
+    };
+    match at {
+        IntoPlace::BeforeList | IntoPlace::AfterList => printer.push(" "),
+        IntoPlace::AfterFrom | IntoPlace::AfterLocking => printer.newline_if_needed(),
+    }
+    format_select_into(printer, into)
+}
+
 fn format_select_into(
     printer: &mut Printer,
     into: &crate::ast::AstSelectIntoTarget,
@@ -2225,14 +2244,6 @@ fn format_into_outfile(
     Ok(())
 }
 
-fn get_from_item_span(item: &FromItem) -> Span {
-    match &item.kind {
-        FromItemKind::TableRef(table_ref) => table_ref.span,
-        FromItemKind::JinjaBlock(jinja_block) => jinja_block.span,
-        FromItemKind::JinjaTableName(jinja_name) => jinja_name.span,
-    }
-}
-
 /// Whether `table` has joins, or reads a group that has some.
 fn reads_joins(table: &AstTableRef) -> bool {
     !table.joins.is_empty()
@@ -2255,13 +2266,9 @@ fn format_from_clause_tracked(
     printer.push_keyword_after("FROM", after_pos);
 
     // Check if any table has JOINs - if so, we need indentation for the whole FROM section
-    let has_joins = items.iter().any(|item| {
-        if let FromItemKind::TableRef(table_ref) = &item.kind {
-            reads_joins(table_ref)
-        } else {
-            false
-        }
-    });
+    let has_joins = items
+        .iter()
+        .any(|item| item.as_table_ref().is_some_and(reads_joins));
 
     let multi_line = printer.config().from_tables_on_newlines && items.len() > 1;
     let needs_indent = printer.config().indent_from_tables && (multi_line || has_joins);
@@ -2284,23 +2291,9 @@ fn format_from_clause_tracked(
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     // Find and emit the comma from source (with its trailing trivia)
-                    let prev_end = if let FromItemKind::TableRef(table_ref) = &items[i - 1].kind {
-                        table_ref.span.end
-                    } else {
-                        0
-                    };
+                    let (prev_end, curr_start) = (items[i - 1].span().end, item.span().start);
 
-                    let curr_start = if let FromItemKind::TableRef(table_ref) = &item.kind {
-                        table_ref.span.start
-                    } else {
-                        u32::MAX
-                    };
-
-                    if prev_end > 0 && curr_start < u32::MAX {
-                        printer.push_comma_from_source(prev_end, curr_start);
-                    } else {
-                        printer.push_comma();
-                    }
+                    printer.push_comma_from_source(prev_end, curr_start);
 
                     // Always add space after comma in FROM clauses for readability
                     if printer.config().space_after_comma {
@@ -2328,37 +2321,18 @@ fn format_from_clause_tracked(
             };
             printer.push_alignment_padding(padding);
         } else if i > 0 {
-            // Find span positions for comma handling
-            let prev_end = if let FromItemKind::TableRef(table_ref) = &items[i - 1].kind {
-                table_ref.span.end
-            } else {
-                0 // Fallback for non-TableRef items
-            };
-
-            let curr_start = if let FromItemKind::TableRef(table_ref) = &item.kind {
-                table_ref.span.start
-            } else {
-                u32::MAX // Fallback
-            };
+            let (prev_end, curr_start) = (items[i - 1].span().end, item.span().start);
 
             if leading_comma && multi_line {
                 // Leading comma style: newline, then comma before current item
                 printer.break_before_comma();
-                if prev_end > 0 && curr_start < u32::MAX {
-                    printer.push_comma_from_source(prev_end, curr_start);
-                } else {
-                    printer.push_comma();
-                }
+                printer.push_comma_from_source(prev_end, curr_start);
                 if printer.config().space_after_comma {
                     printer.space();
                 }
             } else {
                 // Trailing comma style: comma after previous item
-                if prev_end > 0 && curr_start < u32::MAX {
-                    printer.push_comma_from_source(prev_end, curr_start);
-                } else {
-                    printer.push_comma();
-                }
+                printer.push_comma_from_source(prev_end, curr_start);
                 if multi_line {
                     match &item.kind {
                         FromItemKind::TableRef(table_ref) => {
@@ -2638,7 +2612,12 @@ fn format_statement_fragment(
         } else if printer.config().where_conditions_on_newlines {
             // Regular WHERE with boolean splitting
             printer.push(" ");
-            format_expression_with_boolean_splitting(printer, &where_condition_clause.expr, 1)?;
+            format_expression_with_boolean_splitting(
+                printer,
+                &where_condition_clause.expr,
+                1,
+                LongRuns::OneLine,
+            )?;
         } else {
             // Inline WHERE
             printer.push(" ");
@@ -2702,7 +2681,12 @@ fn format_statement_fragment(
 
         // Check if we should split boolean operators
         if printer.config().where_conditions_on_newlines {
-            format_expression_with_boolean_splitting(printer, &having_condition_clause.expr, 1)?;
+            format_expression_with_boolean_splitting(
+                printer,
+                &having_condition_clause.expr,
+                1,
+                LongRuns::OneLine,
+            )?;
         } else {
             format_expression(printer, &having_condition_clause.expr)?;
         }
@@ -3439,22 +3423,22 @@ pub fn format_pipe_query(
     use crate::ast::AstPipeInput;
     // A parenthesized query's `(`, from it on, so the comments after it
     // are its own
-    if let Some(paren_id) = pipe.paren_syntax_id {
-        if let Some(parens) = printer.get_subquery(paren_id) {
-            printer.reset_token_index_at(parens.span.start);
-            printer.emit_comments_before(parens.span.start);
-        }
-        push_open_parens(printer, paren_id);
+    if pipe.paren_syntax_id.is_some() {
+        let start = pipe.start();
+        printer.reset_token_index_at(start);
+        printer.emit_comments_before(start);
     }
-    if let Some(with) = pipe.with_clause.as_deref() {
-        format_with_clause(printer, with)?;
-        printer.end_line();
-    }
+    format_query_start(
+        printer,
+        pipe.with_clause.as_deref(),
+        pipe.paren_syntax_id,
+        |printer| printer.end_line(),
+    )?;
     match &pipe.input {
         AstPipeInput::From {
             from_span, items, ..
         } => format_from_clause_tracked(printer, items, from_span.start)?,
-        AstPipeInput::Query(query) => format_select(printer, query)?,
+        AstPipeInput::Query(query) => format_query(printer, query)?,
     }
     for operator in &pipe.operators {
         printer.end_line();
@@ -3462,7 +3446,7 @@ pub fn format_pipe_query(
         format_pipe_operator(printer, operator)?;
     }
     if let Some(paren_id) = pipe.paren_syntax_id {
-        push_close_parens(printer, paren_id, None)?;
+        push_close_parens(printer, paren_id, pipe.outer_tail.as_deref())?;
     }
     Ok(())
 }
@@ -3633,7 +3617,7 @@ fn format_pipe_operator(
                     }
                     None => printer.space(),
                 }
-                format_select(printer, query)?;
+                format_query(printer, query)?;
                 previous = Some(query.span().end);
             }
         }
@@ -5388,7 +5372,7 @@ fn format_join(
 
             // Check if we should split boolean operators
             if printer.config().where_conditions_on_newlines {
-                format_expression_with_boolean_splitting(printer, expr, 1)?;
+                format_expression_with_boolean_splitting(printer, expr, 1, LongRuns::Split)?;
             } else {
                 format_expression(printer, expr)?;
             }
@@ -5476,7 +5460,7 @@ fn format_where_clause_tracked(
         // Regular WHERE with boolean splitting - indent the first condition too
         printer.newline();
         printer.indent_up();
-        format_expression_with_boolean_splitting(printer, expr, 0)?;
+        format_expression_with_boolean_splitting(printer, expr, 0, LongRuns::OneLine)?;
         printer.indent_down();
     } else {
         // Inline WHERE
@@ -6222,9 +6206,9 @@ fn format_object_ref(
 }
 
 /// The text of `operator` where its source is not at hand.
-fn binary_operator_text(operator: crate::ast::BinaryOperator) -> &'static str {
+fn binary_operator_text(operator: crate::ast::BinaryOperator) -> std::borrow::Cow<'static, str> {
     use crate::ast::BinaryOperator;
-    match operator {
+    let text = match operator {
         BinaryOperator::Plus => "+",
         BinaryOperator::Minus => "-",
         BinaryOperator::Multiply => "*",
@@ -6289,6 +6273,60 @@ fn binary_operator_text(operator: crate::ast::BinaryOperator) -> &'static str {
         BinaryOperator::SquareRoot => "|/",
         BinaryOperator::AbsoluteValue => "@",
         BinaryOperator::BinaryCast => "BINARY",
+        BinaryOperator::JsonDeletePath => "#-",
+        BinaryOperator::Other(name) | BinaryOperator::OtherPrefix(name) => {
+            return name.to_string().into()
+        }
+    };
+    text.into()
+}
+
+/// `operator` as the source writes it, else as it is written.
+fn operator_text<'p>(
+    printer: &'p Printer,
+    operator: crate::ast::BinaryOperator,
+    syntax_id: crate::syntax::SyntaxBinaryOpId,
+) -> std::borrow::Cow<'p, str> {
+    printer
+        .get_binary_op(syntax_id)
+        .and_then(|syntax| {
+            printer
+                .source()
+                .get(syntax.span.start as usize..syntax.span.end as usize)
+        })
+        .map_or_else(|| binary_operator_text(operator), Into::into)
+}
+
+/// Push `operator`: a word, or a symbol.
+fn push_operator(
+    printer: &mut Printer,
+    operator: crate::ast::BinaryOperator,
+    syntax_id: crate::syntax::SyntaxBinaryOpId,
+) {
+    match printer.get_binary_op(syntax_id) {
+        // With the comments before it.
+        Some(syntax) => printer.push_span(syntax.span),
+        None => printer.push(&binary_operator_text(operator)),
+    }
+}
+
+/// Whether `operator` is written as a word, which stands apart from its
+/// operands, and not as a symbol.
+fn is_a_word(
+    printer: &Printer,
+    operator: crate::ast::BinaryOperator,
+    syntax_id: crate::syntax::SyntaxBinaryOpId,
+) -> bool {
+    operator_text(printer, operator, syntax_id)
+        .starts_with(|first: char| first.is_ascii_alphabetic())
+}
+
+/// An operator before its one operand: a word stands apart from it, and so
+/// does a symbol for `NOT` (`! a`).
+fn push_prefix_operator(printer: &mut Printer, prefix: crate::ast::AstPrefixOperation<'_>) {
+    push_operator(printer, prefix.operator, prefix.syntax_id);
+    if prefix.operator.takes_conditions() || is_a_word(printer, prefix.operator, prefix.syntax_id) {
+        printer.push(" ");
     }
 }
 
@@ -6298,43 +6336,15 @@ fn format_infix_operator(
     operator: crate::ast::BinaryOperator,
     syntax_id: crate::syntax::SyntaxBinaryOpId,
 ) {
-    use crate::ast::BinaryOperator;
-    // Determine if operator is a keyword
-    let is_keyword_op = matches!(
-        operator,
-        BinaryOperator::And
-            | BinaryOperator::Or
-            | BinaryOperator::Not
-            | BinaryOperator::Xor
-            | BinaryOperator::IntegerDivide
-            | BinaryOperator::Like
-            | BinaryOperator::ILike
-            | BinaryOperator::RLike
-            | BinaryOperator::Overlaps
-            | BinaryOperator::SoundsLike
-            | BinaryOperator::MemberOf
-    );
-
-    // Apply spacing before operator
-    if printer.config().spaces_around_operators {
+    let spaced = printer.config().spaces_around_operators;
+    let joined = printer
+        .get_binary_op(syntax_id)
+        .is_some_and(|syntax| printer.joins_a_question_mark(syntax.span.start));
+    if spaced && !joined {
         printer.push(" ");
     }
-
-    // Emit the operator's words with their trivia
-    if let Some(syntax) = printer.get_binary_op(syntax_id) {
-        printer.push_span(syntax.span);
-    } else {
-        // Fallback: reconstruct operator text (should not happen)
-        let op_str = binary_operator_text(operator);
-        if is_keyword_op {
-            printer.push_keyword(op_str);
-        } else {
-            printer.push(op_str);
-        }
-    }
-
-    // Apply spacing after operator
-    if printer.config().spaces_around_operators {
+    push_operator(printer, operator, syntax_id);
+    if spaced {
         printer.push(" ");
     }
 }
@@ -6549,47 +6559,13 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             right,
             ..
         } => {
-            use crate::ast::BinaryOperator;
-            // Special case: NOT operator is represented as BinaryOp with Boolean literal on left
-            let is_not_operator = matches!(operator, BinaryOperator::Not) &&
-                matches!(left.as_ref(), AstExpr::Literal{ literal: crate::ast::AstLiteral::Boolean { .. }, .. });
-
-            if is_not_operator {
-                // Format as unary NOT - get operator token for trivia
-                if let Some(syntax) = printer.get_binary_op(*syntax_id) {
-                    printer.push_token_id(syntax.op_token);
-                } else {
-                    printer.push_keyword("not");
-                }
-                printer.push(" ");
-                format_expression(printer, right)?;
-            } else if matches!(
-                operator,
-                BinaryOperator::BitwiseNot
-                    | BinaryOperator::Positive
-                    | BinaryOperator::SquareRoot
-                    | BinaryOperator::AbsoluteValue
-                    | BinaryOperator::BinaryCast
-            ) {
-                // A prefix symbol: the operator token, then the operand; a
-                // word stands apart from it.
-                if let Some(syntax) = printer.get_binary_op(*syntax_id) {
-                    printer.push_token_id(syntax.op_token);
-                } else {
-                    printer.push(binary_operator_text(*operator));
-                }
-                if matches!(operator, BinaryOperator::BinaryCast) {
-                    printer.push(" ");
-                }
-                format_expression(printer, right)?;
-            } else {
-                // Normal binary operator - format left, operator, right
-                format_expression(printer, left)?;
-                format_infix_operator(printer, *operator, *syntax_id);
-                format_expression(printer, right)?;
+            if let Some(prefix) = expr.prefix_operation() {
+                push_prefix_operator(printer, prefix);
+                return format_expression(printer, prefix.operand);
             }
-
-            Ok(())
+            format_expression(printer, left)?;
+            format_infix_operator(printer, *operator, *syntax_id);
+            format_expression(printer, right)
         }
 
         // A run of operators: each operand, the operator between each pair
@@ -6609,39 +6585,20 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             Ok(())
         }
 
-        // Flattened logical chain (OR/AND) - iterate operands without deep recursion
+        // A run of AND or OR
         AstExpr::LogicalChain {
             operator,
             operands,
             operator_syntax_ids,
             ..
         } => {
-            use crate::ast::LogicalChainOperator;
-            let op_str = match operator {
-                LogicalChainOperator::Or => "OR",
-                LogicalChainOperator::And => "AND",
-            };
-            for (i, operand) in operands.iter().enumerate() {
-                if i > 0 {
-                    // Add spacing before operator
-                    if printer.config().spaces_around_operators {
-                        printer.push(" ");
-                    }
-                    // Emit operator token with trivia if available
-                    if i - 1 < operator_syntax_ids.len() {
-                        if let Some(syntax) = printer.get_binary_op(operator_syntax_ids[i - 1]) {
-                            printer.push_token_id(syntax.op_token);
-                        } else {
-                            printer.push_keyword(op_str);
-                        }
-                    } else {
-                        printer.push_keyword(op_str);
-                    }
-                    // Add spacing after operator
-                    if printer.config().spaces_around_operators {
-                        printer.push(" ");
-                    }
-                }
+            let operator = operator.written_alone();
+            let mut operands = operands.iter();
+            if let Some(first) = operands.next() {
+                format_expression(printer, first)?;
+            }
+            for (syntax_id, operand) in operator_syntax_ids.iter().zip(operands) {
+                format_infix_operator(printer, operator, *syntax_id);
                 format_expression(printer, operand)?;
             }
             Ok(())
@@ -8568,15 +8525,79 @@ fn format_jinja_body(
     Ok(())
 }
 
+/// Whether an operator between two conditions starts a line: the words `AND`
+/// and `OR`, not the symbols written for them.
+fn splits_lines(
+    printer: &Printer,
+    operator: crate::ast::BinaryOperator,
+    syntax_id: crate::syntax::SyntaxBinaryOpId,
+) -> bool {
+    crate::parser::expr::ChainLevel::of(operator)
+        .and_then(crate::parser::expr::ChainLevel::logical)
+        .is_some()
+        && is_a_word(printer, operator, syntax_id)
+}
+
+/// The condition `right` after an `AND` or `OR` that starts a line
+/// ([`splits_lines`]).
+fn format_split_condition(
+    printer: &mut Printer,
+    (operator, syntax_id): (crate::ast::BinaryOperator, crate::syntax::SyntaxBinaryOpId),
+    right: &AstExpr,
+    extra_indent: usize,
+    long_runs: LongRuns,
+) -> Result<(), FormatterError> {
+    use crate::formatter::config::BooleanOperatorPosition;
+
+    let spaced = printer.config().spaces_around_operators;
+    // A line is started only where a line comment has not started it.
+    match printer.config().boolean_operator_position {
+        BooleanOperatorPosition::End => {
+            if spaced {
+                printer.push(" ");
+            }
+            push_operator(printer, operator, syntax_id);
+            printer.newline_if_needed();
+            for _ in 0..extra_indent {
+                printer.indent_up();
+            }
+        }
+        BooleanOperatorPosition::Start => {
+            printer.newline_if_needed();
+            for _ in 0..extra_indent {
+                printer.indent_up();
+            }
+            push_operator(printer, operator, syntax_id);
+            if spaced {
+                printer.push(" ");
+            }
+        }
+    }
+    format_expression_with_boolean_splitting(printer, right, extra_indent, long_runs)?;
+    for _ in 0..extra_indent {
+        printer.indent_down();
+    }
+    Ok(())
+}
+
+/// How a run of three or more conditions is laid out where two of them stand
+/// on a line each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LongRuns {
+    /// On a line each: a join's `ON`.
+    Split,
+    /// On one line: a `WHERE`, a `HAVING` and what stands in parentheses.
+    OneLine,
+}
+
 /// Format expression with boolean operator splitting for WHERE/JOIN ON clauses.
 /// When enabled, AND/OR operators cause newlines and indentation.
 fn format_expression_with_boolean_splitting(
     printer: &mut Printer,
     expr: &AstExpr,
     extra_indent: usize,
+    long_runs: LongRuns,
 ) -> Result<(), FormatterError> {
-    use crate::formatter::config::BooleanOperatorPosition;
-
     match expr {
         AstExpr::BinaryOp {
             left,
@@ -8585,157 +8606,34 @@ fn format_expression_with_boolean_splitting(
             right,
             ..
         } => {
-            use crate::ast::BinaryOperator;
-
-            // Special case: NOT operator is represented as BinaryOp with Boolean literal on left
-            let is_not_operator = matches!(operator, BinaryOperator::Not)
-                && matches!(
-                    left.as_ref(),
-                    AstExpr::Literal {
-                        literal: crate::ast::AstLiteral::Boolean { .. },
-                        ..
-                    }
-                );
-
-            if is_not_operator {
-                // Format as unary NOT - only format operator and right operand
-                if let Some(syntax) = printer.get_binary_op(*syntax_id) {
-                    printer.push_token_id(syntax.op_token);
-                } else {
-                    printer.push_keyword("NOT");
-                }
-                printer.push(" ");
-                format_expression_with_boolean_splitting(printer, right, extra_indent)?;
-                return Ok(());
-            }
-
-            if matches!(
-                operator,
-                BinaryOperator::BitwiseNot
-                    | BinaryOperator::Positive
-                    | BinaryOperator::SquareRoot
-                    | BinaryOperator::AbsoluteValue
-                    | BinaryOperator::BinaryCast
-            ) {
-                return format_expression(printer, expr);
-            }
-
-            let is_boolean = matches!(operator, BinaryOperator::And | BinaryOperator::Or);
-
-            if is_boolean {
-                // Recursively format left side (which may also have boolean ops)
-                format_expression_with_boolean_splitting(printer, left, extra_indent)?;
-
-                // Get operator text for case conversion
-                let op_str = match operator {
-                    BinaryOperator::And => "AND",
-                    BinaryOperator::Or => "OR",
-                    _ => unreachable!(),
+            if let Some(prefix) = expr.prefix_operation() {
+                push_prefix_operator(printer, prefix);
+                // What NOT denies is laid out as a condition.
+                return match prefix.operator.takes_conditions() {
+                    true => format_expression_with_boolean_splitting(
+                        printer,
+                        prefix.operand,
+                        extra_indent,
+                        long_runs,
+                    ),
+                    false => format_expression(printer, prefix.operand),
                 };
+            }
 
-                // Determine operator placement
-                match printer.config().boolean_operator_position {
-                    BooleanOperatorPosition::End => {
-                        // Operator at end of line
-                        if printer.config().spaces_around_operators {
-                            printer.push(" ");
-                        }
-
-                        if let Some(syntax) = printer.get_binary_op(*syntax_id) {
-                            printer.push_token_id(syntax.op_token);
-                        } else if printer.config().uppercase_boolean_operators {
-                            printer.push_keyword(op_str);
-                        } else {
-                            printer.push(&op_str.to_lowercase());
-                        }
-
-                        // Newline and indent for right side
-                        // Use newline_if_needed in case a trailing line comment already added one
-                        printer.newline_if_needed();
-                        // Apply extra indentation beyond current level
-                        for _ in 0..extra_indent {
-                            printer.indent_up();
-                        }
-                    }
-                    BooleanOperatorPosition::Start => {
-                        // Newline first, then operator at start
-                        // Use newline_if_needed in case a trailing line comment already added one
-                        printer.newline_if_needed();
-                        // Apply extra indentation beyond current level
-                        for _ in 0..extra_indent {
-                            printer.indent_up();
-                        }
-
-                        if let Some(syntax) = printer.get_binary_op(*syntax_id) {
-                            printer.push_token_id(syntax.op_token);
-                        } else if printer.config().uppercase_boolean_operators {
-                            printer.push_keyword(op_str);
-                        } else {
-                            printer.push(&op_str.to_lowercase());
-                        }
-
-                        if printer.config().spaces_around_operators {
-                            printer.push(" ");
-                        }
-                    }
-                }
-
-                // Recursively format right side
-                format_expression_with_boolean_splitting(printer, right, extra_indent)?;
-
-                // Restore indent level
-                for _ in 0..extra_indent {
-                    printer.indent_down();
-                }
-
-                Ok(())
+            if splits_lines(printer, *operator, *syntax_id) {
+                // The left side may have such operators too.
+                format_expression_with_boolean_splitting(printer, left, extra_indent, long_runs)?;
+                format_split_condition(
+                    printer,
+                    (*operator, *syntax_id),
+                    right,
+                    extra_indent,
+                    long_runs,
+                )
             } else {
                 // Non-boolean operator: format normally (inline)
                 format_expression(printer, left)?;
-
-                if printer.config().spaces_around_operators {
-                    printer.push(" ");
-                }
-
-                // Emit the operator's words with their trivia
-                if let Some(syntax) = printer.get_binary_op(*syntax_id) {
-                    printer.push_span(syntax.span);
-                } else {
-                    // Fallback: reconstruct operator text
-                    let op_str = match operator {
-                        BinaryOperator::Plus => "+",
-                        BinaryOperator::Minus => "-",
-                        BinaryOperator::Multiply => "*",
-                        BinaryOperator::Divide => "/",
-                        BinaryOperator::Modulo => "%",
-                        BinaryOperator::Equal => "=",
-                        BinaryOperator::NotEqual => "!=",
-                        BinaryOperator::LessThan => "<",
-                        BinaryOperator::LessThanOrEqual => "<=",
-                        BinaryOperator::GreaterThan => ">",
-                        BinaryOperator::GreaterThanOrEqual => ">=",
-                        BinaryOperator::Concat => "||",
-                        BinaryOperator::LogicalOr => "||",
-                        BinaryOperator::Like => "LIKE",
-                        BinaryOperator::ILike => "ILIKE",
-                        BinaryOperator::RLike => "RLIKE",
-                        _ => "??", // should not reach here for And/Or/Not
-                    };
-                    let is_keyword = matches!(
-                        operator,
-                        BinaryOperator::Like | BinaryOperator::ILike | BinaryOperator::RLike
-                    );
-                    if is_keyword {
-                        printer.push_keyword(op_str);
-                    } else {
-                        printer.push(op_str);
-                    }
-                }
-
-                if printer.config().spaces_around_operators {
-                    printer.push(" ");
-                }
-
+                format_infix_operator(printer, *operator, *syntax_id);
                 format_expression(printer, right)?;
                 Ok(())
             }
@@ -8758,12 +8656,22 @@ fn format_expression_with_boolean_splitting(
                 ParenthesizedExprStyle::Expanded => {
                     printer.newline();
                     printer.indent_up();
-                    format_expression_with_boolean_splitting(printer, expr, extra_indent)?;
+                    format_expression_with_boolean_splitting(
+                        printer,
+                        expr,
+                        extra_indent,
+                        LongRuns::OneLine,
+                    )?;
                     printer.indent_down();
                     printer.newline();
                 }
                 ParenthesizedExprStyle::Compact => {
-                    format_expression_with_boolean_splitting(printer, expr, extra_indent)?;
+                    format_expression_with_boolean_splitting(
+                        printer,
+                        expr,
+                        extra_indent,
+                        LongRuns::OneLine,
+                    )?;
                 }
             }
 
@@ -8791,6 +8699,57 @@ fn format_expression_with_boolean_splitting(
             }
 
             printer.push_token_id(syntax_row.r_paren);
+            Ok(())
+        }
+
+        AstExpr::LogicalChain {
+            operator,
+            operands,
+            operator_syntax_ids,
+            ..
+        } => {
+            let operator = operator.written_alone();
+            // A symbol (MySQL's `||`) stays in its line, with all before it.
+            let splits: Vec<bool> = operator_syntax_ids
+                .iter()
+                .map(|syntax_id| splits_lines(printer, operator, *syntax_id))
+                .collect();
+            let in_line = match (long_runs, splits.as_slice()) {
+                // One word after a symbol joins two conditions: what the
+                // symbols join, and the last.
+                (LongRuns::OneLine, [before @ .., false, true]) => before.len() + 1,
+                (LongRuns::OneLine, all) => all.len(),
+                (LongRuns::Split, all) => all
+                    .iter()
+                    .rposition(|split| !split)
+                    .map_or(0, |last| last + 1),
+            };
+            let mut operands = operands.iter();
+            if let Some(first) = operands.next() {
+                match in_line {
+                    0 => format_expression_with_boolean_splitting(
+                        printer,
+                        first,
+                        extra_indent,
+                        long_runs,
+                    )?,
+                    1.. => format_expression(printer, first)?,
+                }
+            }
+            for (at, (syntax_id, operand)) in operator_syntax_ids.iter().zip(operands).enumerate() {
+                if at < in_line {
+                    format_infix_operator(printer, operator, *syntax_id);
+                    format_expression(printer, operand)?;
+                } else {
+                    format_split_condition(
+                        printer,
+                        (operator, *syntax_id),
+                        operand,
+                        extra_indent,
+                        long_runs,
+                    )?;
+                }
+            }
             Ok(())
         }
 

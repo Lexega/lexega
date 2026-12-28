@@ -50,36 +50,21 @@ pub fn format_multi_insert(
     // ALL or FIRST keyword
     printer.emit_comments_before(multi_insert.mode_span.start);
     printer.space();
+    // `INSERT ALL INTO … INTO …`, or `INSERT {ALL | FIRST} WHEN … THEN INTO …`
     match multi_insert.mode {
         AstMultiInsertMode::UnconditionalAll => {
             printer.push_keyword("ALL");
+            for into_clause in &multi_insert.into_clauses {
+                format_into_clause(printer, into_clause)?;
+            }
         }
         AstMultiInsertMode::ConditionalFirst => {
             printer.push_keyword("FIRST");
+            format_when_clauses(printer, multi_insert)?;
         }
         AstMultiInsertMode::ConditionalAll => {
             printer.push_keyword("ALL");
-        }
-    }
-
-    // Handle unconditional multi-insert (INSERT ALL INTO ... INTO ...)
-    if matches!(multi_insert.mode, AstMultiInsertMode::UnconditionalAll) {
-        for into_clause in &multi_insert.into_clauses {
-            format_into_clause(printer, into_clause)?;
-        }
-    }
-
-    // Handle conditional multi-insert (INSERT FIRST/ALL WHEN ... THEN INTO ...)
-    for when_clause in &multi_insert.when_clauses {
-        format_when_clause(printer, when_clause)?;
-    }
-
-    // ELSE clause (if present)
-    if !multi_insert.else_into_clauses.is_empty() {
-        printer.newline();
-        printer.push_keyword("ELSE");
-        for into_clause in &multi_insert.else_into_clauses {
-            format_into_clause(printer, into_clause)?;
+            format_when_clauses(printer, multi_insert)?;
         }
     }
 
@@ -92,6 +77,25 @@ pub fn format_multi_insert(
         super::format_select(printer, subquery)?;
     }
 
+    Ok(())
+}
+
+/// The branches of a conditional insert: each `WHEN`, and the `ELSE`.
+fn format_when_clauses(
+    printer: &mut Printer,
+    multi_insert: &AstMultiInsert,
+) -> Result<(), FormatterError> {
+    for when_clause in &multi_insert.when_clauses {
+        format_when_clause(printer, when_clause)?;
+    }
+    // ELSE clause (if present)
+    if !multi_insert.else_into_clauses.is_empty() {
+        printer.newline();
+        printer.push_keyword("ELSE");
+        for into_clause in &multi_insert.else_into_clauses {
+            format_into_clause(printer, into_clause)?;
+        }
+    }
     Ok(())
 }
 
@@ -175,11 +179,10 @@ fn format_when_clause(
     printer.push_keyword("WHEN");
 
     // Condition
-    if let Some(condition_span) = when_clause.condition_span {
-        printer.emit_comments_before(condition_span.start);
-        printer.space();
-        printer.push_span(condition_span);
-    }
+    let condition = when_clause.condition.span();
+    printer.emit_comments_before(condition.start);
+    printer.space();
+    printer.push_span(condition);
 
     // THEN keyword
     printer.emit_comments_before(when_clause.then_span.start);

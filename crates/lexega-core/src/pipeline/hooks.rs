@@ -252,37 +252,20 @@ pub fn placed_at_hook(
     let analyzer::RuleMatch::Analysis(analysis) = &mut finding;
     analysis.statement_line_number = Some(at.line);
     for evidence in &mut analysis.evidence {
-        match evidence {
-            analyzer::RiskEvidence::RuleMatch {
-                line_number,
-                column_number,
-                rendered_line_number,
-                rendered_column_number,
-                template_line_number,
-                is_generated,
-                macro_name,
-                location,
-                position,
-                ..
-            } => {
-                *line_number = Some(at.line);
-                *column_number = Some(at.column);
-                *rendered_line_number = None;
-                *rendered_column_number = None;
-                *template_line_number = Some(at.line);
-                *is_generated = Some(false);
-                *macro_name = None;
-                *location = Some(format!(
-                    "{}:{}:{}",
-                    source_file.unwrap_or_default(),
-                    at.line,
-                    at.column
-                ));
-                *position = Some(at);
-            }
-            analyzer::RiskEvidence::TableReference { .. }
-            | analyzer::RiskEvidence::PredicateInfo { .. } => {}
-        }
+        evidence.line_number = Some(at.line);
+        evidence.column_number = Some(at.column);
+        evidence.rendered_line_number = None;
+        evidence.rendered_column_number = None;
+        evidence.template_line_number = Some(at.line);
+        evidence.is_generated = Some(false);
+        evidence.macro_name = None;
+        evidence.location = Some(format!(
+            "{}:{}:{}",
+            source_file.unwrap_or_default(),
+            at.line,
+            at.column
+        ));
+        evidence.position = Some(at);
     }
     finding
 }

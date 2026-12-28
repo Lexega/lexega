@@ -138,7 +138,7 @@ fn test_create_rule_with_a_list_of_actions() {
 
 #[test]
 fn a_create_rule_reads_its_header_condition_and_commands() {
-    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::{AstQuery, AstStmt};
     use lexega_syntax::dialect::postgres;
     use lexega_syntax::parse_sql_with_dialect;
     let text = |src: &str, span: lexega_syntax::lexer::Span| {
@@ -218,7 +218,7 @@ fn a_create_rule_reads_its_header_condition_and_commands() {
             (matches!(s, AstStmt::Delete(_)), "delete"),
             (matches!(s, AstStmt::Insert(_)), "insert"),
             (matches!(s, AstStmt::Update(_)), "update"),
-            (matches!(s, AstStmt::Select(_)), "select"),
+            (matches!(s, AstStmt::Query(AstQuery::Select(_))), "select"),
             (matches!(s, AstStmt::PgNotify(_)), "notify"),
         ]
         .into_iter()

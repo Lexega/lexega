@@ -1855,43 +1855,239 @@ pub enum AstAlterPasswordPolicyActionKind {
     },
 }
 
+/// What an `ALTER PASSWORD POLICY` action does, by the shape it is written in
+/// ([`AstAlterPasswordPolicyActionKind::change`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstPasswordPolicyChange<'a> {
+    /// `RENAME TO <name>`.
+    Rename {
+        rename_span: Option<Span>,
+        to_span: Option<Span>,
+        new_name_span: Span,
+    },
+    /// `SET <property> = <value>`, a comment included; `SET` is left out of
+    /// each after the first.
+    Set {
+        set_span: Option<Span>,
+        property_span: Option<Span>,
+        eq_span: Option<Span>,
+        value_span: Span,
+    },
+    /// `UNSET <property>`, a comment included.
+    Unset {
+        unset_span: Option<Span>,
+        property_span: Option<Span>,
+    },
+    /// `SET TAG <tag> = '<value>' [, …]`.
+    SetTag {
+        set_span: Option<Span>,
+        tag_span: Option<Span>,
+        assignments_span: Span,
+        tags: &'a [AstTagRef],
+    },
+    /// `UNSET TAG <tag> [, …]`.
+    UnsetTag {
+        unset_span: Option<Span>,
+        tag_span: Option<Span>,
+        tags_span: Span,
+        tags: &'a [AstTagRef],
+    },
+}
+
 impl AstAlterPasswordPolicyActionKind {
+    /// What the action does, and where its words are.
+    pub fn change(&self) -> AstPasswordPolicyChange<'_> {
+        match self {
+            Self::RenameTo {
+                rename_span,
+                to_span,
+                new_name_span,
+            } => AstPasswordPolicyChange::Rename {
+                rename_span: *rename_span,
+                to_span: *to_span,
+                new_name_span: *new_name_span,
+            },
+            Self::SetPasswordMinLength {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            }
+            | Self::SetPasswordMaxLength {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            }
+            | Self::SetPasswordMinUpperCaseChars {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            }
+            | Self::SetPasswordMinLowerCaseChars {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            }
+            | Self::SetPasswordMinNumericChars {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            }
+            | Self::SetPasswordMinSpecialChars {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            }
+            | Self::SetPasswordMinAgeDays {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            }
+            | Self::SetPasswordMaxAgeDays {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            }
+            | Self::SetPasswordMaxRetries {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            }
+            | Self::SetPasswordLockoutTimeMins {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            }
+            | Self::SetPasswordHistory {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            } => AstPasswordPolicyChange::Set {
+                set_span: *set_span,
+                property_span: Some(*property_span),
+                eq_span: *eq_span,
+                value_span: *value_span,
+            },
+            Self::SetComment {
+                set_span,
+                comment_span,
+                eq_span,
+                comment_value_span,
+            } => AstPasswordPolicyChange::Set {
+                set_span: *set_span,
+                property_span: *comment_span,
+                eq_span: *eq_span,
+                value_span: *comment_value_span,
+            },
+            Self::UnsetPasswordMinLength {
+                unset_span,
+                property_span,
+            }
+            | Self::UnsetPasswordMaxLength {
+                unset_span,
+                property_span,
+            }
+            | Self::UnsetPasswordMinUpperCaseChars {
+                unset_span,
+                property_span,
+            }
+            | Self::UnsetPasswordMinLowerCaseChars {
+                unset_span,
+                property_span,
+            }
+            | Self::UnsetPasswordMinNumericChars {
+                unset_span,
+                property_span,
+            }
+            | Self::UnsetPasswordMinSpecialChars {
+                unset_span,
+                property_span,
+            }
+            | Self::UnsetPasswordMinAgeDays {
+                unset_span,
+                property_span,
+            }
+            | Self::UnsetPasswordMaxAgeDays {
+                unset_span,
+                property_span,
+            }
+            | Self::UnsetPasswordMaxRetries {
+                unset_span,
+                property_span,
+            }
+            | Self::UnsetPasswordLockoutTimeMins {
+                unset_span,
+                property_span,
+            }
+            | Self::UnsetPasswordHistory {
+                unset_span,
+                property_span,
+            } => AstPasswordPolicyChange::Unset {
+                unset_span: *unset_span,
+                property_span: Some(*property_span),
+            },
+            Self::UnsetComment {
+                unset_span,
+                comment_span,
+            } => AstPasswordPolicyChange::Unset {
+                unset_span: *unset_span,
+                property_span: *comment_span,
+            },
+            Self::SetTag {
+                set_span,
+                tag_span,
+                assignments_span,
+                tags,
+            } => AstPasswordPolicyChange::SetTag {
+                set_span: *set_span,
+                tag_span: *tag_span,
+                assignments_span: *assignments_span,
+                tags,
+            },
+            Self::UnsetTag {
+                unset_span,
+                tag_span,
+                tags_span,
+                tags,
+            } => AstPasswordPolicyChange::UnsetTag {
+                unset_span: *unset_span,
+                tag_span: *tag_span,
+                tags_span: *tags_span,
+                tags,
+            },
+        }
+    }
+
     /// Returns true if this action is a SET property (not TAG).
     pub fn is_set_property(&self) -> bool {
-        matches!(
-            self,
-            Self::SetPasswordMinLength { .. }
-                | Self::SetPasswordMaxLength { .. }
-                | Self::SetPasswordMinUpperCaseChars { .. }
-                | Self::SetPasswordMinLowerCaseChars { .. }
-                | Self::SetPasswordMinNumericChars { .. }
-                | Self::SetPasswordMinSpecialChars { .. }
-                | Self::SetPasswordMinAgeDays { .. }
-                | Self::SetPasswordMaxAgeDays { .. }
-                | Self::SetPasswordMaxRetries { .. }
-                | Self::SetPasswordLockoutTimeMins { .. }
-                | Self::SetPasswordHistory { .. }
-                | Self::SetComment { .. }
-        )
+        match self.change() {
+            AstPasswordPolicyChange::Set { .. } => true,
+            AstPasswordPolicyChange::Rename { .. }
+            | AstPasswordPolicyChange::Unset { .. }
+            | AstPasswordPolicyChange::SetTag { .. }
+            | AstPasswordPolicyChange::UnsetTag { .. } => false,
+        }
     }
 
     /// Returns true if this action is an UNSET property (not TAG).
     pub fn is_unset_property(&self) -> bool {
-        matches!(
-            self,
-            Self::UnsetPasswordMinLength { .. }
-                | Self::UnsetPasswordMaxLength { .. }
-                | Self::UnsetPasswordMinUpperCaseChars { .. }
-                | Self::UnsetPasswordMinLowerCaseChars { .. }
-                | Self::UnsetPasswordMinNumericChars { .. }
-                | Self::UnsetPasswordMinSpecialChars { .. }
-                | Self::UnsetPasswordMinAgeDays { .. }
-                | Self::UnsetPasswordMaxAgeDays { .. }
-                | Self::UnsetPasswordMaxRetries { .. }
-                | Self::UnsetPasswordLockoutTimeMins { .. }
-                | Self::UnsetPasswordHistory { .. }
-                | Self::UnsetComment { .. }
-        )
+        match self.change() {
+            AstPasswordPolicyChange::Unset { .. } => true,
+            AstPasswordPolicyChange::Rename { .. }
+            | AstPasswordPolicyChange::Set { .. }
+            | AstPasswordPolicyChange::SetTag { .. }
+            | AstPasswordPolicyChange::UnsetTag { .. } => false,
+        }
     }
 }
 

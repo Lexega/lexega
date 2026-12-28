@@ -14,7 +14,7 @@ fn as_select_item(item: &ast::ProjectionItem) -> &ast::AstSelectItem {
 /// Helper function to parse and extract SELECT statement
 fn parse_select(sql: &str) -> ast::AstSelect {
     match parse_stmt_from_str(sql) {
-        Some(ast::AstStmt::Select(select)) => select.as_ref().clone(),
+        Some(ast::AstStmt::Query(ast::AstQuery::Select(select))) => select.as_ref().clone(),
         _ => panic!("Failed to parse as SELECT: {}", sql),
     }
 }

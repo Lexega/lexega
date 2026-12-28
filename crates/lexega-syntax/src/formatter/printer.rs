@@ -1442,7 +1442,8 @@ impl<'a> Printer<'a> {
     ///
     /// # Arguments
     /// * `target` - The source position to emit trivia up to
-    /// * `include_owner_trailing` - If true, also emit trailing trivia of the token that contains `target`
+    /// * `include_owner_trailing` - If true, also emit trailing trivia of the token that contains
+    ///   `target` or ends at it; one that starts at it is the next, still to be printed
     pub fn emit_trivia_until(&mut self, target: u32, include_owner_trailing: bool) {
         // CRITICAL: Early return if target is at or before current position and not including owner trailing
         if target <= self.source_position && !include_owner_trailing {
@@ -1465,7 +1466,7 @@ impl<'a> Printer<'a> {
 
         while idx < tokens.len() {
             let token = &tokens[idx];
-            let token_contains_target = token.span.start <= target && target <= token.span.end;
+            let token_contains_target = token.span.start < target && target <= token.span.end;
 
             if token.span.end <= self.source_position
                 && !(include_owner_trailing && token_contains_target)
@@ -2292,6 +2293,15 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// ` OR REPLACE`, ` OR ALTER` or ` OR REFRESH` after a `CREATE` that has
+    /// the clause, whatever its word.
+    pub fn push_or_clause(&mut self, clause: Option<crate::ast::AstOrClause>) {
+        if let Some(clause) = clause {
+            self.space();
+            self.push_keywords_span(clause.span);
+        }
+    }
+
     /// Push a run of words from source, token by token: a keyword the
     /// dialect never takes as an unquoted name with keyword casing, every
     /// other token (a name, a keyword that may be one, a string) as written,
@@ -2830,6 +2840,22 @@ impl<'a> Printer<'a> {
         if !ends_space && !ends_newline {
             self.push(" ");
         }
+    }
+
+    /// Whether the last thing written is a `;`.
+    pub(crate) fn ends_with_semicolon(&self) -> bool {
+        self.output.ends_with(';')
+    }
+
+    /// Whether a `?` is written against the operator at `start` where the two
+    /// may be one operator of PostgreSQL (`?- lseg`) as well as a placeholder
+    /// and an operator.
+    pub(crate) fn joins_a_question_mark(&self, start: u32) -> bool {
+        self.dialect().supports_postgres_operator_symbols()
+            && self
+                .source
+                .get(..start as usize)
+                .is_some_and(|before| before.ends_with('?'))
     }
 
     /// Increase indentation level

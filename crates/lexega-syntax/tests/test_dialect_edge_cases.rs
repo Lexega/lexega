@@ -1075,9 +1075,9 @@ fn mysql_unlock_tables_is_its_own_statement() {
 /// The aliases a dialect reads on the select items of `sql`'s only
 /// statement, as written; `None` where it is not one `SELECT`.
 fn select_aliases(sql: &str, dialect: &dyn Dialect) -> Option<Vec<Option<String>>> {
-    use lexega_syntax::ast::{AstProjectionKind, AstStmt, ProjectionItemKind};
+    use lexega_syntax::ast::{AstProjectionKind, AstQuery, AstStmt, ProjectionItemKind};
     let script = lexega_syntax::parse_sql_with_dialect(sql, dialect).ok()?;
-    let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+    let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
         return None;
     };
     let AstProjectionKind::Columns(items) = &select.projection.kind else {

@@ -10,7 +10,6 @@ use crate::ast::{
     FromItemKind, ProjectionItem,
 };
 use crate::context::node_metadata::IdentKey;
-use crate::dialect::SelectListGenerators;
 use crate::ir::column::{ColumnId, ColumnName};
 use crate::ir::ddl_plan::CreateDisposition;
 use crate::ir::plan::{
@@ -358,12 +357,7 @@ impl<'src> LowerCtx<'src> {
                     std::borrow::Cow::Owned((*making).clone()),
                 )
             });
-            let temp = matches!(
-                nt.temp_kind,
-                crate::ast::AstSelectIntoTempKind::LocalTemp
-                    | crate::ast::AstSelectIntoTempKind::GlobalTemp
-                    | crate::ast::AstSelectIntoTempKind::Temp
-            );
+            let temp = nt.temp_kind.is_temporary();
             let target = self.lower_made_name(&nt.name, temp, sel.span);
             if let Some(around) = around {
                 self.session = around;
@@ -557,12 +551,12 @@ impl<'src> LowerCtx<'src> {
                 let span = merge_spans(plan.span(), right.span());
                 let clause_span = right.span();
                 // `, LATERAL ( … )` / `, LATERAL f( … )` reads the items
-                // before it: no cartesian product.
-                let lateral = matches!(
-                    &right,
-                    RelPlan::DerivedTable { lateral: true, .. }
-                        | RelPlan::TableFunction { lateral: true, .. }
-                );
+                // before it, whatever is written after it: no cartesian
+                // product.
+                let lateral = match &item.kind {
+                    FromItemKind::TableRef(written) => written.lateral_keyword_span.is_some(),
+                    FromItemKind::JinjaBlock(_) | FromItemKind::JinjaTableName(_) => false,
+                };
                 plan = RelPlan::Join {
                     left: Box::new(plan),
                     right: Box::new(right),
@@ -1078,10 +1072,9 @@ impl<'src> LowerCtx<'src> {
         // the items read; where the dialect runs them in lockstep, those
         // of one level run in lockstep, and each level runs once per row
         // of the one below it.
-        let lockstep = matches!(
-            crate::ir::normalize::dialect_in_force().select_list_generators(),
-            SelectListGenerators::RowsFrom
-        );
+        let lockstep = crate::ir::normalize::dialect_in_force()
+            .select_list_generators()
+            .in_lockstep();
         let sources: Vec<(RelPlan, Span)> = match lockstep {
             true => {
                 let mut levels: BTreeMap<usize, Vec<SelectGenerator>> = BTreeMap::new();
@@ -1341,7 +1334,7 @@ impl<'src> LowerCtx<'src> {
         // what they stand for once renamed.
         let stay: HashSet<ColumnId> = reads
             .iter()
-            .filter(|(_, read)| !matches!(read, WhereRead::WrittenOut))
+            .filter(|(_, read)| read.is_a_column())
             .map(|(output, _)| *output)
             .collect();
         let aliased = AliasedItems::OnInput {
@@ -1357,10 +1350,7 @@ impl<'src> LowerCtx<'src> {
         reads_of(&below, &stay, &mut read);
         let mut pending: Vec<usize> = read
             .iter()
-            .filter_map(|output| match reads.get(output) {
-                Some(WhereRead::Defined(position)) => Some(*position),
-                Some(WhereRead::Column(_) | WhereRead::WrittenOut) | None => None,
-            })
+            .filter_map(|output| reads.get(output)?.defined())
             .collect();
         let mut defined = BTreeSet::new();
         while let Some(position) = pending.pop() {
@@ -1372,10 +1362,11 @@ impl<'src> LowerCtx<'src> {
             };
             let mut inner = HashSet::new();
             reads_of(expr, &stay, &mut inner);
-            pending.extend(inner.iter().filter_map(|output| match reads.get(output) {
-                Some(WhereRead::Defined(position)) => Some(*position),
-                Some(WhereRead::Column(_) | WhereRead::WrittenOut) | None => None,
-            }));
+            pending.extend(
+                inner
+                    .iter()
+                    .filter_map(|output| reads.get(output)?.defined()),
+            );
         }
         let mut columns: HashMap<usize, ColumnId> = HashMap::new();
         for &position in &defined {
@@ -1396,7 +1387,11 @@ impl<'src> LowerCtx<'src> {
         let mut definitions = WhereDefinitions {
             columns: renames
                 .iter()
-                .filter(|(output, _)| matches!(reads.get(output), Some(WhereRead::Defined(_))))
+                .filter(|(output, _)| {
+                    reads
+                        .get(output)
+                        .is_some_and(|read| read.defined().is_some())
+                })
                 .map(|(output, column)| (*output, *column))
                 .collect(),
             ..WhereDefinitions::default()

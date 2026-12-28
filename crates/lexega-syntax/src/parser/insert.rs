@@ -1669,12 +1669,12 @@ impl<'a> Parser<'a> {
         // Column list and VALUES counts tracked but not validated
         // Snowflake runtime will validate column count matching
 
-        // MySQL 8.0.19 row alias: VALUES (...) AS alias [(col, ...)].
-        // Only valid after a VALUES body; rewinds if AS is not followed by
-        // an identifier.
+        // MySQL 8.0.19 row alias: VALUES (...) AS alias [(col, ...)], and
+        // SET a = 1 AS alias; rewinds if AS is not followed by an
+        // identifier.
         let mut row_alias_span: Option<Span> = None;
         let mut row_alias: Option<crate::ast::AstInsertRowAlias> = None;
-        if matches!(body.source_kind, AstInsertSourceKind::Values) {
+        if body.source_kind.takes_row_alias() {
             if let Some(tok) = self.peek() {
                 if matches!(tok.kind, TokenKind::Keyword(Keyword::As)) {
                     let saved_idx = self.idx;
@@ -2142,28 +2142,9 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["WHEN".to_string()])?;
         let when_span = when_tok.span;
 
-        // Parse condition until THEN
-        let cond_start_idx = self.idx;
-        while let Some(t) = self.peek() {
-            if t.lexeme(self.source).eq_ignore_ascii_case("THEN") {
-                break;
-            }
-            let _ = self.advance();
-        }
-        let cond_end_idx = self.idx;
-        let mut condition_span: Option<Span> = None;
-        if cond_end_idx > cond_start_idx {
-            let first = &self.tokens[cond_start_idx];
-            let last = &self.tokens[cond_end_idx - 1];
-            condition_span = Some(Span {
-                start: first.span.start,
-                end: last.span.end,
-            });
-        }
-
-        let then_tok = self
-            .advance()
-            .ok_or_eof(self.current_span(), vec!["THEN".to_string()])?;
+        // Nothing after an expression binds a THEN: it ends the condition.
+        let condition = Box::new(self.parse_expr()?);
+        let then_tok = crate::parser::grant::expect_keyword(self, Keyword::Then, "THEN")?;
         let then_span = then_tok.span;
         let mut span_end = then_span.end;
 
@@ -2182,7 +2163,7 @@ impl<'a> Parser<'a> {
             AstMultiInsertWhenClause {
                 node_id: self.id_gen.next(),
                 when_span,
-                condition_span,
+                condition,
                 then_span,
                 into_clauses: w_into,
             },
@@ -2261,41 +2242,39 @@ impl<'a> Parser<'a> {
         let mut when_clauses = Vec::new();
         let mut else_into_clauses = Vec::new();
 
-        // Parse INTO/WHEN/ELSE blocks until we hit the subquery (SELECT)
-        while let Some(tok) = self.peek() {
-            match &tok.kind {
-                TokenKind::Keyword(Keyword::Into) => {
-                    let into = self.parse_multi_insert_into_clause()?;
-                    span.end = multi_insert_into_end(&into);
-                    into_clauses.push(into);
-                }
-                TokenKind::Keyword(Keyword::When) => {
-                    let (when_clause, end) = self.parse_multi_insert_when_clause()?;
-                    span.end = end;
-                    when_clauses.push(when_clause);
-                }
-                TokenKind::Keyword(Keyword::Else) => {
-                    let (else_clauses, end) = self.parse_multi_insert_else_clauses()?;
-                    span.end = end;
-                    else_into_clauses = else_clauses;
-                }
-                TokenKind::Keyword(Keyword::Select) => break,
-                _ => {
-                    let _ = self.advance();
-                }
+        // The INTO, WHEN and ELSE clauses, up to the query that gives the rows.
+        loop {
+            if self.at_keyword(Keyword::Into) {
+                let into = self.parse_multi_insert_into_clause()?;
+                span.end = multi_insert_into_end(&into);
+                into_clauses.push(into);
+            } else if self.at_keyword(Keyword::When) {
+                let (when_clause, end) = self.parse_multi_insert_when_clause()?;
+                span.end = end;
+                when_clauses.push(when_clause);
+            } else if self.at_keyword(Keyword::Else) {
+                let (else_clauses, end) = self.parse_multi_insert_else_clauses()?;
+                span.end = end;
+                else_into_clauses = else_clauses;
+            } else {
+                break;
             }
         }
 
-        // Parse trailing subquery (SELECT statement)
-        let mut subquery: Option<Box<crate::ast::AstStmt>> = None;
-        if let Some(tok) = self.peek() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Select)) {
-                if let Ok(select) = self.try_parse_set_or_select_stmt() {
-                    span.end = select.span().end;
-                    subquery = Some(Box::new(select));
-                }
+        let ended = self.peek().is_none_or(|tok| {
+            matches!(
+                tok.kind,
+                TokenKind::Eof | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
+            )
+        });
+        let subquery = match ended {
+            true => None,
+            false => {
+                let query = super::set_operations::read_query(self)?;
+                span.end = query.span().end;
+                Some(Box::new(AstStmt::Query(query)))
             }
-        }
+        };
 
         let stmt = AstMultiInsert {
             node_id: self.id_gen.next(),
@@ -2332,7 +2311,8 @@ impl<'a> Parser<'a> {
         let mut target_table: Option<AstObjectRef> = None;
         let mut columns_span: Option<Span> = None;
 
-        // Capture target table until we see '(', VALUES, WHEN/ELSE, or SELECT.
+        // The target, up to its column list, its VALUES, the next clause or
+        // the query.
         let start_idx = self.idx;
         while let Some(t) = self.peek() {
             match &t.kind {
@@ -2341,6 +2321,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::Keyword(Keyword::When)
                 | TokenKind::Keyword(Keyword::Else)
                 | TokenKind::Keyword(Keyword::Select)
+                | TokenKind::Keyword(Keyword::With)
                 | TokenKind::Keyword(Keyword::Into)
                 | TokenKind::Eof
                 | TokenKind::Punctuation(crate::lexer::Punctuation::Semi) => break,
@@ -2356,13 +2337,22 @@ impl<'a> Parser<'a> {
             target_table = Some(target);
         }
 
-        // Optional column list starting with '('.
+        // Its column list; the `(` of a query in parentheses starts none.
+        let query_next = self.peek_ahead(1).is_some_and(|next| {
+            matches!(
+                next.kind,
+                TokenKind::Keyword(Keyword::Select | Keyword::With)
+                    | TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+            )
+        });
         let mut columns: Vec<AstExpr> = Vec::new();
         if let Some(tok) = self.peek() {
-            if matches!(
-                tok.kind,
-                TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-            ) {
+            if !query_next
+                && matches!(
+                    tok.kind,
+                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+                )
+            {
                 let open = self.idx;
                 let start = tok.span.start;
                 let mut depth: usize = 0;
@@ -2426,27 +2416,29 @@ impl<'a> Parser<'a> {
     }
 
     /// The entries of the column list whose `(` is the token at `open` and
-    /// whose `)` is the token at `close`, each read as a MERGE insert's
-    /// column is. Empty where an entry is not one expression. The parser is
-    /// left where it was.
+    /// whose `)` is the token at `close`, each read as an assignment's target
+    /// is: a name, or an element or a field of one (`b[1]`, `c.f`). Empty
+    /// where an entry is not one expression. The parser is left where it was.
     pub(crate) fn insert_column_entries(&mut self, open: usize, close: usize) -> Vec<AstExpr> {
         let resume = self.idx;
         self.idx = open + 1;
         let mut entries = Vec::new();
         let mut complete = self.idx == close;
         while !complete {
-            let Ok(entry) = self.parse_primary_expr_in_mode() else {
+            let (from, errors) = (self.idx, self.recovery_errors.len());
+            let name = self.parse_primary_expr_in_mode().ok();
+            let name = name.filter(|_| self.idx == close || self.is_comma_at(self.idx));
+            let entry = name.or_else(|| {
+                self.idx = from;
+                self.recovery_errors.truncate(errors);
+                self.parse_add_expr_in_mode().ok()
+            });
+            let Some(entry) = entry else {
                 break;
             };
             entries.push(entry);
             complete = self.idx == close;
-            let separated = self.idx < close
-                && self.peek().is_some_and(|t| {
-                    matches!(
-                        t.kind,
-                        TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                    )
-                });
+            let separated = self.idx < close && self.is_comma_at(self.idx);
             if !complete && !separated {
                 break;
             }

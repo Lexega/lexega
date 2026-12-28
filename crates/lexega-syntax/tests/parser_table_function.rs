@@ -3,7 +3,8 @@
 
 /// Tests for TABLE() function syntax
 use lexega_syntax::ast::{
-    AstStmt, AstTableFunctionTail, AstTableHintKind, AstTableRef, AstTableSource, FromItemKind,
+    AstQuery, AstStmt, AstTableFunctionTail, AstTableHintKind, AstTableRef, AstTableSource,
+    FromItemKind,
 };
 use lexega_syntax::lexer::Span;
 use lexega_syntax::{parse_sql_with_dialect, parse_stmt_from_str};
@@ -54,7 +55,7 @@ fn tail_of(table: &AstTableRef) -> Option<&AstTableFunctionTail> {
 fn first_table(sql: &str, dialect: &dyn lexega_syntax::dialect::Dialect) -> AstTableRef {
     let script = parse_sql_with_dialect(sql, dialect).expect("parses");
     assert_eq!(script.stmts.len(), 1, "{sql}: {:?}", script.stmts);
-    let AstStmt::Select(select) = &script.stmts[0] else {
+    let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
         panic!("not a SELECT: {sql}");
     };
     let FromItemKind::TableRef(table) = &select.from[0].kind else {
@@ -380,7 +381,7 @@ fn a_table_function_named_in_from_is_read_as_its_call() {
         ),
     ] {
         let script = parse_sql_with_dialect(sql, &*postgres).expect("parses");
-        let AstStmt::Select(select) = &script.stmts[0] else {
+        let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
             panic!("not a SELECT: {sql}");
         };
         let FromItemKind::TableRef(table) = &select.from[0].kind else {
@@ -417,7 +418,7 @@ fn a_table_function_named_in_from_is_read_as_its_call() {
     // Only a table function's call takes an argument in another grammar.
     assert!(
         parse_sql_with_dialect("SELECT f(MODEL d.m)", &*bigquery).map_or(true, |s| {
-            !matches!(s.stmts.first(), Some(AstStmt::Select(_)))
+            !matches!(s.stmts.first(), Some(AstStmt::Query(AstQuery::Select(_))))
         })
     );
 }
@@ -427,7 +428,7 @@ fn a_table_function_named_in_from_is_read_as_its_call() {
 fn first_call(sql: &str, dialect: &dyn lexega_syntax::dialect::Dialect) -> AstTableRef {
     let script = parse_sql_with_dialect(sql, dialect).expect("parses");
     assert_eq!(script.stmts.len(), 1, "{sql}: {:?}", script.stmts);
-    let AstStmt::Select(select) = &script.stmts[0] else {
+    let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
         panic!("not a SELECT: {sql}");
     };
     select
@@ -669,7 +670,7 @@ fn rows_from_reads_each_function_and_is_written_as_it_was() {
     let src = "SELECT * FROM u, LATERAL ROWS FROM (json_to_record(u.j) AS (a int, b text), \
                generate_series(1, 3)) WITH ORDINALITY AS t (a, b, n, o)";
     let script = parse_sql_with_dialect(src, postgres.as_ref()).expect("parses");
-    let Some(AstStmt::Select(select)) = script.stmts.first() else {
+    let Some(AstStmt::Query(AstQuery::Select(select))) = script.stmts.first() else {
         panic!("a select: {:?}", script.stmts);
     };
     let FromItemKind::TableRef(table) = &select.from[1].kind else {

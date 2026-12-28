@@ -19,6 +19,213 @@ pub enum AstSetOpKind {
     Minus,
 }
 
+/// A query: what gives rows, wherever one may stand.
+#[derive(Debug, Clone)]
+pub enum AstQuery {
+    /// `SELECT …`, and `TABLE t`, read as `SELECT * FROM t`.
+    Select(Box<AstSelect>),
+    /// Queries joined by `UNION`, `INTERSECT`, `EXCEPT` or `MINUS`.
+    Set(AstSetSelect),
+    /// `VALUES (…), (…)` written as a query.
+    Values(Box<AstValuesQuery>),
+    /// Databricks / BigQuery pipe query: `FROM t |> WHERE … |> SELECT …`.
+    Pipe(Box<AstPipeQuery>),
+}
+
+/// Where a query keeps the parentheses it is written in
+/// ([`AstQuery::parens_mut`]).
+pub(crate) struct QueryParens<'a> {
+    pub(crate) syntax_id: &'a mut Option<crate::syntax::SyntaxSubqueryId>,
+    /// From the `(` through the `)`.
+    pub(crate) span: &'a mut Option<Span>,
+    /// The clauses written after the `)`.
+    pub(crate) tail: &'a mut Option<Box<AstQueryTail>>,
+}
+
+/// A list a query's rows may be given from ([`AstQuery::row_lists`]).
+#[derive(Debug, Clone, Copy)]
+pub enum AstRowList<'a> {
+    /// The select list of a `SELECT`.
+    Select(&'a AstSelect),
+    /// A row of a `VALUES`.
+    Values(&'a [AstExpr]),
+    /// Columns no list writes by place: those the operators of a pipe query
+    /// leave, and those of a set operation that pairs its queries by name.
+    NotByPlace,
+}
+
+impl<'a> AstRowList<'a> {
+    /// The value written at each place of the row; `None` where a `*` or a
+    /// template's block leaves the places not known.
+    pub fn values(&self) -> Option<Vec<&'a AstExpr>> {
+        let select = match self {
+            Self::Select(select) => select,
+            Self::Values(row) => return Some(row.iter().collect()),
+            Self::NotByPlace => return None,
+        };
+        let AstProjectionKind::Columns(items) = &select.projection.kind else {
+            return None;
+        };
+        items
+            .iter()
+            .map(|item| match &item.kind {
+                ProjectionItemKind::SelectItem(item) => match item.expr.as_star() {
+                    Some(_) => None,
+                    None => Some(&item.expr),
+                },
+                ProjectionItemKind::JinjaBlock(_) => None,
+            })
+            .collect()
+    }
+}
+
+impl AstQuery {
+    pub fn node_id(&self) -> crate::ast::NodeId {
+        match self {
+            Self::Select(s) => s.node_id,
+            Self::Set(s) => s.node_id,
+            Self::Values(v) => v.node_id,
+            Self::Pipe(p) => p.node_id,
+        }
+    }
+
+    /// The whole query: with the parentheses it is written in (and a `WITH`
+    /// before them), and with a tail after its `)` through that tail.
+    pub fn span(&self) -> Span {
+        let whole = |span: Span, tail: &Option<Box<AstQueryTail>>, parens: Option<Span>| {
+            with_parens(tail.as_ref().map_or(span, |tail| tail.query_span), parens)
+        };
+        match self {
+            Self::Select(s) => whole(s.span, &s.outer_tail, s.paren_span),
+            Self::Set(s) => whole(s.unparenthesised_span(), &s.outer_tail, s.paren_span),
+            Self::Values(v) => whole(v.span, &v.outer_tail, v.paren_span),
+            Self::Pipe(p) => whole(p.span, &p.outer_tail, p.paren_span),
+        }
+    }
+
+    /// The `WITH` the query starts with, before any parentheses or inside
+    /// them.
+    pub fn with_clause(&self) -> Option<&AstWithClause> {
+        match self {
+            Self::Select(s) => s.with_clause.as_deref(),
+            Self::Set(s) => s.with_clause.as_deref(),
+            Self::Values(v) => v.with_clause.as_deref(),
+            Self::Pipe(p) => p.with_clause.as_deref(),
+        }
+    }
+
+    /// The `INTO` written in the query, which takes the rows of all of it:
+    /// a set operation writes it in one of its queries, T-SQL and PL/pgSQL
+    /// in the first (`SELECT a INTO v FROM t UNION SELECT b FROM u`), MySQL
+    /// in the last.
+    pub fn into_target(&self) -> Option<&AstSelectIntoTarget> {
+        match self {
+            Self::Select(select) => select.into_target.as_deref(),
+            Self::Set(set) => set.queries().find_map(Self::into_target),
+            // No form of either writes an `INTO`.
+            Self::Values(_) | Self::Pipe(_) => None,
+        }
+    }
+
+    /// The lists written in the query that its rows may be given from, in the
+    /// order written.
+    pub fn row_lists(&self) -> Vec<AstRowList<'_>> {
+        let mut lists = Vec::new();
+        let mut pending = vec![self];
+        while let Some(query) = pending.pop() {
+            match query {
+                Self::Select(select) => lists.push(AstRowList::Select(select)),
+                Self::Set(set) if set.rest.iter().any(|branch| branch.pairing.is_some()) => {
+                    lists.push(AstRowList::NotByPlace);
+                }
+                Self::Set(set) => {
+                    let sources: Vec<&AstQuery> = set.row_sources().collect();
+                    pending.extend(sources.into_iter().rev());
+                }
+                Self::Values(query) => {
+                    let rows = query.values.rows.iter();
+                    lists.extend(rows.map(|row| AstRowList::Values(row)));
+                }
+                Self::Pipe(_) => lists.push(AstRowList::NotByPlace),
+            }
+        }
+        lists
+    }
+
+    /// Whether a list its rows are given from reads a source; `SELECT 1` and
+    /// `VALUES (1)` read none.
+    pub fn reads_a_source(&self) -> bool {
+        self.row_lists().iter().any(|list| match list {
+            AstRowList::Select(select) => !select.from.is_empty(),
+            AstRowList::Values(_) => false,
+            AstRowList::NotByPlace => true,
+        })
+    }
+
+    /// The `SELECT` that names the query's columns: a set operation's first.
+    /// `None` where no `SELECT` leads the query.
+    pub fn leading_select(&self) -> Option<&AstSelect> {
+        match self {
+            Self::Select(select) => Some(select),
+            Self::Set(set) => set.first.leading_select(),
+            Self::Values(_) | Self::Pipe(_) => None,
+        }
+    }
+
+    /// The parentheses the query is written in, and what is written after
+    /// them.
+    pub(crate) fn parens_mut(&mut self) -> QueryParens<'_> {
+        match self {
+            Self::Select(s) => QueryParens {
+                syntax_id: &mut s.paren_syntax_id,
+                span: &mut s.paren_span,
+                tail: &mut s.outer_tail,
+            },
+            Self::Set(s) => QueryParens {
+                syntax_id: &mut s.paren_syntax_id,
+                span: &mut s.paren_span,
+                tail: &mut s.outer_tail,
+            },
+            Self::Values(v) => QueryParens {
+                syntax_id: &mut v.paren_syntax_id,
+                span: &mut v.paren_span,
+                tail: &mut v.outer_tail,
+            },
+            Self::Pipe(p) => QueryParens {
+                syntax_id: &mut p.paren_syntax_id,
+                span: &mut p.paren_span,
+                tail: &mut p.outer_tail,
+            },
+        }
+    }
+
+    /// The query with `with` written before it, and from there on its span.
+    /// `with` back where the query has a `WITH` of its own, which the
+    /// parentheses it is written in keep apart (`WITH a AS (…) (WITH b AS
+    /// (…) SELECT …)`).
+    pub(crate) fn led_by(mut self, with: AstWithClause) -> Result<Self, AstWithClause> {
+        let start = with.span.start;
+        // A set operation's span starts at its `WITH` by itself.
+        let (slot, span) = match &mut self {
+            Self::Select(s) => (&mut s.with_clause, Some(&mut s.span)),
+            Self::Set(s) => (&mut s.with_clause, None),
+            Self::Values(v) => (&mut v.with_clause, Some(&mut v.span)),
+            Self::Pipe(p) => (&mut p.with_clause, Some(&mut p.span)),
+        };
+        if slot.is_some() {
+            return Err(with);
+        }
+        *slot = Some(Box::new(with));
+        if let Some(span) = span {
+            span.start = start;
+        }
+        if let Some(tail) = self.parens_mut().tail {
+            tail.query_span.start = start;
+        }
+        Ok(self)
+    }
+}
+
 /// Queries joined by set operators, applied left to right: `a UNION b EXCEPT
 /// c` is `first` `a` with `rest` `UNION b`, `EXCEPT c`. `INTERSECT` binds
 /// tighter than the others: `a UNION b INTERSECT c` is `a` with `UNION (b
@@ -28,13 +235,14 @@ pub enum AstSetOpKind {
 pub struct AstSetSelect {
     /// The last operator's node ([`AstSetBranch::node_id`]).
     pub node_id: crate::ast::NodeId,
+    /// The `WITH` written before the first query, outside any parentheses
+    /// around that query: every query reads the tables it names.
+    pub with_clause: Option<Box<AstWithClause>>,
     /// The first query.
-    pub first: Box<AstStmt>,
+    pub first: Box<AstQuery>,
     /// Each query after it, with the operator written before it; never
     /// empty.
     pub rest: Vec<AstSetBranch>,
-    /// Optional semicolon token ID when set select appears in scripting/Jinja context
-    pub semicolon_token: Option<crate::cst::TokenId>,
     /// Optional syntax ID for parentheses when this SetSelect is parenthesized.
     /// Example: ((SELECT ...) UNION (SELECT ...)) - the outer parens wrap the SetSelect.
     pub paren_syntax_id: Option<crate::syntax::SyntaxSubqueryId>,
@@ -76,7 +284,7 @@ pub struct AstSetBranch {
     /// This field is the semantic representation. The CST token ownership
     /// lives in the SyntaxSetOperator node referenced by `set_op_syntax_id`.
     pub modifier: AstSetModifier,
-    pub query: AstStmt,
+    pub query: AstQuery,
     /// How the branches' columns are paired by name, where they are not
     /// paired by position: `BY NAME`, `CORRESPONDING [BY (…)]`.
     pub pairing: Option<Box<AstSetPairing>>,
@@ -87,14 +295,14 @@ pub struct AstSetBranch {
 
 impl AstSetSelect {
     /// `rest` applied to `first`, with no clause after them.
-    pub fn new(first: AstStmt, rest: Vec<AstSetBranch>) -> Self {
+    pub fn new(first: AstQuery, rest: Vec<AstSetBranch>) -> Self {
         Self {
             node_id: rest
                 .last()
                 .map_or_else(|| first.node_id(), |last| last.node_id),
+            with_clause: None,
             first: Box::new(first),
             rest,
-            semicolon_token: None,
             paren_syntax_id: None,
             paren_span: None,
             order_by: None,
@@ -111,16 +319,55 @@ impl AstSetSelect {
     }
 
     /// Every query, in the order written.
-    pub fn queries(&self) -> impl Iterator<Item = &AstStmt> {
+    pub fn queries(&self) -> impl Iterator<Item = &AstQuery> {
         let rest = self.rest.iter().map(|branch| &branch.query);
         std::iter::once(self.first.as_ref()).chain(rest)
     }
 
+    /// The queries the rows are given from, in the order written: `EXCEPT`
+    /// and `INTERSECT` leave rows of what is written before them, and give
+    /// none of the query after them.
+    pub fn row_sources(&self) -> impl Iterator<Item = &AstQuery> {
+        let added = self.rest.iter().filter_map(|branch| match branch.op {
+            AstSetOpKind::Union => Some(&branch.query),
+            AstSetOpKind::Intersect | AstSetOpKind::Except | AstSetOpKind::Minus => None,
+        });
+        std::iter::once(self.first.as_ref()).chain(added)
+    }
+
     /// The last query.
-    pub fn last(&self) -> &AstStmt {
+    pub fn last(&self) -> &AstQuery {
         self.rest
             .last()
             .map_or(self.first.as_ref(), |branch| &branch.query)
+    }
+
+    /// Where the set operation starts: at the parentheses it is written in,
+    /// or at a `WITH` before them.
+    pub(crate) fn start(&self) -> u32 {
+        with_parens(self.unparenthesised_span(), self.paren_span).start
+    }
+
+    /// From its first query through its last, or through the `ORDER BY`,
+    /// `LIMIT`, `OFFSET` or `FETCH` of the whole.
+    fn unparenthesised_span(&self) -> Span {
+        let clauses = [
+            self.order_by.as_ref().map(|order| order.span),
+            self.limit.as_ref().map(|limit| limit.span()),
+            self.offset.as_ref().map(|offset| offset.span()),
+            self.limit_keyword_span,
+            self.fetch_clause_span,
+            self.offset_keyword_span,
+        ];
+        let end = clauses.into_iter().flatten().map(|span| span.end);
+        let first = self.first.span().start;
+        Span {
+            start: self
+                .with_clause
+                .as_ref()
+                .map_or(first, |with| with.span.start),
+            end: end.fold(self.last().span().end, u32::max),
+        }
     }
 
     /// Whether an `ORDER BY`, `LIMIT` or `OFFSET` is written over the whole
@@ -156,6 +403,16 @@ pub enum AstSetQuantifier {
         syntax_id: crate::syntax::SyntaxDistinctOnId,
         exprs: Vec<AstExpr>,
     },
+}
+
+impl AstSetQuantifier {
+    /// Whether each value, or each row, is taken once.
+    pub fn is_distinct(&self) -> bool {
+        match self {
+            AstSetQuantifier::Distinct => true,
+            AstSetQuantifier::All | AstSetQuantifier::DistinctOn { .. } => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -440,6 +697,65 @@ pub enum JinjaBlockKind {
     Docs,
     /// {% enddocs %}
     EndDocs,
+    /// The tag that ends a block of another kind: {% endcall %}, {% endfilter %},
+    /// {% endmacro %}, {% endsnapshot %} …
+    EndOther,
+}
+
+/// What a template tag does to the SQL around it.
+enum TagRole {
+    /// It starts a block of SQL, which this tag ends.
+    Opens(JinjaBlockKind),
+    /// It ends one branch of a block and starts the next.
+    Branches,
+    /// It ends a block.
+    Closes,
+    /// It sets a name, or starts text that is no SQL.
+    Beside,
+}
+
+impl JinjaBlockKind {
+    fn role(&self) -> TagRole {
+        match self {
+            Self::If => TagRole::Opens(Self::EndIf),
+            Self::For => TagRole::Opens(Self::EndFor),
+            Self::Elif | Self::Else => TagRole::Branches,
+            Self::EndIf | Self::EndFor | Self::EndSet | Self::EndDocs | Self::EndOther => {
+                TagRole::Closes
+            }
+            Self::Set | Self::Docs => TagRole::Beside,
+        }
+    }
+
+    /// The tag that ends the block of SQL this one starts; `None` where it
+    /// starts none.
+    pub(crate) fn closed_by(&self) -> Option<Self> {
+        match self.role() {
+            TagRole::Opens(closer) => Some(closer),
+            TagRole::Branches | TagRole::Closes | TagRole::Beside => None,
+        }
+    }
+
+    /// Whether it starts a block of SQL.
+    pub(crate) fn wraps_sql(&self) -> bool {
+        self.closed_by().is_some()
+    }
+
+    /// Whether it starts another branch of the block it stands in.
+    pub(crate) fn is_branch(&self) -> bool {
+        match self.role() {
+            TagRole::Branches => true,
+            TagRole::Opens(_) | TagRole::Closes | TagRole::Beside => false,
+        }
+    }
+
+    /// Whether the SQL written before it, in the same block, ends at it.
+    pub(crate) fn ends_sql(&self) -> bool {
+        match self.role() {
+            TagRole::Branches | TagRole::Closes => true,
+            TagRole::Opens(_) | TagRole::Beside => false,
+        }
+    }
 }
 
 /// A SQL statement fragment that can appear inside a Jinja conditional block.
@@ -549,6 +865,15 @@ impl std::ops::DerefMut for FromItem {
 }
 
 impl FromItem {
+    /// What the item covers: a table with its joins, or a template's block.
+    pub fn span(&self) -> Span {
+        match &self.kind {
+            FromItemKind::TableRef(table) => table.span,
+            FromItemKind::JinjaBlock(block) => block.span,
+            FromItemKind::JinjaTableName(name) => name.span,
+        }
+    }
+
     /// Get the table ref if this is a TableRef variant
     pub fn as_table_ref(&self) -> Option<&AstTableRef> {
         match &self.kind {
@@ -931,6 +1256,16 @@ pub enum AstNamePiece {
     /// In rendered text, what the render wrote for an expression it could
     /// not resolve.
     Rendered(Span),
+}
+
+impl AstNamePiece {
+    /// Whether it is characters of the name, no template's.
+    pub fn is_word(self) -> bool {
+        match self {
+            AstNamePiece::Word(_) => true,
+            AstNamePiece::Template(_) | AstNamePiece::Rendered(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1352,6 +1687,17 @@ pub struct AstPipeQuery {
     /// The parentheses around this query where its parser read them, from
     /// the `(` through the `)`.
     pub paren_span: Option<Span>,
+    /// The `ORDER BY` / `LIMIT` / `OFFSET` written after the `)` of this
+    /// query where it is parenthesised and no set operator follows.
+    pub outer_tail: Option<Box<AstQueryTail>>,
+}
+
+impl AstPipeQuery {
+    /// Where the query starts: at the parentheses it is written in, or at a
+    /// `WITH` before them.
+    pub(crate) fn start(&self) -> u32 {
+        with_parens(self.span, self.paren_span).start
+    }
 }
 
 /// What a pipe query's first operator reads.
@@ -1365,7 +1711,7 @@ pub enum AstPipeInput {
     },
     /// A query: a `SELECT`, `TABLE t`, `VALUES`, a set operation or a
     /// parenthesized query.
-    Query(Box<AstStmt>),
+    Query(Box<AstQuery>),
 }
 
 /// One `|> operator` of a pipe query.
@@ -1564,7 +1910,7 @@ pub struct AstPipeSetOperation {
     pub modifier: AstSetModifier,
     pub pairing: Option<Box<AstSetPairing>>,
     pub set_op_syntax_id: crate::syntax::SyntaxSetOperatorId,
-    pub queries: Vec<AstStmt>,
+    pub queries: Vec<AstQuery>,
 }
 
 /// Standalone VALUES query (PostgreSQL): VALUES (...), (...) [ORDER BY ...] [LIMIT ...] [OFFSET ...]
@@ -1572,6 +1918,8 @@ pub struct AstPipeSetOperation {
 #[derive(Debug, Clone)]
 pub struct AstValuesQuery {
     pub node_id: crate::ast::NodeId,
+    /// The `WITH` written before it: its rows may read the tables it names.
+    pub with_clause: Option<Box<AstWithClause>>,
     pub values: AstValues,
     pub order_by: Option<Box<AstOrderBy>>,
     pub limit: Option<Box<AstExpr>>,
@@ -2441,6 +2789,26 @@ pub enum AstJoinKind {
     LeftAnti,
 }
 
+impl AstJoinKind {
+    /// Whether the join is written with its type and a condition of its own:
+    /// it takes T-SQL's hint before `JOIN`, and joins written before its `ON`
+    /// are its right side's (`a JOIN b JOIN c ON … ON …`).
+    pub(crate) fn takes_a_hint_and_a_condition(&self) -> bool {
+        match self {
+            Self::Inner | Self::LeftOuter | Self::RightOuter | Self::FullOuter => true,
+            // Joined on no condition, or on the columns of one name.
+            Self::Cross
+            | Self::NaturalInner
+            | Self::NaturalLeftOuter
+            | Self::NaturalRightOuter
+            | Self::NaturalFullOuter => false,
+            // Snowflake's and Databricks' own: neither has a hint, and
+            // neither documents an `ON` left for after the joins that follow.
+            Self::Asof | Self::LeftSemi | Self::LeftAnti => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum AstJoinConstraint {
     On(Box<AstExpr>),
@@ -2770,6 +3138,19 @@ pub enum AstGroupElementKind {
     EmptySet,
 }
 
+impl AstGroupElementKind {
+    /// Whether it groups by more than one set of columns, or by none.
+    pub(crate) fn is_grouping_operator(&self) -> bool {
+        match self {
+            Self::Expr(_) => false,
+            Self::Cube { .. }
+            | Self::Rollup { .. }
+            | Self::GroupingSets { .. }
+            | Self::EmptySet => true,
+        }
+    }
+}
+
 /// One set of a `GROUPING SETS (…)` list.
 #[derive(Debug, Clone)]
 pub struct AstGroupingSet {
@@ -2984,14 +3365,10 @@ impl crate::ast::AstStmt {
     /// The table a query makes of its rows, `SELECT … INTO t`: of a set
     /// operation, the one its first branch writes.
     pub fn into_new_table(&self) -> Option<&crate::ast::AstSelectIntoNewTable> {
-        let mut first = self;
-        while let crate::ast::AstStmt::SetSelect(set) = first {
-            first = &set.first;
-        }
-        let crate::ast::AstStmt::Select(select) = first else {
+        let crate::ast::AstStmt::Query(query) = self else {
             return None;
         };
-        match select.into_target.as_deref()? {
+        match query.into_target()? {
             crate::ast::AstSelectIntoTarget::NewTable(into) => Some(into),
             crate::ast::AstSelectIntoTarget::ScriptingVars { .. }
             | crate::ast::AstSelectIntoTarget::OutFile(_) => None,

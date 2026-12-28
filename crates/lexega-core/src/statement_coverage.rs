@@ -38,34 +38,13 @@ pub fn unparsed_spans(stmt: &ast::AstStmt) -> Vec<lexer::token::Span> {
     if coverage_class(stmt) == CoverageClass::Skipped {
         return vec![stmt.span()];
     }
-    let unparsed = |e: &ast::AstExpr| matches!(e, ast::AstExpr::Error { .. }).then(|| e.span());
-    if let ast::AstStmt::If(i) = stmt {
-        i.branches
-            .iter()
-            .filter_map(|b| unparsed(&b.condition))
-            .collect()
-    } else if let ast::AstStmt::CaseStmt(c) = stmt {
-        c.operand
-            .iter()
-            .filter_map(|o| unparsed(o))
-            .chain(c.branches.iter().flat_map(|b| {
-                std::iter::once(b.condition.as_ref())
-                    .chain(&b.more_values)
-                    .filter_map(unparsed)
-            }))
-            .collect()
-    } else if let ast::AstStmt::While(w) = stmt {
-        unparsed(&w.condition).into_iter().collect()
-    } else if let ast::AstStmt::Repeat(r) = stmt {
-        unparsed(&r.until_condition).into_iter().collect()
-    } else if let ast::AstStmt::For(f) = stmt {
-        match &f.iterates {
-            ast::AstForIterable::Expr(e) => unparsed(e).into_iter().collect(),
-            ast::AstForIterable::Range { .. } | ast::AstForIterable::Query(_) => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    }
+    let header = stmt.control().map(ast::AstControl::header_exprs);
+    header
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|expr| expr.is_unread())
+        .map(ast::AstExpr::span)
+        .collect()
 }
 
 /// What a sqlcmd command line runs that the analysis does not read; `None`
@@ -109,7 +88,7 @@ pub(crate) fn unread_sqlcmd_lines(
 /// that let `ClauseFragment`/`GoBatchSeparator` slip through a `matches!`
 /// fallthrough). Counts are derived from this single classifier.
 pub fn coverage_class(stmt: &ast::AstStmt) -> CoverageClass {
-    use ast::AstStmt as S;
+    use ast::{AstQuery, AstStmt as S};
     match stmt {
         // ── Structural punctuation — not a statement, not counted ──
         S::Block(_) | S::GoBatchSeparator { .. } => CoverageClass::Excluded,
@@ -132,11 +111,11 @@ pub fn coverage_class(stmt: &ast::AstStmt) -> CoverageClass {
         // ── Everything else is an analyzed statement. Enumerated in full
         //    (no catch-all) so a new `AstStmt` variant must be classified
         //    here explicitly rather than silently defaulting to analyzed. ──
-        S::Select(_)
+        S::Query(AstQuery::Select(_))
         | S::Perform(_)
-        | S::SetSelect(_)
-        | S::ValuesQuery(_)
-        | S::PipeQuery(_)
+        | S::Query(AstQuery::Set(_))
+        | S::Query(AstQuery::Values(_))
+        | S::Query(AstQuery::Pipe(_))
         | S::Insert(_)
         | S::ReplaceInto(_)
         | S::MultiInsert(_)

@@ -174,7 +174,7 @@ fn test_sample_size_named_bucket() {
 // alias; the formatter keeps it there.
 #[test]
 fn test_sample_bucket_before_alias() {
-    use lexega_syntax::ast::{AstSampleSize, AstStmt};
+    use lexega_syntax::ast::{AstQuery, AstSampleSize, AstStmt};
     let dialect = lexega_syntax::dialect::databricks();
     for sql in [
         "SELECT * FROM test TABLESAMPLE (BUCKET 4 OUT OF 10)",
@@ -182,7 +182,7 @@ fn test_sample_bucket_before_alias() {
         "SELECT * FROM test TABLESAMPLE (30 PERCENT) t",
     ] {
         let script = lexega_syntax::parse_sql_with_dialect(sql, dialect.as_ref()).expect("parses");
-        let AstStmt::Select(select) = &script.stmts[0] else {
+        let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
             panic!("a SELECT: {:?}", script.stmts[0]);
         };
         let sample = select

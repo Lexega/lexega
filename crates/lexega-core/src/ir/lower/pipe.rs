@@ -5,7 +5,7 @@
 //! fold that turns a chain into a plan.
 
 use super::*;
-use crate::ast::{AstExpr, AstStmt, FromItem, FromItemKind};
+use crate::ast::{AstExpr, AstQuery, FromItem, FromItemKind};
 use crate::context::node_metadata::IdentKey;
 use crate::ir::column::ColumnId;
 use crate::ir::normalize::NameKind;
@@ -86,7 +86,7 @@ pub(super) enum PipeSource<'a> {
     /// The query's `FROM` list.
     From(&'a [FromItem]),
     /// The query's input query, as a derived table.
-    Query(&'a AstStmt),
+    Query(&'a AstQuery),
     /// The chain before the block, as a derived table.
     Derived(Box<PipeDerived<'a>>),
     /// A `CALL`'s table function, given the chain before it.
@@ -187,13 +187,12 @@ impl<'a> PipeBlock<'a> {
             None
         };
         let one_item = match self.source {
-            PipeSource::From(items) => matches!(
-                items,
-                [FromItem {
-                    kind: FromItemKind::TableRef(_),
-                    ..
-                }]
-            ),
+            PipeSource::From([item]) => match item.kind {
+                FromItemKind::TableRef(_) => true,
+                // What a template writes there may be several.
+                FromItemKind::JinjaBlock(_) | FromItemKind::JinjaTableName(_) => false,
+            },
+            PipeSource::From([] | [_, _, ..]) => false,
             PipeSource::Query(_) | PipeSource::Derived(_) | PipeSource::Call(_) => true,
         };
         match stage {
@@ -846,7 +845,8 @@ impl<'src> LowerCtx<'src> {
                 (self.lower_from_list(first, rest)?, lateral)
             }
             PipeSource::Query(query) => {
-                let inner = self.lower_stmt_beside_siblings(query)?;
+                let inner = self
+                    .in_nested_frame(true, None, |this| this.lower_query_with_own_names(query))?;
                 let span = source_span(query.span().start);
                 let plan = self.pipe_derived_source(inner, None, Vec::new(), None, span)?;
                 (plan, false)

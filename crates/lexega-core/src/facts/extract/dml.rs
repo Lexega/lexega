@@ -8,6 +8,7 @@ use super::*;
 use crate::facts::identity::IdentName;
 use crate::ir::column::BindingTable;
 use crate::ir::plan::{CteBody, JoinKind as IrJoinKind, RelPlan, SortKey};
+use crate::ir::queries::WrittenRows;
 use crate::ir::scalar::Lit;
 use crate::lexer::token::Span;
 
@@ -21,7 +22,10 @@ pub(crate) fn project_conflict(
     stmt: &crate::ast::AstStmt,
     sql: &str,
 ) -> Option<crate::facts::query::ConflictFacts> {
-    use crate::ast::{AstConflictAction, AstConflictTarget, AstConflictTargetItemKind};
+    use crate::ast::{
+        AstConflictAction, AstConflictTarget, AstConflictTargetItemKind, AstTableStatement,
+        AstWrite,
+    };
     use crate::dialect::NameKind;
     use crate::facts::query::{ConflictFacts, ConflictHandling};
     let written = |span: Span, kind: NameKind| {
@@ -33,7 +37,7 @@ pub(crate) fn project_conflict(
         target_columns: Vec::new(),
         target_constraint: None,
     };
-    if let crate::ast::AstStmt::Insert(insert) = stmt {
+    let of_insert = |insert: &crate::ast::AstInsert| {
         let action = match (
             insert.on_conflict.as_ref(),
             insert.on_duplicate_key_update.is_some(),
@@ -65,7 +69,7 @@ pub(crate) fn project_conflict(
             }
             Some(AstConflictTarget::Columns { .. }) | None => None,
         };
-        return Some(ConflictFacts {
+        Some(ConflictFacts {
             action,
             target_constraint,
             row_alias: insert
@@ -73,26 +77,77 @@ pub(crate) fn project_conflict(
                 .as_ref()
                 .map(|row| written(row.alias.span, NameKind::TableAlias)),
             target_columns,
-        });
+        })
+    };
+    // A row that duplicates one of a unique key's.
+    let duplicate = |duplicates: Option<crate::ast::AstDuplicateRows>| {
+        duplicates.map(|duplicates| alone(duplicate_handling(duplicates)))
+    };
+    match (stmt.write(), stmt.table_statement()) {
+        (Some(write), _) => match write {
+            AstWrite::Insert(insert) => of_insert(insert),
+            AstWrite::Replace(_) => Some(alone(ConflictHandling::ReplaceRow)),
+            AstWrite::Update(update) => {
+                update.ignore_span.map(|_| alone(ConflictHandling::SkipRow))
+            }
+            AstWrite::Delete(delete) => {
+                delete.ignore_span.map(|_| alone(ConflictHandling::SkipRow))
+            }
+            // A load says it in its own facts.
+            AstWrite::LoadData(_) => None,
+            // Snowflake's and a `MERGE` write no such clause.
+            AstWrite::MultiInsert(_) | AstWrite::Merge(_) => None,
+        },
+        (None, Some(AstTableStatement::Create(table))) => duplicate(table.duplicates),
+        (
+            None,
+            Some(
+                AstTableStatement::External(_)
+                | AstTableStatement::Foreign(_)
+                | AstTableStatement::Snapshot(_)
+                | AstTableStatement::Cache(_)
+                | AstTableStatement::Alter(_),
+            )
+            | None,
+        ) => None,
     }
-    if let crate::ast::AstStmt::ReplaceInto(_) = stmt {
-        return Some(alone(ConflictHandling::ReplaceRow));
+}
+
+/// What `duplicates` does with a row that has a unique key's value of a row
+/// already there.
+pub(super) fn duplicate_handling(
+    duplicates: crate::ast::AstDuplicateRows,
+) -> crate::facts::query::ConflictHandling {
+    use crate::facts::query::ConflictHandling;
+    match duplicates {
+        crate::ast::AstDuplicateRows::Ignore(_) => ConflictHandling::SkipRow,
+        crate::ast::AstDuplicateRows::Replace(_) => ConflictHandling::ReplaceRow,
     }
-    if let crate::ast::AstStmt::Update(update) = stmt {
-        return update.ignore_span.map(|_| alone(ConflictHandling::SkipRow));
-    }
-    if let crate::ast::AstStmt::Delete(delete) = stmt {
-        return delete.ignore_span.map(|_| alone(ConflictHandling::SkipRow));
-    }
-    if let crate::ast::AstStmt::CreateTable(table) = stmt {
-        return table.duplicates.map(|duplicates| {
-            alone(match duplicates {
-                crate::ast::AstDuplicateRows::Ignore(_) => ConflictHandling::SkipRow,
-                crate::ast::AstDuplicateRows::Replace(_) => ConflictHandling::ReplaceRow,
-            })
-        });
-    }
-    None
+}
+
+/// What the statement's `MERGE` does, through its `WITH`; `None` for any other
+/// statement.
+pub(super) fn project_merge(
+    plan: &RelPlan,
+    source: &str,
+) -> Option<crate::facts::query::MergeFacts> {
+    let RelPlan::Merge {
+        with_schema_evolution,
+        remove_duplicates,
+        branches,
+        ..
+    } = plan.inside_with()
+    else {
+        return None;
+    };
+    Some(crate::facts::query::MergeFacts {
+        with_schema_evolution: *with_schema_evolution,
+        remove_duplicates: *remove_duplicates,
+        branches: branches
+            .iter()
+            .map(|branch| project_merge_branch(branch, source))
+            .collect(),
+    })
 }
 
 /// The branches of the statement's multi-table insert, through its `WITH`;
@@ -102,10 +157,7 @@ pub(super) fn project_multi_insert(
 ) -> Option<crate::facts::query::MultiInsertFacts> {
     use crate::facts::query::{MultiInsertBranchFacts, MultiInsertBranchKind, MultiInsertFacts};
     use crate::ir::plan::MultiInsertMode as IrMode;
-    let mut statement = plan;
-    while let RelPlan::WithScope { body, .. } = statement {
-        statement = body;
-    }
+    let statement = plan.inside_with();
     let RelPlan::MultiInsert {
         mode,
         unconditional_clauses,
@@ -154,10 +206,7 @@ pub(super) fn project_multi_insert(
 /// its `WITH`: a `RETURNING` list, or an `OUTPUT` whose rows go to the
 /// caller.
 pub(super) fn returns_rows(plan: &RelPlan) -> bool {
-    let mut statement = plan;
-    while let RelPlan::WithScope { body, .. } = statement {
-        statement = body;
-    }
+    let statement = plan.inside_with();
     match statement {
         RelPlan::Insert {
             returning, output, ..
@@ -204,7 +253,7 @@ pub(super) fn returns_rows(plan: &RelPlan) -> bool {
 }
 
 /// What the statement's insert replaces, through its `WITH` and an
-/// `EXPLAIN`; `None` for any other statement. A `REPLACE WHERE` that
+/// `EXPLAIN`; `None` for any other statement. A `REPLACE WHERE | ON` that
 /// `replaces_every_row` replaces the whole table.
 pub(super) fn project_overwrite(
     plan: &RelPlan,
@@ -212,10 +261,7 @@ pub(super) fn project_overwrite(
 ) -> Option<crate::facts::query::OverwriteFacts> {
     use crate::facts::query::OverwriteFacts;
     use crate::ir::plan::OverwriteScope;
-    let mut statement = plan;
-    while let RelPlan::WithScope { body, .. } = statement {
-        statement = body;
-    }
+    let statement = plan.inside_with();
     let (RelPlan::Insert { overwrite, .. } | RelPlan::MultiInsert { overwrite, .. }) = statement
     else {
         return None;
@@ -223,9 +269,12 @@ pub(super) fn project_overwrite(
     overwrite.as_ref().map(|scope| match scope {
         OverwriteScope::Table => OverwriteFacts::Table,
         OverwriteScope::Partitions => OverwriteFacts::Partitions,
-        OverwriteScope::Matching { .. } if replaces_every_row => OverwriteFacts::Table,
+        // A `REPLACE ON` replaces no row where its query returns none, all where it returns any.
         OverwriteScope::Matching { .. } | OverwriteScope::MatchingSource { .. } => {
-            OverwriteFacts::MatchingRows
+            match replaces_every_row {
+                true => OverwriteFacts::Table,
+                false => OverwriteFacts::MatchingRows,
+            }
         }
     })
 }
@@ -233,10 +282,7 @@ pub(super) fn project_overwrite(
 /// Whether the statement's insert may add its source's columns, through
 /// its `WITH`.
 pub(super) fn project_insert_schema_evolution(plan: &RelPlan) -> bool {
-    let mut statement = plan;
-    while let RelPlan::WithScope { body, .. } = statement {
-        statement = body;
-    }
+    let statement = plan.inside_with();
     matches!(
         statement,
         RelPlan::Insert {
@@ -251,10 +297,7 @@ pub(super) fn project_insert_schema_evolution(plan: &RelPlan) -> bool {
 pub(super) fn project_insert_overriding(
     plan: &RelPlan,
 ) -> Option<crate::facts::query::OverridingValueFacts> {
-    let mut statement = plan;
-    while let RelPlan::WithScope { body, .. } = statement {
-        statement = body;
-    }
+    let statement = plan.inside_with();
     let RelPlan::Insert { overriding, .. } = statement else {
         return None;
     };
@@ -273,30 +316,26 @@ pub(super) fn project_overriding(
     }
 }
 
+/// How the statement's insert matches its source's columns to its target's,
+/// through its `WITH`: of several targets, `by_position` where one is written
+/// so. `None` for a statement that inserts no rows of its own.
 pub(super) fn project_insert_columns(
     plan: &RelPlan,
 ) -> Option<crate::facts::query::InsertColumnsFacts> {
     use crate::facts::query::InsertColumnsFacts;
-    use crate::ir::plan::{InsertPlacement, InsertSource};
-    let mut statement = plan;
-    while let RelPlan::WithScope { body, .. } = statement {
-        statement = body;
-    }
-    let RelPlan::Insert {
-        source, placement, ..
-    } = statement
-    else {
-        return None;
+    use crate::ir::plan::InsertPlacement;
+    let placements = match plan.inside_with().write()?.rows {
+        WrittenRows::OfItsSource { placements } => placements,
+        WrittenRows::Held { .. } => return None,
     };
-    match source {
-        InsertSource::DefaultValues => None,
-        // The statement names the columns the client sends.
-        InsertSource::FromClient => Some(InsertColumnsFacts::Listed),
-        InsertSource::Values(_) | InsertSource::Query(_) => Some(match placement {
-            InsertPlacement::Listed => InsertColumnsFacts::Listed,
-            InsertPlacement::ByPosition => InsertColumnsFacts::ByPosition,
-            InsertPlacement::ByName => InsertColumnsFacts::ByName,
-        }),
+    let public = |placement: &InsertPlacement| match placement {
+        InsertPlacement::Listed => InsertColumnsFacts::Listed,
+        InsertPlacement::ByPosition => InsertColumnsFacts::ByPosition,
+        InsertPlacement::ByName => InsertColumnsFacts::ByName,
+    };
+    match placements.contains(&InsertPlacement::ByPosition) {
+        true => Some(InsertColumnsFacts::ByPosition),
+        false => placements.first().map(public),
     }
 }
 
@@ -318,53 +357,22 @@ pub(super) fn project_target_rows(
         ctes.extend(bound);
         statement = body;
     }
-    // The source of each table written: the target's row (`None` where the
-    // target stands beside the list), and each other source written.
-    let mut written: Vec<Option<crate::ast::NodeId>> = Vec::new();
-    let (sources, top, positioned) = if let RelPlan::Update {
-        from,
-        target_node,
-        target_row,
-        assignments,
-        current_of,
-        top,
-        ..
-    } = statement
-    {
-        for assignment in assignments {
-            let row = match assignment.written_node == *target_node {
-                true => *target_row,
-                false => Some(assignment.written_node),
-            };
-            if !written.contains(&row) {
-                written.push(row);
-            }
+    let write = statement.write()?;
+    let (sources, written, positioned) = match write.rows {
+        // No list joins the table it writes.
+        WrittenRows::OfItsSource { placements: _ } => {
+            return write.top.map(|top| TargetRowsFacts {
+                written: Vec::new(),
+                cap: Some(write_cap(top)),
+                order_by: Vec::new(),
+                current_of: None,
+            })
         }
-        (from.as_deref(), top.as_ref(), *current_of)
-    } else if let RelPlan::Delete {
-        using,
-        target_row,
-        deleted_sources,
-        current_of,
-        top,
-        ..
-    } = statement
-    {
-        written.push(*target_row);
-        written.extend(deleted_sources.iter().map(|node| Some(*node)));
-        (using.as_deref(), top.as_ref(), *current_of)
-    } else if let RelPlan::Insert { top: Some(top), .. } | RelPlan::Merge { top: Some(top), .. } =
-        statement
-    {
-        // Its rows come from its source: no list joins the table it writes.
-        return Some(TargetRowsFacts {
-            written: Vec::new(),
-            cap: Some(write_cap(top)),
-            order_by: Vec::new(),
-            current_of: None,
-        });
-    } else {
-        return None;
+        WrittenRows::Held {
+            from,
+            targets,
+            current_of,
+        } => (from, targets, current_of),
     };
     let written = written
         .into_iter()
@@ -395,7 +403,7 @@ pub(super) fn project_target_rows(
     });
     Some(TargetRowsFacts {
         written,
-        cap: top.map(write_cap),
+        cap: write.top.map(write_cap),
         order_by: Vec::new(),
         current_of,
     })
@@ -413,16 +421,10 @@ pub(super) fn write_cap(top: &crate::ir::plan::DmlTop) -> crate::facts::query::R
 /// The keys of the `ORDER BY` that decides which rows the `UPDATE` or
 /// `DELETE` `plan`'s cap keeps (MySQL `… ORDER BY k LIMIT n`).
 pub(super) fn write_cap_order(plan: &RelPlan) -> &[SortKey] {
-    let mut statement = plan;
-    while let RelPlan::WithScope { body, .. } = statement {
-        statement = body;
-    }
-    let (RelPlan::Update { top: Some(top), .. } | RelPlan::Delete { top: Some(top), .. }) =
-        statement
-    else {
-        return &[];
-    };
-    &top.order_by
+    let write = plan.inside_with().write();
+    write
+        .and_then(|write| write.top)
+        .map_or(&[], |top| &top.order_by)
 }
 
 /// The number `count` writes, where it is a numeric literal.
@@ -448,18 +450,52 @@ pub(super) fn joins_keep_matched<'b>(
     source: &str,
     bindings: &'b BindingTable,
 ) -> Option<(bool, crate::ir::queries::LeftRows<'b>)> {
-    let RelPlan::Join {
-        left,
-        right,
-        kind,
-        on,
-        match_condition,
-        using,
-        ..
-    } = plan
-    else {
-        return (plan.node_id() == row)
-            .then(|| (false, crate::ir::queries::LeftRows::of(plan, bindings)));
+    let (left, right, kind, on, match_condition, using) = match plan {
+        RelPlan::Join {
+            left,
+            right,
+            kind,
+            on,
+            match_condition,
+            using,
+            ..
+        } => (left, right, kind, on, match_condition, using),
+        // A source of its own.
+        RelPlan::Scan { .. }
+        | RelPlan::Values { .. }
+        | RelPlan::CteRef { .. }
+        | RelPlan::ModelRef { .. }
+        | RelPlan::Project { .. }
+        | RelPlan::Filter { .. }
+        | RelPlan::Aggregate { .. }
+        | RelPlan::Window { .. }
+        | RelPlan::SetOp { .. }
+        | RelPlan::Sort { .. }
+        | RelPlan::Limit { .. }
+        | RelPlan::Insert { .. }
+        | RelPlan::Update { .. }
+        | RelPlan::Delete { .. }
+        | RelPlan::Merge { .. }
+        | RelPlan::MultiInsert { .. }
+        | RelPlan::CreateAsQuery { .. }
+        | RelPlan::CreateTableForm { .. }
+        | RelPlan::DerivedTable { .. }
+        | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
+        | RelPlan::Unnest { .. }
+        | RelPlan::Pivot { .. }
+        | RelPlan::Unpivot { .. }
+        | RelPlan::MatchRecognize { .. }
+        | RelPlan::ConnectBy { .. }
+        | RelPlan::TableSample { .. }
+        | RelPlan::InvalidInput { .. }
+        | RelPlan::ParseRecovery { .. }
+        | RelPlan::Opaque { .. }
+        | RelPlan::WithScope { .. }
+        | RelPlan::Explain { .. } => {
+            return (plan.node_id() == row)
+                .then(|| (false, crate::ir::queries::LeftRows::of(plan, bindings)))
+        }
     };
     let (below, side, side_rows) = match joins_keep_matched(left, row, source, bindings) {
         Some((below, rows)) => (below, left.as_ref(), rows),
@@ -505,8 +541,41 @@ pub(super) fn query_rows(
     bindings: &BindingTable,
 ) -> Option<crate::facts::query::TargetQueryFacts> {
     use crate::ir::queries::RowStep;
-    if !matches!(row, RelPlan::DerivedTable { .. } | RelPlan::CteRef { .. }) {
-        return None;
+    match row {
+        RelPlan::DerivedTable { .. } | RelPlan::CteRef { .. } => {}
+        // A sample of a query's rows is that query's.
+        RelPlan::TableSample { input, .. } => return query_rows(input, ctes, source, bindings),
+        // A table's own rows, or rows no table of the script holds.
+        RelPlan::Scan { .. }
+        | RelPlan::Values { .. }
+        | RelPlan::ModelRef { .. }
+        | RelPlan::Project { .. }
+        | RelPlan::Filter { .. }
+        | RelPlan::Aggregate { .. }
+        | RelPlan::Window { .. }
+        | RelPlan::Join { .. }
+        | RelPlan::SetOp { .. }
+        | RelPlan::Sort { .. }
+        | RelPlan::Limit { .. }
+        | RelPlan::Insert { .. }
+        | RelPlan::Update { .. }
+        | RelPlan::Delete { .. }
+        | RelPlan::Merge { .. }
+        | RelPlan::MultiInsert { .. }
+        | RelPlan::CreateAsQuery { .. }
+        | RelPlan::CreateTableForm { .. }
+        | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
+        | RelPlan::Unnest { .. }
+        | RelPlan::Pivot { .. }
+        | RelPlan::Unpivot { .. }
+        | RelPlan::MatchRecognize { .. }
+        | RelPlan::ConnectBy { .. }
+        | RelPlan::InvalidInput { .. }
+        | RelPlan::ParseRecovery { .. }
+        | RelPlan::Opaque { .. }
+        | RelPlan::WithScope { .. }
+        | RelPlan::Explain { .. } => return None,
     }
     let mut facts = crate::facts::query::TargetQueryFacts::default();
     let mut query = row;

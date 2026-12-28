@@ -5,6 +5,7 @@
 //! bodies and text sets, each by its place among those met.
 
 use crate::context_fold::variables::FlowVariable;
+use crate::ir::variable::VariableScope;
 use crate::{facts, ir, IdentKey};
 
 /// A variable of the script, by its place among those it names
@@ -50,6 +51,19 @@ impl<K: Ord + Clone> Interned<K> {
 
     pub fn key(&self, id: u32) -> Option<&K> {
         self.list.get(usize::try_from(id).ok()?)
+    }
+}
+
+impl Interned<FlowVariable> {
+    /// The variables of `scope`, each by its id.
+    pub(crate) fn in_scope(
+        &self,
+        scope: VariableScope,
+    ) -> impl Iterator<Item = (VarId, &IdentKey)> {
+        self.ids
+            .range((scope, IdentKey::new(""))..)
+            .take_while(move |((of, _), _)| *of == scope)
+            .map(|((_, key), id)| (VarId(*id), key))
     }
 }
 

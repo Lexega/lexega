@@ -331,7 +331,7 @@ mod tests {
             statement_lines: None,
             source: None,
             parent_context: None,
-            evidence: vec![RiskEvidence::RuleMatch {
+            evidence: vec![RiskEvidence {
                 finding_type: "SelectStatement".to_string(),
                 resolution_status: None,
                 rule_id: "".to_string(),

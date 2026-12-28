@@ -4,7 +4,7 @@
 //! A dynamic table's policy clause with no name in it is one unparsed
 //! statement, and the statements after it are read.
 
-use lexega_syntax::{parse_sql_with_dialect, AstStmt};
+use lexega_syntax::{parse_sql_with_dialect, AstQuery, AstStmt};
 
 #[test]
 fn a_dynamic_tables_policy_with_no_name_is_not_read() {
@@ -21,7 +21,10 @@ fn a_dynamic_tables_policy_with_no_name_is_not_read() {
             script.stmts
         );
         assert!(
-            matches!(script.stmts.last(), Some(AstStmt::Select(_))),
+            matches!(
+                script.stmts.last(),
+                Some(AstStmt::Query(AstQuery::Select(_)))
+            ),
             "{sql}: {:?}",
             script.stmts
         );

@@ -14,7 +14,7 @@ pub(crate) mod evaluate;
 pub mod query;
 
 use crate::facts::reasoning::ScriptFold;
-use crate::families::ddl_facts::{ddl_statement_facts, DdlReading};
+use crate::families::ddl_facts::{attach_function_calls, ddl_statement_facts, DdlReading};
 use crate::families::evaluate::{evaluate_raised, StatementFactsSink};
 use crate::families::query::{query_facts, QueryReading, ReadsLastStatement};
 use crate::flatten::{ctes_around, flatten_statement_tree, with_ctes_around};
@@ -160,6 +160,13 @@ pub(crate) fn evaluate_script_families(
                 relations,
                 readings.query.as_mut_slice(),
             );
+            attach_function_calls(
+                stmt,
+                &ddl,
+                &*script_reasoning,
+                &mut readings.families,
+                &mut readings.query,
+            );
             // A variable written where a secret's value goes holds it.
             readings.secrets = found.secrets;
             for reference in found.references {
@@ -185,56 +192,20 @@ fn nested_in(found: &[facts::StatementFacts]) -> usize {
     found.iter().map(|facts| facts.nested_queries.len()).sum()
 }
 
-/// Each object `stmt` names in a list (`DROP TABLE a, b`, `DROP TRIGGER a, b`, `TRUNCATE a, b`,
-/// `LOCK TABLE a, b`, `DROP PUBLICATION a, b`, MySQL `OPTIMIZE TABLE a, b`, the tables a MySQL
-/// `RENAME TABLE a TO x, b TO y` renames), as its facts name an object;
-/// empty where it names one or none.
+/// Each object `stmt` names in a list ([`ast::AstStmt::listed_objects`]), as
+/// its facts name an object; empty where it names one or none.
 fn listed_objects(stmt: &ast::AstStmt, sql: &str) -> Vec<facts::TableRef> {
-    let names =
-        |names: &mut dyn Iterator<Item = &ast::AstObjectRef>| -> Vec<ir::ddl_plan::DdlTarget> {
-            names
-                .filter_map(|name| ir::lower_ddl::target_from_name(name, sql))
-                .collect()
-        };
-    let targets: Vec<ir::ddl_plan::DdlTarget> = if let ast::AstStmt::Drop(s) = stmt {
-        names(&mut s.targets.iter().map(|target| &target.name))
-    } else if let ast::AstStmt::DropTrigger(s) = stmt {
-        s.trigger_names
-            .iter()
-            .filter_map(|name| ir::lower_ddl::target_from(*name, sql))
-            .collect()
-    } else if let ast::AstStmt::Truncate(s) = stmt {
-        names(&mut s.tables.iter().map(|table| &table.name))
-    } else if let ast::AstStmt::PgLockTable(s) = stmt {
-        names(&mut s.tables.iter())
-    } else if let ast::AstStmt::PgPublication(s) | ast::AstStmt::PgSubscription(s) = stmt {
-        names(&mut s.names.iter())
-    } else if let ast::AstStmt::MysqlRenameTable(s) = stmt {
-        s.pairs
-            .iter()
-            .filter_map(|pair| ir::lower_ddl::target_from(pair.from_name_span, sql))
-            .collect()
-    } else if let ast::AstStmt::MysqlAdmin(admin) = stmt {
-        match &admin.kind {
-            ast::AstMysqlAdminKind::TableMaintenance { tables, .. } => tables
-                .iter()
-                .filter_map(|table| ir::lower_ddl::target_from(*table, sql))
-                .collect(),
-            ast::AstMysqlAdminKind::Flush { .. }
-            | ast::AstMysqlAdminKind::Kill { .. }
-            | ast::AstMysqlAdminKind::AlterInstance
-            | ast::AstMysqlAdminKind::Xa
-            | ast::AstMysqlAdminKind::RenameUser { .. } => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
-    if targets.len() < 2 {
+    let objects = stmt.listed_objects();
+    if objects.len() < 2 {
         return Vec::new();
     }
-    targets
-        .iter()
-        .map(facts::extract::ddl_target_name)
+    objects
+        .into_iter()
+        .filter_map(|object| match object {
+            ast::AstListedObject::Object(name) => ir::lower_ddl::target_from_name(name, sql),
+            ast::AstListedObject::Name(name) => ir::lower_ddl::target_from(name, sql),
+        })
+        .map(|target| facts::extract::ddl_target_name(&target))
         .collect()
 }
 
@@ -413,7 +384,9 @@ fn place_ddl_targets(
             .and_then(|name| in_schema_of_temporaries(name, makes_temporary))
             {
                 object.name = name;
-            } else if holds_triggers || ir::lower_dispatch::placed_in_session(object.kind) {
+            } else if holds_triggers
+                || ir::lower_dispatch::placed_in_session(object.kind, meaning.schema_holds)
+            {
                 object.name = object
                     .name
                     .placed_in(sql, session.making())
@@ -444,7 +417,7 @@ fn place_ddl_targets(
             match &owner {
                 Some(owner) if beside => object.name = object.name.placed_beside(owner),
                 Some(_) | None => {
-                    if ir::lower_dispatch::placed_in_session(object.kind) {
+                    if ir::lower_dispatch::placed_in_session(object.kind, meaning.schema_holds) {
                         object.name = object.name.placed_in(sql, &session);
                     }
                 }
@@ -475,7 +448,7 @@ fn place_ddl_targets(
             .iter_mut()
             .chain(ddl.options.clone_source.iter_mut())
         {
-            if ir::lower_dispatch::placed_in_session(object.kind) {
+            if ir::lower_dispatch::placed_in_session(object.kind, meaning.schema_holds) {
                 object.name = object.name.placed_in(sql, &session);
             }
         }

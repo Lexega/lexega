@@ -4,10 +4,14 @@
 //! Function calls: arguments, set-returning calls, lambdas and `WITHIN GROUP`.
 
 use super::*;
-use crate::ast::{AstExpr, AstFunctionArg, AstSetQuantifier, AstTableSource, AstWithinGroup};
+use crate::ast::{
+    AstExpr, AstFunctionArg, AstSetQuantifier, AstStmt, AstTableSource, AstWithinGroup, TrimSide,
+};
 use crate::context::node_metadata::IdentKey;
+use crate::dialect::{Dialect, ItemNaming};
 use crate::error::ExpectInvariant;
 use crate::ir::catalog::FunctionKind;
+use crate::ir::dynamic_sql::unparenthesized;
 use crate::ir::invalid_input::InvalidInputKind;
 use crate::ir::normalize::NameKind;
 use crate::ir::plan::{
@@ -17,6 +21,7 @@ use crate::ir::plan::{
 use crate::ir::scalar::{NonValue, NonValueArg, ScalarExpr};
 use crate::ir::slice_span;
 use crate::ir::strict::{AggregateContextCategory, OpaqueReason};
+use crate::ir::utils::dotted_name_segments;
 use crate::lexer::Span;
 
 /// The lateral `TableFunction` of a generator a select list or a `ROWS
@@ -38,45 +43,384 @@ pub(super) fn generator_function(
     }
 }
 
-/// The name of a select or returned item with no alias, `expr` written in
-/// `source`: a column reference's name, without its qualifier; for an ODBC
-/// escape (`{fn F(…)}`), the text of the expression inside the braces,
-/// which a driver sends in its place; else its text.
-pub(super) fn unaliased_name(source: &str, expr: &AstExpr) -> String {
-    let span = match unaliased_name_at(expr) {
-        UnaliasedName::Identifier(span) | UnaliasedName::Text(span) => span,
-    };
-    slice_span(source, span).unwrap_or("").to_string()
-}
-
-/// Where a select or returned item with no alias, `expr`, writes the name
-/// [`unaliased_name`] gives it.
-pub(super) enum UnaliasedName {
-    /// The name of the column reference it is.
-    Identifier(Span),
-    /// The text of its expression, or of the call an ODBC escape wraps.
+/// What names the column a select or returned item gives that writes no alias
+/// ([`item_name`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemName {
+    /// The name written there: a column's, a field's or a function's.
+    Written(Span),
+    /// The name the dialect gives an expression of its kind, written nowhere
+    /// (PostgreSQL's `case`).
+    Given(String),
+    /// No name a reader can write but the text there: its expression, or the one
+    /// inside an ODBC escape (`{fn F(…)}`), which a driver sends in its place.
     Text(Span),
 }
 
-pub(super) fn unaliased_name_at(expr: &AstExpr) -> UnaliasedName {
-    if let AstExpr::Ident { column_ref, .. } = expr {
-        UnaliasedName::Identifier(column_ref.name.span)
-    } else if let AstExpr::FunctionCall {
-        odbc_fn: Some(inner),
-        ..
+impl ItemName {
+    /// Where the name is written, where it is.
+    fn written_at(&self) -> Option<Span> {
+        match self {
+            ItemName::Written(at) => Some(*at),
+            ItemName::Given(_) | ItemName::Text(_) => None,
+        }
     }
-    | AstExpr::Extract {
-        odbc_fn: Some(inner),
-        ..
+}
+
+impl ItemName {
+    /// Where the text that stands for a name is.
+    pub(super) fn text_at(&self) -> Option<Span> {
+        match self {
+            ItemName::Text(span) => Some(*span),
+            ItemName::Written(_) | ItemName::Given(_) => None,
+        }
     }
-    | AstExpr::Position {
-        odbc_fn: Some(inner),
-        ..
-    } = expr
-    {
-        UnaliasedName::Text(*inner)
-    } else {
-        UnaliasedName::Text(expr.span())
+}
+
+impl LowerCtx<'_> {
+    /// The name `name` gives a column, as the statement writes it, or the text
+    /// that stands for one.
+    pub(super) fn unaliased_name(&self, name: &ItemName) -> ColumnName {
+        ColumnName::Written(match name {
+            ItemName::Written(at) | ItemName::Text(at) => {
+                slice_span(self.source, *at).unwrap_or("").to_string()
+            }
+            ItemName::Given(name) => name.clone(),
+        })
+    }
+}
+
+/// What an expression holds that may name it ([`named_by`]).
+enum NamedBy<'e> {
+    Column(Span),
+    /// The field a dot reads of the value.
+    Field(&'e AstExpr, Span),
+    /// The field a colon reads of the value.
+    PathField(Span),
+    /// An element or a slice of the value.
+    Element(&'e AstExpr),
+    /// The value itself: parentheses, a collation.
+    Same(&'e AstExpr),
+    /// The value, converted to the type.
+    Converted(&'e AstExpr, Span),
+    /// A literal of the type.
+    Typed(Span),
+    /// The function of the name written there.
+    Call(Span),
+    /// The expression inside an ODBC escape.
+    Escaped(Span),
+    /// What PostgreSQL's grammar makes a call of the function, or treats as one.
+    Function(&'static str),
+    Extract,
+    /// A `CASE` and its `ELSE`.
+    Case(Option<&'e AstExpr>),
+    /// The one value of the query.
+    Query(&'e AstStmt),
+    /// An operator, a test, a literal, a variable, a text a template writes.
+    Nothing,
+}
+
+fn named_by(expr: &AstExpr) -> NamedBy<'_> {
+    match expr {
+        AstExpr::Ident { column_ref, .. } => NamedBy::Column(column_ref.name.span),
+        AstExpr::ObjectFieldDot {
+            base, field_span, ..
+        } => NamedBy::Field(base, *field_span),
+        AstExpr::ObjectFieldColon { field_span, .. } => NamedBy::PathField(*field_span),
+        AstExpr::ArraySubscript { base, .. }
+        | AstExpr::ArraySlice { base, .. }
+        | AstExpr::ObjectFieldBracket { base, .. } => NamedBy::Element(base),
+        AstExpr::Parenthesized { expr, .. } | AstExpr::Collate { expr, .. } => NamedBy::Same(expr),
+        AstExpr::Cast {
+            expr, target_type, ..
+        }
+        | AstExpr::TryCast {
+            expr, target_type, ..
+        }
+        | AstExpr::SafeCast {
+            expr, target_type, ..
+        }
+        | AstExpr::TypeCast {
+            expr, target_type, ..
+        } => NamedBy::Converted(expr, target_type.span()),
+        AstExpr::TypedStringLiteral { type_name_span, .. } => NamedBy::Typed(*type_name_span),
+        AstExpr::FunctionCall {
+            odbc_fn: Some(inner),
+            ..
+        }
+        | AstExpr::Extract {
+            odbc_fn: Some(inner),
+            ..
+        }
+        | AstExpr::Position {
+            odbc_fn: Some(inner),
+            ..
+        } => NamedBy::Escaped(*inner),
+        AstExpr::FunctionCall {
+            func_name,
+            odbc_fn: None,
+            ..
+        }
+        | AstExpr::WindowFn { func_name, .. } => NamedBy::Call(func_name.span),
+        AstExpr::WindowExpr { base, .. } => NamedBy::Same(base),
+        AstExpr::TvfWithSchema { func_call, .. } => NamedBy::Same(func_call),
+        AstExpr::Extract { odbc_fn: None, .. } => NamedBy::Extract,
+        AstExpr::Position { odbc_fn: None, .. } => NamedBy::Function("position"),
+        AstExpr::Substring { .. } => NamedBy::Function("substring"),
+        AstExpr::Trim { spec, .. } => NamedBy::Function(match spec {
+            Some((TrimSide::Leading, _)) => "ltrim",
+            Some((TrimSide::Trailing, _)) => "rtrim",
+            Some((TrimSide::Both, _)) | None => "btrim",
+        }),
+        AstExpr::AtTimeZone { .. } => NamedBy::Function("timezone"),
+        AstExpr::Array { .. } => NamedBy::Function("array"),
+        AstExpr::RowConstructor { .. } => NamedBy::Function("row"),
+        AstExpr::ExistsSubquery { negated: false, .. } => NamedBy::Function("exists"),
+        AstExpr::Case { else_expr, .. } => NamedBy::Case(else_expr.as_deref()),
+        AstExpr::ScalarSubquery { subquery, .. } | AstExpr::SubqueryArg { subquery, .. } => {
+            NamedBy::Query(subquery)
+        }
+        AstExpr::ExistsSubquery { negated: true, .. }
+        | AstExpr::Literal { .. }
+        | AstExpr::Placeholder { .. }
+        | AstExpr::JinjaPlaceholder { .. }
+        | AstExpr::JinjaConditional { .. }
+        | AstExpr::DbtRef { .. }
+        | AstExpr::DbtSource { .. }
+        | AstExpr::DbtVar { .. }
+        | AstExpr::DbtConfig { .. }
+        | AstExpr::DbtThis { .. }
+        | AstExpr::PositionRef { .. }
+        | AstExpr::IdentifierName { .. }
+        | AstExpr::ScriptingVarRef { .. }
+        | AstExpr::SessionVarRef { .. }
+        | AstExpr::InList { .. }
+        | AstExpr::InUnnest { .. }
+        | AstExpr::InSubquery { .. }
+        | AstExpr::GraphMatch { .. }
+        | AstExpr::BinaryOp { .. }
+        | AstExpr::LogicalChain { .. }
+        | AstExpr::OperatorChain { .. }
+        | AstExpr::Spread { .. }
+        | AstExpr::Object { .. }
+        | AstExpr::QuantifiedSubquery { .. }
+        | AstExpr::QuantifiedArray { .. }
+        | AstExpr::QualifiedStar { .. }
+        | AstExpr::UnqualifiedStar { .. }
+        | AstExpr::QualifiedStarFromExpr { .. }
+        | AstExpr::Prior { .. }
+        | AstExpr::ConnectByRoot { .. }
+        | AstExpr::IsNull { .. }
+        | AstExpr::IsPredicate { .. }
+        | AstExpr::IsDistinctFrom { .. }
+        | AstExpr::Like { .. }
+        | AstExpr::SimilarTo { .. }
+        | AstExpr::Between { .. }
+        | AstExpr::MatchAgainst { .. }
+        | AstExpr::FullTextPredicate { .. }
+        | AstExpr::MethodCall { .. }
+        | AstExpr::StaticMethodCall { .. }
+        | AstExpr::NextValueFor { .. }
+        | AstExpr::Error { .. } => NamedBy::Nothing,
+    }
+}
+
+/// What names the column the select or returned item `expr`, written in `source`
+/// with no alias, gives, as `dialect` names it ([`ItemNaming`]).
+pub fn item_name(expr: &AstExpr, source: &str, dialect: &dyn Dialect) -> ItemName {
+    if let NamedBy::Escaped(inner) = named_by(expr) {
+        return ItemName::Text(inner);
+    }
+    let name = match dialect.item_naming() {
+        ItemNaming::Column => match named_by(expr) {
+            NamedBy::Column(at) => Some(ItemName::Written(at)),
+            NamedBy::Field(..)
+            | NamedBy::PathField(_)
+            | NamedBy::Element(_)
+            | NamedBy::Same(_)
+            | NamedBy::Converted(..)
+            | NamedBy::Typed(_)
+            | NamedBy::Call(_)
+            | NamedBy::Escaped(_)
+            | NamedBy::Function(_)
+            | NamedBy::Extract
+            | NamedBy::Case(_)
+            | NamedBy::Query(_)
+            | NamedBy::Nothing => None,
+        },
+        ItemNaming::Field => match named_by(unparenthesized(expr)) {
+            NamedBy::Column(at) | NamedBy::Field(_, at) => Some(ItemName::Written(at)),
+            NamedBy::PathField(_)
+            | NamedBy::Element(_)
+            | NamedBy::Same(_)
+            | NamedBy::Converted(..)
+            | NamedBy::Typed(_)
+            | NamedBy::Call(_)
+            | NamedBy::Escaped(_)
+            | NamedBy::Function(_)
+            | NamedBy::Extract
+            | NamedBy::Case(_)
+            | NamedBy::Query(_)
+            | NamedBy::Nothing => None,
+        },
+        ItemNaming::Converted => {
+            let expr = unparenthesized(expr);
+            let held = match named_by(expr) {
+                NamedBy::Converted(held, _) => unparenthesized(held),
+                NamedBy::Column(_)
+                | NamedBy::Field(..)
+                | NamedBy::PathField(_)
+                | NamedBy::Element(_)
+                | NamedBy::Same(_)
+                | NamedBy::Typed(_)
+                | NamedBy::Call(_)
+                | NamedBy::Escaped(_)
+                | NamedBy::Function(_)
+                | NamedBy::Extract
+                | NamedBy::Case(_)
+                | NamedBy::Query(_)
+                | NamedBy::Nothing => expr,
+            };
+            column_or_path_field(held).map(ItemName::Written)
+        }
+        ItemNaming::WhatItHolds {
+            extract,
+            type_names,
+        } => name_of_what_it_holds(expr, source, dialect, extract, type_names),
+    };
+    // `@v` and `@@version` name no column: T-SQL gives the item no name,
+    // MySQL its text.
+    let names_a_column = |name: &ItemName| match name.written_at() {
+        Some(at) => !slice_span(source, at).is_some_and(|name| name.starts_with('@')),
+        None => true,
+    };
+    name.filter(names_a_column)
+        .unwrap_or_else(|| ItemName::Text(expr.span()))
+}
+
+/// The name of the column `expr` is, or of the last field of the path into a
+/// value it is, one that starts at a colon (`raw:store.fruit[0]`).
+fn column_or_path_field(expr: &AstExpr) -> Option<Span> {
+    let mut last = None;
+    let mut path = expr;
+    loop {
+        path = match named_by(path) {
+            NamedBy::Column(at) => {
+                return match std::ptr::eq(path, expr) {
+                    true => Some(at),
+                    false => None,
+                }
+            }
+            NamedBy::PathField(at) => return last.or(Some(at)),
+            NamedBy::Field(base, at) => {
+                last = last.or(Some(at));
+                base
+            }
+            NamedBy::Element(base) => base,
+            NamedBy::Same(_)
+            | NamedBy::Converted(..)
+            | NamedBy::Typed(_)
+            | NamedBy::Call(_)
+            | NamedBy::Escaped(_)
+            | NamedBy::Function(_)
+            | NamedBy::Extract
+            | NamedBy::Case(_)
+            | NamedBy::Query(_)
+            | NamedBy::Nothing => return None,
+        };
+    }
+}
+
+/// The name PostgreSQL gives `expr` (`FigureColname`): a column's, a field's or a
+/// function's, at any depth of casts, collations, subscripts and `ELSE`s; else
+/// `case`, or the type of a cast, of the outermost of them.
+fn name_of_what_it_holds(
+    expr: &AstExpr,
+    source: &str,
+    dialect: &dyn Dialect,
+    extract: &str,
+    type_names: &[(&str, &str)],
+) -> Option<ItemName> {
+    let type_name = |at: Span| {
+        let written = slice_span(source, at)?;
+        let key = crate::routines::type_name_key(written, dialect);
+        let key = key.split('[').next().unwrap_or(&key).trim();
+        let name = type_names
+            .iter()
+            .find_map(|(documented, catalogued)| (*documented == key).then_some(*catalogued))
+            .unwrap_or(key);
+        // A type's own name, past its schema's.
+        let own = name.rsplit('.').next().unwrap_or(name);
+        Some(ItemName::Given(own.to_string()))
+    };
+    let mut otherwise: Option<ItemName> = None;
+    let mut held = expr;
+    loop {
+        held = match named_by(held) {
+            NamedBy::Column(at) | NamedBy::Field(_, at) | NamedBy::PathField(at) => {
+                return Some(ItemName::Written(at))
+            }
+            NamedBy::Call(at) => {
+                let written = slice_span(source, at)?;
+                let name = *dotted_name_segments(written, at.start).last()?;
+                // The grammar makes `trim(x)` a call of `btrim`.
+                return Some(match written.eq_ignore_ascii_case("trim") {
+                    true => ItemName::Given("btrim".to_string()),
+                    false => ItemName::Written(name),
+                });
+            }
+            NamedBy::Function(name) => return Some(ItemName::Given(name.to_string())),
+            NamedBy::Extract => return Some(ItemName::Given(extract.to_string())),
+            NamedBy::Element(base) | NamedBy::Same(base) => base,
+            NamedBy::Converted(value, to) => {
+                otherwise = otherwise.or_else(|| type_name(to));
+                value
+            }
+            NamedBy::Typed(of) => return otherwise.or_else(|| type_name(of)),
+            NamedBy::Case(value) => {
+                otherwise.get_or_insert_with(|| ItemName::Given("case".to_string()));
+                match value {
+                    Some(value) => value,
+                    None => return otherwise,
+                }
+            }
+            // Its one column has a name already, or none at all.
+            NamedBy::Query(query) => {
+                otherwise = None;
+                match first_item(query)? {
+                    FirstItem::Aliased(at) => return Some(ItemName::Written(at)),
+                    FirstItem::Value(value) => value,
+                }
+            }
+            NamedBy::Escaped(_) | NamedBy::Nothing => return otherwise,
+        };
+    }
+}
+
+/// The first item of a query's select list.
+enum FirstItem<'q> {
+    /// Its alias.
+    Aliased(Span),
+    /// The expression of one with no alias.
+    Value(&'q AstExpr),
+}
+
+/// The first item the query `query` selects; `None` where it lists none, or a
+/// template writes it.
+fn first_item(query: &AstStmt) -> Option<FirstItem<'_>> {
+    let AstStmt::Query(query) = query else {
+        return None;
+    };
+    let items = match &query.leading_select()?.projection.kind {
+        crate::ast::AstProjectionKind::Columns(items) => items,
+        crate::ast::AstProjectionKind::Star(_) => return None,
+    };
+    let crate::ast::ProjectionItemKind::SelectItem(item) = &items.first()?.kind else {
+        return None;
+    };
+    match &item.alias {
+        Some(alias) => alias.name().map(|name| FirstItem::Aliased(name.span)),
+        None => Some(FirstItem::Value(&item.expr)),
     }
 }
 
@@ -262,21 +606,10 @@ impl<'src> LowerCtx<'src> {
             None => (self.named_function(raw_name, name_span), None),
         };
 
-        let distinct = matches!(quantifier, Some(AstSetQuantifier::Distinct));
-        // `COUNT(*)` reads no column: a call with no argument, which no
-        // aggregate is otherwise. Any other function's `*` is the row's
-        // columns.
-        let counts_rows = ["COUNT", "COUNT_BIG"]
-            .iter()
-            .any(|count| raw_name.eq_ignore_ascii_case(count));
-        let is_star_call = counts_rows
-            && first.is_none()
-            && args.len() == 1
-            && matches!(
-                args[0].as_ref(),
-                AstFunctionArg::Positional(inner)
-                    if matches!(inner.as_ref(), AstExpr::UnqualifiedStar { .. })
-            );
+        let distinct = quantifier
+            .as_ref()
+            .is_some_and(AstSetQuantifier::is_distinct);
+        let is_star_call = first.is_none() && counts_rows(raw_name, args);
         let (lowered_args, lowered_named_args, lowered_non_values) = if is_star_call {
             (Vec::new(), Vec::new(), Vec::new())
         } else {
@@ -291,10 +624,7 @@ impl<'src> LowerCtx<'src> {
         // and plain Scalar kinds are not aggregate-shaped; Unresolved
         // functions default to non-aggregate (modifiers still force
         // aggregate shape because the call syntactically claims it).
-        let catalog_says_aggregate = matches!(
-            resolved_kind,
-            Some(FunctionKind::Aggregate) | Some(FunctionKind::WindowAggregate)
-        );
+        let catalog_says_aggregate = resolved_kind.is_some_and(FunctionKind::aggregates);
         let is_agg_shape = catalog_says_aggregate
             || within_group.is_some()
             || filter.is_some()
@@ -812,4 +1142,17 @@ impl<'src> LowerCtx<'src> {
         }
         Ok(out)
     }
+}
+
+/// Whether the call of `function`, a name as written, on `args` is `COUNT(*)`:
+/// it reads no column, so it is a call with no argument, which no aggregate
+/// is otherwise. Any other function's `*` is the row's columns.
+pub(super) fn counts_rows(function: &str, args: &[Box<AstFunctionArg>]) -> bool {
+    let [only] = args else {
+        return false;
+    };
+    let counts = ["COUNT", "COUNT_BIG"]
+        .iter()
+        .any(|count| function.eq_ignore_ascii_case(count));
+    counts && only.is_star()
 }

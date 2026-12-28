@@ -1414,7 +1414,136 @@ impl From<&crate::ast::AstObjectKind> for ObjectKind {
     }
 }
 
+/// What a query that names an object reads ([`ObjectKind::rows`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KindRows {
+    /// Rows the object holds, or its query gives.
+    Own,
+    /// Those of the object it stands for, or their changes.
+    OfAnother,
+    /// It names no such object.
+    None,
+    NotKnown,
+}
+
 impl ObjectKind {
+    /// What a query that names an object of this kind reads.
+    pub fn rows(self) -> KindRows {
+        match self {
+            Self::Table
+            | Self::View
+            | Self::MaterializedView
+            | Self::DynamicTable
+            | Self::ExternalTable
+            | Self::SemanticView => KindRows::Own,
+            Self::Stream | Self::Synonym => KindRows::OfAnother,
+            Self::Generic => KindRows::NotKnown,
+            Self::Schema
+            | Self::Database
+            | Self::Tag
+            | Self::Procedure
+            | Self::Function
+            | Self::Routine
+            | Self::Trigger
+            | Self::Stage
+            | Self::StoragePath
+            | Self::FileFormat
+            | Self::Pipe
+            | Self::Flow
+            | Self::ApiIntegration
+            | Self::StorageIntegration
+            | Self::ExternalAccessIntegration
+            | Self::NotificationIntegration
+            | Self::SecurityIntegration
+            | Self::CatalogIntegration
+            | Self::Warehouse
+            | Self::Task
+            | Self::Alert
+            | Self::NetworkRule
+            | Self::ResourceMonitor
+            | Self::Secret
+            | Self::Sequence
+            | Self::Role
+            | Self::User
+            | Self::Share
+            | Self::Recipient
+            | Self::Provider
+            | Self::AccessPolicy
+            | Self::Account
+            | Self::Session
+            | Self::MaskingPolicy
+            | Self::RowAccessPolicy
+            | Self::NetworkPolicy
+            | Self::SessionPolicy
+            | Self::PasswordPolicy
+            | Self::AggregationPolicy
+            | Self::ProjectionPolicy
+            | Self::JoinPolicy
+            | Self::DataMetricFunction
+            | Self::ReplicationGroup
+            | Self::AuthenticationPolicy
+            | Self::PgExtension
+            | Self::PgDomain
+            | Self::PgType
+            | Self::PgPublication
+            | Self::PgSubscription
+            | Self::PgRule
+            | Self::BqModel
+            | Self::Catalog
+            | Self::Volume
+            | Self::ExternalLocation
+            | Self::StorageCredential
+            | Self::ServiceCredential
+            | Self::Metastore
+            | Self::AnyFile
+            | Self::AnonymousFunction
+            | Self::Datashare
+            | Self::Index
+            | Self::Statistics
+            | Self::Group
+            | Self::ExternalSchema
+            | Self::FailoverGroup
+            | Self::Listing
+            | Self::Notebook
+            | Self::Workspace
+            | Self::Agent
+            | Self::CortexExtension
+            | Self::CortexSearchService
+            | Self::Dataset
+            | Self::DbtProject
+            | Self::DcmProject
+            | Self::Experiment
+            | Self::Gateway
+            | Self::GitRepository
+            | Self::ImageRepository
+            | Self::MaintenancePolicy
+            | Self::McpServer
+            | Self::ExternalMcpServer
+            | Self::Model
+            | Self::ModelMonitor
+            | Self::PackagesPolicy
+            | Self::PrivacyPolicy
+            | Self::RestrictedSessionScope
+            | Self::Snapshot
+            | Self::ClassInstance
+            | Self::SnapshotPolicy
+            | Self::SnapshotSet
+            | Self::StorageLifecyclePolicy
+            | Self::ApplicationService
+            | Self::ArtifactRepository
+            | Self::Contact
+            | Self::OrganizationProfile
+            | Self::Application
+            | Self::ApplicationPackage
+            | Self::ComputePool
+            | Self::ExternalVolume
+            | Self::Connection
+            | Self::Service
+            | Self::Streamlit
+            | Self::Integration => KindRows::None,
+        }
+    }
+
     /// The kind as a reader names it in a sentence: "materialized view",
     /// "dynamic table".
     pub fn noun(self) -> &'static str {

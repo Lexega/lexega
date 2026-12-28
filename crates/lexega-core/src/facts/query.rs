@@ -250,9 +250,10 @@ pub struct QueryFacts {
     /// `WHERE`, a `MERGE … ON`, the outer scope's `WHERE`) holds on every
     /// row: `1 = 1`, `TRUE`, `x IS NULL OR x IS NOT NULL`, or `x = x` and
     /// `x IS NOT NULL` where the catalog declares `x` NOT NULL. For a set
-    /// operation, the `WHERE` of some branch does. Where the outer query's
-    /// rows also pass the `WHERE` of a CTE or derived table (`has_where`),
-    /// every one of those predicates and the outer query's does.
+    /// operation, the `WHERE` of some branch that reads a table does. Where
+    /// the rows of the outer query, or of the branch, also pass the `WHERE`
+    /// of a CTE or derived table (`has_where`), every one of those
+    /// predicates and its own does.
     #[serde(default)]
     pub has_tautology_where: bool,
     /// The predicate that bounds the statement holds on every row except,
@@ -1447,6 +1448,7 @@ pub enum StaleTableState {
 pub enum DroppedObjectKind {
     Table,
     View,
+    Stream,
 }
 
 /// A column reference in the current statement that was removed by an
@@ -2216,6 +2218,49 @@ pub enum TableAccessKind {
     Created,
 }
 
+impl TableAccessKind {
+    /// Whether the statement writes rows into the table, changes or deletes
+    /// some: it neither only reads it, nor makes or empties it.
+    pub(crate) fn writes_rows(self) -> bool {
+        match self {
+            Self::InsertedInto
+            | Self::Updated
+            | Self::DeletedFrom
+            | Self::ReadAndWritten
+            | Self::Written => true,
+            Self::Read | Self::Truncated | Self::Created => false,
+        }
+    }
+
+    /// Whether the statement takes rows of the table.
+    pub fn reads(self) -> bool {
+        match self {
+            Self::Read | Self::ReadAndWritten => true,
+            Self::Written
+            | Self::DeletedFrom
+            | Self::Updated
+            | Self::Truncated
+            | Self::InsertedInto
+            | Self::Created => false,
+        }
+    }
+
+    /// Whether the statement makes the table: any other names one that is
+    /// there.
+    pub fn makes(self) -> bool {
+        match self {
+            Self::Created => true,
+            Self::Read
+            | Self::Written
+            | Self::ReadAndWritten
+            | Self::DeletedFrom
+            | Self::Updated
+            | Self::Truncated
+            | Self::InsertedInto => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -2230,7 +2275,8 @@ pub struct JoinEvent {
     pub on_columns: Vec<JoinColumnPair>,
     pub on_predicate: Option<Expr>,
     pub source_span: Option<Span>,
-    /// `true` when ON has a non-equality filter (e.g. `AND active = TRUE`).
+    /// `true` when the `ON` holds a condition on one table alone (`AND a.active
+    /// = TRUE`, `AND b.kind IN (1, 2)`), beside those that compare two.
     pub filters_join: bool,
     /// `true` when this join was synthesized from a comma-joined FROM
     /// list (`SELECT … FROM a, b`); `false` for every explicit
@@ -2330,6 +2376,10 @@ pub enum JoinKind {
 pub struct JoinColumnPair {
     pub left: ColumnRef,
     pub right: ColumnRef,
+    /// `true` where the pair is equated with NULL equal to NULL (`<=>`, `IS
+    /// NOT DISTINCT FROM`): rows where both columns are NULL join.
+    #[serde(default)]
+    pub matches_nulls: bool,
     pub type_compatibility: TypeCompatibility,
     pub fk_relationship: FkRelationshipStatus,
     /// `true` when, on one side of the pair, the columns the join's `ON`
@@ -2663,6 +2713,12 @@ pub struct JoinPredicateEvent {
 pub struct ProjectionEvent {
     pub expr: Expr,
     pub alias: Option<IdentName>,
+    /// The name of the result's column where the item writes no alias and is
+    /// no plain column: `email` for PostgreSQL's `email::text`, `count` for
+    /// its `count(*)`. Absent where the database names it by the item's
+    /// text, or not at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implied_name: Option<IdentName>,
     pub kind: ProjectionKind,
     pub nullability: Nullability,
     /// What declares the column, or those the item is drawn from, nullable or

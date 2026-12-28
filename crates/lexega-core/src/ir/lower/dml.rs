@@ -6,10 +6,10 @@
 
 use super::*;
 use crate::ast::{
-    AstDelete, AstExpr, AstInsert, AstInsertSourceKind, AstMerge, AstMergeActionKind,
+    AstColumnRef, AstDelete, AstExpr, AstInsert, AstInsertSourceKind, AstMerge, AstMergeActionKind,
     AstMergeClauseKind, AstMultiInsert, AstMultiInsertIntoClause, AstMultiInsertMode,
-    AstMultiInsertWhenClause, AstObjectRef, AstOnConflict, AstReturning, AstStmt, AstTableRef,
-    AstTableSource, AstUpdate,
+    AstMultiInsertWhenClause, AstObjectRef, AstOnConflict, AstReturning, AstStarOf, AstStmt,
+    AstTableRef, AstTableSource, AstUpdate,
 };
 use crate::context::node_metadata::{IdentKey, TableRef};
 use crate::ir::column::{ColumnId, ColumnName};
@@ -19,9 +19,9 @@ use crate::ir::plan::{
     AssignedValue, Assignment, ConflictAction, ConflictTarget, InsertPlacement, InsertSource,
     JoinKind, JoinMerges, MergeAction, MergeBranch, MergeBranchKind, MergeStarColumn,
     MultiInsertMode, MultiInsertTarget, MultiInsertWhen, OnConflict, OverridingValue, RelPlan,
-    ReturnedStar, ReturnedStarRange, Returning, ReturningItem, WrittenPart,
+    ReturnedStar, ReturnedStarRange, Returning, ReturningItem, TargetHints, WrittenPart,
 };
-use crate::ir::scalar::{Lit, ScalarExpr};
+use crate::ir::scalar::ScalarExpr;
 use crate::ir::schema::Unplaced;
 use crate::ir::slice_span;
 use crate::ir::strict::{DmlShapeCategory, OpaqueReason};
@@ -31,22 +31,58 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The targets of an assignment whose left-hand side is `column`: each
 /// element of a parenthesised list, or the one target.
 pub(super) fn assignment_targets(column: &AstExpr) -> Vec<&AstExpr> {
-    if let AstExpr::RowConstructor { elements, .. } = column {
-        elements.iter().collect()
-    } else {
-        vec![column]
+    match column.list_elements() {
+        Some(elements) => elements.iter().collect(),
+        None => vec![column],
     }
 }
 
-/// The column reference an assignment target writes: the target itself,
-/// the reference in parentheses, or the column a subscript writes part
-/// of. `None` for a target that is no column reference.
-pub(super) fn assigned_reference(target: &AstExpr) -> Option<&AstExpr> {
-    if let AstExpr::Parenthesized { expr, .. } | AstExpr::ArraySubscript { base: expr, .. } = target
-    {
-        return assigned_reference(expr);
+/// The column reference an assignment target writes ([`assigned_reference`]).
+pub(super) struct AssignedReference<'e> {
+    /// The reference, as an expression.
+    pub(super) expr: &'e AstExpr,
+    pub(super) column_ref: &'e AstColumnRef,
+    /// The fields of its value the target writes, outermost first, each where it
+    /// is written: `a`, `b` of `col['a'].b`.
+    pub(super) fields: Vec<Span>,
+}
+
+impl AssignedReference<'_> {
+    /// Whether it is a variable; `DEFAULT` is a column's name here.
+    fn is_variable(&self) -> bool {
+        match self.column_ref.name.kind {
+            crate::ast::AstIdentifierKind::Variable => true,
+            crate::ast::AstIdentifierKind::Name | crate::ast::AstIdentifierKind::Default => false,
+        }
     }
-    matches!(target, AstExpr::Ident { .. }).then_some(target)
+}
+
+/// The column reference an assignment target writes: the target itself, the
+/// reference in parentheses, or the column whose element, slice or field it
+/// writes. `None` for a target that is no column reference.
+pub(super) fn assigned_reference(target: &AstExpr) -> Option<AssignedReference<'_>> {
+    let mut fields = Vec::new();
+    let mut expr = target;
+    while let Some(part) = expr.accessed() {
+        fields.extend(part.field);
+        expr = part.base;
+    }
+    fields.reverse();
+    if let AstExpr::Ident { column_ref, .. } = expr {
+        Some(AssignedReference {
+            expr,
+            column_ref,
+            fields,
+        })
+    } else {
+        None
+    }
+}
+
+/// Where the name an assignment target writes is written: the column's, or the
+/// target itself where it is no column reference.
+fn assigned_name(target: &AstExpr) -> Span {
+    assigned_reference(target).map_or(target.span(), |written| written.column_ref.name.span)
 }
 
 /// The partitions a DML target's `PARTITION ( … )` names (MySQL).
@@ -63,9 +99,8 @@ pub(super) fn target_partitions(target: &AstTableRef) -> Vec<Span> {
 pub(super) fn assignment_variables(a: &crate::ast::AstSetAssignment) -> Vec<Span> {
     let mut variables = crate::ir::dynamic_sql::set_assignment_variables(a);
     if let Some(variable) = &a.variable {
-        if let Some(AstExpr::Ident { column_ref, .. }) = assigned_reference(&variable.target) {
-            variables.push(column_ref.name.span);
-        }
+        let written = assigned_reference(&variable.target);
+        variables.extend(written.map(|written| written.column_ref.name.span));
     }
     variables
 }
@@ -82,22 +117,14 @@ pub(super) fn current_of(written: crate::ast::AstCurrentOf) -> crate::ir::plan::
 /// Whether the assignment target `target` is a variable (T-SQL `SET @v =
 /// …` in an `UPDATE` or a `MERGE`): it writes no column of the target.
 pub(super) fn assigns_a_variable(target: &AstExpr) -> bool {
-    matches!(
-        assigned_reference(target),
-        Some(AstExpr::Ident { column_ref, .. })
-            if column_ref.qualifier.is_none()
-                && matches!(column_ref.name.kind, crate::ast::AstIdentifierKind::Variable)
-    )
+    assigned_reference(target)
+        .is_some_and(|written| written.is_variable() && written.column_ref.qualifier.is_none())
 }
 
 /// Whether the assignment target `target` names a column: a name, not a
 /// variable.
 pub(super) fn assigns_a_column(target: &AstExpr) -> bool {
-    matches!(
-        assigned_reference(target),
-        Some(AstExpr::Ident { column_ref, .. })
-            if matches!(column_ref.name.kind, crate::ast::AstIdentifierKind::Name)
-    )
+    assigned_reference(target).is_some_and(|written| !written.is_variable())
 }
 
 /// Whether the reference `tr` reads a table: not a derived table, a
@@ -136,16 +163,16 @@ pub(super) fn read_name(tr: &AstTableRef) -> Option<&AstObjectRef> {
 /// Borrowed view over the source-bearing fields shared by [`AstInsert`]
 /// and [`crate::ast::AstReplaceInto`], so both lower through one path.
 /// What a `COPY INTO <table>` writes and reads ([`LowerCtx::lower_load`]).
-pub(super) struct LoadParts<'e> {
-    pub(super) table_name: &'e AstObjectRef,
-    pub(super) columns: &'e [crate::ast::AstExpr],
-    pub(super) columns_span: Option<Span>,
-    pub(super) column_match: crate::ast::AstLoadColumnMatch,
-    pub(super) source: &'e Result<crate::ast::AstLoadSource, crate::ast::UnreadText>,
-    pub(super) validate_span: Option<Span>,
-    pub(super) schema_evolution_span: Option<Span>,
-    pub(super) node_id: crate::ast::NodeId,
-    pub(super) span: Span,
+pub(in crate::ir) struct LoadParts<'e> {
+    pub(in crate::ir) table_name: &'e AstObjectRef,
+    pub(in crate::ir) columns: &'e [crate::ast::AstExpr],
+    pub(in crate::ir) columns_span: Option<Span>,
+    pub(in crate::ir) column_match: crate::ast::AstLoadColumnMatch,
+    pub(in crate::ir) source: &'e Result<crate::ast::AstLoadSource, crate::ast::UnreadText>,
+    pub(in crate::ir) validate_span: Option<Span>,
+    pub(in crate::ir) schema_evolution_span: Option<Span>,
+    pub(in crate::ir) node_id: crate::ast::NodeId,
+    pub(in crate::ir) span: Span,
 }
 
 /// What an insert-shaped write says of its target
@@ -305,7 +332,10 @@ impl<'src> LowerCtx<'src> {
         lower_source: impl FnOnce(&mut Self) -> Result<InsertSource, LowerError>,
     ) -> Result<InsertTarget, LowerError> {
         let target = self.lower_dml_target(write.target, write.target_node, write.span)?;
-        let mut declared = self.declared_column_names(&write.listed);
+        let mut declared =
+            self.in_column_list_of(&target, write.alias.clone(), write.target_node, |ctx| {
+                ctx.declared_column_names(&write.listed)
+            });
         let mut target_columns =
             self.bind_declared_target_columns(&write.listed, &declared, write.node_id, write.span);
 
@@ -532,10 +562,13 @@ impl<'src> LowerCtx<'src> {
             .overriding_value_span
             .and_then(|s| slice_span(self.source, s))
             .and_then(parse_overriding_value);
-        let target_hints = match ins.table_hints.as_ref() {
-            Some(clause) => self.lower_scan_table_hints(clause),
-            None => Vec::new(),
-        };
+        let target_hints = Box::new(TargetHints {
+            table: match ins.table_hints.as_ref() {
+                Some(clause) => self.lower_scan_table_hints(clause),
+                None => Vec::new(),
+            },
+            index: Vec::new(),
+        });
         let top = match ins.top.as_ref() {
             Some(top) => Some(self.lower_dml_top(top)?),
             None => None,
@@ -748,12 +781,7 @@ impl<'src> LowerCtx<'src> {
             .map(|(index, name)| {
                 let span = match listed {
                     DeclaredColumns::Entries(entries) => {
-                        entries.get(index).map_or(stmt_span, |entry| {
-                            match assigned_reference(entry) {
-                                Some(AstExpr::Ident { column_ref, .. }) => column_ref.name.span,
-                                Some(_) | None => entry.span(),
-                            }
-                        })
+                        entries.get(index).map_or(stmt_span, assigned_name)
                     }
                     DeclaredColumns::Text(_) | DeclaredColumns::Assigned(_) => stmt_span,
                 };
@@ -786,19 +814,19 @@ impl<'src> LowerCtx<'src> {
         }
     }
 
-    /// The name, as written, of each column `listed` declares. An entry
-    /// that is a column reference writes the name it ends in; any other
-    /// entry is named by its text.
+    /// The name, as written, of each column `listed` declares
+    /// ([`Self::written_column_name`]); an entry that is no column reference
+    /// is named by its text.
     pub(super) fn declared_column_names(&self, listed: &DeclaredColumns<'_>) -> Vec<String> {
         match listed {
             DeclaredColumns::Entries(entries) => entries
                 .iter()
                 .map(|entry| {
-                    let span = match assigned_reference(entry) {
-                        Some(AstExpr::Ident { column_ref, .. }) => column_ref.name.span,
-                        Some(_) | None => entry.span(),
-                    };
-                    slice_span(self.source, span).unwrap_or("").to_string()
+                    self.written_column_name(entry).unwrap_or_else(|| {
+                        slice_span(self.source, entry.span())
+                            .unwrap_or("")
+                            .to_string()
+                    })
                 })
                 .collect(),
             DeclaredColumns::Text(names) => names.clone(),
@@ -826,11 +854,9 @@ impl<'src> LowerCtx<'src> {
                 .iter()
                 .zip(columns)
                 .filter(|(entry, _)| self.names_target_column(entry, target_node))
-                .filter_map(|(entry, column)| match assigned_reference(entry) {
-                    Some(AstExpr::Ident { column_ref, .. }) => {
-                        Some((*column, self.column_at(column_ref.name.span)))
-                    }
-                    Some(_) | None => None,
+                .filter_map(|(entry, column)| {
+                    let name = self.written_column_name(entry)?;
+                    Some((*column, IdentKey::new_as(&name, NameKind::Column)))
                 })
                 .collect(),
             DeclaredColumns::Assigned(assigned) => assigned
@@ -855,7 +881,7 @@ impl<'src> LowerCtx<'src> {
         condition: &AstExpr,
     ) -> Result<ScalarExpr, LowerError> {
         let start = self.from_scope.len();
-        if let (InsertSource::Query(plan), Some(alias)) = (source, ins.source_alias_name_span) {
+        if let (Some(plan), Some(alias)) = (source.query(), ins.source_alias_name_span) {
             let alias = self.ident_at(alias, crate::dialect::NameKind::TableAlias);
             self.append_scope_columns(&plan.output_schema(), Some(alias), None);
         }
@@ -1054,7 +1080,12 @@ impl<'src> LowerCtx<'src> {
             matches!(rep.source_kind, AstInsertSourceKind::SetAssignments)
                 .then_some(&rep.set_assignments[..]),
         );
-        let declared = self.declared_column_names(&listed);
+        let alias = rep
+            .target_alias_span
+            .map(|s| self.ident_at(s, crate::dialect::NameKind::TableAlias));
+        let declared = self.in_column_list_of(&target, alias.clone(), rep.target_node_id, |ctx| {
+            ctx.declared_column_names(&listed)
+        });
         let mut target_columns =
             self.bind_declared_target_columns(&listed, &declared, rep.node_id, rep.span);
         let placement = match declared.is_empty() {
@@ -1087,9 +1118,6 @@ impl<'src> LowerCtx<'src> {
         if let (Some(name), Some(alias)) = (rep.target_table.as_ref(), rep.target_alias_span) {
             self.note_table_alias(name.span, alias);
         }
-        let alias = rep
-            .target_alias_span
-            .map(|s| self.ident_at(s, crate::dialect::NameKind::TableAlias));
         self.name_dml_target(
             &target,
             written_as_one_name(rep.target_table.as_ref()),
@@ -1121,7 +1149,7 @@ impl<'src> LowerCtx<'src> {
             returning: None,
             returned_merges: Vec::new(),
             output: None,
-            target_hints: Vec::new(),
+            target_hints: Default::default(),
             node_id: rep.node_id,
             span: rep.span,
             hints: Vec::new(),
@@ -1179,7 +1207,14 @@ impl<'src> LowerCtx<'src> {
                 where_predicate: Some(w),
                 ..
             }) => Some(self.lower_expr_no_aggs(w, None)?),
-            _ => None,
+            Some(
+                AstConflictTarget::Columns {
+                    where_predicate: None,
+                    ..
+                }
+                | AstConflictTarget::Constraint(_),
+            )
+            | None => None,
         };
         let mut written_columns = Vec::new();
         let action = match &oc.action {
@@ -1204,10 +1239,7 @@ impl<'src> LowerCtx<'src> {
                                 parts.push(ctx.written_part(a, reference));
                                 // A column reference is named by its name:
                                 // `t.c` writes `c`.
-                                let span = match assigned_reference(reference) {
-                                    Some(AstExpr::Ident { column_ref, .. }) => column_ref.name.span,
-                                    Some(_) | None => reference.span(),
-                                };
+                                let span = assigned_name(reference);
                                 let written =
                                     slice_span(ctx.source, span).unwrap_or("").to_string();
                                 let id = ctx.alloc_synthetic(
@@ -1314,71 +1346,48 @@ impl<'src> LowerCtx<'src> {
         self.push_no_window_frame();
         let result = (|| -> Result<(), LowerError> {
             for it in returned {
-                let star = if let AstExpr::UnqualifiedStar {
-                    exclude,
-                    replace,
-                    rename,
-                    span,
-                    ..
-                } = it.expr.as_ref()
-                {
+                if let Some(star) = it.expr.as_star() {
                     let modifiers = ReturnedStarModifiers {
-                        exclude: self.lower_star_exclude(exclude.as_deref()),
-                        replace: self.lower_star_replace(replace.as_deref())?,
-                        rename: self.lower_star_rename(rename.as_deref()),
+                        exclude: self.lower_star_exclude(star.exclude),
+                        replace: self.lower_star_replace(star.replace)?,
+                        rename: self.lower_star_rename(star.rename),
                     };
-                    Some((ReturnedStarRange::Statement, None, *span, modifiers))
-                } else if let AstExpr::QualifiedStar {
-                    qualifier,
-                    exclude,
-                    replace,
-                    rename,
-                    span,
-                    ..
-                } = it.expr.as_ref()
-                {
-                    let range = self.returned_star_range(qualifier.span);
-                    let modifiers = ReturnedStarModifiers {
-                        exclude: self.lower_star_exclude(exclude.as_deref()),
-                        replace: self.lower_star_replace(replace.as_deref())?,
-                        rename: self.lower_star_rename(rename.as_deref()),
+                    let (range, qualifier, value) = match star.of {
+                        AstStarOf::Sources => (ReturnedStarRange::Statement, None, None),
+                        AstStarOf::Named(source) => {
+                            let range = self.returned_star_range(source.span);
+                            (range, Some(source.span), None)
+                        }
+                        AstStarOf::Value(value) => {
+                            let value = self.lower_expr(value, None)?;
+                            (ReturnedStarRange::Unresolved, None, Some(value))
+                        }
                     };
-                    Some((range, Some(qualifier.span), *span, modifiers))
-                } else if let AstExpr::QualifiedStarFromExpr { span, .. } = it.expr.as_ref() {
-                    let modifiers = ReturnedStarModifiers {
-                        exclude: Vec::new(),
-                        replace: Vec::new(),
-                        rename: Vec::new(),
-                    };
-                    Some((ReturnedStarRange::Unresolved, None, *span, modifiers))
-                } else {
-                    None
-                };
-                if let Some((range, qualifier, span, modifiers)) = star {
-                    let star =
-                        self.returned_star_items(range, qualifier, span, modifiers, &mut items);
+                    // The value whose fields it gives is read, and is none of
+                    // its columns.
+                    let read = usize::from(value.is_some());
+                    items.extend(value.map(|expr| ReturningItem::Expr {
+                        expr,
+                        alias: None,
+                        output: None,
+                    }));
+                    let mut star = self
+                        .returned_star_items(range, qualifier, star.span, modifiers, &mut items);
+                    star.unplaced += read;
                     qualifiers.insert(items.len(), qualifier);
                     items.push(ReturningItem::Star(star));
                     continue;
                 }
                 let expr = self.lower_expr(&it.expr, None)?;
                 let alias = it.alias.as_ref().map(|a| self.column_at(a.ident.span));
-                // The alias, else the name of the one column the item
-                // is, else the item's text, as a select item is named.
-                let column_name = if let AstExpr::Ident { column_ref, .. } = it.expr.as_ref() {
-                    Some(self.column_at(column_ref.name.span))
-                } else {
-                    None
-                };
-                let (display, named_by_text) = match alias.clone().or(column_name) {
+                // The alias, else what names a select item.
+                let (display, named_by_text) = match alias.clone() {
                     Some(name) => (ColumnName::Folded(name), None),
-                    None => (
-                        ColumnName::Written(unaliased_name(self.source, &it.expr)),
-                        match unaliased_name_at(&it.expr) {
-                            UnaliasedName::Text(span) => Some(span),
-                            UnaliasedName::Identifier(_) => None,
-                        },
-                    ),
+                    None => {
+                        let dialect = crate::ir::normalize::dialect_in_force();
+                        let name = item_name(&it.expr, self.source, dialect.as_ref());
+                        (self.unaliased_name(&name), name.text_at())
+                    }
                 };
                 let output = self.alloc_synthetic(it.expr.span(), display);
                 if let Some(span) = named_by_text {
@@ -1776,9 +1785,9 @@ impl<'src> LowerCtx<'src> {
             })
             .transpose()?;
         // The target's hints, where its reference is no FROM item.
-        let target_hints = match (upd.target_node_id, target_tr.table_hints.as_deref()) {
-            (None, Some(clause)) => self.lower_scan_table_hints(clause),
-            (Some(_), _) | (None, None) => Vec::new(),
+        let target_hints = match upd.target_node_id {
+            None => Box::new(self.lower_target_hints(target_tr)),
+            Some(_) => Box::default(),
         };
 
         Ok(RelPlan::Update {
@@ -2049,9 +2058,9 @@ impl<'src> LowerCtx<'src> {
             })
             .transpose()?;
         // The target's hints, where its reference is no source of its own.
-        let target_hints = match (first_is_source, target_tr.table_hints.as_deref()) {
-            (false, Some(clause)) => self.lower_scan_table_hints(clause),
-            (true, _) | (false, None) => Vec::new(),
+        let target_hints = match first_is_source {
+            false => Box::new(self.lower_target_hints(target_tr)),
+            true => Box::default(),
         };
 
         Ok(RelPlan::Delete {
@@ -2182,13 +2191,17 @@ impl<'src> LowerCtx<'src> {
                     .map_or(0, Vec::len)
             };
             let before = noted(self);
-            branches.push(self.lower_merge_clause(
+            let lowered = self.lower_merge_clause(
                 clause,
                 mrg.node_id,
                 mrg.target_node_id,
                 &target,
                 &source_plan,
-            )?);
+            )?;
+            let Some(branch) = lowered else {
+                continue;
+            };
+            branches.push(branch);
             let writes = self
                 .written_by_name
                 .get(&mrg.target_node_id)
@@ -2197,10 +2210,7 @@ impl<'src> LowerCtx<'src> {
                 .map(|(column, name)| (name.clone(), *column))
                 .collect();
             // A branch that does nothing returns no row.
-            let returns_a_row = branches
-                .last()
-                .is_some_and(|branch| !matches!(branch.action, MergeAction::DoNothing));
-            if returns_a_row {
+            if branches.last().is_some_and(|branch| branch.action.acts()) {
                 branch_writes.push(writes);
             }
         }
@@ -2232,11 +2242,14 @@ impl<'src> LowerCtx<'src> {
                 self.lower_output_clause(o, mrg.node_id, merge_written, versions)
             })
             .transpose()?;
-        let target_hints = mrg
-            .target_hints
-            .as_deref()
-            .map(|clause| self.lower_scan_table_hints(clause))
-            .unwrap_or_default();
+        let target_hints = Box::new(TargetHints {
+            table: mrg
+                .target_hints
+                .as_deref()
+                .map(|clause| self.lower_scan_table_hints(clause))
+                .unwrap_or_default(),
+            index: Vec::new(),
+        });
         let (returning, returned_merges) = match mrg.returning.as_ref() {
             Some(r) => {
                 // The list reads a name a branch writes through
@@ -2301,6 +2314,8 @@ impl<'src> LowerCtx<'src> {
         })
     }
 
+    /// The branch of the MERGE clause `clause`; `None` where its action is
+    /// not read.
     pub(super) fn lower_merge_clause(
         &mut self,
         clause: &crate::ast::AstMergeClause,
@@ -2308,7 +2323,7 @@ impl<'src> LowerCtx<'src> {
         target_node: crate::ast::NodeId,
         target: &TableRef,
         source: &RelPlan,
-    ) -> Result<MergeBranch, LowerError> {
+    ) -> Result<Option<MergeBranch>, LowerError> {
         // The rows an arm's condition and action read: a matched pair has
         // a source row and a target row, a source row no target row
         // matches has no target row, and a target row no source row
@@ -2340,16 +2355,16 @@ impl<'src> LowerCtx<'src> {
         let lowered = self.lower_merge_arm(clause, merge_node, target_node, target, source);
         self.clause = enclosing;
         let (predicate, action) = lowered?;
-        Ok(MergeBranch {
+        Ok(action.map(|action| MergeBranch {
             kind,
             predicate,
             action,
             span: clause.span,
-        })
+        }))
     }
 
-    /// The condition and the action of the MERGE arm `clause`; the target
-    /// is `target_node`.
+    /// The condition and the action of the MERGE arm `clause`, `None` where
+    /// it is not read; the target is `target_node`.
     pub(super) fn lower_merge_arm(
         &mut self,
         clause: &crate::ast::AstMergeClause,
@@ -2357,7 +2372,7 @@ impl<'src> LowerCtx<'src> {
         target_node: crate::ast::NodeId,
         target: &TableRef,
         source: &RelPlan,
-    ) -> Result<(Option<ScalarExpr>, MergeAction), LowerError> {
+    ) -> Result<(Option<ScalarExpr>, Option<MergeAction>), LowerError> {
         let predicate = match clause.and_condition.as_deref() {
             Some(e) => {
                 self.push_no_agg_frame();
@@ -2507,10 +2522,11 @@ impl<'src> LowerCtx<'src> {
         target_node: crate::ast::NodeId,
         target: &TableRef,
         source: &RelPlan,
-    ) -> Result<MergeAction, LowerError> {
+    ) -> Result<Option<MergeAction>, LowerError> {
         match action {
-            AstMergeActionKind::Delete { .. } => Ok(MergeAction::Delete),
-            AstMergeActionKind::DoNothing { .. } => Ok(MergeAction::DoNothing),
+            AstMergeActionKind::Unread(_) => Ok(None),
+            AstMergeActionKind::Delete { .. } => Ok(Some(MergeAction::Delete)),
+            AstMergeActionKind::DoNothing { .. } => Ok(Some(MergeAction::DoNothing)),
             AstMergeActionKind::UpdateSet { assignments, .. } => {
                 let mut out: Vec<Assignment> = Vec::with_capacity(assignments.len());
                 self.push_no_agg_frame();
@@ -2543,12 +2559,12 @@ impl<'src> LowerCtx<'src> {
                 self.pop_no_window_frame();
                 self.pop_no_agg_frame();
                 result?;
-                Ok(MergeAction::Update { assignments: out })
+                Ok(Some(MergeAction::Update { assignments: out }))
             }
             AstMergeActionKind::UpdateSetStar {
                 update_span,
                 except,
-            } => Ok(MergeAction::UpdateSetStar {
+            } => Ok(Some(MergeAction::UpdateSetStar {
                 columns: self.merge_star_columns(
                     merge_node,
                     target_node,
@@ -2558,9 +2574,9 @@ impl<'src> LowerCtx<'src> {
                     except,
                 ),
                 except: except.clone(),
-            }),
+            })),
             AstMergeActionKind::UpdateAllByName { update_span, .. } => {
-                Ok(MergeAction::UpdateAllByName {
+                Ok(Some(MergeAction::UpdateAllByName {
                     columns: self.merge_star_columns(
                         merge_node,
                         target_node,
@@ -2569,12 +2585,12 @@ impl<'src> LowerCtx<'src> {
                         *update_span,
                         &[],
                     ),
-                })
+                }))
             }
             AstMergeActionKind::InsertStar {
                 insert_span,
                 except,
-            } => Ok(MergeAction::InsertStar {
+            } => Ok(Some(MergeAction::InsertStar {
                 columns: self.merge_star_columns(
                     merge_node,
                     target_node,
@@ -2584,24 +2600,40 @@ impl<'src> LowerCtx<'src> {
                     except,
                 ),
                 except: except.clone(),
-            }),
-            // The source row, in order, into the target's columns in
-            // order: no column list, and the row's values not enumerated.
-            AstMergeActionKind::InsertRow { .. } => Ok(MergeAction::Insert {
-                target_columns: Vec::new(),
-                values: Vec::new(),
-                from: crate::ir::plan::MergeInsertFrom::SourceRow,
-                overriding: None,
-            }),
+            })),
+            // The source row, in order, into the columns listed: the value
+            // of each is the source's column at its place, up to the first
+            // place where that is not known. With no list, into the
+            // target's columns in order: the row's values not enumerated.
+            AstMergeActionKind::InsertRow {
+                insert_span,
+                columns,
+            } => {
+                let target_columns = self.bind_merge_insert_columns(columns, target_node)?;
+                let row = source.positional_columns();
+                let values = (0..target_columns.len())
+                    .map_while(|at| row.at(at).column())
+                    .map(|column| ScalarExpr::Column {
+                        column,
+                        span: *insert_span,
+                    })
+                    .collect();
+                Ok(Some(MergeAction::Insert {
+                    target_columns,
+                    values,
+                    from: crate::ir::plan::MergeInsertFrom::SourceRow,
+                    overriding: None,
+                }))
+            }
             // Every column its default: no value of the source is written.
-            AstMergeActionKind::InsertDefaultValues { .. } => Ok(MergeAction::Insert {
+            AstMergeActionKind::InsertDefaultValues { .. } => Ok(Some(MergeAction::Insert {
                 target_columns: Vec::new(),
                 values: Vec::new(),
                 from: crate::ir::plan::MergeInsertFrom::Defaults,
                 overriding: None,
-            }),
+            })),
             AstMergeActionKind::InsertAllByName { insert_span, .. } => {
-                Ok(MergeAction::InsertAllByName {
+                Ok(Some(MergeAction::InsertAllByName {
                     columns: self.merge_star_columns(
                         merge_node,
                         target_node,
@@ -2610,7 +2642,7 @@ impl<'src> LowerCtx<'src> {
                         *insert_span,
                         &[],
                     ),
-                })
+                }))
             }
             AstMergeActionKind::InsertValues {
                 columns,
@@ -2618,17 +2650,7 @@ impl<'src> LowerCtx<'src> {
                 overriding_span,
                 ..
             } => {
-                let mut target_columns: Vec<ColumnId> = Vec::with_capacity(columns.len());
-                for col_expr in columns {
-                    let (name, id) = self.bind_assignment_column(col_expr, col_expr.span())?;
-                    if self.names_target_column(col_expr, target_node) {
-                        self.note_written_of_target(target_node, id, name.clone());
-                    }
-                    if assigns_a_column(col_expr) {
-                        self.note_written_by_name(target_node, id, name);
-                    }
-                    target_columns.push(id);
-                }
+                let target_columns = self.bind_merge_insert_columns(columns, target_node)?;
                 let mut vals: Vec<ScalarExpr> = Vec::with_capacity(values.len());
                 self.push_no_agg_frame();
                 self.push_no_window_frame();
@@ -2641,16 +2663,36 @@ impl<'src> LowerCtx<'src> {
                 self.pop_no_window_frame();
                 self.pop_no_agg_frame();
                 result?;
-                Ok(MergeAction::Insert {
+                Ok(Some(MergeAction::Insert {
                     target_columns,
                     values: vals,
                     from: crate::ir::plan::MergeInsertFrom::Values,
                     overriding: overriding_span
                         .and_then(|span| slice_span(self.source, span))
                         .and_then(parse_overriding_value),
-                })
+                }))
             }
         }
+    }
+
+    /// The target's columns a `MERGE`'s `INSERT (columns)` lists.
+    fn bind_merge_insert_columns(
+        &mut self,
+        columns: &[AstExpr],
+        target_node: crate::ast::NodeId,
+    ) -> Result<Vec<ColumnId>, LowerError> {
+        let mut target_columns = Vec::with_capacity(columns.len());
+        for column in columns {
+            let (name, id) = self.bind_assignment_column(column, column.span())?;
+            if self.names_target_column(column, target_node) {
+                self.note_written_of_target(target_node, id, name.clone());
+            }
+            if assigns_a_column(column) {
+                self.note_written_by_name(target_node, id, name);
+            }
+            target_columns.push(id);
+        }
+        Ok(target_columns)
     }
 
     /// Lower Oracle / Snowflake `INSERT ALL | FIRST` multi-table insert.
@@ -2709,11 +2751,15 @@ impl<'src> LowerCtx<'src> {
     ) -> Result<MultiInsertTarget, LowerError> {
         let target = self.lower_dml_target(c.target_table.as_ref(), c.node_id, c.into_span)?;
         let listed = self.declared_insert_columns(&c.columns, c.columns_span, None);
-        let declared = self.declared_column_names(&listed);
         let stmt_span = c.target_table.as_ref().map_or(c.into_span, |t| t.span);
-        let mut target_columns =
-            self.bind_declared_target_columns(&listed, &declared, c.node_id, stmt_span);
-        self.note_declared_of_target(&listed, &target_columns, c.node_id);
+        let (declared, mut target_columns) =
+            self.in_column_list_of(&target, None, c.node_id, |ctx| {
+                let declared = ctx.declared_column_names(&listed);
+                let columns =
+                    ctx.bind_declared_target_columns(&listed, &declared, c.node_id, stmt_span);
+                ctx.note_declared_of_target(&listed, &columns, c.node_id);
+                (declared, columns)
+            });
         let values = self.lower_multi_insert_rows(&c.values_rows, source)?;
         if declared.is_empty() && c.columns_span.is_none() {
             // An `INTO` writes its `VALUES` row, else the source's row.
@@ -2731,6 +2777,10 @@ impl<'src> LowerCtx<'src> {
             target,
             target_node: c.node_id,
             target_columns,
+            placement: match c.columns_span {
+                Some(_) => InsertPlacement::Listed,
+                None => InsertPlacement::ByPosition,
+            },
             target_read_columns: Vec::new(),
             values,
             span: c.into_span,
@@ -2747,19 +2797,30 @@ impl<'src> LowerCtx<'src> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
+        self.over_source_row(source, |ctx| {
+            rows.iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|value| ctx.lower_written_value(value))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect()
+        })
+    }
+
+    /// What `lower` reads of a multi-table `INSERT`'s clause: a name is the
+    /// column of that name `source`, the insert's query, outputs.
+    fn over_source_row<T>(
+        &mut self,
+        source: &RelPlan,
+        lower: impl FnOnce(&mut Self) -> Result<T, LowerError>,
+    ) -> Result<T, LowerError> {
         let saved_from_scope_len = self.from_scope.len();
         let listed: Vec<ColumnId> = source.positional_columns().columns().collect();
         self.append_scope_columns(&listed, None, None);
         self.push_no_agg_frame();
         self.push_no_window_frame();
-        let lowered = rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|value| self.lower_written_value(value))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .collect();
+        let lowered = lower(self);
         self.pop_no_window_frame();
         self.pop_no_agg_frame();
         self.from_scope.truncate(saved_from_scope_len);
@@ -2771,22 +2832,7 @@ impl<'src> LowerCtx<'src> {
         w: &AstMultiInsertWhenClause,
         source: &RelPlan,
     ) -> Result<MultiInsertWhen, LowerError> {
-        // The AST carries only a span for the condition; without a
-        // parsed expression the lowerer cannot build a typed
-        // `ScalarExpr`. Represent the presence of the predicate with
-        // a typed opaque scalar so the WHEN block's shape is
-        // preserved and analyses treat the predicate as dependent on
-        // the source.
-        let condition = match w.condition_span {
-            Some(span) => ScalarExpr::Opaque {
-                reason: crate::ir::scalar::OpaqueScalarReason::MultiInsertWhen,
-                span,
-            },
-            None => ScalarExpr::Lit {
-                value: Lit::Bool(true),
-                span: w.when_span,
-            },
-        };
+        let condition = self.over_source_row(source, |ctx| ctx.lower_expr(&w.condition, None))?;
         let mut targets: Vec<MultiInsertTarget> = Vec::with_capacity(w.into_clauses.len());
         for c in &w.into_clauses {
             targets.push(self.lower_multi_insert_target(c, source)?);

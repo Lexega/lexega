@@ -198,20 +198,31 @@ pub enum Value {
     },
 }
 
+/// Whether the argument after an option is its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arity {
+    /// Never: the option is a flag.
+    Flag,
+    Always,
+    /// Where it is one of the option's values.
+    Optional,
+}
+
+impl Arity {
+    /// Whether it is `other`, where a constant asks.
+    pub const fn is(self, other: Arity) -> bool {
+        self as u8 == other as u8
+    }
+}
+
 impl Value {
-    /// Whether the option takes no value.
-    pub const fn is_flag(&self) -> bool {
-        matches!(self, Value::None)
-    }
-
-    /// Whether the option takes the next argument, always.
-    pub const fn takes_value(&self) -> bool {
-        matches!(self, Value::Text { .. } | Value::OneOf { .. })
-    }
-
-    /// Whether the option's value may be left out.
-    pub const fn is_optional(&self) -> bool {
-        matches!(self, Value::Optional { .. })
+    /// Whether the option takes the next argument.
+    pub const fn arity(&self) -> Arity {
+        match self {
+            Value::None => Arity::Flag,
+            Value::Text { .. } | Value::OneOf { .. } => Arity::Always,
+            Value::Optional { .. } => Arity::Optional,
+        }
     }
 
     /// What help shows after the option's spellings.
@@ -656,7 +667,7 @@ macro_rules! option_table {
         $(
             $(#[cfg($cfg)])?
             const _: () = assert!(
-                ($declaration).value.takes_value(),
+                ($declaration).value.arity().is($crate::options::Arity::Always),
                 concat!("the kind of ", stringify!($variant), " is not its value's")
             );
         )*
@@ -693,10 +704,12 @@ macro_rules! option_table {
             bare: $arg::$variant(None),
         }
     };
-    (@kind $value:expr,) => { $value.is_flag() };
-    (@kind $value:expr, text) => { $value.takes_value() };
-    (@kind $value:expr, read $set:path) => { $value.is_optional() };
-    (@kind $value:expr, optional) => { $value.is_optional() };
+    (@kind $value:expr,) => { $value.arity().is($crate::options::Arity::Flag) };
+    (@kind $value:expr, text) => { $value.arity().is($crate::options::Arity::Always) };
+    (@kind $value:expr, read $set:path) => {
+        $value.arity().is($crate::options::Arity::Optional)
+    };
+    (@kind $value:expr, optional) => { $value.arity().is($crate::options::Arity::Optional) };
 }
 
 /// What a command does with `--`.
@@ -926,8 +939,9 @@ impl<'a, A: Clone + 'static, F: Fn(&str) -> Option<Found<A>>> Parser<'a, A, F> {
     /// handled it, so the command refuses a word it reads as a value
     /// misspelled first.
     fn hold(&mut self, declaration: &'static Declaration, word: Option<&'a str>) {
-        let Value::Optional { values, bare, .. } = declaration.value else {
-            return;
+        let (values, bare) = match declaration.value {
+            Value::Optional { values, bare, .. } => (values, bare),
+            Value::None | Value::Text { .. } | Value::OneOf { .. } => return,
         };
         if declaration.once {
             let named = word.map_or(bare, |word| values.name_of(word).unwrap_or(word));

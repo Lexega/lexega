@@ -29,7 +29,7 @@ pub(super) struct ScalarRebindMutator<'a> {
 
 impl<'a> ScalarExprMutator for ScalarRebindMutator<'a> {
     fn visit_scalar_expr_mut(&mut self, expr: &mut ScalarExpr) {
-        if let ScalarExpr::Column { column, .. } = expr {
+        if let Some(column) = expr.own_column_mut() {
             if let Some(&new_id) = self.map.get(column) {
                 *column = new_id;
             }
@@ -52,6 +52,14 @@ pub(super) fn apply_renames_to_scalar(expr: &mut ScalarExpr, map: &RenameMap) {
     }
     let mut m = ScalarRebindMutator { map };
     m.visit_scalar_expr_mut(expr);
+}
+
+fn apply_renames_to_columns<'c>(columns: impl Iterator<Item = &'c mut ColumnId>, map: &RenameMap) {
+    for column in columns {
+        if let Some(renamed) = map.get(column) {
+            *column = *renamed;
+        }
+    }
 }
 
 pub(super) fn apply_renames_to_grouping(grouping: &mut GroupingSpec, map: &RenameMap) {
@@ -284,6 +292,9 @@ pub(super) fn rebind_walk(plan: &mut RelPlan) -> RenameMap {
         RelPlan::Pivot {
             input,
             aggregates,
+            items,
+            pivot_columns,
+            unnamed_reads,
             default_on_null,
             ..
         } => {
@@ -291,6 +302,11 @@ pub(super) fn rebind_walk(plan: &mut RelPlan) -> RenameMap {
             for a in aggregates {
                 apply_renames_to_aggregate_call(a, &renames);
             }
+            for value in items.iter_mut().filter_map(|item| item.value.as_mut()) {
+                apply_renames_to_scalar(value, &renames);
+            }
+            let read = unnamed_reads.iter_mut().flat_map(|r| &mut r.alternatives);
+            apply_renames_to_columns(pivot_columns.iter_mut().chain(read), &renames);
             if let Some(d) = default_on_null {
                 apply_renames_to_scalar(d, &renames);
             }
@@ -299,11 +315,20 @@ pub(super) fn rebind_walk(plan: &mut RelPlan) -> RenameMap {
 
         RelPlan::Unpivot { input, .. } => rebind_walk(input),
 
-        RelPlan::MatchRecognize { input, body, .. } => {
+        RelPlan::MatchRecognize {
+            input,
+            body,
+            output_columns,
+            ..
+        } => {
             let renames = rebind_walk(input);
-            for e in &mut body.partition_by {
-                apply_renames_to_scalar(e, &renames);
+            for key in &mut body.partition_by {
+                apply_renames_to_scalar(&mut key.expr, &renames);
             }
+            let keys = body.partition_by.iter_mut().map(|key| &mut key.output);
+            let read = body.unnamed_reads.iter_mut();
+            let read = read.flat_map(|r| &mut r.alternatives);
+            apply_renames_to_columns(output_columns.iter_mut().chain(keys).chain(read), &renames);
             for k in &mut body.order_by {
                 apply_renames_to_scalar(&mut k.expr, &renames);
             }

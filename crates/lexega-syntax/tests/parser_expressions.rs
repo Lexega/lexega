@@ -7,7 +7,9 @@ use expression_walk::{parts, Part};
 use lexega_syntax::ast::{
     AstPipeGrouping, AstPipeOperatorKind, AstProjectionKind, ProjectionItemKind,
 };
-use lexega_syntax::{dialect_from_name, parse_sql, parse_sql_with_dialect, AstExpr, AstStmt, Span};
+use lexega_syntax::{
+    dialect_from_name, parse_sql, parse_sql_with_dialect, AstExpr, AstQuery, AstStmt, Span,
+};
 use std::path::{Path, PathBuf};
 
 // IS NULL / IS NOT NULL expression tests
@@ -130,10 +132,10 @@ fn a_collation_named_by_a_name_or_a_string_is_read() {
 
 /// The elements `row_elements` reads of the one item `SELECT <expr>` projects.
 fn row_element_count(expr: &str) -> Option<usize> {
-    use lexega_syntax::ast::{AstProjectionKind, AstStmt, ProjectionItemKind};
+    use lexega_syntax::ast::{AstProjectionKind, AstQuery, AstStmt, ProjectionItemKind};
     let sql = format!("SELECT {expr}");
     let script = parse_sql(&sql).expect("parses");
-    let Some(AstStmt::Select(select)) = script.stmts.first() else {
+    let Some(AstStmt::Query(AstQuery::Select(select))) = script.stmts.first() else {
         panic!("{sql}: not a SELECT");
     };
     let AstProjectionKind::Columns(items) = &select.projection.kind else {
@@ -190,31 +192,40 @@ mod expression_walk {
         out
     }
 
-    fn stmt_parts<'a>(stmt: &'a AstStmt, out: &mut Vec<Part<'a>>) {
-        if let AstStmt::Select(select) = stmt {
-            select_parts(select, out);
-        } else if let AstStmt::SetSelect(set) = stmt {
-            for query in set.queries() {
-                stmt_parts(query, out);
+    fn query_parts<'a>(query: &'a AstQuery, out: &mut Vec<Part<'a>>) {
+        match query {
+            AstQuery::Select(select) => select_parts(select, out),
+            AstQuery::Set(set) => {
+                with_parts(set.with_clause.as_deref(), out);
+                for query in set.queries() {
+                    query_parts(query, out);
+                }
+                tail_parts(
+                    set.order_by.as_deref(),
+                    set.limit.as_deref(),
+                    set.offset.as_deref(),
+                    out,
+                );
+                query_tail_parts(set.outer_tail.as_deref(), out);
             }
-            tail_parts(
-                set.order_by.as_deref(),
-                set.limit.as_deref(),
-                set.offset.as_deref(),
-                out,
-            );
-            query_tail_parts(set.outer_tail.as_deref(), out);
-        } else if let AstStmt::ValuesQuery(values) = stmt {
-            rows_parts(&values.values.rows, out);
-            tail_parts(
-                values.order_by.as_deref(),
-                values.limit.as_deref(),
-                values.offset.as_deref(),
-                out,
-            );
-            query_tail_parts(values.outer_tail.as_deref(), out);
-        } else if let AstStmt::PipeQuery(pipe) = stmt {
-            pipe_parts(pipe, out);
+            AstQuery::Values(values) => {
+                with_parts(values.with_clause.as_deref(), out);
+                rows_parts(&values.values.rows, out);
+                tail_parts(
+                    values.order_by.as_deref(),
+                    values.limit.as_deref(),
+                    values.offset.as_deref(),
+                    out,
+                );
+                query_tail_parts(values.outer_tail.as_deref(), out);
+            }
+            AstQuery::Pipe(pipe) => pipe_parts(pipe, out),
+        }
+    }
+
+    fn stmt_parts<'a>(stmt: &'a AstStmt, out: &mut Vec<Part<'a>>) {
+        if let AstStmt::Query(query) = stmt {
+            query_parts(query, out);
         } else if let AstStmt::Insert(insert) = stmt {
             with_parts(insert.with_clause.as_ref(), out);
             roots(&insert.columns, out);
@@ -315,7 +326,8 @@ mod expression_walk {
                     | AstMergeActionKind::InsertAllByName { .. }
                     | AstMergeActionKind::InsertStar { .. }
                     | AstMergeActionKind::InsertRow { .. }
-                    | AstMergeActionKind::InsertDefaultValues { .. } => {}
+                    | AstMergeActionKind::InsertDefaultValues { .. }
+                    | AstMergeActionKind::Unread(_) => {}
                 }
             }
             returning_parts(merge.returning.as_ref(), out);
@@ -427,7 +439,7 @@ mod expression_walk {
                     }
                 }
             }
-            AstPipeInput::Query(query) => stmt_parts(query, out),
+            AstPipeInput::Query(query) => query_parts(query, out),
         }
         let keys = |grouping: Option<&'a AstPipeGrouping>, out: &mut Vec<Part<'a>>| match grouping {
             Some(AstPipeGrouping::Keys { keys, .. }) => {
@@ -500,7 +512,7 @@ mod expression_walk {
                 }
                 AstPipeOperatorKind::SetOperation(set) => {
                     for query in &set.queries {
-                        stmt_parts(query, out);
+                        query_parts(query, out);
                     }
                 }
                 AstPipeOperatorKind::Call { call, .. } => root(call, out),
@@ -948,7 +960,7 @@ fn parsed(src: &str, dialect: &str) -> Vec<AstStmt> {
 fn a_column_is_written_from_its_qualifier_to_its_name() {
     let src = "SELECT ts, s.ts, db.s.ts FROM db.s";
     let stmts = parsed(src, "snowflake");
-    let [AstStmt::Select(select)] = stmts.as_slice() else {
+    let [AstStmt::Query(AstQuery::Select(select))] = stmts.as_slice() else {
         panic!("one query: {stmts:#?}");
     };
     let AstProjectionKind::Columns(items) = &select.projection.kind else {
@@ -979,7 +991,7 @@ fn a_column_is_written_from_its_qualifier_to_its_name() {
 fn an_operation_on_an_approximate_window_call_is_written_from_the_keyword() {
     let src = "SELECT APPROXIMATE COUNT(DISTINCT x) OVER () + 1 FROM t";
     let stmts = parsed(src, "redshift");
-    let [AstStmt::Select(select)] = stmts.as_slice() else {
+    let [AstStmt::Query(AstQuery::Select(select))] = stmts.as_slice() else {
         panic!("one query: {stmts:#?}");
     };
     let AstProjectionKind::Columns(items) = &select.projection.kind else {
@@ -1008,7 +1020,7 @@ fn an_operation_on_an_approximate_window_call_is_written_from_the_keyword() {
 fn a_pipe_aggregate_key_is_one_qualified_node() {
     let src = "FROM s |> AGGREGATE SUM(x) GROUP AND ORDER BY s.region";
     let stmts = parsed(src, "bigquery");
-    let [AstStmt::PipeQuery(pipe)] = stmts.as_slice() else {
+    let [AstStmt::Query(AstQuery::Pipe(pipe))] = stmts.as_slice() else {
         panic!("a pipe query: {stmts:#?}");
     };
     let [operator] = pipe.operators.as_slice() else {

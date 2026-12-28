@@ -359,7 +359,7 @@ pub enum RelPlan {
         /// action: each holds what the inserted row has under its name or
         /// what the row the conflict update left has, a column the update
         /// writes or the target's stored one.
-        returned_merges: Vec<ReturnedMerge>,
+        returned_merges: Vec<MergedRead>,
         /// T-SQL `OUTPUT … [INTO …]`.
         output: Option<DmlOutput>,
         /// MSSQL `INSERT INTO t WITH (TABLOCK)` table hints on the
@@ -368,7 +368,7 @@ pub enum RelPlan {
         /// underlying T-SQL grammar is the same (only argument-bearing
         /// hints rarely appear here, but representing both with one
         /// type lets analyses dispatch uniformly).
-        target_hints: Vec<ScanTableHint>,
+        target_hints: Box<TargetHints>,
         /// Per-node `/*+ ... */` directives. Default empty.
         /// Distinct from `target_hints`, which models MSSQL `WITH (...)`
         /// table hints attached to the target relation.
@@ -415,7 +415,7 @@ pub enum RelPlan {
         /// T-SQL table hints written on the target where its reference is
         /// no scan of the plan (`UPDATE t WITH (ROWLOCK) SET …`); a target
         /// read as a FROM item carries its hints on that scan.
-        target_hints: Vec<ScanTableHint>,
+        target_hints: Box<TargetHints>,
         /// Per-node `/*+ ... */` directives. Default empty.
         hints: Vec<Hint>,
         node_id: NodeId,
@@ -463,7 +463,7 @@ pub enum RelPlan {
         /// T-SQL table hints written on the target where its reference is
         /// no scan of the plan (`UPDATE t WITH (ROWLOCK) SET …`); a target
         /// read as a FROM item carries its hints on that scan.
-        target_hints: Vec<ScanTableHint>,
+        target_hints: Box<TargetHints>,
         /// Per-node `/*+ ... */` directives. Default empty.
         hints: Vec<Hint>,
         node_id: NodeId,
@@ -500,11 +500,11 @@ pub enum RelPlan {
         /// The columns `returning` reads under a name the branches write:
         /// each holds what one of the branches writes under it, or the
         /// stored column where a branch writes none.
-        returned_merges: Vec<ReturnedMerge>,
+        returned_merges: Vec<MergedRead>,
         /// T-SQL table hints written on the target where its reference is
         /// no scan of the plan (`UPDATE t WITH (ROWLOCK) SET …`); a target
         /// read as a FROM item carries its hints on that scan.
-        target_hints: Vec<ScanTableHint>,
+        target_hints: Box<TargetHints>,
         /// Per-node `/*+ ... */` directives. Default empty.
         hints: Vec<Hint>,
         node_id: NodeId,
@@ -753,14 +753,22 @@ pub enum RelPlan {
 
     Pivot {
         input: Box<RelPlan>,
-        /// Non-empty; order-preserving. `PIVOT` grammar permits
-        /// multiple comma-separated aggregates.
+        /// Every aggregate call of the clause, in the order written.
         aggregates: Vec<AggregateCall>,
-        pivot_column: ColumnId,
+        /// The aggregate expressions of the clause: the columns at
+        /// `entry * items.len() + item` of `output_columns` are made by the
+        /// item alone.
+        items: Vec<PivotItem>,
+        /// The columns `FOR` names, one or several (Databricks), each of the
+        /// input.
+        pivot_columns: Vec<ColumnId>,
         /// `FOR col IN (…)` — the shape of the IN list. Closed enum;
         /// covers the four parser shapes.
         pivot_values: PivotValues,
         output_columns: Vec<ColumnId>,
+        /// The columns read of the node's rows by a name it gives none of
+        /// its columns.
+        unnamed_reads: Vec<MergedRead>,
         /// `DEFAULT ON NULL(<expr>)` (Snowflake).
         default_on_null: Option<ScalarExpr>,
         /// Per-node `/*+ ... */` directives. Default empty.
@@ -1860,6 +1868,16 @@ pub struct StageRead {
     pub pattern: Option<(String, Span)>,
 }
 
+/// The hints a write gives on the table it writes, where that reference is
+/// no source of its own.
+#[derive(Debug, Clone, Default)]
+pub struct TargetHints {
+    /// T-SQL `WITH (…)`.
+    pub table: Vec<ScanTableHint>,
+    /// MySQL `USE | FORCE | IGNORE INDEX (…)`.
+    pub index: Vec<IndexHint>,
+}
+
 /// One MySQL index hint: `FORCE INDEX FOR JOIN (PRIMARY)`.
 #[derive(Debug, Clone)]
 pub struct IndexHint {
@@ -2244,6 +2262,17 @@ impl ResolvedFunc {
         match self {
             ResolvedFunc::Resolved { span, .. } => *span,
             ResolvedFunc::Unresolved { span, .. } => *span,
+        }
+    }
+
+    /// The function's name: as written, or, of one `catalog` holds, the name
+    /// it is held under.
+    pub fn name<'f>(&'f self, catalog: &'f super::catalog::FunctionCatalog) -> Option<&'f str> {
+        match self {
+            ResolvedFunc::Resolved { id, .. } => catalog
+                .signature(*id)
+                .map(|signature| signature.display_name.as_str()),
+            ResolvedFunc::Unresolved { raw_name, .. } => Some(raw_name),
         }
     }
 
@@ -2714,6 +2743,37 @@ pub enum JoinKind {
     RightAnti,
 }
 
+impl JoinKind {
+    /// Whether the join is the same with its two sides swapped.
+    pub fn is_symmetric(self) -> bool {
+        match self {
+            Self::Inner | Self::Cross | Self::FullOuter => true,
+            Self::LeftOuter
+            | Self::RightOuter
+            | Self::Asof
+            | Self::LeftSemi
+            | Self::RightSemi
+            | Self::LeftAnti
+            | Self::RightAnti => false,
+        }
+    }
+
+    /// Whether it gives a left row that matches no right row too, the right
+    /// side's columns NULL.
+    pub fn pads_unmatched_left(self) -> bool {
+        match self {
+            JoinKind::LeftOuter | JoinKind::FullOuter | JoinKind::Asof => true,
+            JoinKind::Inner
+            | JoinKind::RightOuter
+            | JoinKind::Cross
+            | JoinKind::LeftSemi
+            | JoinKind::RightSemi
+            | JoinKind::LeftAnti
+            | JoinKind::RightAnti => false,
+        }
+    }
+}
+
 /// Row-cap kind for [`RelPlan::Limit`].
 ///
 /// `Rows` covers `LIMIT`, ANSI `FETCH`, and T-SQL `TOP (n)`.
@@ -3076,12 +3136,30 @@ pub enum MergeAction {
     DoNothing,
 }
 
+impl MergeAction {
+    /// Whether the branch acts on the row it takes, which `RETURNING` then
+    /// gives: every branch but `DO NOTHING`.
+    pub fn acts(&self) -> bool {
+        match self {
+            MergeAction::Insert { .. }
+            | MergeAction::InsertStar { .. }
+            | MergeAction::InsertAllByName { .. }
+            | MergeAction::Update { .. }
+            | MergeAction::UpdateSetStar { .. }
+            | MergeAction::UpdateAllByName { .. }
+            | MergeAction::Delete => true,
+            MergeAction::DoNothing => false,
+        }
+    }
+}
+
 /// What gives the row a `MERGE` branch's `INSERT` inserts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeInsertFrom {
     /// `VALUES (…)`, with or without a column list.
     Values,
-    /// BigQuery `INSERT ROW`: the source row, its columns in order.
+    /// BigQuery `INSERT [(columns)] ROW`: the source row, its columns in
+    /// order.
     SourceRow,
     /// PostgreSQL `DEFAULT VALUES`: every column's default.
     Defaults,
@@ -3170,10 +3248,37 @@ pub enum AssignedValue {
 // variables live in a per-node `SymbolTable`; they do not leak into
 // the `ColumnId` namespace.
 
+/// One aggregate expression of a `PIVOT`.
+#[derive(Debug, Clone)]
+pub struct PivotItem {
+    /// Its calls, by their places in the node's `aggregates`.
+    pub calls: std::ops::Range<usize>,
+    /// The expression as written.
+    pub span: Span,
+    /// The expression over the outputs of its calls, where it is no call
+    /// alone: `sum(a) / count(b)` (Databricks).
+    pub value: Option<ScalarExpr>,
+}
+
+/// The `PIVOT` item that makes the column at `position` of the node's
+/// output columns.
+pub fn pivot_item_at(items: &[PivotItem], position: usize) -> Option<&PivotItem> {
+    items.get(position.checked_rem(items.len())?)
+}
+
+/// One `PARTITION BY` key of a `MATCH_RECOGNIZE`.
+#[derive(Debug, Clone)]
+pub struct MatchPartitionKey {
+    pub expr: ScalarExpr,
+    /// The column of a match's row that holds it: the column it is, or one
+    /// made for a computed key.
+    pub output: ColumnId,
+}
+
 /// Typed body for `RelPlan::MatchRecognize`.
 #[derive(Debug, Clone)]
 pub struct MatchRecognizeBody {
-    pub partition_by: Vec<ScalarExpr>,
+    pub partition_by: Vec<MatchPartitionKey>,
     pub order_by: Vec<SortKey>,
     pub measures: Vec<MatchRecognizeMeasure>,
     pub rows_per_match: RowsPerMatch,
@@ -3184,6 +3289,9 @@ pub struct MatchRecognizeBody {
     /// scoped to this single MATCH_RECOGNIZE node. Index by
     /// `SymbolId.0`.
     pub symbols: SymbolTable,
+    /// The columns read of the node's rows by a name it gives none of its
+    /// columns.
+    pub unnamed_reads: Vec<MergedRead>,
     pub raw_span: Span,
 }
 
@@ -3403,6 +3511,18 @@ pub enum InsertSource {
     FromClient,
 }
 
+impl InsertSource {
+    /// The query whose rows are inserted; `None` for rows no query gives.
+    pub fn query(&self) -> Option<&RelPlan> {
+        match self {
+            InsertSource::Query(query) => Some(query),
+            InsertSource::Values(_) | InsertSource::DefaultValues | InsertSource::FromClient => {
+                None
+            }
+        }
+    }
+}
+
 /// How an insert places the columns it writes ([`RelPlan::Insert`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertPlacement {
@@ -3444,6 +3564,17 @@ pub enum OverwriteScope {
     /// The rows of the target that match a row the source returns
     /// (`REPLACE USING`, `REPLACE ON`).
     MatchingSource { on: SourceMatch },
+}
+
+impl OverwriteScope {
+    /// Whether every row of the target is replaced, whatever the source
+    /// gives.
+    pub fn replaces_the_table(&self) -> bool {
+        match self {
+            Self::Table => true,
+            Self::Partitions | Self::Matching { .. } | Self::MatchingSource { .. } => false,
+        }
+    }
 }
 
 /// How a `REPLACE USING | ON` matches a target row to a source row.
@@ -3529,11 +3660,12 @@ pub enum ConflictAction {
     MySqlDuplicateKeyUpdate { assignments: Vec<Assignment> },
 }
 
-/// A column a `RETURNING` list reads that holds, per row, the value of
-/// one of several columns.
+/// A column read that holds the value of one of several columns: what a
+/// `RETURNING` list reads of a row that was inserted or updated, or a name
+/// a `PIVOT` or `MATCH_RECOGNIZE` gives none of its columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReturnedMerge {
-    /// The column the list reads.
+pub struct MergedRead {
+    /// The column that is read.
     pub column: ColumnId,
     /// The columns it is one of.
     pub alternatives: Vec<ColumnId>,
@@ -3703,6 +3835,7 @@ pub struct MultiInsertTarget {
     /// Node id of the target, shared with no other source or target.
     pub target_node: NodeId,
     pub target_columns: Vec<ColumnId>,
+    pub placement: InsertPlacement,
     /// The target's columns the statement reads, each allocated on
     /// `target_node`.
     pub target_read_columns: Vec<ColumnId>,

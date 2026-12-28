@@ -354,11 +354,6 @@ pub fn format_insert(printer: &mut Printer, insert: &AstInsert) -> Result<(), Fo
         format_returning(printer, returning)?;
     }
 
-    // Emit semicolon if present (scripting context)
-    if let Some(semi_id) = insert.semicolon_token {
-        printer.push_token_id(semi_id);
-    }
-
     Ok(())
 }
 
@@ -648,11 +643,6 @@ pub fn format_update(printer: &mut Printer, update: &AstUpdate) -> Result<(), Fo
         printer.push_span(clause.span);
     }
 
-    // Emit semicolon if present (scripting context)
-    if let Some(semi_id) = update.semicolon_token {
-        printer.push_token_id(semi_id);
-    }
-
     Ok(())
 }
 
@@ -813,11 +803,6 @@ pub fn format_delete(printer: &mut Printer, delete: &AstDelete) -> Result<(), Fo
     for clause in &delete.option_clauses {
         printer.newline_if_needed();
         printer.push_span(clause.span);
-    }
-
-    // Emit semicolon if present (scripting context)
-    if let Some(semi_id) = delete.semicolon_token {
-        printer.push_token_id(semi_id);
     }
 
     Ok(())
@@ -1015,11 +1000,6 @@ pub fn format_merge(printer: &mut Printer, merge: &AstMerge) -> Result<(), Forma
         printer.push_span(clause.span);
     }
 
-    // Emit semicolon if present (scripting context)
-    if let Some(semi_id) = merge.semicolon_token {
-        printer.push_token_id(semi_id);
-    }
-
     Ok(())
 }
 
@@ -1100,6 +1080,10 @@ fn format_merge_action(
             // set_span covers "UPDATE SET col = val, ..." - emit entire range with trivia
             printer.push_span(*set_span);
         }
+        AstMergeActionKind::Unread(text) => {
+            printer.newline();
+            printer.push_span(text.span);
+        }
         AstMergeActionKind::DoNothing { span } => {
             printer.newline();
             printer.push_keyword_span(*span);
@@ -1124,7 +1108,7 @@ fn format_merge_action(
             printer.push_keyword_span(*name_span);
         }
         AstMergeActionKind::InsertStar { insert_span, .. }
-        | AstMergeActionKind::InsertRow { insert_span }
+        | AstMergeActionKind::InsertRow { insert_span, .. }
         | AstMergeActionKind::InsertDefaultValues { insert_span } => {
             printer.newline();
             printer.push_span(*insert_span);

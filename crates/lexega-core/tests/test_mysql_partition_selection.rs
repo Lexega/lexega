@@ -14,7 +14,7 @@
 //!   3. Statement span (clause-final PARTITION must extend the SELECT span)
 //!   4. Dialect gating + query-bearing (analyzed, not opaque)
 
-use lexega_core::ast::{AstStmt, FromItemKind};
+use lexega_core::ast::{AstQuery, AstStmt, FromItemKind};
 use lexega_core::dialect::{mysql, snowflake};
 use lexega_core::{format_sql_with_config, parse_sql_with_dialect, FormatterConfig};
 
@@ -48,7 +48,7 @@ fn single(sql: &str) -> AstStmt {
 
 fn first_table_ref(stmt: &AstStmt) -> &lexega_core::ast::AstTableRef {
     match stmt {
-        AstStmt::Select(s) => match &s.from.first().expect("FROM present").kind {
+        AstStmt::Query(AstQuery::Select(s)) => match &s.from.first().expect("FROM present").kind {
             FromItemKind::TableRef(t) => t,
             other => panic!("expected TableRef, got {:?}", other),
         },
@@ -164,7 +164,7 @@ fn test_clause_final_partition_extends_select_span() {
     let sql = "SELECT * FROM db1.orders PARTITION (p0);";
     let stmt = single(sql);
     match &stmt {
-        AstStmt::Select(s) => {
+        AstStmt::Query(AstQuery::Select(s)) => {
             // Span must reach the clause's ')' (index of ')' in source).
             let rparen_pos = sql.rfind(')').expect("rparen present") as u32;
             assert!(

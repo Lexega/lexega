@@ -315,9 +315,7 @@ impl RenderArtifacts {
         self.unresolved_macro_spans.extend(
             records
                 .iter()
-                .filter(|record| {
-                    record.kind == crate::template::records::PlaceholderKind::UnresolvedMacro
-                })
+                .filter(|record| record.kind.stands_for_sql_text())
                 .flat_map(PlaceholderRecord::written_spans),
         );
         self.unresolved_macro_spans

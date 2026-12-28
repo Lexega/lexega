@@ -24,7 +24,7 @@
 
 use crate::ast::types::{AstCreateForeignTable, AstStmt};
 use crate::error::{ParseError, ParseErrorKind, ParseResult, ParseResultExt};
-use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
+use crate::lexer::{Punctuation, Span, TokenKind};
 use crate::parser::core::Parser;
 
 impl<'a> Parser<'a> {
@@ -51,10 +51,34 @@ impl<'a> Parser<'a> {
             let name_id = self.id_gen.next();
             let name = self.object_ref_of_range(name_start_idx, self.idx, name_id);
 
-            // 4. Scan to the depth-0 `SERVER` operand, tracking paren depth so
-            //    the column list and a `FOR VALUES (…)` partition bound are
-            //    skipped uniformly. Note whether a PARTITION clause appears.
-            let mut is_partition = false;
+            // 4. The columns: `PARTITION OF parent [(…)] <bound>`, or the
+            //    list, then the tables it inherits.
+            let mut elements = None;
+            let mut partition_of = None;
+            let mut partition_bound = None;
+            if let Some(clause) = self.partition_of_at(self.idx) {
+                elements = clause
+                    .columns_open
+                    .and_then(|open| self.table_elements_at(open))
+                    .map(|(_, elements)| elements);
+                partition_of = Some(clause.parent);
+                partition_bound = clause.bound;
+                self.idx = clause.next;
+            } else if let Some((past, list)) = self.table_elements_at(self.idx) {
+                elements = Some(list);
+                self.idx = past;
+            }
+            let mut inherits = Vec::new();
+            if self.word_at(self.idx, "INHERITS") {
+                if let Some(past) = self.parens_end(self.idx + 1) {
+                    inherits = self.object_ref_list_at(self.idx + 1);
+                    self.idx = past;
+                }
+            }
+
+            //    Whatever else stands before the depth-0 `SERVER` is unread.
+            let rest_from = self.idx;
+            let unread;
             let mut depth: u32 = 0;
             let server_span;
             loop {
@@ -67,9 +91,6 @@ impl<'a> Parser<'a> {
                     )
                 })?;
                 match tok.kind {
-                    TokenKind::Keyword(Keyword::Partition) if depth == 0 => {
-                        is_partition = true;
-                    }
                     TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
                     TokenKind::Punctuation(Punctuation::RParen) => depth = depth.saturating_sub(1),
                     TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof => {
@@ -81,6 +102,9 @@ impl<'a> Parser<'a> {
                         ));
                     }
                     _ if depth == 0 && tok.lexeme(self.source).eq_ignore_ascii_case("SERVER") => {
+                        unread = self
+                            .tokens_span(rest_from, self.idx)
+                            .map(|span| crate::ast::UnreadText { span });
                         // Consume SERVER, then read the server name.
                         self.advance()
                             .ok_or_eof(self.current_span(), vec!["SERVER".to_string()])?;
@@ -143,7 +167,11 @@ impl<'a> Parser<'a> {
                     name_span,
                     name,
                     if_not_exists,
-                    is_partition,
+                    elements,
+                    partition_of,
+                    partition_bound,
+                    inherits,
+                    unread,
                     server_span,
                     options_present,
                 },

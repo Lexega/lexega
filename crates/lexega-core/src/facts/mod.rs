@@ -86,7 +86,7 @@ pub use catalog::{
     CatalogTag, ColumnLineage, LineageHop, LineageHopKind, NonNullableReason, Nullability,
     NullableReason, TaintLabel,
 };
-pub use category::{category_of_kind, RuleCategory};
+pub use category::{category_of_kind, control_flow_of_kind, RuleCategory};
 pub use comment::{CommentOnFacts, CommentTargetKind};
 pub use dbcc::MssqlDbccFacts;
 pub use ddl::{

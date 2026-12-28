@@ -472,25 +472,15 @@ pub(super) fn get_line_number(finding: &RuleMatch) -> Option<usize> {
 
     // Second: try template_line_number directly from evidence
     // This handles cases where location is not set but template_line_number exists
-    for evidence in finding.evidence() {
-        if let super::RiskEvidence::RuleMatch {
-            template_line_number: Some(line),
-            ..
-        } = evidence
-        {
-            return Some(*line);
-        }
+    let mut places = finding.evidence().iter();
+    if let Some(line) = places.find_map(|place| place.template_line_number) {
+        return Some(line);
     }
 
     // Third: try line_number from evidence (the line in the file as written)
-    for evidence in finding.evidence() {
-        if let super::RiskEvidence::RuleMatch {
-            line_number: Some(line),
-            ..
-        } = evidence
-        {
-            return Some(*line);
-        }
+    let mut places = finding.evidence().iter();
+    if let Some(line) = places.find_map(|place| place.line_number) {
+        return Some(line);
     }
 
     // Final fallback to statement_line_number on AnalysisFinding
@@ -516,17 +506,8 @@ pub(super) struct EvidencePlace {
 /// Where `evidence` points, read from its `location` (`path:line:column`)
 /// and its position.
 fn evidence_place(evidence: &super::RiskEvidence) -> Option<EvidencePlace> {
-    let super::RiskEvidence::RuleMatch {
-        location: Some(location),
-        position,
-        statement_preview,
-        policy_action,
-        identity,
-        ..
-    } = evidence
-    else {
-        return None;
-    };
+    let location = evidence.location.as_ref()?;
+    let position = evidence.position;
     let mut parts = location.rsplitn(3, ':');
     let (_column, line, path) = (parts.next()?, parts.next()?, parts.next()?);
     let line = position.map_or_else(|| line.parse().ok(), |at| Some(at.line))?;
@@ -534,23 +515,19 @@ fn evidence_place(evidence: &super::RiskEvidence) -> Option<EvidencePlace> {
         path: path.to_string(),
         line,
         utf16_column: position.map(|at| at.utf16_column),
-        preview: statement_preview.clone(),
-        action: policy_action.clone(),
-        identity: identity.clone(),
+        preview: evidence.statement_preview.clone(),
+        action: evidence.policy_action.clone(),
+        identity: evidence.identity.clone(),
     })
 }
 
-/// What the run's policy did at the first rule-match place of `finding`
-/// that says, where one does.
+/// What the run's policy did at the first place of `finding` that says,
+/// where one does.
 pub(super) fn first_action(finding: &RuleMatch) -> Option<super::PlaceAction> {
     finding
         .evidence()
         .iter()
-        .find_map(|evidence| match evidence {
-            super::RiskEvidence::RuleMatch { policy_action, .. } => policy_action.clone(),
-            super::RiskEvidence::TableReference { .. }
-            | super::RiskEvidence::PredicateInfo { .. } => None,
-        })
+        .find_map(|evidence| evidence.policy_action.clone())
 }
 
 /// A result's level: what the run's policy did at its place, where it
@@ -610,32 +587,13 @@ pub(super) fn get_file_path_from_evidence(finding: &RuleMatch, default: &str) ->
     }
 
     // Then try source_file field
-    for evidence in finding.evidence() {
-        if let super::RiskEvidence::RuleMatch {
-            source_file: Some(file),
-            ..
-        } = evidence
-        {
-            return file.clone();
-        }
-    }
-
-    default.to_string()
+    finding.source_file().unwrap_or(default).to_string()
 }
 
 /// Get statement preview from evidence
 pub(super) fn get_statement_preview(finding: &RuleMatch) -> Option<String> {
-    for evidence in finding.evidence() {
-        if let super::RiskEvidence::RuleMatch {
-            statement_preview, ..
-        } = evidence
-        {
-            if statement_preview.is_some() {
-                return statement_preview.clone();
-            }
-        }
-    }
-    None
+    let mut places = finding.evidence().iter();
+    places.find_map(|place| place.statement_preview.clone())
 }
 
 /// The identity of the first place of `finding` that has one.
@@ -1096,7 +1054,7 @@ mod tests {
             statement_lines: None,
             source: None,
             parent_context: None,
-            evidence: vec![RiskEvidence::RuleMatch {
+            evidence: vec![RiskEvidence {
                 finding_type: "SelectStatement".to_string(),
                 resolution_status: None,
                 rule_id: "".to_string(),
@@ -1390,7 +1348,7 @@ mod tests {
             statement_lines: None,
             source: None,
             parent_context: None,
-            evidence: vec![RiskEvidence::RuleMatch {
+            evidence: vec![RiskEvidence {
                 finding_type: "SelectStatement".to_string(),
                 resolution_status: None,
                 rule_id: "".to_string(),
@@ -1444,15 +1402,8 @@ mod tests {
         let placed = |position: Option<crate::analyzer::TextPosition>| {
             let mut finding = test_finding("Q-NULL-NEQ", 2, "select 1");
             let RuleMatch::Analysis(analysis) = &mut finding;
-            if let RiskEvidence::RuleMatch {
-                location,
-                position: at,
-                ..
-            } = &mut analysis.evidence[0]
-            {
-                *location = Some("q.sql:2:36".to_string());
-                *at = position;
-            }
+            analysis.evidence[0].location = Some("q.sql:2:36".to_string());
+            analysis.evidence[0].position = position;
             let mut report = AnalysisReport::new();
             report.findings.push(finding);
             to_sarif(&report, &RUN)

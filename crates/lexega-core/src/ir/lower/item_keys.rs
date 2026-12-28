@@ -6,12 +6,11 @@
 //! expansion and expression keys.
 
 use super::*;
-use crate::ast::AstExpr;
+use crate::ast::{AstColumnRef, AstExpr};
 use crate::context::node_metadata::IdentKey;
 use crate::facts::expr::CastKind;
 use crate::ir::catalog::FunctionCatalog;
 use crate::ir::column::{BindingTable, ColumnId};
-use crate::ir::dynamic_sql::unparenthesized;
 use crate::ir::plan::{
     AggregateCall, ComputedItem, GroupKey, GroupingSet, GroupingSets, GroupingSpec, ProjectExpr,
     ProjectItem, RelPlan, RepeatedGroupKey, ResolvedFunc, StarReplace, WindowCall,
@@ -114,10 +113,9 @@ impl AliasMap {
     /// output of that name before any column of the sources; a name
     /// inside any other key is read as in the block's other clauses.
     pub(super) fn for_sort_key(&mut self, key: &AstExpr) -> &Self {
-        self.precedence = if matches!(unparenthesized(key), AstExpr::Ident { .. }) {
-            AliasPrecedence::OutputFirst
-        } else {
-            AliasPrecedence::ColumnFirst
+        self.precedence = match super::group::written_key(key) {
+            WrittenKey::Name(_) => AliasPrecedence::OutputFirst,
+            WrittenKey::Position(_) | WrittenKey::Other => AliasPrecedence::ColumnFirst,
         };
         self
     }
@@ -265,6 +263,15 @@ pub(super) struct RepeatedKeys<'p> {
     pub(super) key_exprs: KeyExprs,
 }
 
+/// What a key of `GROUP BY` or `ORDER BY` is written as.
+pub(super) enum WrittenKey<'k> {
+    /// A number alone, at the span: the position of a select item.
+    Position(Span),
+    /// A name alone, a select alias or a column.
+    Name(&'k AstColumnRef),
+    Other,
+}
+
 /// What a `GROUP BY` item names.
 pub(super) enum GroupItem {
     /// A key the clause has not had.
@@ -283,6 +290,14 @@ pub(super) enum GroupItem {
 }
 
 impl GroupItem {
+    /// Whether the item is a key the clause has not had.
+    pub(super) fn is_key(&self) -> bool {
+        match self {
+            GroupItem::Key(_) => true,
+            GroupItem::Shared | GroupItem::Again(_) | GroupItem::Repeat { .. } => false,
+        }
+    }
+
     pub(super) fn into_key(self) -> Option<GroupKey> {
         match self {
             GroupItem::Key(key) => Some(key),
@@ -367,10 +382,10 @@ impl KeyColumns {
 /// The sets one grouping element denotes, over its key columns.
 pub(super) enum ElementSets {
     /// The prefixes of the list, the whole list first and the empty set
-    /// last.
-    Rollup(Vec<KeySlot>),
-    /// The subsets of the list.
-    Cube(Vec<KeySlot>),
+    /// last. An element of the list is a key, or several written `(a, b)`.
+    Rollup(Vec<Vec<KeySlot>>),
+    /// The subsets of the list, of elements as a `ROLLUP`'s.
+    Cube(Vec<Vec<KeySlot>>),
     /// The sets as written; a plain key is one set of itself.
     Sets(Vec<Vec<KeySlot>>),
 }
@@ -408,7 +423,7 @@ impl ElementSets {
         match self {
             ElementSets::Rollup(slots) => (0..=slots.len())
                 .rev()
-                .map(|n| slots[..n].to_vec())
+                .map(|n| slots[..n].concat())
                 .collect(),
             ElementSets::Cube(slots) => (0..(1usize << slots.len()))
                 .map(|mask| {
@@ -416,7 +431,7 @@ impl ElementSets {
                         .iter()
                         .enumerate()
                         .filter(|(i, _)| mask & (1usize << i) != 0)
-                        .map(|(_, slot)| *slot)
+                        .flat_map(|(_, slot)| slot.iter().copied())
                         .collect()
                 })
                 .collect(),
@@ -428,7 +443,9 @@ impl ElementSets {
     /// its sets has to `common`.
     fn all_and_common(&self, all: &mut Vec<KeySlot>, common: &mut Vec<KeySlot>) {
         match self {
-            ElementSets::Rollup(slots) | ElementSets::Cube(slots) => all.extend(slots),
+            ElementSets::Rollup(slots) | ElementSets::Cube(slots) => {
+                all.extend(slots.iter().flatten());
+            }
             ElementSets::Sets(sets) => {
                 all.extend(sets.iter().flatten());
                 // By column: the last set that has it, and how many do.
@@ -670,8 +687,11 @@ impl<'p> RepeatedKeys<'p> {
                     }
                 }
             };
-            if matches!(read, WhereRead::WrittenOut) {
-                varying.insert(item.output);
+            match read {
+                WhereRead::WrittenOut => {
+                    varying.insert(item.output);
+                }
+                WhereRead::Column(_) | WhereRead::Defined(_) => {}
             }
             reads.insert(item.output, read);
         }
@@ -987,6 +1007,11 @@ impl StarReplacements {
         }
     }
 
+    /// The columns replaced.
+    pub(super) fn columns(&self) -> impl Iterator<Item = &IdentKey> {
+        self.by_column.keys()
+    }
+
     /// The entry that replaces `column`, if any.
     pub(super) fn entry(&self, column: &IdentKey) -> Option<usize> {
         self.by_column.get(column).copied()
@@ -1032,6 +1057,25 @@ pub(super) enum WhereRead {
     /// function whose calls in one statement may differ, directly or
     /// through an alias, and is evaluated again wherever it is read.
     WrittenOut,
+}
+
+impl WhereRead {
+    /// The position of the item whose expression the filter computes the
+    /// column from.
+    pub(super) fn defined(self) -> Option<usize> {
+        match self {
+            WhereRead::Defined(position) => Some(position),
+            WhereRead::Column(_) | WhereRead::WrittenOut => None,
+        }
+    }
+
+    /// Whether the conjunct reads a column in the alias's place.
+    pub(super) fn is_a_column(self) -> bool {
+        match self {
+            WhereRead::Column(_) | WhereRead::Defined(_) => true,
+            WhereRead::WrittenOut => false,
+        }
+    }
 }
 
 /// The columns a block's `WHERE` filter computes for the select aliases

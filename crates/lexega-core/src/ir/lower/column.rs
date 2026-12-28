@@ -9,7 +9,7 @@ use crate::ast::{AstColumnRef, AstExpr, AstFunctionArg, AstLiteral};
 use crate::context::node_metadata::IdentKey;
 use crate::ir::column::{ColumnId, ColumnName, WrittenColumn};
 use crate::ir::normalize::NameKind;
-use crate::ir::plan::{RelationAlias, ResolvedFunc, ReturnedMerge};
+use crate::ir::plan::{MergedRead, RelationAlias, ResolvedFunc};
 use crate::ir::scalar::{BinOpKind, Lit, ScalarExpr, ScopeId};
 use crate::ir::slice_span;
 use crate::lexer::Span;
@@ -148,13 +148,13 @@ impl<'src> LowerCtx<'src> {
                         &self.ident_at(*segment, crate::dialect::NameKind::TableAlias),
                     )
             })
-            && matches!(
-                self.classify_unqualified_column_resolution(
+            && self
+                .classify_unqualified_column_resolution(
                     &self.ident_at(*head, crate::dialect::NameKind::Column),
-                    &self.from_source_order
-                ),
-                UnqualifiedColumnResolution::Unique(_)
-            );
+                    &self.from_source_order,
+                )
+                .known_source()
+                .is_some();
         bare.then(|| (None, *head, rest.to_vec()))
     }
 
@@ -555,7 +555,12 @@ impl<'src> LowerCtx<'src> {
                 (Holder::Several, Some(CachedName::Merged(_) | CachedName::Ambiguous)) => {
                     Some(self.alloc_unattributed_col(None, raw_name, name_span, true))
                 }
-                (Holder::Of(_) | Holder::Several | Holder::Unknown | Holder::Absent, _) => None,
+                (Holder::Several, Some(CachedName::Parameter(_)) | None)
+                | (
+                    Holder::Of(_) | Holder::Unknown | Holder::Absent,
+                    Some(CachedName::Parameter(_) | CachedName::Merged(_) | CachedName::Ambiguous)
+                    | None,
+                ) => None,
             };
             if let Some(column) = read {
                 return ScalarExpr::Column {
@@ -838,7 +843,7 @@ impl<'src> LowerCtx<'src> {
                 if let Some(rows) = rows {
                     self.seed_row_column(fresh, written.map(|_| &name), rows);
                 } else if lacked_by_tables {
-                    self.catalog_ctx.insert_column_in_catalog(fresh, false);
+                    self.record_column_presence(fresh, &name, false);
                 }
                 // The block has read the name as a column, and the
                 // answer is kept for the clause's scope.
@@ -976,9 +981,9 @@ impl<'src> LowerCtx<'src> {
     /// [`Self::side_name`] answers it: a source's column is registered
     /// on the source, and a name the side has several columns of, or
     /// none the plan knows, is the block's unattributed column of the
-    /// name, recorded as ambiguous in the first case. A name no source
-    /// of a side that reads a table can have is recorded absent from the
-    /// catalog, as a bare read of it there is.
+    /// name, recorded as ambiguous in the first case. A name no source of a side
+    /// can have is a column of the side's only source, else one of none, absent
+    /// from the catalog where the side reads a table, as a bare read of it is.
     pub(super) fn resolve_join_side_column(
         &mut self,
         side: &JoinSide<'_>,
@@ -997,13 +1002,19 @@ impl<'src> LowerCtx<'src> {
                 self.alloc_unattributed_col(None, &col_name, span, false),
                 false,
             ),
-            SideName::Absent => {
-                let column = self.alloc_unattributed_col(None, &col_name, span, false);
-                if self.reads_a_table(&self.from_source_order[side.sources.clone()]) {
-                    self.catalog_ctx.insert_column_in_catalog(column, false);
+            // The only source of a side is charged with a name it lacks, as a
+            // block's only source is.
+            SideName::Absent => match self.from_source_order[side.sources.clone()] {
+                [only] => (self.alloc_source_col(only, &col_name, span), false),
+                ref sources => {
+                    let reads_a_table = self.reads_a_table(sources);
+                    let column = self.alloc_unattributed_col(None, &col_name, span, false);
+                    if reads_a_table {
+                        self.record_column_presence(column, name, false);
+                    }
+                    (column, false)
                 }
-                (column, false)
-            }
+            },
         };
         SideColumn { column, several }
     }
@@ -1418,7 +1429,7 @@ impl<'src> LowerCtx<'src> {
         if let Some(row) = self.merging.as_mut() {
             row.merges.push((
                 name.clone(),
-                ReturnedMerge {
+                MergedRead {
                     column,
                     alternatives,
                 },
@@ -1492,7 +1503,7 @@ impl<'src> LowerCtx<'src> {
         if let Some(row) = self.proposed.as_mut() {
             row.merges.push((
                 name.clone(),
-                ReturnedMerge {
+                MergedRead {
                     column,
                     alternatives,
                 },
@@ -1810,10 +1821,10 @@ impl<'src> LowerCtx<'src> {
                     .table
                     .and_then(|table| self.declares(table, name))
                     .unwrap_or(false),
-                Some(_) | None => matches!(
-                    self.classify_unqualified_column_resolution(name, &[node]),
-                    UnqualifiedColumnResolution::Unique(_)
-                ),
+                Some(_) | None => self
+                    .classify_unqualified_column_resolution(name, &[node])
+                    .known_source()
+                    .is_some(),
             },
             Holder::Alias | Holder::Unknown | Holder::Absent => false,
         }

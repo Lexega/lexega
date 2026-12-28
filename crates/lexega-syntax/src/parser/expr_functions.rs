@@ -490,6 +490,7 @@ impl<'a> Parser<'a> {
 
         // Parse comma-separated argument list
         loop {
+            let argument_at = self.idx;
             // `COUNT(*)` or similar. A `*` with modifiers, or among other
             // arguments, is an argument as any other.
             if let Some(star) = self.peek() {
@@ -1087,44 +1088,7 @@ impl<'a> Parser<'a> {
                         // Check if previous argument contained Jinja - if so, comma may be conditional
                         // This handles dbt patterns like: CONCAT({% if cond %}'val',{% endif %}name)
                         // When cond is false, there's no comma between empty block and next arg
-                        let prev_arg_has_jinja =
-                            args.last().is_some_and(|arg| match arg.as_ref() {
-                                crate::ast::AstFunctionArg::Positional(e) => {
-                                    Self::expr_contains_jinja(e)
-                                }
-                                crate::ast::AstFunctionArg::Named { value, .. }
-                                | crate::ast::AstFunctionArg::AliasedArg { value, .. }
-                                | crate::ast::AstFunctionArg::BulkArg { value, .. } => {
-                                    Self::expr_contains_jinja(value)
-                                }
-                                crate::ast::AstFunctionArg::Lambda { body, .. } => {
-                                    Self::expr_contains_jinja(body)
-                                }
-                                crate::ast::AstFunctionArg::Introduced {
-                                    value: crate::ast::AstIntroducedValue::Expr(value),
-                                    ..
-                                } => Self::expr_contains_jinja(value),
-                                crate::ast::AstFunctionArg::Unparsed { .. }
-                                | crate::ast::AstFunctionArg::DataType { .. }
-                                | crate::ast::AstFunctionArg::NonValue { .. }
-                                | crate::ast::AstFunctionArg::Stage { .. }
-                                | crate::ast::AstFunctionArg::Introduced {
-                                    value:
-                                        crate::ast::AstIntroducedValue::DataType { .. }
-                                        | crate::ast::AstIntroducedValue::Name(_),
-                                    ..
-                                } => false,
-                                crate::ast::AstFunctionArg::Table {
-                                    partition_by,
-                                    order_by,
-                                    ..
-                                } => {
-                                    partition_by.iter().any(Self::expr_contains_jinja)
-                                        || order_by
-                                            .iter()
-                                            .any(|item| Self::expr_contains_jinja(&item.expr))
-                                }
-                            });
+                        let prev_arg_has_jinja = self.template_written_since(argument_at);
 
                         if prev_arg_has_jinja && self.is_likely_function_arg_start(next) {
                             // Tolerate missing comma after Jinja block
@@ -2015,96 +1979,15 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Check if an expression contains any Jinja constructs
-    fn expr_contains_jinja(expr: &AstExpr) -> bool {
-        match expr {
-            AstExpr::JinjaPlaceholder { .. } | AstExpr::JinjaConditional { .. } => true,
-            AstExpr::BinaryOp { left, right, .. } => {
-                Self::expr_contains_jinja(left) || Self::expr_contains_jinja(right)
-            }
-            AstExpr::OperatorChain { operands, .. } => operands
-                .iter()
-                .any(|operand| Self::expr_contains_jinja(operand)),
-            AstExpr::Parenthesized { expr, .. } => Self::expr_contains_jinja(expr),
-            AstExpr::FunctionCall { args, .. } | AstExpr::WindowFn { args, .. } => {
-                args.iter().any(|arg| match arg.as_ref() {
-                    crate::ast::AstFunctionArg::Positional(e) => Self::expr_contains_jinja(e),
-                    crate::ast::AstFunctionArg::Named { value, .. } => {
-                        Self::expr_contains_jinja(value)
-                    }
-                    crate::ast::AstFunctionArg::Lambda { body, .. } => {
-                        Self::expr_contains_jinja(body)
-                    }
-                    crate::ast::AstFunctionArg::AliasedArg { value, .. } => {
-                        Self::expr_contains_jinja(value)
-                    }
-                    crate::ast::AstFunctionArg::BulkArg { value, .. } => {
-                        Self::expr_contains_jinja(value)
-                    }
-                    crate::ast::AstFunctionArg::Introduced {
-                        value: crate::ast::AstIntroducedValue::Expr(value),
-                        ..
-                    } => Self::expr_contains_jinja(value),
-                    crate::ast::AstFunctionArg::Unparsed { .. }
-                    | crate::ast::AstFunctionArg::DataType { .. }
-                    | crate::ast::AstFunctionArg::NonValue { .. }
-                    | crate::ast::AstFunctionArg::Stage { .. }
-                    | crate::ast::AstFunctionArg::Introduced {
-                        value:
-                            crate::ast::AstIntroducedValue::DataType { .. }
-                            | crate::ast::AstIntroducedValue::Name(_),
-                        ..
-                    } => false,
-                    crate::ast::AstFunctionArg::Table {
-                        partition_by,
-                        order_by,
-                        ..
-                    } => {
-                        partition_by.iter().any(Self::expr_contains_jinja)
-                            || order_by
-                                .iter()
-                                .any(|item| Self::expr_contains_jinja(&item.expr))
-                    }
-                })
-            }
-            AstExpr::Cast { expr, .. }
-            | AstExpr::TryCast { expr, .. }
-            | AstExpr::TypeCast { expr, .. }
-            | AstExpr::Extract { expr, .. } => Self::expr_contains_jinja(expr),
-            AstExpr::Trim { chars, source, .. } => {
-                chars.as_ref().is_some_and(|c| Self::expr_contains_jinja(c))
-                    || Self::expr_contains_jinja(source)
-            }
-            AstExpr::Substring {
-                source,
-                from,
-                for_len,
-                ..
-            } => {
-                Self::expr_contains_jinja(source)
-                    || from.as_ref().is_some_and(|f| Self::expr_contains_jinja(f))
-                    || for_len
-                        .as_ref()
-                        .is_some_and(|f| Self::expr_contains_jinja(f))
-            }
-            AstExpr::Case {
-                operand,
-                whens,
-                else_expr,
-                ..
-            } => {
-                operand
-                    .as_ref()
-                    .is_some_and(|e| Self::expr_contains_jinja(e))
-                    || whens.iter().any(|w| {
-                        Self::expr_contains_jinja(&w.cond) || Self::expr_contains_jinja(&w.result)
-                    })
-                    || else_expr
-                        .as_ref()
-                        .is_some_and(|e| Self::expr_contains_jinja(e))
-            }
-            _ => false,
-        }
+    /// Whether a template is written between the token `from` and the current
+    /// one.
+    fn template_written_since(&self, from: usize) -> bool {
+        self.tokens[from..self.idx].iter().any(|tok| {
+            matches!(
+                tok.kind,
+                TokenKind::JinjaExprOpen | TokenKind::JinjaStmtOpen
+            )
+        })
     }
 
     /// Check if a token looks like the start of a function argument

@@ -229,6 +229,9 @@ pub struct StepParameter {
     pub takes_argument: bool,
     /// How its mode takes a call's argument, in the dialect.
     pub binding: dialect::ParameterBinding,
+    /// Whether a call must give it an argument
+    /// ([`crate::routines::needs_argument`]).
+    pub needed: bool,
     /// The pieces of the text of its `DEFAULT`, which a call that passes no
     /// argument to it binds.
     pub default: Option<Vec<ir::dynamic_sql::TextPiece>>,
@@ -312,6 +315,7 @@ impl StepParameter {
                         dialect::EntryValue::Other | dialect::EntryValue::NotStated => false,
                     },
                     binding,
+                    needed: crate::routines::needs_argument(param),
                     default: param
                         .default_expr
                         .as_deref()
@@ -495,7 +499,9 @@ impl StepObjects {
             || !self.links.is_empty()
             || !self.trigger_states.is_empty()
             || self.properties.iter().any(|change| match change.change {
-                PropertyChangeKind::Rename { .. } | PropertyChangeKind::Clear => true,
+                PropertyChangeKind::Rename { .. }
+                | PropertyChangeKind::Swap { .. }
+                | PropertyChangeKind::Clear => true,
                 PropertyChangeKind::Replace(_) | PropertyChangeKind::Update(_) => false,
             })
     }
@@ -513,6 +519,12 @@ impl StepObjects {
 }
 
 impl StatementStep {
+    /// Whether the statement runs the body it holds in its place (a `DO`
+    /// block).
+    pub fn runs_in_place(&self) -> bool {
+        self.opens.is_some_and(|opens| opens.runs_where_written())
+    }
+
     /// Whether the SQL text it runs runs in another session or on another
     /// server.
     pub fn runs_text_elsewhere(&self) -> bool {

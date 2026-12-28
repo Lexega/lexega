@@ -47,10 +47,11 @@
 //!   for which it returns `Some(_)` (excluding the policy DDL
 //!   variants that route to Rel).
 
-use crate::ast::types::AstStmt;
+use crate::ast;
+use crate::ast::types::{AstCursorSource, AstQuery, AstStmt};
 
 use super::lower::LowerError;
-use super::lower::{lower_query_with_declared_names, AroundStatement};
+use super::lower::{lower_query_with_declared_names, AroundStatement, LoadParts};
 use super::lower_ddl::lower_ddl_stmt;
 use super::lower_inputs::{IrLowerInputs, LoweredStatement};
 use super::strict::OpaqueReason;
@@ -99,73 +100,197 @@ pub enum StatementRoute {
     Session,
 }
 
-/// The lowering [`lower_stmt`] gives `stmt`: every `AstStmt` variant is
-/// listed explicitly, so a new variant breaks the build and forces a
-/// routing decision.
+/// The lowering [`lower_stmt`] gives `stmt`.
 #[doc(hidden)]
 pub fn route(stmt: &AstStmt) -> StatementRoute {
+    match lowering_of(stmt) {
+        Lowering::Query(_)
+        | Lowering::Perform(_)
+        | Lowering::Receive(_)
+        | Lowering::Insert(_)
+        | Lowering::ReplaceInto(_)
+        | Lowering::MultiInsert(_)
+        | Lowering::Update(_)
+        | Lowering::Delete(_)
+        | Lowering::Merge(_)
+        | Lowering::Explain(_)
+        | Lowering::View(_)
+        | Lowering::AlterView(..)
+        | Lowering::DynamicTable(_)
+        | Lowering::CreateRowAccessPolicy(_)
+        | Lowering::AlterRowAccessPolicy(_)
+        | Lowering::CreateMaskingPolicy(_)
+        | Lowering::AlterMaskingPolicy(_)
+        | Lowering::CreateProjectionPolicy(_)
+        | Lowering::AlterProjectionPolicy(_)
+        | Lowering::CreatePgPolicy(_)
+        | Lowering::AlterPgPolicy(_)
+        | Lowering::Load(_)
+        | Lowering::Held(_)
+        | Lowering::Return(_)
+        | Lowering::Set { .. } => StatementRoute::Relational,
+        Lowering::Table(table) => match table.variant {
+            ast::AstCreateTableVariant::Ctas => StatementRoute::Relational,
+            // A template query that parsed is read as a query is: the table
+            // lowers with it as its input.
+            ast::AstCreateTableVariant::UsingTemplate => match table.template_query {
+                Some(Ok(_)) => StatementRoute::Relational,
+                Some(Err(_)) | None => StatementRoute::Ddl,
+            },
+            ast::AstCreateTableVariant::Plain
+            | ast::AstCreateTableVariant::Like
+            | ast::AstCreateTableVariant::Clone
+            | ast::AstCreateTableVariant::Copy
+            | ast::AstCreateTableVariant::FromArchive
+            | ast::AstCreateTableVariant::FromSnapshotSet => StatementRoute::Ddl,
+        },
+        // It gives no relation: its plan is the row its values make.
+        Lowering::Values => StatementRoute::Ddl,
+        Lowering::Apart(route) => route,
+    }
+}
+
+/// What the relational lowering reads of a statement ([`lowering_of`]).
+pub(super) enum Lowering<'a> {
+    Query(&'a AstQuery),
+    Perform(&'a ast::AstPerform),
+    Receive(&'a ast::AstMssqlReceive),
+    Insert(&'a ast::AstInsert),
+    ReplaceInto(&'a ast::AstReplaceInto),
+    MultiInsert(&'a ast::AstMultiInsert),
+    Update(&'a ast::AstUpdate),
+    Delete(&'a ast::AstDelete),
+    Merge(&'a ast::AstMerge),
+    Explain(&'a ast::AstExplain),
+    View(&'a ast::AstCreateView),
+    /// An `ALTER VIEW` with the definition it restates and its query.
+    AlterView(
+        &'a ast::AstAlterView,
+        &'a ast::AstViewDefinition,
+        &'a AstStmt,
+    ),
+    Table(&'a ast::AstCreateTable),
+    DynamicTable(&'a ast::AstCreateDynamicTable),
+    CreateRowAccessPolicy(&'a ast::AstCreateRowAccessPolicy),
+    AlterRowAccessPolicy(&'a ast::AstAlterRowAccessPolicy),
+    CreateMaskingPolicy(&'a ast::AstCreateMaskingPolicy),
+    AlterMaskingPolicy(&'a ast::AstAlterMaskingPolicy),
+    CreateProjectionPolicy(&'a ast::AstCreateProjectionPolicy),
+    AlterProjectionPolicy(&'a ast::AstAlterProjectionPolicy),
+    CreatePgPolicy(&'a ast::AstCreatePgPolicy),
+    AlterPgPolicy(&'a ast::AstAlterPgPolicy),
+    /// What a `COPY INTO <table>` writes and reads.
+    Load(LoadParts<'a>),
+    /// The query the statement holds: what it reads is that query's.
+    Held(&'a AstStmt),
+    /// The value a `RETURN` gives: one row of it.
+    Return(&'a ast::AstExpr),
+    /// The values a `SET` assigns: one row of them.
+    Set {
+        names: &'a [ast::AstIdentifier],
+        values: &'a [ast::AstExpr],
+    },
+    /// The values the statement evaluates when it runs, where one of them
+    /// reads or calls something
+    /// ([`values_that_read`](super::dynamic_sql::values_that_read)): one row
+    /// of them.
+    Values,
+    /// Nothing: another reading gives what it holds.
+    Apart(StatementRoute),
+}
+
+impl Lowering<'_> {
+    const DDL: Self = Lowering::Apart(StatementRoute::Ddl);
+}
+
+/// What the relational lowering reads of `stmt`: every `AstStmt` variant is
+/// listed explicitly, so a new variant breaks the build until it says what of
+/// it is read.
+pub(super) fn lowering_of(stmt: &AstStmt) -> Lowering<'_> {
     match stmt {
-        AstStmt::Select(_)
-        | AstStmt::Perform(_)
-        | AstStmt::MssqlReceive(_)
-        | AstStmt::SetSelect(_)
-        | AstStmt::ValuesQuery(_)
-        | AstStmt::PipeQuery(_)
-        | AstStmt::Insert(_)
-        | AstStmt::ReplaceInto(_)
-        | AstStmt::MultiInsert(_)
-        | AstStmt::Update(_)
-        | AstStmt::Delete(_)
-        | AstStmt::Merge(_)
-        | AstStmt::Explain(_)
-        | AstStmt::PsqlGexec(_)
-        | AstStmt::CreateRowAccessPolicy(_)
-        | AstStmt::AlterRowAccessPolicy(_)
-        | AstStmt::CreateMaskingPolicy(_)
-        | AstStmt::AlterMaskingPolicy(_)
-        | AstStmt::CreatePgPolicy(_)
-        | AstStmt::AlterPgPolicy(_) => StatementRoute::Relational,
+        AstStmt::Query(query) => Lowering::Query(query),
+        AstStmt::Perform(perform) => Lowering::Perform(perform),
+        AstStmt::MssqlReceive(receive) => Lowering::Receive(receive),
+        AstStmt::Insert(insert) => Lowering::Insert(insert),
+        AstStmt::ReplaceInto(replace) => Lowering::ReplaceInto(replace),
+        AstStmt::MultiInsert(insert) => Lowering::MultiInsert(insert),
+        AstStmt::Update(update) => Lowering::Update(update),
+        AstStmt::Delete(delete) => Lowering::Delete(delete),
+        AstStmt::Merge(merge) => Lowering::Merge(merge),
+        AstStmt::Explain(explain) => Lowering::Explain(explain),
+        // A query psql's `\\gexec` sends is read as the query.
+        AstStmt::PsqlGexec(gexec) => Lowering::Held(&gexec.query),
+        AstStmt::CreateRowAccessPolicy(policy) => Lowering::CreateRowAccessPolicy(policy),
+        AstStmt::AlterRowAccessPolicy(policy) => Lowering::AlterRowAccessPolicy(policy),
+        AstStmt::CreateMaskingPolicy(policy) => Lowering::CreateMaskingPolicy(policy),
+        AstStmt::AlterMaskingPolicy(policy) => Lowering::AlterMaskingPolicy(policy),
+        // Of the constraint policies, the one whose body can hold a query.
+        AstStmt::CreateProjectionPolicy(policy) => Lowering::CreateProjectionPolicy(policy),
+        AstStmt::AlterProjectionPolicy(policy) => Lowering::AlterProjectionPolicy(policy),
+        AstStmt::CreatePgPolicy(policy) => Lowering::CreatePgPolicy(policy),
+        AstStmt::AlterPgPolicy(policy) => Lowering::AlterPgPolicy(policy),
 
         // `COPY (<query>) TO ...` recurses into the inner query so its
         // tables surface through the wrapper; `COPY <table> FROM ...`
         // (table-subject form) has no relational body and stays in
-        // the Ddl arm via `lower_ddl_stmt`. Closed-enum match on
-        // `PgCopySubject` keeps the split typed.
+        // the Ddl arm via `lower_ddl_stmt`.
         AstStmt::PgCopy(c) => match &c.subject {
-            crate::ast::PgCopySubject::Query(..) => StatementRoute::Relational,
-            crate::ast::PgCopySubject::Table(_) => StatementRoute::Ddl,
+            crate::ast::PgCopySubject::Query(_, query) => Lowering::Held(query),
+            crate::ast::PgCopySubject::Table(_) => Lowering::DDL,
         },
 
         // An unload, an export, a cache or a directory write reads its own
         // query (a table's is `SELECT * FROM` it): its tables are read
         // through the query as a SELECT's are.
         AstStmt::CopyIntoLocation { source, .. } => match source {
-            Ok(_) => StatementRoute::Relational,
-            Err(_) => StatementRoute::Ddl,
+            Ok(source) => Lowering::Held(source.query()),
+            Err(_) => Lowering::DDL,
         },
         AstStmt::Unload { source, .. } => match source {
-            Ok(_) => StatementRoute::Relational,
-            Err(_) => StatementRoute::Ddl,
+            Ok(source) => Lowering::Held(source.query()),
+            Err(_) => Lowering::DDL,
         },
-        AstStmt::BqExportData(_) => StatementRoute::Relational,
+        AstStmt::BqExportData(export) => Lowering::Held(&export.query),
+        // A model reads the query it is trained on.
+        AstStmt::BqCreateModel(model) => match &model.query {
+            Some(query) => Lowering::Held(query),
+            None => Lowering::DDL,
+        },
         // A Cortex search service reads the query it indexes.
-        AstStmt::CreateCortexSearchService(service) => match service.query {
-            Some(Ok(_)) => StatementRoute::Relational,
-            Some(Err(_)) | None => StatementRoute::Ddl,
+        AstStmt::CreateCortexSearchService(service) => match &service.query {
+            Some(Ok(query)) => Lowering::Held(query),
+            Some(Err(_)) | None => Lowering::DDL,
         },
         // A load inserts the rows its source reads into its target.
-        AstStmt::CopyIntoTable { .. } => StatementRoute::Relational,
-        AstStmt::CacheTable(cache) => match cache.query {
-            Some(_) => StatementRoute::Relational,
-            None => StatementRoute::Ddl,
+        AstStmt::CopyIntoTable {
+            node_id,
+            span,
+            table_name,
+            load,
+            ..
+        } => Lowering::Load(LoadParts {
+            table_name,
+            columns: &load.columns,
+            columns_span: load.columns_span,
+            column_match: load.column_match,
+            source: &load.source,
+            validate_span: load.validate_span,
+            schema_evolution_span: load.schema_evolution_span,
+            node_id: *node_id,
+            span: *span,
+        }),
+        AstStmt::CacheTable(cache) => match &cache.query {
+            Some(query) => Lowering::Held(query),
+            None => Lowering::DDL,
         },
         AstStmt::DbxCommand(command) => {
             use crate::ast::AstDbxCommandKind as K;
             match &command.kind {
-                K::CacheSelect { .. }
+                K::CacheSelect { query }
                 | K::InsertDirectory {
-                    source: Some(_), ..
-                } => StatementRoute::Relational,
+                    source: Some(query),
+                    ..
+                } => Lowering::Held(query),
                 K::InsertDirectory { source: None, .. }
                 | K::Tag { .. }
                 | K::CreateWidget { .. }
@@ -187,71 +312,87 @@ pub fn route(stmt: &AstStmt) -> StatementRoute {
                 | K::CreatePolicy { .. }
                 | K::DropPolicy { .. }
                 | K::ListResources { .. }
-                | K::AddResource { .. } => StatementRoute::Ddl,
+                | K::AddResource { .. } => Lowering::DDL,
             }
         }
 
-        // `DECLARE c CURSOR FOR <query>` — always wraps a parsed
-        // inner query; routes Rel via `LowerCtx::lower_stmt`'s
-        // `DeclareCursor` arm.
-        AstStmt::DeclareCursor { .. } => StatementRoute::Relational,
+        // Snowflake Scripting `DECLARE c CURSOR FOR <query>` and `LET c
+        // CURSOR FOR <query>`: the cursor's query.
+        AstStmt::DeclareCursor {
+            source: AstCursorSource::Query(query),
+            ..
+        }
+        | AstStmt::LetCursor {
+            source: Ok(AstCursorSource::Query(query)),
+            ..
+        } => Lowering::Held(query),
+        AstStmt::DeclareCursor {
+            source: AstCursorSource::ResultSet(_),
+            ..
+        }
+        | AstStmt::LetCursor {
+            source: Ok(AstCursorSource::ResultSet(_)) | Err(_),
+            ..
+        } => Lowering::DDL,
 
         // A view, a materialized view and a dynamic table hold their
         // query; `CREATE TABLE` holds one only as `CREATE TABLE … AS`.
-        AstStmt::CreateView(_) | AstStmt::CreateDynamicTable(_) => StatementRoute::Relational,
+        AstStmt::CreateView(view) => Lowering::View(view),
+        AstStmt::CreateDynamicTable(table) => Lowering::DynamicTable(table),
         // `ALTER VIEW … AS query` restates the view: it lowers as one where
         // its query parsed. Any other `ALTER VIEW` is DDL.
         AstStmt::AlterView(v) => match v.parsed_definition() {
-            Some(_) => StatementRoute::Relational,
-            None => StatementRoute::Ddl,
+            Some((definition, query)) => Lowering::AlterView(v, definition, query),
+            None => Lowering::DDL,
         },
-        // A template query that parsed is read as a query is: the table
-        // lowers with it as its input.
-        AstStmt::CreateTable(ct) => match ct.variant {
-            crate::ast::AstCreateTableVariant::Ctas => StatementRoute::Relational,
-            crate::ast::AstCreateTableVariant::UsingTemplate => match ct.template_query {
-                Some(Ok(_)) => StatementRoute::Relational,
-                Some(Err(_)) | None => StatementRoute::Ddl,
-            },
-            crate::ast::AstCreateTableVariant::Plain
-            | crate::ast::AstCreateTableVariant::Like
-            | crate::ast::AstCreateTableVariant::Clone
-            | crate::ast::AstCreateTableVariant::Copy
-            | crate::ast::AstCreateTableVariant::FromArchive
-            | crate::ast::AstCreateTableVariant::FromSnapshotSet => StatementRoute::Ddl,
-        },
-
-        // `LET c CURSOR FOR <query>` — splits on whether the
-        // parser produced a parsed query. `Some` → Rel via
-        // recursion; `None` → Ddl shape (best-effort, the
-        // wrapper has no body to fold).
-        AstStmt::LetCursor { parsed_query, .. } => match parsed_query {
-            Some(_) => StatementRoute::Relational,
-            None => StatementRoute::Ddl,
-        },
+        AstStmt::CreateTable(table) => Lowering::Table(table),
 
         // A `RETURN` of a value and a `SET` of variables lower as the one
         // row their expressions make, so what the expressions call and
         // read is read as a query's is. A `RETURN` of nothing has none.
         AstStmt::Return { expr, .. } => match expr {
-            Some(_) => StatementRoute::Relational,
-            None => StatementRoute::Ddl,
+            Some(value) => Lowering::Return(value),
+            None => Lowering::DDL,
         },
-        AstStmt::SetVariable { values, .. } => match values.is_empty() {
-            false => StatementRoute::Relational,
-            true => StatementRoute::Ddl,
+        AstStmt::SetVariable {
+            variable_names,
+            values,
+            ..
+        } => match values.is_empty() {
+            false => Lowering::Set {
+                names: variable_names,
+                values,
+            },
+            true => Lowering::DDL,
         },
+
+        // What a condition tests, a loop counts between, a call passes or a
+        // message says: values the statement evaluates when it runs.
+        AstStmt::If(_)
+        | AstStmt::CaseStmt(_)
+        | AstStmt::While(_)
+        | AstStmt::Repeat(_)
+        | AstStmt::For(_)
+        | AstStmt::ForEach(_)
+        | AstStmt::MssqlIf(_)
+        | AstStmt::MssqlWhile(_)
+        | AstStmt::Break { .. }
+        | AstStmt::Continue { .. }
+        | AstStmt::Call { .. }
+        | AstStmt::MysqlDo(_)
+        | AstStmt::MysqlLoadData(_)
+        | AstStmt::Raise { .. } => Lowering::Values,
 
         AstStmt::OpaqueContent { .. }
         | AstStmt::ClauseFragment { .. }
         | AstStmt::JinjaPlaceholder { .. }
         | AstStmt::JinjaConditionalStmt(_)
-        | AstStmt::Error { .. } => StatementRoute::Opaque,
+        | AstStmt::Error { .. } => Lowering::Apart(StatementRoute::Opaque),
         // A client's command line: `:r` runs a file not read here.
-        AstStmt::SqlcmdCommand { .. } => StatementRoute::Opaque,
-        AstStmt::GoBatchSeparator { .. } => StatementRoute::Separator,
+        AstStmt::SqlcmdCommand { .. } => Lowering::Apart(StatementRoute::Opaque),
+        AstStmt::GoBatchSeparator { .. } => Lowering::Apart(StatementRoute::Separator),
         AstStmt::AlterSession(_) | AstStmt::MysqlSet(_) | AstStmt::PgSet(_) => {
-            StatementRoute::Session
+            Lowering::Apart(StatementRoute::Session)
         }
 
         // ---- DDL arms ----
@@ -290,7 +431,6 @@ pub fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::AlterPgTrigger(_)
         | AstStmt::AlterPipe(_)
         | AstStmt::AlterProcedure(_)
-        | AstStmt::AlterProjectionPolicy(_)
         | AstStmt::AlterJoinPolicy(_)
         | AstStmt::AlterSchema(_)
         | AstStmt::AlterSequence(_)
@@ -318,7 +458,6 @@ pub fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::BqAlterModel(_)
         | AstStmt::BqAlterVectorIndex(_)
         | AstStmt::BqAssert(_)
-        | AstStmt::BqCreateModel(_)
         | AstStmt::BqCreateSearchIndex(_)
         | AstStmt::BqCreateSnapshotTable(_)
         | AstStmt::BqCreateVectorIndex(_)
@@ -328,19 +467,14 @@ pub fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::BqDropVectorIndex(_)
         | AstStmt::BqExportModel(_)
         | AstStmt::BqLoadData(_)
-        | AstStmt::MysqlLoadData(_)
         | AstStmt::MysqlRenameTable(_)
         | AstStmt::CreateEvent(_)
         | AstStmt::AlterEvent(_)
         | AstStmt::CreateMysqlTrigger(_)
-        | AstStmt::Break { .. }
-        | AstStmt::Call { .. }
         | AstStmt::Cancel { .. }
-        | AstStmt::CaseStmt(_)
         | AstStmt::CloseCursor { .. }
         | AstStmt::CommentOn(_)
         | AstStmt::Commit { .. }
-        | AstStmt::Continue { .. }
         | AstStmt::RedshiftCopy { .. }
         | AstStmt::CreateAggregationPolicy(_)
         | AstStmt::CreateApiIntegration(_)
@@ -377,7 +511,6 @@ pub fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::PgAlterEventTrigger(_)
         | AstStmt::CreatePipe(_)
         | AstStmt::CreateProcedure(_)
-        | AstStmt::CreateProjectionPolicy(_)
         | AstStmt::CreateJoinPolicy(_)
         | AstStmt::CreateSchema(_)
         | AstStmt::CreateSequence(_)
@@ -449,11 +582,8 @@ pub fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::ExecuteImmediate { .. }
         | AstStmt::ExecuteImmediateFrom(_)
         | AstStmt::FetchCursor { .. }
-        | AstStmt::For(_)
-        | AstStmt::ForEach(_)
         | AstStmt::GetDiagnostics { .. }
         | AstStmt::Grant(_)
-        | AstStmt::If(_)
         | AstStmt::Let { .. }
         | AstStmt::Loop(_)
         | AstStmt::MssqlAlterExternalModel(_)
@@ -463,7 +593,6 @@ pub fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::MssqlDropExternalModel(_)
         | AstStmt::MssqlExec(_)
         | AstStmt::MssqlGoto(_)
-        | AstStmt::MssqlIf(_)
         | AstStmt::MssqlLabel(_)
         | AstStmt::MssqlPrint(_)
         | AstStmt::MssqlRaiserror(_)
@@ -472,7 +601,6 @@ pub fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::MssqlThrow(_)
         | AstStmt::MssqlTryCatch(_)
         | AstStmt::MssqlWaitfor(_)
-        | AstStmt::MssqlWhile(_)
         | AstStmt::Null { .. }
         | AstStmt::OpenCursor { .. }
         | AstStmt::Optimize(_)
@@ -487,7 +615,6 @@ pub fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::CreatePrincipal(_)
         | AstStmt::PgCreateRule(_)
         | AstStmt::MssqlCreateRule(_)
-        | AstStmt::MysqlDo(_)
         | AstStmt::ExecuteTask(_)
         | AstStmt::MysqlCreateLoadableFunction(_)
         | AstStmt::MysqlAdmin(_)
@@ -514,12 +641,10 @@ pub fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::PgSubscription(_)
         | AstStmt::PgUnlisten(_)
         | AstStmt::PipeChain { .. }
-        | AstStmt::Raise { .. }
         | AstStmt::Reconfigure { .. }
         | AstStmt::MssqlServerCommand { .. }
         | AstStmt::Reindex(_)
         | AstStmt::RepairTable(_)
-        | AstStmt::Repeat(_)
         | AstStmt::Resignal { .. }
         | AstStmt::Restore(_)
         | AstStmt::Revoke(_)
@@ -579,8 +704,7 @@ pub fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::CreateReplicationFailoverGroup(_)
         | AstStmt::AlterAlert(_)
         | AstStmt::Use(_)
-        | AstStmt::Vacuum(_)
-        | AstStmt::While(_) => StatementRoute::Ddl,
+        | AstStmt::Vacuum(_) => Lowering::DDL,
     }
 }
 
@@ -619,9 +743,10 @@ fn lower_via_rel(stmt: &AstStmt, inputs: &IrLowerInputs) -> Result<LoweredStatem
 fn place_relation_target(
     plan: &mut crate::ir::ddl_plan::DdlPlan,
     session: &SessionContext,
+    holds: crate::dialect::SchemaHolds,
     source: &str,
 ) {
-    if !placed_in_session(plan.object_kind) {
+    if !placed_in_session(plan.object_kind, holds) {
         return;
     }
     if let Some(target) = plan.target.as_mut() {
@@ -638,20 +763,129 @@ fn place_relation_target(
 }
 
 /// Whether an object of `kind` named without its catalog and schema is the
-/// one of that name in the session's: a relation, a stream or a synonym, or a
-/// function or procedure, which Databricks and Snowflake create in the
-/// current schema.
-pub(crate) fn placed_in_session(kind: crate::facts::identity::ObjectKind) -> bool {
+/// one of that name in the session's: one created in a schema, as the
+/// dialects document it; `holds` says which of those that differ are.
+pub(crate) fn placed_in_session(
+    kind: crate::facts::identity::ObjectKind,
+    holds: crate::dialect::SchemaHolds,
+) -> bool {
     use crate::facts::identity::ObjectKind;
-    names_a_relation(kind)
-        || matches!(
-            kind,
-            ObjectKind::Function
-                | ObjectKind::Procedure
-                | ObjectKind::Routine
-                | ObjectKind::Stream
-                | ObjectKind::Synonym
-        )
+    match kind {
+        ObjectKind::Table
+        | ObjectKind::View
+        | ObjectKind::MaterializedView
+        | ObjectKind::DynamicTable
+        | ObjectKind::ExternalTable
+        | ObjectKind::Procedure
+        | ObjectKind::Function
+        | ObjectKind::Routine
+        | ObjectKind::Stage
+        | ObjectKind::FileFormat
+        | ObjectKind::Pipe
+        | ObjectKind::Stream
+        | ObjectKind::Task
+        | ObjectKind::Alert
+        | ObjectKind::NetworkRule
+        | ObjectKind::Secret
+        | ObjectKind::Sequence
+        | ObjectKind::DataMetricFunction
+        | ObjectKind::PgDomain
+        | ObjectKind::PgType
+        | ObjectKind::Volume
+        | ObjectKind::Synonym
+        | ObjectKind::Notebook
+        | ObjectKind::CortexSearchService
+        | ObjectKind::GitRepository
+        | ObjectKind::ImageRepository
+        | ObjectKind::Model
+        | ObjectKind::Contact
+        | ObjectKind::Service
+        | ObjectKind::Streamlit
+        | ObjectKind::SemanticView => true,
+        ObjectKind::MaskingPolicy
+        | ObjectKind::RowAccessPolicy
+        | ObjectKind::SessionPolicy
+        | ObjectKind::PasswordPolicy
+        | ObjectKind::AggregationPolicy
+        | ObjectKind::ProjectionPolicy
+        | ObjectKind::JoinPolicy
+        | ObjectKind::AuthenticationPolicy
+        | ObjectKind::PackagesPolicy
+        | ObjectKind::PrivacyPolicy => holds.policies,
+        ObjectKind::Tag => holds.tags,
+        ObjectKind::Dataset => holds.datasets,
+        ObjectKind::Statistics => holds.statistics,
+        // In a database, an account or a server; on a table (an index, a
+        // trigger, a rule); or in a place no page read here states.
+        ObjectKind::Schema
+        | ObjectKind::Database
+        | ObjectKind::Trigger
+        | ObjectKind::StoragePath
+        | ObjectKind::Flow
+        | ObjectKind::ApiIntegration
+        | ObjectKind::StorageIntegration
+        | ObjectKind::ExternalAccessIntegration
+        | ObjectKind::NotificationIntegration
+        | ObjectKind::SecurityIntegration
+        | ObjectKind::CatalogIntegration
+        | ObjectKind::Warehouse
+        | ObjectKind::ResourceMonitor
+        | ObjectKind::Role
+        | ObjectKind::User
+        | ObjectKind::Share
+        | ObjectKind::Recipient
+        | ObjectKind::Provider
+        | ObjectKind::AccessPolicy
+        | ObjectKind::Account
+        | ObjectKind::Session
+        | ObjectKind::NetworkPolicy
+        | ObjectKind::ReplicationGroup
+        | ObjectKind::PgExtension
+        | ObjectKind::PgPublication
+        | ObjectKind::PgSubscription
+        | ObjectKind::PgRule
+        | ObjectKind::BqModel
+        | ObjectKind::Catalog
+        | ObjectKind::ExternalLocation
+        | ObjectKind::StorageCredential
+        | ObjectKind::ServiceCredential
+        | ObjectKind::Metastore
+        | ObjectKind::AnyFile
+        | ObjectKind::AnonymousFunction
+        | ObjectKind::Datashare
+        | ObjectKind::Index
+        | ObjectKind::Group
+        | ObjectKind::ExternalSchema
+        | ObjectKind::FailoverGroup
+        | ObjectKind::Listing
+        | ObjectKind::Workspace
+        | ObjectKind::Agent
+        | ObjectKind::CortexExtension
+        | ObjectKind::DbtProject
+        | ObjectKind::DcmProject
+        | ObjectKind::Experiment
+        | ObjectKind::Gateway
+        | ObjectKind::MaintenancePolicy
+        | ObjectKind::McpServer
+        | ObjectKind::ExternalMcpServer
+        | ObjectKind::ModelMonitor
+        | ObjectKind::RestrictedSessionScope
+        | ObjectKind::Snapshot
+        | ObjectKind::ClassInstance
+        | ObjectKind::SnapshotPolicy
+        | ObjectKind::SnapshotSet
+        | ObjectKind::StorageLifecyclePolicy
+        | ObjectKind::ApplicationService
+        | ObjectKind::ArtifactRepository
+        | ObjectKind::OrganizationProfile
+        | ObjectKind::Application
+        | ObjectKind::ApplicationPackage
+        | ObjectKind::ComputePool
+        | ObjectKind::ExternalVolume
+        | ObjectKind::Connection
+        | ObjectKind::Integration
+        | ObjectKind::Generic => false,
+    }
 }
 
 /// Whether an object of `kind` is a relation: a table or a view of any
@@ -786,16 +1020,11 @@ pub(crate) fn names_a_relation(kind: crate::facts::identity::ObjectKind) -> bool
 fn lower_via_ddl(stmt: &AstStmt, inputs: &IrLowerInputs) -> Result<LoweredStatement, LowerError> {
     match lower_ddl_stmt(stmt, inputs) {
         Some(mut plan) => {
-            place_relation_target(&mut plan, inputs.session, inputs.source);
-            let privilege_plan = match stmt {
-                AstStmt::Grant(g) => Some(super::lower_grant_to_privilege_plan(g)),
-                AstStmt::Revoke(r) => Some(super::lower_revoke_to_privilege_plan(r)),
-                AstStmt::Deny(d) => Some(super::lower_deny_to_privilege_plan(d)),
-                AstStmt::AlterAuthorization(a) => {
-                    Some(super::lower_alter_authorization_to_privilege_plan(a))
-                }
-                _ => None,
-            };
+            let holds = inputs.meaning.schema_holds;
+            place_relation_target(&mut plan, inputs.session, holds, inputs.source);
+            let privilege_plan = stmt
+                .privilege()
+                .map(super::privilege_plan::lower_privilege_statement);
             Ok(LoweredStatement::Ddl {
                 plan,
                 privilege_plan,

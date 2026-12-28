@@ -23,6 +23,8 @@ pub struct MysqlLoadDataPlan {
     /// Target table name (verbatim source text), if recognized.
     pub target_table: Option<String>,
     pub target_table_span: Option<Span>,
+    /// What becomes of a row that duplicates a unique key.
+    pub duplicates: Option<crate::ast::AstDuplicateRows>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -44,6 +46,7 @@ pub fn lower_mysql_load_data_to_plan(s: &AstMysqlLoadData, source: &str) -> Mysq
         }),
         target_table: s.target_table_span.and_then(|sp| span_text(source, sp)),
         target_table_span: s.target_table_span,
+        duplicates: s.duplicates,
         node_id: s.node_id,
         span: s.span,
     }

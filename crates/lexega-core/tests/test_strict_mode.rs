@@ -620,10 +620,8 @@ fn a_tsql_server_command_is_a_statement() {
     }
 }
 
-// `CREATE SCHEMA name AUTHORIZATION owner` is read whole. In T-SQL the
-// schema elements after it are statements of their own; in PostgreSQL they
-// are left unread, so the statement is read in part. A rule can name the
-// owner.
+// `CREATE SCHEMA name AUTHORIZATION owner` is read whole, and the schema
+// elements after it are statements of their own. A rule can name the owner.
 #[test]
 fn a_schema_created_with_an_owner_is_read_whole() {
     use lexega_core::analyzer::{AnalysisConfig, RuleMatch};
@@ -654,8 +652,8 @@ fn a_schema_created_with_an_owner_is_read_whole() {
         (
             "postgres",
             "CREATE SCHEMA crm AUTHORIZATION app_owner CREATE TABLE t (a int) CREATE VIEW v AS SELECT 1;",
-            1,
-            1,
+            3,
+            0,
             true,
         ),
     ] {

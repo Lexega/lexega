@@ -299,7 +299,8 @@ mod schema_gen {
     /// The fact paths a rule may name, as `crates/lexega-core/src/rules/fact_paths.txt`
     /// holds them for the rule loader: a block per root (`@StatementFacts`,
     /// then each list's element type) and a line per path. A path to a
-    /// list of objects ends ` >Type`, its element type; a path whose
+    /// list of objects ends ` >Type`, its element type, or ` ?>Type` where
+    /// the list may be absent without being empty; a path whose
     /// children are not known (recursive types, maps, free-form values)
     /// ends ` *`. A path to a value, or a list of values, of a closed set
     /// ends ` =Type`, and a block per such type (`%Type`) lists its
@@ -336,11 +337,18 @@ mod schema_gen {
                     }
                     LeafKind::VecOfStruct {
                         element_type: Some(element),
+                        optional,
                     } => {
-                        out.push_str(" >");
+                        out.push_str(match optional {
+                            true => " ?>",
+                            false => " >",
+                        });
                         out.push_str(element);
                     }
-                    LeafKind::VecOfStruct { element_type: None } | LeafKind::Opaque => {
+                    LeafKind::VecOfStruct {
+                        element_type: None, ..
+                    }
+                    | LeafKind::Opaque => {
                         out.push_str(" *");
                     }
                 }
@@ -790,10 +798,11 @@ mod schema_gen {
             }
             LeafKind::VecOfStruct {
                 element_type: Some(t),
+                ..
             } => Schema::Object(ref_obj(&format!("{}Quantifier", t))),
-            LeafKind::VecOfStruct { element_type: None } => {
-                Schema::Object(ref_obj("PredicateVecValue"))
-            }
+            LeafKind::VecOfStruct {
+                element_type: None, ..
+            } => Schema::Object(ref_obj("PredicateVecValue")),
             LeafKind::Opaque => Schema::Object(ref_obj("PredicateOpaqueValue")),
         }
     }
@@ -1114,8 +1123,12 @@ mod schema_gen {
         /// `Vec<struct>` — element type is a complex object. The
         /// `element_type` carries the schemars-resolved name of the
         /// element type when known, so the quantifier op-block can
-        /// nest a Predicate rooted at that element type.
-        VecOfStruct { element_type: Option<String> },
+        /// nest a Predicate rooted at that element type. `optional` is
+        /// set for a list that may be absent without being empty.
+        VecOfStruct {
+            element_type: Option<String>,
+            optional: bool,
+        },
         /// Path hit recursion limit or has unrecognized shape.
         /// Accepts any op-block.
         Opaque,
@@ -1264,6 +1277,9 @@ mod schema_gen {
             walk(
                 prefix, &inner, defs, out, visiting, depth, enum_types, pending,
             );
+            if let Some(LeafKind::VecOfStruct { optional, .. }) = out.get_mut(prefix) {
+                *optional = true;
+            }
             return;
         }
 
@@ -1377,14 +1393,29 @@ mod schema_gen {
                 }
             }
             (
-                LeafKind::VecOfStruct { element_type: t1 },
-                LeafKind::VecOfStruct { element_type: t2 },
+                LeafKind::VecOfStruct {
+                    element_type: t1,
+                    optional: o1,
+                },
+                LeafKind::VecOfStruct {
+                    element_type: t2,
+                    optional: o2,
+                },
             ) => LeafKind::VecOfStruct {
                 element_type: if t1 == t2 { t1 } else { None },
+                optional: o1 || o2,
             },
             // Different families collide — fall back to Opaque so the
             // path still accepts every legal op-block shape.
             _ => LeafKind::Opaque,
+        }
+    }
+
+    /// A list of `element_type`, absent only where it is empty.
+    fn list_of_structs(element_type: Option<String>) -> LeafKind {
+        LeafKind::VecOfStruct {
+            element_type,
+            optional: false,
         }
     }
 
@@ -1397,12 +1428,12 @@ mod schema_gen {
     ) -> LeafKind {
         let av = match &obj.array {
             Some(a) => a,
-            None => return LeafKind::VecOfStruct { element_type: None },
+            None => return list_of_structs(None),
         };
         let item_schema = match &av.items {
             Some(SingleOrVec::Single(s)) => s.as_ref(),
             Some(SingleOrVec::Vec(v)) if !v.is_empty() => &v[0],
-            _ => return LeafKind::VecOfStruct { element_type: None },
+            _ => return list_of_structs(None),
         };
 
         // Try to attribute a name to the element type. If the element
@@ -1437,9 +1468,7 @@ mod schema_gen {
             if let Some(name) = &element_name {
                 pending.push_back(name.clone());
             }
-            LeafKind::VecOfStruct {
-                element_type: element_name,
-            }
+            list_of_structs(element_name)
         }
     }
 

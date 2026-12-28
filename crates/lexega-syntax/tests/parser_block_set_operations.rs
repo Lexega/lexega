@@ -3,7 +3,7 @@
 
 use lexega_syntax::ast::{AstSetModifier, AstSetOpKind, AstSetSelect};
 use lexega_syntax::dialect::{bigquery, databricks, mssql, mysql, postgres, snowflake, DialectRef};
-use lexega_syntax::{parse_sql_with_dialect, AstStmt};
+use lexega_syntax::{parse_sql_with_dialect, AstQuery, AstStmt};
 
 /// Every statement of every body below `stmts`, outermost first.
 fn flatten<'a>(stmts: &'a [AstStmt], out: &mut Vec<&'a AstStmt>) {
@@ -29,14 +29,16 @@ fn body_set_select(src: &str, dialect: DialectRef) -> AstSetSelect {
     assert!(
         !all.iter().any(|s| matches!(
             s,
-            AstStmt::Select(_) | AstStmt::OpaqueContent { .. } | AstStmt::Error { .. }
+            AstStmt::Query(AstQuery::Select(_))
+                | AstStmt::OpaqueContent { .. }
+                | AstStmt::Error { .. }
         )),
         "a SELECT or an unread statement stands in the body: {all:#?}\n{src}"
     );
     let sets: Vec<&AstSetSelect> = all
         .iter()
         .filter_map(|s| match s {
-            AstStmt::SetSelect(set) => Some(set),
+            AstStmt::Query(AstQuery::Set(set)) => Some(set),
             _ => None,
         })
         .collect();

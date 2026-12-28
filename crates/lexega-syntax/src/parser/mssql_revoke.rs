@@ -90,7 +90,6 @@ pub(crate) fn parse_revoke_mssql(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         option_for,
         shape,
         cascade_mode,
-        semicolon_token: None,
     })))
 }
 

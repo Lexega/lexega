@@ -106,9 +106,6 @@ pub struct AstSelect {
     ///
     /// Disambiguated at parse time: see [`AstSelectIntoTarget`].
     pub into_target: Option<Box<AstSelectIntoTarget>>,
-    /// Optional semicolon token ID when SELECT appears in scripting context.
-    /// Captured via peek (not consumed) - formatter emits it explicitly.
-    pub semicolon_token: Option<crate::cst::TokenId>,
     /// Optional syntax ID for parentheses when this SELECT is parenthesized in a set operation.
     /// Example: (SELECT ...) UNION (SELECT ...) - each SELECT has paren_syntax_id pointing to SyntaxSubquery.
     pub paren_syntax_id: Option<crate::syntax::SyntaxSubqueryId>,
@@ -318,6 +315,16 @@ pub enum AstSelectIntoTempKind {
     Temp,
     /// PostgreSQL `UNLOGGED` qualifier.
     Unlogged,
+}
+
+impl AstSelectIntoTempKind {
+    /// Whether the table is a session's, gone when it ends.
+    pub fn is_temporary(self) -> bool {
+        match self {
+            Self::LocalTemp | Self::GlobalTemp | Self::Temp => true,
+            Self::None | Self::Unlogged => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

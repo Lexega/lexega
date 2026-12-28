@@ -16,7 +16,7 @@
 ///   - UPDATE TOP n table SET ... (bare number)
 ///   - Multi-statement scripts
 ///   - SELECT TOP still works (regression)
-use lexega_syntax::ast::AstStmt;
+use lexega_syntax::ast::{AstQuery, AstStmt};
 use lexega_syntax::dialect::mssql;
 use lexega_syntax::{format_sql_with_config, parse_sql_with_dialect, FormatterConfig};
 
@@ -42,7 +42,7 @@ fn ast_variant_name(stmt: &AstStmt) -> &'static str {
     match stmt {
         AstStmt::Delete(_) => "Delete",
         AstStmt::Update(_) => "Update",
-        AstStmt::Select(_) => "Select",
+        AstStmt::Query(AstQuery::Select(_)) => "Select",
         AstStmt::OpaqueContent { .. } => "OpaqueContent",
         _ => "Other",
     }
@@ -313,7 +313,7 @@ fn join_hints_are_read_in_joins_and_query_options() {
     use lexega_syntax::ast::{AstJoinHintKind, AstQueryHintKind, AstQueryOptions};
     let options_of = |stmt: &AstStmt| -> Vec<AstQueryOptions> {
         match stmt {
-            AstStmt::Select(s) => s.post_locking_extension_clauses.to_vec(),
+            AstStmt::Query(AstQuery::Select(s)) => s.post_locking_extension_clauses.to_vec(),
             AstStmt::Delete(d) => d.option_clauses.clone(),
             AstStmt::Update(u) => u.option_clauses.clone(),
             AstStmt::Merge(m) => m.option_clauses.clone(),

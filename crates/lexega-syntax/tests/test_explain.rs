@@ -8,7 +8,7 @@
 //! opaque text — so formatting applies recursively.
 
 use lexega_syntax::{
-    format_sql_with_config, parse_sql, verify_formatting_safe, AstStmt, FormatterConfig,
+    format_sql_with_config, parse_sql, verify_formatting_safe, AstQuery, AstStmt, FormatterConfig,
 };
 
 // ============================================================================
@@ -372,7 +372,7 @@ fn test_explain_ast_inner_stmt_is_select() {
     match stmt {
         AstStmt::Explain(explain) => {
             assert!(
-                matches!(*explain.inner_stmt, AstStmt::Select(_)),
+                matches!(*explain.inner_stmt, AstStmt::Query(AstQuery::Select(_))),
                 "Inner stmt should be Select, got {:?}",
                 std::mem::discriminant(&*explain.inner_stmt)
             );
@@ -418,7 +418,7 @@ fn test_explain_parenthesized_ast_has_options_span() {
                 "EXPLAIN (...) should have an options_span"
             );
             assert!(
-                matches!(*explain.inner_stmt, AstStmt::Select(_)),
+                matches!(*explain.inner_stmt, AstStmt::Query(AstQuery::Select(_))),
                 "Inner stmt should be Select"
             );
         }

@@ -19,14 +19,16 @@
 //!   by.
 //! - [`detect_tautologies_in_scope`] — always-true OR-branch patterns,
 //!   reported as [`TautologyFinding`]s.
-//! - [`literal_equality`] — whether two literal values are equal in the
-//!   dialect in force.
+//! - [`literal_orders`] — the orders two literals can stand in, and
+//!   [`literal_equality`], whether they are equal, in the dialect in force.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use crate::context::node_metadata::{IdentKey, OperandStanding, OrOperand, PredicateFact};
+use crate::context::node_metadata::{IdentKey, OperandStanding, PredicateFact};
 use crate::ir::column::BindingTable;
 use crate::ir::normalize_identifier_as;
+use crate::ir::scalar::{ComparisonOp, LogicalOp, SqlType};
 use crate::lexer::Span;
 
 // ────────────────────────────────────────────────────────────────────────
@@ -66,6 +68,189 @@ pub enum IrConstraint {
     IsNull,
     /// Column IS NOT NULL.
     IsNotNull,
+}
+
+impl IrConstraint {
+    /// Whether a column that holds `value` meets the constraint; `None`
+    /// where the literals do not show it.
+    pub fn admits(&self, value: &str) -> Option<bool> {
+        let is = |op: ComparisonOp, other: &str| {
+            literal_orders(value, other, ComparedBy::OneOperand).decide(op)
+        };
+        let among = |values: &[String]| {
+            let mut decided = Some(false);
+            for other in values {
+                match is(ComparisonOp::Eq, other) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => decided = None,
+                }
+            }
+            decided
+        };
+        match self {
+            IrConstraint::Eq(other) => is(ComparisonOp::Eq, other),
+            IrConstraint::NotEq(other) => is(ComparisonOp::NotEq, other),
+            IrConstraint::InSet(values) => among(values),
+            IrConstraint::NotInSet(values) => among(values).map(|among| !among),
+            IrConstraint::Range { lower, upper } => LogicalOp::And.of(
+                lower.as_ref().map_or(Some(true), |bound| {
+                    is(bound.reaching(ComparisonOp::Gt), &bound.value)
+                }),
+                upper.as_ref().map_or(Some(true), |bound| {
+                    is(bound.reaching(ComparisonOp::Lt), &bound.value)
+                }),
+            ),
+            IrConstraint::IsNull => Some(false),
+            IrConstraint::IsNotNull => Some(true),
+        }
+    }
+}
+
+impl IrRangeBound {
+    /// The comparison a value within the bound passes: `beyond` (`>` of a
+    /// lower bound, `<` of an upper one), or that or equal where the bound
+    /// is inclusive.
+    fn reaching(&self, beyond: ComparisonOp) -> ComparisonOp {
+        match (beyond, self.inclusive) {
+            (ComparisonOp::Gt | ComparisonOp::GtEq, true) => ComparisonOp::GtEq,
+            (ComparisonOp::Lt | ComparisonOp::LtEq, true) => ComparisonOp::LtEq,
+            (ComparisonOp::GtEq, false) => ComparisonOp::Gt,
+            (ComparisonOp::LtEq, false) => ComparisonOp::Lt,
+            (op, _) => op,
+        }
+    }
+}
+
+/// What an atom that holds of a row states of its column there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtomStatement {
+    /// Which values the column has, where it is not NULL; `None` where the
+    /// atom does not show it.
+    pub values: Option<IrConstraint>,
+    /// Whether the column may be NULL there.
+    pub admits_null: bool,
+}
+
+impl PredicateFact {
+    /// What the atom states of its column in the rows it holds of.
+    pub fn states(&self) -> AtomStatement {
+        use crate::context::node_metadata::{PredicateOp, PredicateQuantifier};
+        let operator = match self.is_negated {
+            true => self.operator.negated(),
+            false => self.operator,
+        };
+        let not_null = |values: Option<IrConstraint>| AtomStatement {
+            values,
+            admits_null: false,
+        };
+        let value = self.literal_value.as_ref();
+        let lower = |inclusive: bool| {
+            value.map(|value| IrConstraint::Range {
+                lower: Some(IrRangeBound {
+                    value: value.clone(),
+                    inclusive,
+                }),
+                upper: None,
+            })
+        };
+        let upper = |inclusive: bool| {
+            value.map(|value| IrConstraint::Range {
+                lower: None,
+                upper: Some(IrRangeBound {
+                    value: value.clone(),
+                    inclusive,
+                }),
+            })
+        };
+        match operator {
+            PredicateOp::Compare(ComparisonOp::Eq) => {
+                not_null(value.cloned().map(IrConstraint::Eq))
+            }
+            PredicateOp::Compare(ComparisonOp::NotEq) => {
+                not_null(value.cloned().map(IrConstraint::NotEq))
+            }
+            PredicateOp::Compare(ComparisonOp::Gt) => not_null(lower(false)),
+            PredicateOp::Compare(ComparisonOp::GtEq) => not_null(lower(true)),
+            PredicateOp::Compare(ComparisonOp::Lt) => not_null(upper(false)),
+            PredicateOp::Compare(ComparisonOp::LtEq) => not_null(upper(true)),
+            PredicateOp::NullSafe { equal: true } => AtomStatement {
+                values: value.cloned().map(IrConstraint::Eq),
+                // Equal to another column, both may be NULL.
+                admits_null: value.is_none(),
+            },
+            PredicateOp::NullSafe { equal: false } => AtomStatement {
+                values: value.cloned().map(IrConstraint::NotEq),
+                admits_null: true,
+            },
+            PredicateOp::Truth { value, negated } => {
+                let falsehoods = falsehoods();
+                AtomStatement {
+                    values: Some(match value == negated {
+                        true => IrConstraint::InSet(falsehoods),
+                        false => IrConstraint::NotInSet(falsehoods),
+                    }),
+                    admits_null: negated,
+                }
+            }
+            PredicateOp::IsNull => AtomStatement {
+                values: Some(IrConstraint::IsNull),
+                admits_null: true,
+            },
+            PredicateOp::IsNotNull => not_null(Some(IrConstraint::IsNotNull)),
+            PredicateOp::In => not_null(self.in_list_values.clone().map(IrConstraint::InSet)),
+            // Not in a query's rows, of which there may be none.
+            PredicateOp::NotIn => AtomStatement {
+                values: self.in_list_values.clone().map(IrConstraint::NotInSet),
+                admits_null: self.has_subquery,
+            },
+            PredicateOp::Between => not_null(self.between_bounds.as_ref().map(|bounds| {
+                let bound = |value: &String| {
+                    Some(IrRangeBound {
+                        value: value.clone(),
+                        inclusive: true,
+                    })
+                };
+                IrConstraint::Range {
+                    lower: bound(&bounds.low),
+                    upper: bound(&bounds.high),
+                }
+            })),
+            // Below the one bound or above the other.
+            PredicateOp::NotBetween | PredicateOp::Strict => not_null(None),
+            PredicateOp::Quantified {
+                op: _,
+                quantifier: PredicateQuantifier::Any,
+            } => not_null(None),
+            // Each of no elements compares as asked.
+            PredicateOp::Quantified {
+                op: _,
+                quantifier: PredicateQuantifier::All,
+            } => AtomStatement {
+                values: None,
+                admits_null: true,
+            },
+        }
+    }
+}
+
+/// The values `IS FALSE` holds of in the dialect in force: `0` too where a
+/// number stands as a condition.
+fn falsehoods() -> Vec<String> {
+    use crate::ir::CatalogDialect as D;
+    let dialect = D::from_dialect_name(crate::ir::normalize::dialect_in_force().name());
+    let mut values = vec!["false".to_string()];
+    match dialect {
+        D::MySql => values.push("0".to_string()),
+        D::PostgreSql
+        | D::Snowflake
+        | D::BigQuery
+        | D::Databricks
+        | D::Redshift
+        | D::MsSql
+        | D::Default => {}
+    }
+    values
 }
 
 /// All constraints on a single column (AND-connected within the same scope).
@@ -183,24 +368,32 @@ impl IrConstraintSet {
 /// resulting [`IdentKey`] is the case-folded canonical form; every
 /// consumer that buckets predicates by column uses this one key.
 ///
-/// An atom over a field of a column keys by the column id followed by
-/// its path, so it shares a bucket with neither the bare column nor
-/// another path.
+/// An atom over a field of a column, or over a cast of either, keys by the
+/// column id followed by its path and the type, so it shares a bucket with
+/// neither the bare column nor another path or type.
 pub fn pred_to_col_key(pred: &PredicateFact, bindings: &BindingTable) -> IdentKey {
     // A variable's atom is keyed by the variable, apart from every column.
     if let Some(variable) = &pred.variable {
         return IdentKey::from_normalized(format!("var:{}", variable.as_str()));
     }
     match column_id_to_col_key(pred.column_id, bindings) {
-        Some(key) if pred.field_path.is_empty() => key,
-        Some(key) => {
-            IdentKey::from_normalized(format!("{}{}", key.as_str(), pred.field_path.suffix_text()))
-        }
+        Some(key) if pred.whole_column().is_some() => key,
+        Some(key) => IdentKey::from_normalized(format!(
+            "{}{}{}",
+            key.as_str(),
+            pred.field_path.suffix_text(),
+            pred.cast.as_ref().map(cast_text).unwrap_or_default(),
+        )),
         None => IdentKey::new_as(
             &pred_column_identity(&pred.column),
             crate::dialect::NameKind::Column,
         ),
     }
+}
+
+/// A cast as it follows the name of what it casts.
+pub(crate) fn cast_text(target: &SqlType) -> String {
+    format!("::{}{}", target.repr, target.params)
 }
 
 /// Canonicalize a `ColumnId` to a bucket key.
@@ -261,7 +454,8 @@ fn pred_column_qualifier(
 /// A predicate's column as the statement writes it: what
 /// [`pred_column_identity`] puts before its name, each part as written,
 /// and the column, by its id where the predicate reads it whole and by its
-/// name as the predicate holds it (with the path of a field it reads).
+/// name as the predicate holds it (with the path of a field it reads, and
+/// the type it casts to).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WrittenPredicateColumn {
     pub qualifier: Option<String>,
@@ -274,7 +468,7 @@ impl WrittenPredicateColumn {
     pub fn of(pred: &PredicateFact) -> Self {
         Self {
             qualifier: pred_column_qualifier(&pred.column, str::to_string),
-            column: pred.column_id.filter(|_| pred.field_path.is_empty()),
+            column: pred.whole_column(),
             name: pred.column.name.clone(),
         }
     }
@@ -308,8 +502,13 @@ impl WrittenPredicateColumn {
 pub struct TautologyFinding {
     /// Human-readable description.
     pub message: String,
-    /// Bucket key of the column the pattern sits on ([`pred_to_col_key`]).
+    /// The column the pattern sits on ([`pred_column_identity`]), or the
+    /// variable's name as written.
     pub column: String,
+    /// Bucket key of the column or the variable ([`pred_to_col_key`]).
+    pub key: IdentKey,
+    /// Whether an operand of the `OR` holds where the column is NULL.
+    pub covers_null: bool,
     /// The column as the statement writes it, or the variable.
     pub written: WrittenPredicateColumn,
     /// Typed identity of that column, when the predicates carry one.
@@ -330,47 +529,25 @@ fn witness_span(a: Span, b: Span) -> Span {
     }
 }
 
-/// Whether `a` and `b` are operands apart of one `OR`, each the operand
-/// whole ([`PredicateFact::disjunct`]). An atom that is one conjunct of an
-/// operand is none, and so is one under a `NOT`, where an `OR` is read as
-/// an `AND`.
-fn operands_apart(a: &PredicateFact, b: &PredicateFact) -> bool {
-    match (a.disjunct, b.disjunct) {
-        (Some(left), Some(right)) => {
-            left.or == right.or
-                && a.or_branch_id != b.or_branch_id
-                && stands_whole(left)
-                && stands_whole(right)
-        }
-        (Some(_), None) | (None, Some(_)) | (None, None) => false,
-    }
-}
-
-/// Whether `a` and `b` are whole operands apart of one `OR`
-/// ([`operands_apart`]), neither negated: together they pass every row
-/// either passes.
-fn disjuncts_apart(a: &PredicateFact, b: &PredicateFact) -> bool {
-    operands_apart(a, b) && !a.is_negated && !b.is_negated
-}
-
-/// Whether an atom standing at `place` is its operand.
-fn stands_whole(place: OrOperand) -> bool {
-    match place.standing {
-        OperandStanding::Whole => true,
-        OperandStanding::Conjunct { .. } | OperandStanding::Within => false,
-    }
+/// The `OR` the atom is a whole operand of ([`PredicateFact::disjunct`]).
+/// An atom that is one conjunct of an operand is none.
+fn operand_of(atom: &PredicateFact) -> Option<Span> {
+    atom.disjunct
+        .filter(|place| match place.standing {
+            OperandStanding::Whole => true,
+            OperandStanding::Conjunct { .. } | OperandStanding::Within => false,
+        })
+        .map(|place| place.or)
 }
 
 /// Whether `p` is one of the two conjuncts of an operand of the `OR` that
 /// `negative`, a `NOT BETWEEN`, is a whole operand of, another operand than
-/// it, `p` not negated: a bound of the interval that operand is.
+/// it: a bound of the interval that operand is.
 fn interval_bound_beside(p: &PredicateFact, negative: &PredicateFact) -> bool {
-    match (p.disjunct, negative.disjunct) {
-        (Some(bound), Some(other)) => {
-            bound.or == other.or
+    match (p.disjunct, operand_of(negative)) {
+        (Some(bound), Some(or)) => {
+            bound.or == or
                 && p.or_branch_id != negative.or_branch_id
-                && stands_whole(other)
-                && !p.is_negated
                 && match bound.standing {
                     OperandStanding::Conjunct { count } => count == 2,
                     OperandStanding::Whole | OperandStanding::Within => false,
@@ -380,405 +557,325 @@ fn interval_bound_beside(p: &PredicateFact, negative: &PredicateFact) -> bool {
     }
 }
 
-/// What [`detect_tautologies_in_scope`] buckets atoms by: a column's
-/// key, or the variable a reflexive variable atom reads.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum AtomKey {
-    Column(String),
-    Variable(IdentKey),
+/// The operands of one `OR` that test one column, together with what each
+/// states of it ([`PredicateFact::states`]).
+struct Operands<'p> {
+    atoms: Vec<(&'p PredicateFact, AtomStatement)>,
+    /// Every atom of the column in the scope: an operand made of two bounds
+    /// is among them alone.
+    all: &'p [&'p PredicateFact],
+}
+
+impl<'p> Operands<'p> {
+    /// The atom of an operand beside `atom` that holds of every value `held`
+    /// accepts.
+    fn beside(
+        &self,
+        atom: &PredicateFact,
+        held: impl Fn(&PredicateFact, &IrConstraint) -> bool,
+    ) -> Option<&'p PredicateFact> {
+        self.atoms.iter().find_map(|(other, states)| {
+            let values = states.values.as_ref()?;
+            (other.or_branch_id != atom.or_branch_id && held(other, values)).then_some(*other)
+        })
+    }
+
+    /// Two atoms whose operands together hold of every value of the column
+    /// that is not NULL, and how they do.
+    fn cover_every_value(&self) -> Option<(Span, &'static str)> {
+        self.excluded_and_admitted()
+            .or_else(|| self.half_lines())
+            .or_else(|| self.outside_and_within())
+            .or_else(|| self.not_null_and_null())
+            .or_else(|| self.true_and_false())
+    }
+
+    /// `x <> 1` leaves out a value another operand holds of: `x = 1`,
+    /// `x <> 2`, `x > 0`; `x NOT IN (…)` some, each of which another does.
+    fn excluded_and_admitted(&self) -> Option<(Span, &'static str)> {
+        self.atoms.iter().find_map(|(atom, states)| {
+            let left_out: &[String] = match states.values.as_ref()? {
+                IrConstraint::NotEq(value) => std::slice::from_ref(value),
+                IrConstraint::NotInSet(values) => values,
+                IrConstraint::Eq(_)
+                | IrConstraint::InSet(_)
+                | IrConstraint::Range { .. }
+                | IrConstraint::IsNull
+                | IrConstraint::IsNotNull => return None,
+            };
+            let mut witness = atom.span;
+            for value in left_out {
+                let other = self.beside(atom, |_, values| values.admits(value) == Some(true))?;
+                witness = witness_span(witness, other.span);
+            }
+            Some((
+                witness,
+                "holds of every value one of them leaves out in another",
+            ))
+        })
+    }
+
+    /// `x < a` and `x > b` that leave no gap: `a > b`, or `a = b` with one
+    /// of the bounds inclusive.
+    fn half_lines(&self) -> Option<(Span, &'static str)> {
+        self.atoms.iter().find_map(|(atom, states)| {
+            let Some(IrConstraint::Range {
+                lower: Some(lower),
+                upper: None,
+            }) = &states.values
+            else {
+                return None;
+            };
+            let other = self.beside(atom, |_, values| match values {
+                IrConstraint::Range {
+                    lower: None,
+                    upper: Some(upper),
+                } => {
+                    let reaches = if lower.inclusive || upper.inclusive {
+                        ComparisonOp::GtEq
+                    } else {
+                        ComparisonOp::Gt
+                    };
+                    literal_orders(&upper.value, &lower.value, ComparedBy::OneOperand)
+                        .decide(reaches)
+                        == Some(true)
+                }
+                IrConstraint::Range { .. }
+                | IrConstraint::Eq(_)
+                | IrConstraint::NotEq(_)
+                | IrConstraint::InSet(_)
+                | IrConstraint::NotInSet(_)
+                | IrConstraint::IsNull
+                | IrConstraint::IsNotNull => false,
+            })?;
+            Some((
+                witness_span(atom.span, other.span),
+                "is below one bound or above the other",
+            ))
+        })
+    }
+
+    /// `x NOT BETWEEN a AND b` beside an operand that holds of all of `a` to
+    /// `b`: a `BETWEEN` or two bounds at least as wide, one bound, `<>` of a
+    /// value outside, or another interval's outside.
+    fn outside_and_within(&self) -> Option<(Span, &'static str)> {
+        use crate::context::node_metadata::PredicateOp;
+        let bound = |value: &str| {
+            Some(IrRangeBound {
+                value: value.to_string(),
+                inclusive: true,
+            })
+        };
+        self.atoms.iter().find_map(|(atom, _)| {
+            if atom.operator != PredicateOp::NotBetween {
+                return None;
+            }
+            let bounds = atom.between_bounds.as_ref()?;
+            let within = IrConstraint::Range {
+                lower: bound(&bounds.low),
+                upper: bound(&bounds.high),
+            };
+            let ends = |values: &IrConstraint| {
+                values.admits(&bounds.low) == Some(true)
+                    && values.admits(&bounds.high) == Some(true)
+            };
+            let other = self
+                .beside(atom, |_, values| match values {
+                    IrConstraint::Range { .. } => ends(values),
+                    IrConstraint::NotEq(value) => within.admits(value) == Some(false),
+                    IrConstraint::NotInSet(values) => values
+                        .iter()
+                        .all(|value| within.admits(value) == Some(false)),
+                    IrConstraint::Eq(_)
+                    | IrConstraint::InSet(_)
+                    | IrConstraint::IsNull
+                    | IrConstraint::IsNotNull => false,
+                })
+                .or_else(|| {
+                    self.atoms.iter().find_map(|(other, _)| {
+                        let apart = other.operator == PredicateOp::NotBetween
+                            && other.or_branch_id != atom.or_branch_id
+                            && other.between_bounds.as_ref().is_some_and(|theirs| {
+                                let decided = |a: &str, b: &str| {
+                                    literal_orders(a, b, ComparedBy::OneOperand)
+                                        .decide(ComparisonOp::Lt)
+                                        == Some(true)
+                                };
+                                decided(&bounds.high, &theirs.low)
+                                    || decided(&theirs.high, &bounds.low)
+                            });
+                        apart.then_some(*other)
+                    })
+                })
+                .or_else(|| {
+                    // `>= a` AND `<= b`, the two conjuncts of one operand,
+                    // written so or read from a `BETWEEN`.
+                    let beside: Vec<&PredicateFact> = self
+                        .all
+                        .iter()
+                        .copied()
+                        .filter(|p| interval_bound_beside(p, atom))
+                        .collect();
+                    beside.iter().copied().find(|first| {
+                        let operand: Vec<IrConstraint> = beside
+                            .iter()
+                            .filter(|p| p.or_branch_id == first.or_branch_id)
+                            .filter_map(|p| p.states().values)
+                            .collect();
+                        operand.len() == 2 && operand.iter().all(ends)
+                    })
+                })?;
+            Some((
+                witness_span(atom.span, other.span),
+                "is outside an interval or within it",
+            ))
+        })
+    }
+
+    /// `x IS NOT NULL` beside an operand that holds of NULL. Alone it is a
+    /// filter.
+    fn not_null_and_null(&self) -> Option<(Span, &'static str)> {
+        let (atom, _) = self
+            .atoms
+            .iter()
+            .find(|(_, states)| states.values == Some(IrConstraint::IsNotNull))?;
+        let (other, _) = self.atoms.iter().find(|(_, states)| states.admits_null)?;
+        Some((
+            witness_span(atom.span, other.span),
+            "is NULL or is not NULL",
+        ))
+    }
+
+    /// `x = TRUE`, `x = FALSE` and `x IS NULL`: every value a boolean has.
+    fn true_and_false(&self) -> Option<(Span, &'static str)> {
+        let equal = |truth: &str| {
+            self.atoms.iter().find(|(_, states)| match &states.values {
+                Some(IrConstraint::Eq(value)) => value.eq_ignore_ascii_case(truth),
+                Some(
+                    IrConstraint::NotEq(_)
+                    | IrConstraint::InSet(_)
+                    | IrConstraint::NotInSet(_)
+                    | IrConstraint::Range { .. }
+                    | IrConstraint::IsNull
+                    | IrConstraint::IsNotNull,
+                )
+                | None => false,
+            })
+        };
+        let ((yes, _), (no, _)) = (equal("true")?, equal("false")?);
+        let (null, _) = self
+            .atoms
+            .iter()
+            .find(|(_, states)| states.values == Some(IrConstraint::IsNull))?;
+        Some((
+            witness_span(witness_span(yes.span, no.span), null.span),
+            "is TRUE, FALSE or NULL",
+        ))
+    }
 }
 
 /// Detect tautological predicate patterns across OR branches, among the
 /// predicates of one scope.
 ///
-/// Returns one [`TautologyFinding`] per detected tautology. Patterns:
-/// - `x = lit OR x <> lit` (equality + opposite negation)
-/// - `x IS NULL OR x IS NOT NULL`
-/// - `x >= N OR x < N` / `x > N OR x <= N` (complementary ranges)
+/// Returns one [`TautologyFinding`] per detected tautology:
+/// - a column compared with itself (`x = x`, `NOT (x <> x)`), wherever it
+///   stands: true for every value but NULL;
+/// - an `OR` whose operands, each a test of one column, together hold of
+///   every value it can have but NULL: `x = 1 OR x <> 1`, `x <> 1 OR x <>
+///   2`, `x >= 5 OR x < 5`, `x IN (…) OR x NOT IN (…)`. Only operands that
+///   are one test whole count.
 ///
-/// Each witness is an operand of one `OR`, apart from the others
-/// (`disjuncts_apart`). Only predicates whose `scope_id` and
-/// `join_scope_id` match the targets are considered. `column` carries the column's bucket key and `span` the
-/// leftmost witness predicate.
+/// Only predicates whose `scope_id` and `join_scope_id` match the targets are
+/// considered. `span` is the leftmost witness predicate.
 pub fn detect_tautologies_in_scope(
     predicates: &[PredicateFact],
     bindings: &BindingTable,
     target_scope_id: u32,
     target_join_scope_id: u32,
 ) -> Vec<TautologyFinding> {
+    use crate::context::node_metadata::PredicateOp;
     let mut findings = Vec::new();
 
-    let mut by_column: BTreeMap<AtomKey, Vec<&PredicateFact>> = BTreeMap::new();
+    // Bucketed by the binding-aware key, so tautology detection across
+    // multi-alias self-joins doesn't conflate predicates that sit on
+    // separate scans; a variable's atom by the variable.
+    let mut by_column: BTreeMap<IdentKey, Vec<&PredicateFact>> = BTreeMap::new();
     for pred in predicates {
         if pred.scope_id != target_scope_id || pred.join_scope_id != target_join_scope_id {
             continue;
         }
-        // Bucket by the binding-aware column key, so tautology
-        // detection across multi-alias self-joins doesn't conflate
-        // predicates that sit on separate scans; a variable's atom by
-        // the variable.
-        let key = match &pred.variable {
-            Some(variable) => AtomKey::Variable(variable.clone()),
-            None => AtomKey::Column(pred_to_col_key(pred, bindings).as_str().to_string()),
-        };
-        by_column.entry(key).or_default().push(pred);
+        by_column
+            .entry(pred_to_col_key(pred, bindings))
+            .or_default()
+            .push(pred);
     }
 
-    use crate::context::node_metadata::PredicateOp;
-    use crate::ir::scalar::ComparisonOp;
     for (key, preds) in &by_column {
-        // A column's findings carry its bucket key; a variable's its name
-        // as written.
-        let col = match key {
-            AtomKey::Column(col) => col.as_str(),
-            AtomKey::Variable(_) => preds.first().map_or("", |p| p.column.name.as_str()),
+        let Some(first) = preds.first() else {
+            continue;
         };
-        let written = match key {
-            AtomKey::Column(_) => preds
-                .first()
-                .map_or_else(WrittenPredicateColumn::default, |p| {
-                    WrittenPredicateColumn::of(p)
-                }),
-            AtomKey::Variable(_) => WrittenPredicateColumn::named(col),
+        // A column by its folded name; a variable by its name as written.
+        let (col, written) = match &first.variable {
+            None => (
+                pred_column_identity(&first.column),
+                WrittenPredicateColumn::of(first),
+            ),
+            Some(_) => (
+                first.column.name.clone(),
+                WrittenPredicateColumn::named(&first.column.name),
+            ),
         };
-        // All predicates in this bucket are equivalent under
-        // `pred_to_col_key`'s BindingTable-driven canonicalization;
-        // pick any predicate's `column_id` to stamp on emitted
-        // findings — a consumer re-derives the bucket key through
-        // the same `pred_to_col_key` path.
-        let col_id = preds.first().and_then(|p| p.column_id);
-        // Pattern 1: x = 'A' OR x <> 'A' (or x != 'A')
-        let eq_preds: Vec<&&PredicateFact> = preds
-            .iter()
-            .filter(|p| {
-                matches!(p.operator, PredicateOp::Compare(ComparisonOp::Eq))
-                    && p.literal_value.is_some()
-            })
-            .collect();
-        let neq_preds: Vec<&&PredicateFact> = preds
-            .iter()
-            .filter(|p| {
-                matches!(p.operator, PredicateOp::Compare(ComparisonOp::NotEq))
-                    && p.literal_value.is_some()
-            })
-            .collect();
-
-        for eq in &eq_preds {
-            for neq in &neq_preds {
-                if disjuncts_apart(eq, neq) {
-                    if let (Some(ref ev), Some(ref nv)) = (&eq.literal_value, &neq.literal_value) {
-                        if literal_equality(ev, nv) == LiteralEquality::Equal {
-                            findings.push(TautologyFinding {
-                                message: format!(
-                                    "{} = '{}' OR {} <> '{}' is always true (tautology)",
-                                    col, ev, col, nv
-                                ),
-                                column: col.to_string(),
-                                written: written.clone(),
-                                column_id: col_id,
-                                span: witness_span(eq.span, neq.span),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        // Pattern 2: x IS NULL OR x IS NOT NULL
-        let null_preds: Vec<&&PredicateFact> = preds
-            .iter()
-            .filter(|p| matches!(p.operator, PredicateOp::IsNull))
-            .collect();
-        let not_null_preds: Vec<&&PredicateFact> = preds
-            .iter()
-            .filter(|p| matches!(p.operator, PredicateOp::IsNotNull))
-            .collect();
-
-        if !null_preds.is_empty() && !not_null_preds.is_empty() {
-            for null_p in &null_preds {
-                for not_null_p in &not_null_preds {
-                    if disjuncts_apart(null_p, not_null_p) {
-                        findings.push(TautologyFinding {
-                            message: format!(
-                                "{} IS NULL OR {} IS NOT NULL is always true (tautology)",
-                                col, col
-                            ),
-                            column: col.to_string(),
-                            written: written.clone(),
-                            column_id: col_id,
-                            span: witness_span(null_p.span, not_null_p.span),
-                        });
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Pattern 3: range-union domain cover.
-        //
-        // A lower-bound disjunct (`x > B` / `x >= B`) together with an
-        // upper-bound disjunct (`x < A` / `x <= A`) in a DISTINCT OR
-        // branch covers every non-NULL value iff the two half-lines
-        // leave no gap: `A > B`, or `A == B` with at least one bound
-        // inclusive. This subsumes the complementary-at-same-literal
-        // forms (`x >= N OR x < N`, `x > N OR x <= N`) and additionally
-        // catches overlapping covers with distinct literals
-        // (`x < 10 OR x > 5`). Ordering uses `compare_values` (numeric
-        // first, lexical fallback). NULL is not covered (no `IS NULL`
-        // disjunct), so this is a non-NULL tautology only.
-        let lower_preds: Vec<&&PredicateFact> = preds
-            .iter()
-            .filter(|p| {
-                matches!(
-                    p.operator,
-                    PredicateOp::Compare(ComparisonOp::Gt | ComparisonOp::GtEq)
-                ) && p.literal_value.is_some()
-            })
-            .collect();
-        let upper_preds: Vec<&&PredicateFact> = preds
-            .iter()
-            .filter(|p| {
-                matches!(
-                    p.operator,
-                    PredicateOp::Compare(ComparisonOp::Lt | ComparisonOp::LtEq)
-                ) && p.literal_value.is_some()
-            })
-            .collect();
-
-        'range_union: for lo in &lower_preds {
-            for up in &upper_preds {
-                if !disjuncts_apart(lo, up) {
-                    continue;
-                }
-                let (Some(b_val), Some(a_val)) =
-                    (lo.literal_value.as_deref(), up.literal_value.as_deref())
-                else {
-                    continue;
-                };
-                let lo_incl = matches!(lo.operator, PredicateOp::Compare(ComparisonOp::GtEq));
-                let up_incl = matches!(up.operator, PredicateOp::Compare(ComparisonOp::LtEq));
-                let covered = match compare_values(a_val, b_val) {
-                    std::cmp::Ordering::Greater => true,
-                    std::cmp::Ordering::Equal => lo_incl || up_incl,
-                    std::cmp::Ordering::Less => false,
-                };
-                if covered {
-                    findings.push(TautologyFinding {
-                        message: format!(
-                            "{} {} {} OR {} {} {} is always true (tautology)",
-                            col,
-                            if up_incl { "<=" } else { "<" },
-                            a_val,
-                            col,
-                            if lo_incl { ">=" } else { ">" },
-                            b_val
-                        ),
-                        column: col.to_string(),
-                        written: written.clone(),
-                        column_id: col_id,
-                        span: witness_span(up.span, lo.span),
-                    });
-                    break 'range_union;
-                }
-            }
-        }
-
-        // Pattern 3c: IN / NOT IN complement over an identical value set.
-        //   `x IN (a, b) OR x NOT IN (a, b)`
-        // covers every non-NULL value: any non-NULL `x` is either in the
-        // set or not. Requires the two disjuncts to range over the SAME
-        // literal set (compared as sets — order/duplicates ignored) and
-        // sit in distinct OR branches. A differing set (`IN (1,2) OR
-        // NOT IN (1,2,3)`) leaves a gap and is not a tautology. NULL is
-        // not covered (`NULL IN (...)` and `NULL NOT IN (...)` are both
-        // UNKNOWN), so this is a non-NULL tautology only.
-        let in_preds: Vec<&&PredicateFact> = preds
-            .iter()
-            .filter(|p| matches!(p.operator, PredicateOp::In) && p.in_list_values.is_some())
-            .collect();
-        let not_in_preds: Vec<&&PredicateFact> = preds
-            .iter()
-            .filter(|p| matches!(p.operator, PredicateOp::NotIn) && p.in_list_values.is_some())
-            .collect();
-
-        // Every value of each set equal to a value of the other.
-        let covers = |of: &[String], by: &[String]| {
-            of.iter().all(|value| {
-                by.iter()
-                    .any(|other| literal_equality(value, other) == LiteralEquality::Equal)
-            })
+        let found = |how: &str, covers_null: bool, span: Span| TautologyFinding {
+            message: format!("{col} {how}: always true (tautology)"),
+            column: col.clone(),
+            key: key.clone(),
+            covers_null,
+            written: written.clone(),
+            // Every predicate of the bucket reads the one column.
+            column_id: first.column_id,
+            span,
         };
-        'in_complement: for inp in &in_preds {
-            for notinp in &not_in_preds {
-                if !disjuncts_apart(inp, notinp) {
-                    continue;
-                }
-                let (Some(iv), Some(nv)) = (&inp.in_list_values, &notinp.in_list_values) else {
-                    continue;
-                };
-                if covers(iv, nv) && covers(nv, iv) {
-                    findings.push(TautologyFinding {
-                        message: format!(
-                            "{} IN (...) OR {} NOT IN (...) over the same set is always true (tautology)",
-                            col, col
-                        ),
-                        column: col.to_string(),
-                        written: written.clone(),
-                        column_id: col_id,
-                        span: witness_span(inp.span, notinp.span),
-                    });
-                    break 'in_complement;
-                }
+        let mut by_or: BTreeMap<(u32, u32), Vec<(&PredicateFact, AtomStatement)>> = BTreeMap::new();
+        for pred in preds {
+            if let Some(or) = operand_of(pred) {
+                by_or
+                    .entry((or.start, or.end))
+                    .or_default()
+                    .push((*pred, pred.states()));
             }
         }
 
-        // Pattern 3d: reflexive self-comparison (`x = x`, `x >= x`,
-        // `x <= x`, and negated forms like `NOT (x <> x)`). `x <op> x`
-        // has a constant truth value for every non-NULL `x`: TRUE for
-        // `=` / `>=` / `<=`, FALSE for `<>` / `<` / `>`; an enclosing
-        // NOT flips it. A non-NULL-true reflexive atom is a tautology
-        // that provides no filtering. NULL is not covered
-        // (`NULL <op> NULL` is UNKNOWN), so this is a non-NULL tautology
-        // only — `x = x` never drives the every-row unbounded-write
-        // verdict unless the column is independently proven non-null.
-        if let Some(rp) = preds.iter().find(|p| {
-            let PredicateOp::Compare(c) = p.operator else {
-                return false;
-            };
-            if !p.is_reflexive {
-                return false;
-            }
-            let true_for_non_null = matches!(
-                c,
-                ComparisonOp::Eq | ComparisonOp::GtEq | ComparisonOp::LtEq
-            );
-            true_for_non_null ^ p.is_negated
-        }) {
-            findings.push(TautologyFinding {
-                message: format!(
-                    "{} compared to itself is always true for non-NULL rows (tautology)",
-                    col
-                ),
-                column: col.to_string(),
-                written: written.clone(),
-                column_id: col_id,
-                span: rp.span,
-            });
-        }
-
-        // Pattern 3e: BETWEEN / NOT-BETWEEN complement over an identical
-        // closed interval.
-        //   `x BETWEEN lo AND hi OR x NOT BETWEEN lo AND hi`
-        // covers every non-NULL value — any non-NULL `x` is inside the
-        // interval or outside it. The positive side is recognised in
-        // either representation: a `Between` atom carrying `between_bounds`
-        // (the synthetic OR-chain path), or the live extraction's
-        // decomposition into a `>= lo` AND `<= hi` Compare pair sharing one
-        // OR branch. The negative side is a `NotBetween` atom carrying the
-        // same bounds. Bounds compare numerically (`compare_values`), so
-        // `1` and `1.0` describe the same interval. Distinct OR branches
-        // required. NULL is not covered, so this is a non-NULL tautology
-        // only.
-        let bounds_eq =
-            |a: &str, b: &str| matches!(compare_values(a, b), std::cmp::Ordering::Equal);
-        let positive_covers = |lo: &str, hi: &str, negative: &PredicateFact| -> bool {
-            // Direct `Between` atom with matching bounds, another operand of
-            // the negative one's `OR`.
-            let direct = preds.iter().any(|p| {
-                matches!(p.operator, PredicateOp::Between)
-                    && operands_apart(p, negative)
-                    && p.between_bounds
-                        .as_ref()
-                        .is_some_and(|b| bounds_eq(&b.low, lo) && bounds_eq(&b.high, hi))
-            });
-            if direct {
-                return true;
-            }
-            // `>= lo` AND `<= hi`, the two conjuncts of one operand of that
-            // `OR`, written so or read from a BETWEEN.
-            preds.iter().any(|p| {
-                interval_bound_beside(p, negative)
-                    && preds.iter().any(|q| {
-                        q.or_branch_id == p.or_branch_id
-                            && interval_bound_beside(q, negative)
-                            && matches!(q.operator, PredicateOp::Compare(ComparisonOp::GtEq))
-                            && q.literal_value.as_deref().is_some_and(|v| bounds_eq(v, lo))
-                    })
-                    && preds.iter().any(|q| {
-                        q.or_branch_id == p.or_branch_id
-                            && interval_bound_beside(q, negative)
-                            && matches!(q.operator, PredicateOp::Compare(ComparisonOp::LtEq))
-                            && q.literal_value.as_deref().is_some_and(|v| bounds_eq(v, hi))
-                    })
-            })
-        };
-        'between_complement: for nb in preds {
-            if !matches!(nb.operator, PredicateOp::NotBetween) {
-                continue;
-            }
-            let Some(b) = &nb.between_bounds else {
-                continue;
-            };
-            if positive_covers(&b.low, &b.high, nb) {
-                findings.push(TautologyFinding {
-                    message: format!(
-                        "{} BETWEEN {} AND {} OR {} NOT BETWEEN {} AND {} is always true (tautology)",
-                        col, b.low, b.high, col, b.low, b.high
-                    ),
-                    column: col.to_string(),
-                    written: written.clone(),
-                    column_id: col_id,
-                    span: nb.span,
-                });
-                break 'between_complement;
-            }
-        }
-
-        // Pattern 4: boolean-domain exhaustion
-        //   x = TRUE OR x = FALSE OR x IS NULL
-        // covers the full SQL boolean+NULL value domain. Boolean is the
-        // sole SQL type whose entire domain is enumerable from literal
-        // atoms alone (no catalog lookup needed). Requires all three
-        // witnesses to be operands apart of one OR — if any two share a
-        // branch they're AND'd at that level and don't form the
-        // disjunctive cover.
-        let bool_true_preds: Vec<&&PredicateFact> = preds
-            .iter()
-            .filter(|p| {
-                matches!(p.operator, PredicateOp::Compare(ComparisonOp::Eq))
-                    && p.literal_value
-                        .as_deref()
-                        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-            })
-            .collect();
-        let bool_false_preds: Vec<&&PredicateFact> = preds
-            .iter()
-            .filter(|p| {
-                matches!(p.operator, PredicateOp::Compare(ComparisonOp::Eq))
-                    && p.literal_value
-                        .as_deref()
-                        .is_some_and(|v| v.eq_ignore_ascii_case("false"))
-            })
-            .collect();
-
-        'pat4: for t in &bool_true_preds {
-            for f in &bool_false_preds {
-                for n in &null_preds {
-                    if disjuncts_apart(t, f) && disjuncts_apart(t, n) && disjuncts_apart(f, n) {
-                        let leftmost = witness_span(witness_span(t.span, f.span), n.span);
-                        findings.push(TautologyFinding {
-                            message: format!(
-                                "{} = TRUE OR {} = FALSE OR {} IS NULL is always true (tautology)",
-                                col, col, col
-                            ),
-                            column: col.to_string(),
-                            written: written.clone(),
-                            column_id: col_id,
-                            span: leftmost,
-                        });
-                        break 'pat4;
-                    }
+        let reflexive = preds.iter().find(|p| {
+            p.is_reflexive
+                && match p.operator {
+                    PredicateOp::Compare(op) => match op {
+                        ComparisonOp::Eq | ComparisonOp::GtEq | ComparisonOp::LtEq => !p.is_negated,
+                        ComparisonOp::NotEq | ComparisonOp::Lt | ComparisonOp::Gt => p.is_negated,
+                    },
+                    PredicateOp::NullSafe { equal } => equal != p.is_negated,
+                    PredicateOp::IsNull
+                    | PredicateOp::IsNotNull
+                    | PredicateOp::In
+                    | PredicateOp::NotIn
+                    | PredicateOp::Between
+                    | PredicateOp::NotBetween
+                    | PredicateOp::Quantified { .. }
+                    | PredicateOp::Truth { .. }
+                    | PredicateOp::Strict => false,
                 }
+        });
+        if let Some(atom) = reflexive {
+            let null_beside = operand_of(atom)
+                .and_then(|or| by_or.get(&(or.start, or.end)))
+                .is_some_and(|operands| operands.iter().any(|(_, states)| states.admits_null));
+            findings.push(found("compared with itself", null_beside, atom.span));
+        }
+
+        for atoms in by_or.into_values() {
+            let covers_null = atoms.iter().any(|(_, states)| states.admits_null);
+            let operands = Operands { atoms, all: preds };
+            if let Some((span, how)) = operands.cover_every_value() {
+                findings.push(found(how, covers_null, span));
             }
         }
     }
@@ -799,33 +896,127 @@ pub enum LiteralEquality {
     /// Different under every such collation.
     Distinct,
     /// Not decided: literals of different kinds, which the operand reads
-    /// through a cast, or strings the dialect's default collation may
-    /// compare equal.
+    /// through a cast, strings the dialect's default collation may compare
+    /// equal, or strings that are one number, date or time.
     Undecided,
 }
 
 /// Whether the literal values `a` and `b`, as an atom carries them, are
-/// equal: numbers by value, strings by the dialect's default collation.
+/// equal.
 pub fn literal_equality(a: &str, b: &str) -> LiteralEquality {
-    let equal_if = |same: bool| {
-        if same {
-            LiteralEquality::Equal
-        } else {
-            LiteralEquality::Distinct
-        }
+    match literal_orders(a, b, ComparedBy::OneOperand).decide(ComparisonOp::Eq) {
+        Some(true) => LiteralEquality::Equal,
+        Some(false) => LiteralEquality::Distinct,
+        None => LiteralEquality::Undecided,
+    }
+}
+
+/// What two literals are compared by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComparedBy {
+    /// Each other: two strings compare as strings.
+    EachOther,
+    /// One operand whose type the statement does not show, a column: it may
+    /// read two strings as two numbers, dates or times.
+    OneOperand,
+}
+
+/// The orders a value can stand in to another: one where the literals show
+/// it, more where it depends on a collation or a type they do not show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Orders {
+    less: bool,
+    equal: bool,
+    greater: bool,
+}
+
+impl Orders {
+    const ANY: Orders = Orders {
+        less: true,
+        equal: true,
+        greater: true,
     };
+    /// Different, and which comes first is not shown.
+    const APART: Orders = Orders {
+        less: true,
+        equal: false,
+        greater: true,
+    };
+
+    pub(crate) fn one(order: Ordering) -> Orders {
+        Orders {
+            less: order.is_lt(),
+            equal: order.is_eq(),
+            greater: order.is_gt(),
+        }
+    }
+
+    /// The orders of the second value to the first.
+    fn reversed(self) -> Orders {
+        Orders {
+            less: self.greater,
+            equal: self.equal,
+            greater: self.less,
+        }
+    }
+
+    fn or(self, other: Orders) -> Orders {
+        Orders {
+            less: self.less || other.less,
+            equal: self.equal || other.equal,
+            greater: self.greater || other.greater,
+        }
+    }
+
+    /// Whether the first value `op` the second holds: in every order, in
+    /// none, or, undecided, in some only.
+    pub fn decide(self, op: ComparisonOp) -> Option<bool> {
+        let holds = |order: Ordering| match op {
+            ComparisonOp::Eq => order.is_eq(),
+            ComparisonOp::NotEq => order.is_ne(),
+            ComparisonOp::Lt => order.is_lt(),
+            ComparisonOp::LtEq => order.is_le(),
+            ComparisonOp::Gt => order.is_gt(),
+            ComparisonOp::GtEq => order.is_ge(),
+        };
+        let mut each = [
+            (self.less, Ordering::Less),
+            (self.equal, Ordering::Equal),
+            (self.greater, Ordering::Greater),
+        ]
+        .into_iter()
+        .filter(|(can, _)| *can)
+        .map(|(_, order)| holds(order));
+        let first = each.next()?;
+        each.all(|next| next == first).then_some(first)
+    }
+}
+
+/// The orders the literal `a` can stand in to `b`, each as an atom carries
+/// it: numbers by value, strings by the dialect's default collation and by
+/// what else `by` may read them as. Literals of different kinds, and two of
+/// a kind not read here, are in no known order.
+pub fn literal_orders(a: &str, b: &str, by: ComparedBy) -> Orders {
     match (LiteralValue::of(a), LiteralValue::of(b)) {
-        (LiteralValue::Str(a), LiteralValue::Str(b)) => string_equality(&a, &b),
-        (LiteralValue::Number(a), LiteralValue::Number(b)) => equal_if(a == b),
-        (LiteralValue::Bool(a), LiteralValue::Bool(b)) => equal_if(a == b),
-        (LiteralValue::Other(a), LiteralValue::Other(b)) if a == b => LiteralEquality::Equal,
+        (LiteralValue::Str(a), LiteralValue::Str(b)) => {
+            let text = string_orders(&a, &b);
+            match by {
+                ComparedBy::EachOther => text,
+                ComparedBy::OneOperand => text.or(converted_orders(&a, &b).unwrap_or(text)),
+            }
+        }
+        (LiteralValue::Number(a), LiteralValue::Number(b)) => Orders::one(a.order(&b)),
+        (LiteralValue::Bool(a), LiteralValue::Bool(b)) => Orders::one(a.cmp(&b)),
+        (LiteralValue::Bool(a), LiteralValue::Number(b)) => b.beside(a).reversed(),
+        (LiteralValue::Number(a), LiteralValue::Bool(b)) => a.beside(b),
+        (LiteralValue::Other(a), LiteralValue::Other(b)) if a == b => Orders::one(Ordering::Equal),
         (
             LiteralValue::Str(_)
             | LiteralValue::Number(_)
             | LiteralValue::Bool(_)
             | LiteralValue::Other(_),
             _,
-        ) => LiteralEquality::Undecided,
+        ) => Orders::ANY,
     }
 }
 
@@ -845,7 +1036,7 @@ impl<'a> LiteralValue<'a> {
             return Self::Str(value);
         }
         let text = text.trim();
-        if let Some(number) = Decimal::parse(text) {
+        if let Some(number) = Decimal::written(text) {
             Self::Number(number)
         } else if text.eq_ignore_ascii_case("true") {
             Self::Bool(true)
@@ -866,16 +1057,20 @@ pub(crate) fn decimal_value(text: &str) -> Option<f64> {
 
 /// A decimal number written in digits, exactly: `0.digits × 10^exponent`,
 /// `digits` without leading or trailing zeros; zero has no digits.
-#[derive(PartialEq, Eq)]
-struct Decimal {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decimal {
     negative: bool,
     digits: String,
     exponent: i64,
 }
 
 impl Decimal {
+    /// The digits after the point a quotient may have and be the same in
+    /// every dialect: MySQL keeps four more than the dividend has.
+    const SHARED_QUOTIENT_DIGITS: u32 = 4;
+
     /// `[+-]digits[.digits][(e|E)[+-]digits]`.
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let (negative, unsigned) = match text.strip_prefix('-') {
             Some(rest) => (true, rest),
             None => (false, text.strip_prefix('+').unwrap_or(text)),
@@ -890,8 +1085,13 @@ impl Decimal {
             return None;
         }
         let all = format!("{whole}{fraction}");
-        let significant = all.trim_start_matches('0');
-        let leading = all.len() - significant.len();
+        Self::normal(negative, &all, i64::try_from(whole.len()).ok()?, scale)
+    }
+
+    /// `0.digits × 10^(places + scale)`.
+    fn normal(negative: bool, digits: &str, places: i64, scale: i64) -> Option<Self> {
+        let significant = digits.trim_start_matches('0');
+        let leading = digits.len() - significant.len();
         let digits = significant.trim_end_matches('0');
         if digits.is_empty() {
             return Some(Self {
@@ -900,8 +1100,7 @@ impl Decimal {
                 exponent: 0,
             });
         }
-        let exponent = i64::try_from(whole.len())
-            .ok()?
+        let exponent = places
             .checked_sub(i64::try_from(leading).ok()?)?
             .checked_add(scale)?;
         Some(Self {
@@ -909,6 +1108,210 @@ impl Decimal {
             digits: digits.to_string(),
             exponent,
         })
+    }
+
+    /// The number the literal `text` writes in the dialect in force: with
+    /// `_` between digits, in base 2, 8 or 16 where the dialect reads that
+    /// as a number, with the suffix Databricks gives it for its type.
+    pub(crate) fn written(text: &str) -> Option<Self> {
+        use crate::ir::CatalogDialect as D;
+        if let Some(number) = Self::parse(text) {
+            return Some(number);
+        }
+        let bytes = text.as_bytes();
+        let grouped = |at: usize| {
+            at > 0
+                && bytes[at - 1].is_ascii_hexdigit()
+                && bytes.get(at + 1).is_some_and(u8::is_ascii_hexdigit)
+        };
+        if bytes
+            .iter()
+            .enumerate()
+            .any(|(at, byte)| *byte == b'_' && !grouped(at))
+        {
+            return None;
+        }
+        let digits = text.replace('_', "");
+        let radix = |prefix: &str, radix: u32| {
+            let (head, rest) = digits.split_at_checked(2)?;
+            if !head.eq_ignore_ascii_case(prefix) {
+                return None;
+            }
+            Self::from_scaled(i128::from_str_radix(rest, radix).ok()?, 0)
+        };
+        let dialect = D::from_dialect_name(crate::ir::normalize::dialect_in_force().name());
+        Self::parse(&digits).or_else(|| match dialect {
+            D::PostgreSql => radix("0x", 16)
+                .or_else(|| radix("0o", 8))
+                .or_else(|| radix("0b", 2)),
+            D::BigQuery => radix("0x", 16),
+            D::Databricks => ["BD", "L", "S", "Y", "D", "F"].iter().find_map(|suffix| {
+                let at = digits.len().checked_sub(suffix.len())?;
+                let (number, tail) = digits.split_at_checked(at)?;
+                tail.eq_ignore_ascii_case(suffix)
+                    .then(|| Self::parse(number))?
+            }),
+            // `0xFF` is a binary string there.
+            D::MySql | D::MsSql => None,
+            D::Snowflake | D::Redshift | D::Default => None,
+        })
+    }
+
+    /// Whether this number is less than, equal to or greater than `other`.
+    pub fn order(&self, other: &Decimal) -> Ordering {
+        if self.negative != other.negative {
+            return other.negative.cmp(&self.negative);
+        }
+        let magnitude = match (self.digits.is_empty(), other.digits.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => self
+                .exponent
+                .cmp(&other.exponent)
+                .then_with(|| self.digits.cmp(&other.digits)),
+        };
+        if self.negative {
+            magnitude.reverse()
+        } else {
+            magnitude
+        }
+    }
+
+    /// The orders of the number to a truth value, which is 1 or 0 beside
+    /// it: a number other than those may be read as true instead.
+    fn beside(&self, truth: bool) -> Orders {
+        let one = Self {
+            negative: false,
+            digits: "1".to_string(),
+            exponent: 1,
+        };
+        let zero = Self {
+            negative: false,
+            digits: String::new(),
+            exponent: 0,
+        };
+        let as_number = self.order(if truth { &one } else { &zero });
+        if truth && !self.is_zero() && as_number.is_ne() {
+            Orders::ANY
+        } else {
+            Orders::one(as_number)
+        }
+    }
+
+    pub(crate) fn is_zero(&self) -> bool {
+        self.digits.is_empty()
+    }
+
+    /// The digits after the decimal point.
+    pub(crate) fn fraction_digits(&self) -> i64 {
+        (i64::try_from(self.digits.len()).unwrap_or(i64::MAX) - self.exponent).max(0)
+    }
+
+    pub(crate) fn is_whole(&self) -> bool {
+        self.fraction_digits() == 0
+    }
+
+    pub(crate) fn negated(self) -> Self {
+        Self {
+            negative: !self.negative && !self.digits.is_empty(),
+            ..self
+        }
+    }
+
+    /// The number as `mantissa × 10^power`.
+    fn scaled(&self) -> Option<(i128, i64)> {
+        if self.digits.is_empty() {
+            return Some((0, 0));
+        }
+        let mantissa: i128 = self.digits.parse().ok()?;
+        let power = self
+            .exponent
+            .checked_sub(i64::try_from(self.digits.len()).ok()?)?;
+        Some((if self.negative { -mantissa } else { mantissa }, power))
+    }
+
+    /// `mantissa × 10^power`.
+    fn from_scaled(mantissa: i128, power: i64) -> Option<Self> {
+        let digits = mantissa.unsigned_abs().to_string();
+        Self::normal(
+            mantissa < 0,
+            &digits,
+            i64::try_from(digits.len()).ok()?,
+            power,
+        )
+    }
+
+    /// Both numbers as whole multiples of one power of ten.
+    fn aligned(&self, other: &Decimal) -> Option<(i128, i128, i64)> {
+        let ((left, left_power), (right, right_power)) = (self.scaled()?, other.scaled()?);
+        let power = left_power.min(right_power);
+        let raised = |mantissa: i128, from: i64| {
+            let by = u32::try_from(from.checked_sub(power)?).ok()?;
+            mantissa.checked_mul(10i128.checked_pow(by)?)
+        };
+        Some((
+            raised(left, left_power)?,
+            raised(right, right_power)?,
+            power,
+        ))
+    }
+
+    pub(crate) fn plus(&self, other: &Decimal) -> Option<Self> {
+        let (left, right, power) = self.aligned(other)?;
+        Self::from_scaled(left.checked_add(right)?, power)
+    }
+
+    pub(crate) fn times(&self, other: &Decimal) -> Option<Self> {
+        let ((left, left_power), (right, right_power)) = (self.scaled()?, other.scaled()?);
+        Self::from_scaled(
+            left.checked_mul(right)?,
+            left_power.checked_add(right_power)?,
+        )
+    }
+
+    /// The quotient, where it ends within the digits every dialect keeps.
+    pub(crate) fn over(&self, other: &Decimal) -> Option<Self> {
+        let (left, right, _) = self.aligned(other)?;
+        let left = left.checked_mul(10i128.pow(Self::SHARED_QUOTIENT_DIGITS))?;
+        if right == 0 || left % right != 0 {
+            return None;
+        }
+        Self::from_scaled(left / right, -i64::from(Self::SHARED_QUOTIENT_DIGITS))
+    }
+
+    /// The whole quotient, its fraction dropped, and the remainder.
+    pub(crate) fn whole_over(&self, other: &Decimal) -> Option<(Self, Self)> {
+        let (left, right, power) = self.aligned(other)?;
+        if right == 0 {
+            return None;
+        }
+        Some((
+            Self::from_scaled(left / right, 0)?,
+            Self::from_scaled(left % right, power)?,
+        ))
+    }
+}
+
+impl std::fmt::Display for Decimal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const MOST_ZEROS: usize = 40;
+        if self.digits.is_empty() {
+            return f.write_str("0");
+        }
+        if self.negative {
+            f.write_str("-")?;
+        }
+        let digits = self.digits.as_str();
+        match usize::try_from(self.exponent) {
+            Ok(places) if places >= digits.len() && places <= MOST_ZEROS => {
+                write!(f, "{digits}{}", "0".repeat(places - digits.len()))
+            }
+            Ok(places) if places > 0 && places < digits.len() => {
+                write!(f, "{}.{}", &digits[..places], &digits[places..])
+            }
+            Ok(_) | Err(_) => write!(f, "0.{digits}e{}", self.exponent),
+        }
     }
 }
 
@@ -943,24 +1346,213 @@ fn string_equality(a: &str, b: &str) -> LiteralEquality {
     }
 }
 
-/// Compare two values, trying numeric first, falling back to string; a
-/// string literal compares by its value.
-pub fn compare_values(a: &str, b: &str) -> std::cmp::Ordering {
-    let a_clean = super::span_extract::literal_value_or_name(a);
-    let b_clean = super::span_extract::literal_value_or_name(b);
-
-    match (a_clean.parse::<f64>(), b_clean.parse::<f64>()) {
-        (Ok(na), Ok(nb)) => na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal),
-        _ => a_clean.cmp(&b_clean),
+/// The orders of two string values: by [`string_equality`] whether they can
+/// be equal, and one of less and greater only where every collation says it.
+pub(crate) fn string_orders(a: &str, b: &str) -> Orders {
+    let apart = match collated_order(a, b) {
+        Some(order) => Orders::one(order),
+        None => Orders::APART,
+    };
+    match string_equality(a, b) {
+        LiteralEquality::Equal => Orders::one(Ordering::Equal),
+        LiteralEquality::Distinct => apart,
+        LiteralEquality::Undecided => apart.or(Orders::one(Ordering::Equal)),
     }
+}
+
+/// The order of two different strings under every collation: both ASCII, and
+/// the first place where they differ holds letters or digits, or one string
+/// ends there, alike with case folded or not. Collations place letters of
+/// other alphabets, and signs and spaces, apart.
+fn collated_order(a: &str, b: &str) -> Option<Ordering> {
+    if !a.is_ascii() || !b.is_ascii() {
+        return None;
+    }
+    let order = |a: &str, b: &str| {
+        let differing = a.bytes().zip(b.bytes()).find(|(a, b)| a != b);
+        match differing {
+            Some((a, b)) => {
+                (a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric()).then(|| a.cmp(&b))
+            }
+            None => Some(a.len().cmp(&b.len())),
+        }
+    };
+    let folded = order(&a.to_ascii_lowercase(), &b.to_ascii_lowercase())?;
+    let trimmed = order(a.trim_end_matches(' '), b.trim_end_matches(' '))?;
+    (folded.is_ne() && order(a, b)? == folded && trimmed == folded).then_some(folded)
+}
+
+/// The orders of two strings an operand reads as values of another type it
+/// may have: two numbers, dates, times or truth values. `None` where no
+/// such type reads both.
+pub(crate) fn converted_orders(a: &str, b: &str) -> Option<Orders> {
+    let (a, b) = (a.trim(), b.trim());
+    let numbers = Decimal::parse(a)
+        .zip(Decimal::parse(b))
+        .map(|(a, b)| Orders::one(a.order(&b)));
+    let truths = truth_word(a)
+        .zip(truth_word(b))
+        .map(|(a, b)| Orders::one(a.cmp(&b)));
+    let times = written_time(a)
+        .zip(written_time(b))
+        .map(|(a, b)| Orders::one(a.cmp(&b)));
+    let moments = match (Moment::parse(a), Moment::parse(b)) {
+        (Some(a), Some(b)) => Some(a.orders(&b)),
+        (None, None) if writes_another_date(a) && writes_another_date(b) => Some(Orders::ANY),
+        (Some(_), None) if writes_another_date(b) => Some(Orders::ANY),
+        (None, Some(_)) if writes_another_date(a) => Some(Orders::ANY),
+        (Some(_) | None, None) | (None, Some(_)) => None,
+    };
+    [numbers, truths, times, moments]
+        .into_iter()
+        .flatten()
+        .reduce(Orders::or)
+}
+
+/// The truth value a string gives a boolean column.
+fn truth_word(text: &str) -> Option<bool> {
+    let is = |words: &[&str]| words.iter().any(|word| text.eq_ignore_ascii_case(word));
+    if is(&["true", "t", "yes", "y", "on", "1"]) {
+        Some(true)
+    } else if is(&["false", "f", "no", "n", "off", "0"]) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// `H:M`, `H:M:S` or `H:M:S.f`.
+fn written_time(text: &str) -> Option<chrono::NaiveTime> {
+    use chrono::NaiveTime;
+    NaiveTime::parse_from_str(text, "%H:%M:%S%.f")
+        .or_else(|_| NaiveTime::parse_from_str(text, "%H:%M"))
+        .ok()
+}
+
+/// A date, or a date and time, a string writes year first.
+pub(crate) struct Moment {
+    /// The date and time as written, midnight where no time is.
+    wall: chrono::NaiveDateTime,
+    /// The offset from UTC written after it, in seconds.
+    offset: Option<i32>,
+}
+
+impl Moment {
+    /// `YYYY-M-D` or `YYYYMMDD`, a time after a space or a `T`, and an
+    /// offset (`Z`, `+01`, `-05:30`).
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let (date, time) = match text.split_once([' ', 'T', 't']) {
+            Some((date, time)) => (date, Some(time.trim())),
+            None => (text, None),
+        };
+        let year_first = |digits: &[u8]| digits.iter().take(4).all(u8::is_ascii_digit);
+        let date = match (date.as_bytes(), date.len()) {
+            ([_, _, _, _, b'-', ..], _) if year_first(date.as_bytes()) => {
+                chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?
+            }
+            (digits, 8) if digits.iter().all(u8::is_ascii_digit) => {
+                chrono::NaiveDate::parse_from_str(date, "%Y%m%d").ok()?
+            }
+            _ => return None,
+        };
+        let Some(time) = time else {
+            return Some(Self {
+                wall: date.and_time(chrono::NaiveTime::MIN),
+                offset: None,
+            });
+        };
+        let (time, offset) = match time.find(['Z', 'z', '+', '-']) {
+            Some(at) => (time[..at].trim_end(), Some(written_offset(&time[at..])?)),
+            None => (time, None),
+        };
+        Some(Self {
+            wall: date.and_time(written_time(time)?),
+            offset,
+        })
+    }
+
+    /// The orders of two moments: as written and by their dates alone, as a
+    /// column of either type reads them; as instants too where each writes
+    /// its offset; not shown where only one does.
+    fn orders(&self, other: &Moment) -> Orders {
+        let written = Orders::one(self.wall.cmp(&other.wall))
+            .or(Orders::one(self.wall.date().cmp(&other.wall.date())));
+        let instant = |moment: &Moment, offset: i32| {
+            moment
+                .wall
+                .checked_sub_signed(chrono::Duration::seconds(i64::from(offset)))
+        };
+        match (self.offset, other.offset) {
+            (None, None) => written,
+            (Some(own), Some(theirs)) => match (instant(self, own), instant(other, theirs)) {
+                (Some(own), Some(theirs)) => written.or(Orders::one(own.cmp(&theirs))),
+                (Some(_) | None, None) | (None, Some(_)) => Orders::ANY,
+            },
+            (Some(_), None) | (None, Some(_)) => Orders::ANY,
+        }
+    }
+}
+
+/// `Z`, `+HH`, `+HHMM` or `+HH:MM`, in seconds.
+fn written_offset(text: &str) -> Option<i32> {
+    if text.eq_ignore_ascii_case("z") {
+        return Some(0);
+    }
+    let (sign, rest) = match text.as_bytes().first()? {
+        b'+' => (1, &text[1..]),
+        b'-' => (-1, &text[1..]),
+        _ => return None,
+    };
+    let digits = rest.replace(':', "");
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let (hours, minutes) = match digits.len() {
+        1 | 2 => (digits.parse::<i32>().ok()?, 0),
+        4 => (
+            digits[..2].parse::<i32>().ok()?,
+            digits[2..].parse::<i32>().ok()?,
+        ),
+        _ => return None,
+    };
+    Some(sign * (hours * 3600 + minutes * 60))
+}
+
+/// Whether `text` looks like a date in a form [`Moment`] does not read:
+/// numbers between slashes (`1/2/2024`), day first with points
+/// (`31.1.2024`), or with its month in letters (`5 Jan 2024`). A guess by
+/// shape, which only ever leaves a comparison undecided.
+fn writes_another_date(text: &str) -> bool {
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let [first, second, third, ..] = words.as_slice() else {
+        return false;
+    };
+    let number = |word: &str| word.len() <= 4 && word.bytes().all(|b| b.is_ascii_digit());
+    let month = |word: &str| {
+        word.get(..3)
+            .is_some_and(|head| MONTHS.iter().any(|month| head.eq_ignore_ascii_case(month)))
+            && word.bytes().all(|b| b.is_ascii_alphabetic())
+    };
+    let separated = |by: char| text[first.len()..].starts_with(by);
+    let in_numbers = number(first)
+        && number(second)
+        && number(third)
+        && (separated('/') || (separated('.') && third.len() == 4));
+    in_numbers
+        || (number(third) && ((month(first) && number(second)) || (number(first) && month(second))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::node_metadata::{ColumnRef, PredicateContext, PredicateOp};
+    use crate::context::node_metadata::{ColumnRef, OrOperand, PredicateContext, PredicateOp};
     use crate::ir::normalize::NameKind;
-    use crate::ir::scalar::ComparisonOp;
 
     /// An atom on a column `name` the plan gave no id, in OR branch
     /// `branch` of one `OR`.
@@ -993,6 +1585,7 @@ mod tests {
             column_id: None,
             variable: None,
             field_path: crate::ir::scalar::FieldPath::empty(),
+            cast: None,
         }
     }
 
@@ -1017,7 +1610,9 @@ mod tests {
             key(&[]),
             column_id_to_col_key(Some(ColumnId::new(3)), &bindings).expect("an id keys")
         );
-        assert_eq!(key(&["zip"]), key(&["ZIP"]));
+        // An element's name keeps its case in Snowflake.
+        assert_ne!(key(&["zip"]), key(&["ZIP"]));
+        assert_eq!(key(&["zip"]), key(&["\"zip\""]));
         assert_ne!(key(&["zip"]), key(&[]));
         assert_ne!(key(&["zip"]), key(&["city"]));
         assert_ne!(key(&["zip"]), key(&["zip", "code"]));

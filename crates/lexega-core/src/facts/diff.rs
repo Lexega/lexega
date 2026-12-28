@@ -640,12 +640,231 @@ pub enum DiffEvent {
         object_noun: String,
     },
 
+    // ───────────── Clauses ─────────────
+    /// A clause of a query or a write is added, removed or says another
+    /// thing, where no other event tells so.
+    ClauseChanged {
+        clause: StatementClause,
+        /// `clause` as a reader names it: "`START WITH`", "the time a table
+        /// is read at (`AT`, `BEFORE`, `AS OF`)".
+        clause_noun: String,
+        edit: ClauseEdit,
+        /// Where the head writes the clause; absent for one only the
+        /// baseline has.
+        source_span: Option<Span>,
+    },
+
+    /// A statement that is no query (a definition, a `DROP`, an `IF`, a
+    /// `SET`), or what a statement says beside its query, is edited in what
+    /// no other event tells of.
+    StatementEdited {
+        /// What is another in its facts, as a reader names it: "target",
+        /// "url", "column email: default value". "its text" where its facts
+        /// are the same and its words are not.
+        parts: Vec<String>,
+    },
+
     // ───────────── Opaque ─────────────
     Opaque {
         reason: OpaqueDiffReason,
         baseline_span: Option<Span>,
         head_span: Option<Span>,
     },
+}
+
+/// A clause of a query or a write that [`DiffEvent::ClauseChanged`] tells
+/// of: one no other event does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum StatementClause {
+    /// Snowflake `AT`, `BEFORE`; `FOR SYSTEM_TIME`; `VERSION AS OF`, `TIMESTAMP AS OF`.
+    TimeTravel,
+    /// Snowflake `CHANGES (INFORMATION => …)`.
+    Changes,
+    /// PostgreSQL `ONLY`: the table without the tables that inherit from it.
+    Only,
+    /// Databricks `STREAM`.
+    Streaming,
+    /// The partitions read or written.
+    Partitions,
+    /// A read's own options: Databricks `WITH (…)`, a Snowflake stage's path, file format and pattern.
+    ReadOptions,
+    /// T-SQL `OPENJSON (…) WITH (…)`.
+    RowSchema,
+    /// Databricks `WITH (CREDENTIAL …)`.
+    Credential,
+    /// What a Snowflake `SEMANTIC_VIEW (…)` asks for.
+    SemanticRequest,
+    /// Snowflake `RESAMPLE`.
+    Resample,
+    /// The rows a Snowflake table function is given together.
+    InputPartitions,
+    /// The size, method or seed of a sample.
+    Sample,
+    /// A `*` whose columns no catalog and no statement before it list.
+    Star,
+    /// `EXCLUDE`, `EXCEPT`, `REPLACE`, `RENAME`, `ILIKE` on a `*`.
+    StarColumns,
+    /// PostgreSQL `DISTINCT ON (…)`.
+    DistinctOn,
+    /// BigQuery `SELECT AS STRUCT`, `SELECT AS VALUE`.
+    SelectAs,
+    /// `FOR UPDATE`, `FOR SHARE` and their waits.
+    RowLocks,
+    /// T-SQL `FOR JSON`, `FOR XML`, `FOR BROWSE`.
+    ResultFormat,
+    /// The variables a `SELECT … INTO` fills.
+    IntoVariables,
+    /// Databricks `DISTRIBUTE BY`, `SORT BY`, `CLUSTER BY`.
+    Distribution,
+    /// MySQL `SQL_CALC_FOUND_ROWS`, `STRAIGHT_JOIN`, ….
+    SelectOptions,
+    /// BigQuery `WITH DIFFERENTIAL_PRIVACY`, `WITH AGGREGATION_THRESHOLD`.
+    Privacy,
+    /// `ROLLUP`, `CUBE`, `GROUPING SETS`.
+    GroupingSets,
+    /// Databricks `NEAREST`.
+    Nearest,
+    /// A set operation that pairs its columns by name.
+    SetPairing,
+    /// Where a sort puts NULLs.
+    NullsOrder,
+    /// A sort key's `COLLATE`.
+    Collation,
+    /// `PERCENT`, `WITH TIES`, a count that is no number.
+    LimitForm,
+    /// The rows skipped.
+    Offset,
+    /// A write to what a function names (`INSERT INTO TABLE f(…)`, `OPENQUERY`).
+    TargetFunction,
+    /// Which columns a write gives a value.
+    WrittenColumns,
+    /// Databricks `INSERT … BY NAME`.
+    InsertByName,
+    /// `DEFAULT VALUES`, or rows the client sends.
+    InsertSource,
+    /// `ON CONFLICT`, `ON DUPLICATE KEY UPDATE`, `REPLACE INTO`, `IGNORE`.
+    OnConflict,
+    /// `INSERT OVERWRITE`, `REPLACE WHERE`, `REPLACE USING`.
+    Overwrite,
+    /// PostgreSQL `OVERRIDING { SYSTEM | USER } VALUE`.
+    OverridingIdentity,
+    /// Databricks `WITH SCHEMA EVOLUTION`.
+    SchemaEvolution,
+    /// `TOP` or `LIMIT` on a write.
+    RowCap,
+    /// What a write returns.
+    Returned,
+    /// The cursor a write follows.
+    CurrentOf,
+    /// MySQL `DELETE a, b FROM …`.
+    DeletedTables,
+    /// Whether a `MERGE` removes duplicate source rows.
+    MergeDuplicates,
+    /// A branch of Snowflake's `INSERT ALL`: its condition, table, columns and values.
+    InsertBranches,
+    /// Snowflake `INSERT FIRST`: a row goes to the first branch it matches alone.
+    InsertFirst,
+    /// `EXPLAIN ANALYZE`, which runs the statement.
+    ExplainAnalyze,
+    /// T-SQL `WITH XMLNAMESPACES`.
+    XmlNamespaces,
+    /// `UNION` or `UNION ALL` between a recursive CTE's first rows and its next.
+    RecursiveUnion,
+    /// `MATERIALIZED`, `SEARCH`, `CYCLE`, a recursion limit.
+    CteOptions,
+    /// The array an `UNNEST` or `EXPLODE` reads.
+    Unnested,
+    /// `PIVOT (…)`.
+    Pivot,
+    /// `UNPIVOT (…)`.
+    Unpivot,
+    /// `MATCH_RECOGNIZE (…)`.
+    MatchRecognize,
+    /// The rows a hierarchy starts from.
+    StartWith,
+    /// How a hierarchy goes from a row to the next.
+    ConnectBy,
+    /// An optimizer, table, index, join or query hint.
+    Hints,
+}
+
+impl StatementClause {
+    /// The clause as a reader names it.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::TimeTravel => "the time a table is read at (`AT`, `BEFORE`, `AS OF`)",
+            Self::Changes => "`CHANGES`",
+            Self::Only => "`ONLY`",
+            Self::Streaming => "`STREAM`",
+            Self::Partitions => "`PARTITION`",
+            Self::ReadOptions => "the options of a read",
+            Self::RowSchema => "the columns a function is told to return (`WITH (…)`)",
+            Self::Credential => "`WITH (CREDENTIAL …)`",
+            Self::SemanticRequest => "`SEMANTIC_VIEW`",
+            Self::Resample => "`RESAMPLE`",
+            Self::InputPartitions => "`OVER` of a table function",
+            Self::Sample => "the sample",
+            Self::Star => "`*`",
+            Self::StarColumns => "the columns `*` leaves out or replaces",
+            Self::DistinctOn => "`DISTINCT ON`",
+            Self::SelectAs => "`SELECT AS`",
+            Self::RowLocks => "row locking (`FOR UPDATE`, `FOR SHARE`)",
+            Self::ResultFormat => "`FOR JSON` or `FOR XML`",
+            Self::IntoVariables => "the variables `INTO` fills",
+            Self::Distribution => "`DISTRIBUTE BY`, `SORT BY` or `CLUSTER BY`",
+            Self::SelectOptions => "the options after `SELECT`",
+            Self::Privacy => "the privacy options",
+            Self::GroupingSets => "`ROLLUP`, `CUBE` or `GROUPING SETS`",
+            Self::Nearest => "the nearest-row match of a join",
+            Self::SetPairing => "`BY NAME` of a set operation",
+            Self::NullsOrder => "`NULLS FIRST` or `NULLS LAST`",
+            Self::Collation => "the collation of a sort",
+            Self::LimitForm => {
+                "the form of the row limit (`PERCENT`, `WITH TIES`, a computed count)"
+            }
+            Self::Offset => "`OFFSET`",
+            Self::TargetFunction => "the function written to",
+            Self::WrittenColumns => "the list of columns written",
+            Self::InsertByName => "`BY NAME` of an insert",
+            Self::InsertSource => "where the inserted rows come from",
+            Self::OnConflict => {
+                "what a duplicate key does (`ON CONFLICT`, `ON DUPLICATE KEY`, `REPLACE`, `IGNORE`)"
+            }
+            Self::Overwrite => "which rows are overwritten",
+            Self::OverridingIdentity => "`OVERRIDING … VALUE`",
+            Self::SchemaEvolution => "`WITH SCHEMA EVOLUTION`",
+            Self::RowCap => "the number of rows written at most (`TOP`, `LIMIT`)",
+            Self::Returned => "`RETURNING` or `OUTPUT`",
+            Self::CurrentOf => "`WHERE CURRENT OF`",
+            Self::DeletedTables => "the tables rows are deleted from",
+            Self::MergeDuplicates => "the merge's duplicate removal",
+            Self::InsertBranches => "a branch of the multi-table insert",
+            Self::InsertFirst => "`INSERT FIRST`",
+            Self::ExplainAnalyze => "`ANALYZE` of `EXPLAIN`",
+            Self::XmlNamespaces => "`WITH XMLNAMESPACES`",
+            Self::RecursiveUnion => "`UNION` of a recursive CTE",
+            Self::CteOptions => "the options of a CTE (`MATERIALIZED`, `SEARCH`, `CYCLE`)",
+            Self::Unnested => "the array whose elements are read",
+            Self::Pivot => "`PIVOT`",
+            Self::Unpivot => "`UNPIVOT`",
+            Self::MatchRecognize => "`MATCH_RECOGNIZE`",
+            Self::StartWith => "`START WITH`",
+            Self::ConnectBy => "`CONNECT BY`",
+            Self::Hints => "a hint",
+        }
+    }
+}
+
+/// What the change does to a clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ClauseEdit {
+    Added,
+    Removed,
+    Changed,
 }
 
 impl DiffEvent {
@@ -739,6 +958,8 @@ impl DiffEvent {
             | DiffEvent::ModelRelationChanged { .. }
             | DiffEvent::SourceRelationChanged { .. }
             | DiffEvent::WriteTargetChanged { .. }
+            | DiffEvent::ClauseChanged { .. }
+            | DiffEvent::StatementEdited { .. }
             | DiffEvent::Opaque { .. } => None,
         }
     }
@@ -777,6 +998,7 @@ impl DiffEvent {
             DiffEvent::ExpectationRelaxed { source_span, .. } => *source_span,
             DiffEvent::WriteTargetChanged { head, .. } => head.source_span,
             DiffEvent::WindowFunctionAdded { source_span, .. }
+            | DiffEvent::ClauseChanged { source_span, .. }
             | DiffEvent::WindowPartitionChanged { source_span, .. }
             | DiffEvent::WindowPartitionRemoved { source_span, .. }
             | DiffEvent::WindowFrameChanged { source_span, .. } => *source_span,
@@ -793,6 +1015,7 @@ impl DiffEvent {
                 on, source_span, ..
             } => source_span.or_else(|| on.as_ref().and_then(|on| on.source_span)),
             DiffEvent::StatementKindChanged { .. }
+            | DiffEvent::StatementEdited { .. }
             | DiffEvent::StatementAdded { .. }
             | DiffEvent::StatementRemoved { .. }
             | DiffEvent::TableRemoved { .. }

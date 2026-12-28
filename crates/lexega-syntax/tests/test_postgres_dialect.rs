@@ -193,7 +193,7 @@ fn test_postgres_british_spelling() {
 fn psql_g_and_gexec_end_the_statement_and_gexec_sends_the_query() {
     use lexega_syntax::lexer::token::{PsqlMetaCommand, TriviaKind};
     use lexega_syntax::lexer::{Punctuation, TokenKind};
-    use lexega_syntax::AstStmt;
+    use lexega_syntax::{AstQuery, AstStmt};
     let pg = postgres();
     let text = |sql: &str, span: lexega_syntax::lexer::Span| {
         sql[span.start as usize..span.end as usize].to_string()
@@ -219,7 +219,7 @@ fn psql_g_and_gexec_end_the_statement_and_gexec_sends_the_query() {
     let script = lexega_syntax::parse_sql_with_dialect(sql, &*pg).expect("parses");
     assert!(matches!(
         script.stmts.as_slice(),
-        [AstStmt::Delete(_), AstStmt::Select(_)]
+        [AstStmt::Delete(_), AstStmt::Query(AstQuery::Select(_))]
     ));
 
     // Another dialect, a body and another command do not read it.
@@ -244,7 +244,10 @@ fn psql_g_and_gexec_end_the_statement_and_gexec_sends_the_query() {
     let [AstStmt::PsqlGexec(gexec), AstStmt::Delete(_)] = script.stmts.as_slice() else {
         panic!("{:?}", script.stmts);
     };
-    assert!(matches!(gexec.query.as_ref(), AstStmt::Select(_)));
+    assert!(matches!(
+        gexec.query.as_ref(),
+        AstStmt::Query(AstQuery::Select(_))
+    ));
     assert_eq!(text(sql, gexec.command_span), "\\gexec");
     assert_eq!(
         text(sql, gexec.span),

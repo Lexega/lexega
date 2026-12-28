@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.6.0
+
+### Breaking
+
+- `options::Value::arity` gives an `Arity`. It replaces `is_flag`, `takes_value` and `is_optional`.
+
+### Added
+
+- `output::source_line` is public.
+
+### Changed
+
+- Text and Markdown reports say what lowers the confidence, such as statements that weren't fully checked. They mention placeholders only for templates.
+
 ## 3.5.1
 
 ### Fixed

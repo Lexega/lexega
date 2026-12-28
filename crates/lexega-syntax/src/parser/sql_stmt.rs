@@ -1538,10 +1538,7 @@ fn describe_kind(p: &Parser<'_>, start: usize, end: usize) -> (AstDescribeKind, 
                 .map(|(kind, after)| (AstDescribeKind::Object(kind), after))
         })
         .unwrap_or((AstDescribeKind::Other, start));
-    if matches!(
-        kind,
-        AstDescribeKind::Result | AstDescribeKind::Transaction | AstDescribeKind::Query
-    ) {
+    if !kind.names_an_object() {
         return (kind, at);
     }
     if kind == AstDescribeKind::SearchOptimization && p.word_at(at, "ON") {
@@ -1561,12 +1558,7 @@ fn describe_object(
     end: usize,
 ) -> (AstDescribeKind, Option<AstObjectRef>) {
     let (kind, at) = describe_kind(p, start, end);
-    if at >= end
-        || matches!(
-            kind,
-            AstDescribeKind::Result | AstDescribeKind::Transaction | AstDescribeKind::Query
-        )
-    {
+    if at >= end || !kind.names_an_object() {
         return (kind, None);
     }
     let saved = p.idx;
@@ -1854,8 +1846,56 @@ pub(crate) fn try_parse_describe_stmt_with_parser(
 pub(crate) fn parse_update_set_assignments(
     p: &mut Parser<'_>,
 ) -> crate::error::ParseResult<Vec<crate::ast::AstSetAssignment>> {
-    use crate::error::{ParseError, ParseErrorKind, ParseResultExt};
-    let mut set_assignments = Vec::new();
+    use crate::error::{ParseError, ParseErrorKind};
+    let mut assignments = Vec::new();
+    read_set_assignments(p, &mut assignments, &mut 0)?;
+    if assignments.is_empty() {
+        return Err(ParseError::new(
+            p.current_span(),
+            ParseErrorKind::InvalidSyntax {
+                message: "SET clause must specify at least one column assignment".to_string(),
+            },
+        ));
+    }
+    Ok(assignments)
+}
+
+/// The assignments of a `MERGE` branch's `UPDATE SET` and of a pipe's `SET`, the
+/// `SET` consumed where it is written: up to the first that is none, which is
+/// left to the reader after them.
+pub(crate) fn parse_set_assignments_natural(
+    p: &mut Parser<'_>,
+) -> crate::error::ParseResult<Vec<crate::ast::AstSetAssignment>> {
+    p.skip_trivia();
+    if p.peek_non_trivia()
+        .is_some_and(|t| matches!(t.kind, TokenKind::Keyword(crate::lexer::Keyword::Set)))
+    {
+        p.advance();
+    }
+    p.skip_trivia();
+    let (mut assignments, mut from) = (Vec::new(), p.idx);
+    let errors = p.recovery_errors.len();
+    match read_set_assignments(p, &mut assignments, &mut from) {
+        Ok(()) => Ok(assignments),
+        Err(e) if e.kind.is_resource_exhaustion() => Err(e),
+        Err(_) => {
+            p.idx = from;
+            p.recovery_errors.truncate(errors);
+            Ok(assignments)
+        }
+    }
+}
+
+/// Reads assignments, a comma between each two, into `set_assignments`: where one
+/// does not parse, those before it are read, and the rest starts at the token
+/// `start`: the comma before it, where one is.
+fn read_set_assignments(
+    p: &mut Parser<'_>,
+    set_assignments: &mut Vec<crate::ast::AstSetAssignment>,
+    start: &mut usize,
+) -> crate::error::ParseResult<()> {
+    use crate::error::{ParseError, ParseResultExt};
+    *start = p.idx;
     loop {
         // T-SQL's `SET @v = expr` assigns a variable.
         let variable = p
@@ -1946,6 +1986,7 @@ pub(crate) fn parse_update_set_assignments(
                         TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
                     )
                 }) {
+                    *start = p.idx;
                     p.advance();
                     continue;
                 }
@@ -2059,6 +2100,7 @@ pub(crate) fn parse_update_set_assignments(
                 tok.kind,
                 TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
             ) {
+                *start = p.idx;
                 p.advance();
                 continue;
             }
@@ -2066,104 +2108,7 @@ pub(crate) fn parse_update_set_assignments(
         break;
     }
 
-    if set_assignments.is_empty() {
-        return Err(ParseError::new(
-            p.current_span(),
-            ParseErrorKind::InvalidSyntax {
-                message: "SET clause must specify at least one column assignment".to_string(),
-            },
-        ));
-    }
-    Ok(set_assignments)
-}
-
-/// Parse SET assignments naturally using the current parser position.
-/// Parses "col1 = expr1, col2 = expr2, ..." into individual AstSetAssignment structs.
-/// Stops at WHEN, semicolon, or EOF (natural descent).
-pub(crate) fn parse_set_assignments_natural(
-    p: &mut Parser<'_>,
-) -> Vec<crate::ast::AstSetAssignment> {
-    let mut assignments = Vec::new();
-
-    // Skip SET keyword if present
-    if let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Keyword(crate::lexer::Keyword::Set)) {
-            p.advance();
-        }
-    }
-
-    // Parse assignments: column = expr, column = expr, ...
-    loop {
-        p.skip_trivia();
-
-        // Check for terminating keywords (WHEN, semicolon, EOF)
-        if let Some(tok) = p.peek_non_trivia() {
-            match &tok.kind {
-                TokenKind::Keyword(crate::lexer::Keyword::When)
-                | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                | TokenKind::Eof => break,
-                _ => {}
-            }
-        } else {
-            break;
-        }
-
-        // Parse column expression (typically an identifier)
-        let column = match p.parse_primary_expr_in_mode() {
-            Ok(expr) => expr,
-            Err(_) => break,
-        };
-
-        // Expect equals sign
-        p.skip_trivia();
-        let equals_span = match p.peek_non_trivia() {
-            Some(tok) if matches!(tok.kind, TokenKind::Operator(crate::lexer::Operator::Eq)) => {
-                let span = tok.span;
-                p.advance();
-                span
-            }
-            _ => break,
-        };
-
-        // Parse value expression (stop at comma, WHEN, semicolon, or EOF)
-        let value = match p.parse_expr_in_mode() {
-            Ok(expr) => expr,
-            Err(_) => break,
-        };
-
-        // Calculate assignment span
-        let assignment_span = crate::lexer::Span {
-            start: column.span().start,
-            end: value.span().end,
-        };
-
-        assignments.push(crate::ast::AstSetAssignment {
-            node_id: p.id_gen.next(),
-            column: Box::new(column),
-            equals_span: Some(equals_span),
-            value: Box::new(value),
-            variable: None,
-            span: assignment_span,
-        });
-
-        // Check for comma (continue) or terminating keyword
-        p.skip_trivia();
-        if let Some(tok) = p.peek_non_trivia() {
-            match &tok.kind {
-                TokenKind::Punctuation(crate::lexer::Punctuation::Comma) => {
-                    p.advance();
-                    continue;
-                }
-                TokenKind::Keyword(crate::lexer::Keyword::When)
-                | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                | TokenKind::Eof => break,
-                _ => break,
-            }
-        }
-        break;
-    }
-
-    assignments
+    Ok(())
 }
 
 impl Parser<'_> {
@@ -2844,6 +2789,333 @@ pub(crate) fn try_parse_delete_stmt_with_parser(
     Ok(AstStmt::Delete(Box::new(stmt)))
 }
 
+/// The error of a `MERGE` action that is not written whole.
+fn incomplete_merge_action(p: &Parser<'_>, message: &str) -> crate::error::ParseError {
+    crate::error::ParseError::new(
+        p.current_span(),
+        crate::error::ParseErrorKind::InvalidSyntax {
+            message: format!("MERGE: {message}"),
+        },
+    )
+}
+
+/// The action after a `MERGE` clause's `THEN`.
+fn read_merge_action(
+    p: &mut Parser<'_>,
+) -> crate::error::ParseResult<crate::ast::AstMergeActionKind> {
+    use crate::ast::AstMergeActionKind as Action;
+    use crate::error::{ExpectInvariant, ParseError};
+    let Some(next) = p.peek_non_trivia() else {
+        return Err(incomplete_merge_action(p, "THEN needs an action"));
+    };
+    let first = next.span;
+    match &next.kind {
+        TokenKind::Keyword(crate::lexer::Keyword::Update) => {
+            p.advance()
+                .expect_invariant("MERGE: UPDATE confirmed by peek");
+            read_merge_update(p, first)
+        }
+        TokenKind::Keyword(crate::lexer::Keyword::Delete) => {
+            p.advance()
+                .expect_invariant("MERGE: DELETE confirmed by peek");
+            Ok(Action::Delete { delete_span: first })
+        }
+        TokenKind::Keyword(crate::lexer::Keyword::Insert) => {
+            p.advance()
+                .expect_invariant("MERGE: INSERT confirmed by peek");
+            read_merge_insert(p, first)
+        }
+        TokenKind::Keyword(crate::lexer::Keyword::Do) if p.word_at(p.idx + 1, "NOTHING") => {
+            p.advance().expect_invariant("MERGE: DO confirmed by peek");
+            let nothing = p
+                .advance()
+                .expect_invariant("MERGE: NOTHING confirmed by peek");
+            Ok(Action::DoNothing {
+                span: Span {
+                    start: first.start,
+                    end: nothing.span.end,
+                },
+            })
+        }
+        _ => Err(ParseError::new(
+            first,
+            crate::error::ParseErrorKind::InvalidSyntax {
+                message: "MERGE action must be UPDATE, DELETE, INSERT or DO NOTHING".to_string(),
+            },
+        )),
+    }
+}
+
+/// The action after a `MERGE` clause's `THEN`; one that is not read is kept
+/// as its text, so the clauses beside it are read.
+fn read_or_keep_merge_action(
+    p: &mut Parser<'_>,
+) -> crate::error::ParseResult<crate::ast::AstMergeActionKind> {
+    let (from, errors) = (p.idx, p.recovery_errors.len());
+    let error = match read_merge_action(p) {
+        Ok(action) => return Ok(action),
+        Err(e) if e.kind.is_resource_exhaustion() => return Err(e),
+        Err(e) => e,
+    };
+    let end = unread_merge_action_end(p, from);
+    let Some(text) = p.unread_between(from, end) else {
+        return Err(error);
+    };
+    p.idx = end;
+    p.recovery_errors.truncate(errors);
+    Ok(crate::ast::AstMergeActionKind::Unread(text))
+}
+
+/// The index past the text of a `MERGE` action at `from` that is not read:
+/// at the next clause, where another statement starts, or at the end of the
+/// statement.
+fn unread_merge_action_end(p: &Parser<'_>, from: usize) -> usize {
+    let end = p.nested_statement_end(from);
+    // The words that lead an action lead a statement too.
+    let leads_action = ["UPDATE", "DELETE", "INSERT"]
+        .iter()
+        .any(|word| p.word_at(from, word));
+    let mut at = from;
+    while at < end {
+        let clause = [&["WHEN", "MATCHED"][..], &["WHEN", "NOT", "MATCHED"]]
+            .iter()
+            .any(|words| p.words_end(at, words).is_some());
+        let statement = (at > from || !leads_action)
+            && p.starts_statement(at, crate::parser::core::StatementContext::Recovery);
+        if clause || statement {
+            return at;
+        }
+        at = p.next_at_statement_level(at);
+    }
+    end
+}
+
+/// `ALL BY NAME` at the current token, taken: the span of each word.
+fn take_all_by_name(p: &mut Parser<'_>) -> Option<[Span; 3]> {
+    let past = p.words_end(p.idx, &["ALL", "BY", "NAME"])?;
+    let words = [0, 1, 2].map(|at| p.tokens[p.idx + at].span);
+    p.idx = past;
+    Some(words)
+}
+
+/// What a `MERGE` updates, after the `UPDATE` at `update`: `ALL BY NAME`,
+/// Databricks' `SET *`, or assignments.
+fn read_merge_update(
+    p: &mut Parser<'_>,
+    update: Span,
+) -> crate::error::ParseResult<crate::ast::AstMergeActionKind> {
+    use crate::ast::AstMergeActionKind as Action;
+    if let Some([all_span, by_span, name_span]) = take_all_by_name(p) {
+        return Ok(Action::UpdateAllByName {
+            update_span: update,
+            all_span,
+            by_span,
+            name_span,
+        });
+    }
+    let star = p.words_end(p.idx, &["SET"]).filter(|&at| {
+        p.tokens.get(at).is_some_and(|tok| {
+            matches!(tok.kind, TokenKind::Operator(crate::lexer::Operator::Star))
+        })
+    });
+    if let Some(at) = star {
+        let star = p.tokens[at].span;
+        p.idx = at + 1;
+        let (except, end) = p.merge_star_except(star.end);
+        return Ok(Action::UpdateSetStar {
+            update_span: Span {
+                start: update.start,
+                end,
+            },
+            except,
+        });
+    }
+    let assignments = parse_set_assignments_natural(p)?;
+    let Some(last) = assignments.last() else {
+        return Err(incomplete_merge_action(p, "UPDATE needs what it sets"));
+    };
+    Ok(Action::UpdateSet {
+        set_span: Span {
+            start: update.start,
+            end: last.span.end,
+        },
+        assignments,
+    })
+}
+
+/// A list in parentheses that a `MERGE`'s `INSERT` writes.
+struct MergeList {
+    lparen: crate::cst::TokenId,
+    items: Vec<crate::ast::AstExpr>,
+    rparen: crate::cst::TokenId,
+    span: Span,
+}
+
+/// The `( … )` at the current token, each item read by `item`; `None`, taking
+/// nothing, where none opens there.
+fn read_merge_list(
+    p: &mut Parser<'_>,
+    item: impl Fn(&mut Parser<'_>) -> crate::error::ParseResult<crate::ast::AstExpr>,
+) -> crate::error::ParseResult<Option<MergeList>> {
+    use crate::error::ExpectInvariant;
+    let punctuation = |p: &mut Parser<'_>, wanted: crate::lexer::Punctuation| {
+        p.peek_non_trivia()
+            .filter(|tok| tok.kind == TokenKind::Punctuation(wanted))
+            .map(|tok| tok.span)
+    };
+    p.skip_trivia();
+    let Some(open) = punctuation(p, crate::lexer::Punctuation::LParen) else {
+        return Ok(None);
+    };
+    let lparen = p.current_token_id();
+    p.advance().expect_invariant("( confirmed by peek");
+    let mut items = Vec::new();
+    loop {
+        p.skip_trivia();
+        if let Some(close) = punctuation(p, crate::lexer::Punctuation::RParen) {
+            let rparen = p.current_token_id();
+            p.advance().expect_invariant(") confirmed by peek");
+            return Ok(Some(MergeList {
+                lparen,
+                items,
+                rparen,
+                span: Span {
+                    start: open.start,
+                    end: close.end,
+                },
+            }));
+        }
+        items.push(item(p)?);
+        p.skip_trivia();
+        if punctuation(p, crate::lexer::Punctuation::Comma).is_some() {
+            p.advance().expect_invariant(", confirmed by peek");
+        } else if punctuation(p, crate::lexer::Punctuation::RParen).is_none() {
+            return Err(incomplete_merge_action(p, "a list needs , or ) here"));
+        }
+    }
+}
+
+/// What a `MERGE` inserts, after the `INSERT` at `insert`: `ALL BY NAME`,
+/// Databricks' `*`, or, after an optional column list, `VALUES (…)`,
+/// BigQuery's `ROW` or PostgreSQL's `DEFAULT VALUES`.
+fn read_merge_insert(
+    p: &mut Parser<'_>,
+    insert: Span,
+) -> crate::error::ParseResult<crate::ast::AstMergeActionKind> {
+    use crate::ast::AstMergeActionKind as Action;
+    use crate::error::ExpectInvariant;
+    let action_span = |end: u32| Span {
+        start: insert.start,
+        end,
+    };
+    if let Some([all_span, by_span, name_span]) = take_all_by_name(p) {
+        return Ok(Action::InsertAllByName {
+            insert_span: insert,
+            all_span,
+            by_span,
+            name_span,
+        });
+    }
+    let star = p
+        .peek_non_trivia()
+        .filter(|tok| matches!(tok.kind, TokenKind::Operator(crate::lexer::Operator::Star)))
+        .map(|tok| tok.span);
+    if let Some(star) = star {
+        p.advance()
+            .expect_invariant("MERGE: star confirmed by peek");
+        let (except, end) = p.merge_star_except(star.end);
+        return Ok(Action::InsertStar {
+            insert_span: action_span(end),
+            except,
+        });
+    }
+
+    let insert_token_id = p.last_token_id();
+
+    // Parse optional column list: (col1, col2, ...)
+    let list = read_merge_list(p, |p| p.parse_primary_expr_in_mode())?;
+    let columns_lparen_id = list.as_ref().map(|list| list.lparen);
+    let columns_rparen_id = list.as_ref().map(|list| list.rparen);
+    let columns_span = list.as_ref().map(|list| list.span);
+    let columns = list.map(|list| list.items).unwrap_or_default();
+
+    // BigQuery: `INSERT [(columns)] ROW`.
+    if p.word_at(p.idx, "ROW") {
+        let row = p.advance().expect_invariant("MERGE: ROW confirmed by peek");
+        return Ok(Action::InsertRow {
+            insert_span: action_span(row.span.end),
+            columns,
+        });
+    }
+
+    // PostgreSQL: `OVERRIDING { SYSTEM | USER } VALUE`, then
+    // `VALUES (…)` or `DEFAULT VALUES`.
+    p.skip_trivia();
+    let overriding_span = p
+        .any_words_end(
+            p.idx,
+            &[
+                &["OVERRIDING", "SYSTEM", "VALUE"],
+                &["OVERRIDING", "USER", "VALUE"],
+            ],
+        )
+        .and_then(|past| {
+            let span = p.tokens_span(p.idx, past);
+            p.idx = past;
+            span
+        });
+    p.skip_trivia();
+    if let Some(past) = p.words_end(p.idx, &["DEFAULT", "VALUES"]) {
+        let end = p.tokens[past - 1].span.end;
+        p.idx = past;
+        return Ok(Action::InsertDefaultValues {
+            insert_span: action_span(end),
+        });
+    }
+
+    if !p.word_at(p.idx, "VALUES") {
+        return Err(incomplete_merge_action(
+            p,
+            "INSERT needs the row it inserts",
+        ));
+    }
+    let values_keyword_id = p.current_token_id();
+    let values_kw = p
+        .advance()
+        .expect_invariant("MERGE: VALUES confirmed by peek");
+    let Some(row) = read_merge_list(p, |p| p.parse_expr())? else {
+        return Err(incomplete_merge_action(p, "VALUES needs a row"));
+    };
+    let values_span = Span {
+        start: values_kw.span.start,
+        end: row.span.end,
+    };
+    // An `OVERRIDING` clause is printed with the action's text.
+    let syntax_id = match overriding_span {
+        Some(_) => None,
+        None => Some(p.syntax_arena.alloc_merge_insert_values(
+            crate::syntax::SyntaxMergeInsertValues {
+                insert_keyword: insert_token_id,
+                columns_lparen: columns_lparen_id,
+                columns_rparen: columns_rparen_id,
+                values_keyword: values_keyword_id,
+                values_lparen: row.lparen,
+                values_rparen: row.rparen,
+                span: action_span(values_span.end),
+            },
+        )),
+    };
+    Ok(Action::InsertValues {
+        insert_span: action_span(values_span.end),
+        columns_span,
+        columns,
+        overriding_span,
+        values_span,
+        values: row.items,
+        syntax_id,
+    })
+}
+
 /// Parse a MERGE statement with Result-based error handling.
 pub(crate) fn try_parse_merge_stmt_with_parser(
     p: &mut Parser<'_>,
@@ -3017,33 +3289,9 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
                     );
                     let subquery_start = lparen_tok.span.start;
 
-                    // Check if it's a SELECT, WITH or VALUES (subquery) vs just a parenthesized table ref
-                    p.skip_trivia();
-                    if let Some(inner) = p.peek_non_trivia() {
-                        if matches!(
-                            inner.kind,
-                            TokenKind::Keyword(crate::lexer::Keyword::Select)
-                                | TokenKind::Keyword(crate::lexer::Keyword::With)
-                                | TokenKind::Keyword(crate::lexer::Keyword::Values)
-                        ) {
-                            // Parse the SELECT/WITH/VALUES statement
-                            match p.parse_statement() {
-                                Ok(stmt) => {
-                                    if matches!(
-                                        stmt,
-                                        crate::ast::AstStmt::Select(_)
-                                            | crate::ast::AstStmt::SetSelect(_)
-                                            | crate::ast::AstStmt::PipeQuery(_)
-                                            | crate::ast::AstStmt::ValuesQuery(_)
-                                    ) {
-                                        using_subquery = Some(Box::new(stmt));
-                                    }
-                                }
-                                Err(_) => {
-                                    // Fall back to span-based parsing
-                                }
-                            }
-                        }
+                    // A query, or the parentheses around a table reference.
+                    if let Some(query) = crate::parser::set_operations::try_take_query(p) {
+                        using_subquery = Some(Box::new(query));
                     }
 
                     // Skip to closing paren (in case subquery parsing failed or it's a table ref)
@@ -3351,431 +3599,7 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
             ));
         }
 
-        // Parse action: UPDATE, DELETE, or INSERT
-        let mut action = crate::ast::AstMergeActionKind::Delete {
-            delete_span: when_span,
-        };
-        if let Some(next) = p.peek_non_trivia() {
-            match &next.kind {
-                TokenKind::Keyword(crate::lexer::Keyword::Update) => {
-                    let update_tok = p
-                        .advance()
-                        .expect_invariant("MERGE: UPDATE keyword confirmed by peek");
-                    if let Some(n1) = p.peek_non_trivia() {
-                        if n1.lexeme(p.source).eq_ignore_ascii_case("ALL") {
-                            let _ = p.advance();
-                            if let Some(by_tok) = p.peek_non_trivia() {
-                                if by_tok.lexeme(p.source).eq_ignore_ascii_case("BY") {
-                                    let _ = p.advance();
-                                    if let Some(name_tok) = p.peek_non_trivia() {
-                                        if name_tok.lexeme(p.source).eq_ignore_ascii_case("NAME") {
-                                            let name = p
-                                                .advance()
-                                                .expect_invariant("MERGE: NAME keyword in UPDATE ALL BY NAME confirmed by peek");
-                                            action =
-                                                crate::ast::AstMergeActionKind::UpdateAllByName {
-                                                    update_span: update_tok.span,
-                                                    all_span: n1.span,
-                                                    by_span: by_tok.span,
-                                                    name_span: name.span,
-                                                };
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if matches!(action, crate::ast::AstMergeActionKind::Delete { .. }) {
-                        // Databricks: UPDATE SET *
-                        p.skip_trivia();
-                        if let Some(set_tok) = p.peek_non_trivia() {
-                            if matches!(
-                                set_tok.kind,
-                                TokenKind::Keyword(crate::lexer::Keyword::Set)
-                            ) {
-                                let _ = p.advance(); // consume SET
-                                p.skip_trivia();
-                                if let Some(star_tok) = p.peek_non_trivia() {
-                                    if matches!(
-                                        star_tok.kind,
-                                        TokenKind::Operator(crate::lexer::Operator::Star)
-                                    ) {
-                                        let star = p.advance().expect_invariant(
-                                            "MERGE: star token confirmed by peek",
-                                        );
-                                        let (except, end) = p.merge_star_except(star.span.end);
-                                        action = crate::ast::AstMergeActionKind::UpdateSetStar {
-                                            update_span: Span {
-                                                start: update_tok.span.start,
-                                                end,
-                                            },
-                                            except,
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if matches!(action, crate::ast::AstMergeActionKind::Delete { .. }) {
-                        // Parse SET assignments naturally (no pre-scanning)
-                        let set_start = update_tok.span.start;
-                        let assignments = parse_set_assignments_natural(p);
-
-                        // Calculate span from assignments if present
-                        let set_end = if let Some(last) = assignments.last() {
-                            last.span.end
-                        } else {
-                            update_tok.span.end
-                        };
-
-                        action = crate::ast::AstMergeActionKind::UpdateSet {
-                            set_span: Span {
-                                start: set_start,
-                                end: set_end,
-                            },
-                            assignments,
-                        };
-                    }
-                }
-                TokenKind::Keyword(crate::lexer::Keyword::Delete) => {
-                    let del_tok = p
-                        .advance()
-                        .expect_invariant("MERGE: DELETE keyword confirmed by peek");
-                    action = crate::ast::AstMergeActionKind::Delete {
-                        delete_span: del_tok.span,
-                    };
-                }
-                TokenKind::Keyword(crate::lexer::Keyword::Insert) => {
-                    let insert_tok = p
-                        .advance()
-                        .expect_invariant("MERGE: INSERT keyword confirmed by peek");
-                    let insert_start = insert_tok.span.start;
-                    if let Some(n1) = p.peek_non_trivia() {
-                        if n1.lexeme(p.source).eq_ignore_ascii_case("ALL") {
-                            let _ = p.advance();
-                            if let Some(by_tok) = p.peek_non_trivia() {
-                                if by_tok.lexeme(p.source).eq_ignore_ascii_case("BY") {
-                                    let _ = p.advance();
-                                    if let Some(name_tok) = p.peek_non_trivia() {
-                                        if name_tok.lexeme(p.source).eq_ignore_ascii_case("NAME") {
-                                            let name = p
-                                                .advance()
-                                                .expect_invariant("MERGE: NAME keyword in INSERT ALL BY NAME confirmed by peek");
-                                            action =
-                                                crate::ast::AstMergeActionKind::InsertAllByName {
-                                                    insert_span: insert_tok.span,
-                                                    all_span: n1.span,
-                                                    by_span: by_tok.span,
-                                                    name_span: name.span,
-                                                };
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if matches!(action, crate::ast::AstMergeActionKind::Delete { .. }) {
-                        // BigQuery: INSERT ROW
-                        if let Some(row_tok) = p.peek_non_trivia() {
-                            if row_tok.lexeme(p.source).eq_ignore_ascii_case("ROW") {
-                                let row = p
-                                    .advance()
-                                    .expect_invariant("MERGE: ROW keyword confirmed by peek");
-                                action = crate::ast::AstMergeActionKind::InsertRow {
-                                    insert_span: Span {
-                                        start: insert_start,
-                                        end: row.span.end,
-                                    },
-                                };
-                            }
-                        }
-                    }
-                    if matches!(action, crate::ast::AstMergeActionKind::Delete { .. }) {
-                        // Databricks: INSERT *
-                        p.skip_trivia();
-                        if let Some(star_tok) = p.peek_non_trivia() {
-                            if matches!(
-                                star_tok.kind,
-                                TokenKind::Operator(crate::lexer::Operator::Star)
-                            ) {
-                                let star = p
-                                    .advance()
-                                    .expect_invariant("MERGE: star token confirmed by peek");
-                                let (except, end) = p.merge_star_except(star.span.end);
-                                action = crate::ast::AstMergeActionKind::InsertStar {
-                                    insert_span: Span {
-                                        start: insert_start,
-                                        end,
-                                    },
-                                    except,
-                                };
-                            }
-                        }
-                    }
-
-                    if matches!(action, crate::ast::AstMergeActionKind::Delete { .. }) {
-                        // Parse INSERT columns and values with proper CST tracking
-
-                        // Track TokenIds for syntax layer
-                        let insert_token_id = p.last_token_id();
-                        let mut columns_lparen_id: Option<crate::cst::TokenId> = None;
-                        let mut columns_rparen_id: Option<crate::cst::TokenId> = None;
-                        let mut values_keyword_id: Option<crate::cst::TokenId> = None;
-                        let mut values_lparen_id: Option<crate::cst::TokenId> = None;
-                        let mut values_rparen_id: Option<crate::cst::TokenId> = None;
-
-                        // Parse optional column list: (col1, col2, ...)
-                        let mut columns_span: Option<Span> = None;
-                        let mut columns: Vec<crate::ast::AstExpr> = Vec::new();
-
-                        p.skip_trivia();
-                        if let Some(tok) = p.peek_non_trivia() {
-                            if matches!(
-                                tok.kind,
-                                TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                            ) {
-                                columns_lparen_id = Some(p.current_token_id());
-                                let lparen =
-                                    p.advance().expect_invariant("LParen consumed after match");
-                                let list_start = lparen.span.start;
-                                let mut list_end = lparen.span.end;
-
-                                // Parse column expressions
-                                loop {
-                                    p.skip_trivia();
-                                    if let Some(t) = p.peek_non_trivia() {
-                                        if matches!(
-                                            t.kind,
-                                            TokenKind::Punctuation(
-                                                crate::lexer::Punctuation::RParen
-                                            )
-                                        ) {
-                                            columns_rparen_id = Some(p.current_token_id());
-                                            let rparen =
-                                                p.advance().expect_invariant("Token available");
-                                            list_end = rparen.span.end;
-                                            break;
-                                        }
-                                    }
-
-                                    // Parse column as expression (typically identifier)
-                                    if let Ok(col_expr) = p.parse_primary_expr_in_mode() {
-                                        columns.push(col_expr);
-                                    } else {
-                                        // Skip unparseable token
-                                        if p.peek().is_some() {
-                                            p.advance();
-                                        } else {
-                                            break;
-                                        }
-                                    }
-
-                                    // Check for comma (more columns) or rparen (done)
-                                    p.skip_trivia();
-                                    if let Some(t) = p.peek_non_trivia() {
-                                        if matches!(
-                                            t.kind,
-                                            TokenKind::Punctuation(
-                                                crate::lexer::Punctuation::Comma
-                                            )
-                                        ) {
-                                            p.advance();
-                                            continue;
-                                        }
-                                    }
-                                }
-
-                                columns_span = Some(Span {
-                                    start: list_start,
-                                    end: list_end,
-                                });
-                            }
-                        }
-
-                        // PostgreSQL: `OVERRIDING { SYSTEM | USER } VALUE`, then
-                        // `VALUES (…)` or `DEFAULT VALUES`.
-                        p.skip_trivia();
-                        let overriding_span = p
-                            .any_words_end(
-                                p.idx,
-                                &[
-                                    &["OVERRIDING", "SYSTEM", "VALUE"],
-                                    &["OVERRIDING", "USER", "VALUE"],
-                                ],
-                            )
-                            .and_then(|past| {
-                                let span = p.tokens_span(p.idx, past);
-                                p.idx = past;
-                                span
-                            });
-                        p.skip_trivia();
-                        if let Some(past) = p.words_end(p.idx, &["DEFAULT", "VALUES"]) {
-                            let end = p.tokens[past - 1].span.end;
-                            p.idx = past;
-                            action = crate::ast::AstMergeActionKind::InsertDefaultValues {
-                                insert_span: Span {
-                                    start: insert_start,
-                                    end,
-                                },
-                            };
-                        }
-
-                        // Parse VALUES clause with expression parsing
-                        let mut values_span_opt: Option<Span> = None;
-                        let mut values: Vec<crate::ast::AstExpr> = Vec::new();
-
-                        p.skip_trivia();
-                        if let Some(vtok) = p.peek_non_trivia() {
-                            if matches!(
-                                vtok.kind,
-                                TokenKind::Keyword(crate::lexer::Keyword::Values)
-                            ) {
-                                values_keyword_id = Some(p.current_token_id());
-                                let values_kw = p.advance().expect_invariant("Token available");
-                                let values_start = values_kw.span.start;
-                                let mut values_end = values_kw.span.end;
-
-                                // Parse value row: (val1, val2, ...)
-                                p.skip_trivia();
-                                if let Some(t) = p.peek_non_trivia() {
-                                    if matches!(
-                                        t.kind,
-                                        TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                                    ) {
-                                        values_lparen_id = Some(p.current_token_id());
-                                        p.advance(); // consume opening paren
-
-                                        // Parse value expressions
-                                        loop {
-                                            p.skip_trivia();
-                                            if let Some(next) = p.peek_non_trivia() {
-                                                if matches!(
-                                                    next.kind,
-                                                    TokenKind::Punctuation(
-                                                        crate::lexer::Punctuation::RParen
-                                                    )
-                                                ) {
-                                                    values_rparen_id = Some(p.current_token_id());
-                                                    let rparen = p
-                                                        .advance()
-                                                        .expect_invariant("Token available");
-                                                    values_end = rparen.span.end;
-                                                    break;
-                                                }
-                                            }
-
-                                            // Parse value expression
-                                            if let Ok(val_expr) = p.parse_expr() {
-                                                values.push(val_expr);
-                                            } else {
-                                                // Skip unparseable token
-                                                if p.peek().is_some() {
-                                                    p.advance();
-                                                } else {
-                                                    break;
-                                                }
-                                            }
-
-                                            // Check for comma (more values) or rparen (done)
-                                            p.skip_trivia();
-                                            if let Some(next) = p.peek_non_trivia() {
-                                                if matches!(
-                                                    next.kind,
-                                                    TokenKind::Punctuation(
-                                                        crate::lexer::Punctuation::Comma
-                                                    )
-                                                ) {
-                                                    p.advance();
-                                                    continue;
-                                                }
-                                            }
-                                        }
-
-                                        values_span_opt = Some(Span {
-                                            start: values_start,
-                                            end: values_end,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-
-                        if let Some(values_span) = values_span_opt {
-                            // Allocate syntax entry if we have all required tokens; an
-                            // `OVERRIDING` clause is printed with the action's text.
-                            let syntax_id = if let (Some(vkw), Some(vlp), Some(vrp), None) = (
-                                values_keyword_id,
-                                values_lparen_id,
-                                values_rparen_id,
-                                overriding_span,
-                            ) {
-                                Some(p.syntax_arena.alloc_merge_insert_values(
-                                    crate::syntax::SyntaxMergeInsertValues {
-                                        insert_keyword: insert_token_id,
-                                        columns_lparen: columns_lparen_id,
-                                        columns_rparen: columns_rparen_id,
-                                        values_keyword: vkw,
-                                        values_lparen: vlp,
-                                        values_rparen: vrp,
-                                        span: Span {
-                                            start: insert_start,
-                                            end: values_span.end,
-                                        },
-                                    },
-                                ))
-                            } else {
-                                None
-                            };
-
-                            action = crate::ast::AstMergeActionKind::InsertValues {
-                                insert_span: Span {
-                                    start: insert_start,
-                                    end: values_span.end,
-                                },
-                                columns_span,
-                                columns,
-                                overriding_span,
-                                values_span,
-                                values,
-                                syntax_id,
-                            };
-                        }
-                    }
-                }
-                TokenKind::Keyword(crate::lexer::Keyword::Do)
-                    if p.is_word(p.peek_ahead(1), "NOTHING") =>
-                {
-                    let do_tok = p.advance().expect_invariant("MERGE: DO confirmed by peek");
-                    let nothing = p
-                        .advance()
-                        .expect_invariant("MERGE: NOTHING confirmed by peek");
-                    action = crate::ast::AstMergeActionKind::DoNothing {
-                        span: Span {
-                            start: do_tok.span.start,
-                            end: nothing.span.end,
-                        },
-                    };
-                }
-                _ => {
-                    return Err(ParseError::new(
-                        next.span,
-                        crate::error::ParseErrorKind::InvalidSyntax {
-                            message: "MERGE action must be UPDATE, DELETE, INSERT or DO NOTHING"
-                                .to_string(),
-                        },
-                    ));
-                }
-            }
-        } else {
-            return Err(ParseError::new(
-                p.current_span(),
-                crate::error::ParseErrorKind::InvalidSyntax {
-                    message: "THEN keyword requires an action (UPDATE, DELETE, or INSERT)"
-                        .to_string(),
-                },
-            ));
-        }
+        let action = read_or_keep_merge_action(p)?;
 
         let clause_end = match p.tokens.get(p.idx.saturating_sub(1)) {
             Some(last) => last.span.end,
@@ -3926,7 +3750,6 @@ pub fn build_insert(
         values_node_id,
         values_span,
         values_keyword_span: None,
-        semicolon_token: None,
         values_rows_spans,
         values_rows,
         query_span,
@@ -4000,7 +3823,6 @@ pub fn build_delete(
         returning: None,
         with_clause: None,
         option_clauses: Vec::new(),
-        semicolon_token: None,
     }
 }
 
@@ -4041,7 +3863,6 @@ pub fn build_update(
         returning: None,
         with_clause: None,
         option_clauses: Vec::new(),
-        semicolon_token: None,
     }
 }
 
@@ -4113,7 +3934,6 @@ pub fn build_merge(
         option_clauses: Vec::new(),
         descendants_span: None,
         remove_duplicates_span: None,
-        semicolon_token: None,
     }
 }
 
@@ -4836,7 +4656,6 @@ pub fn build_select(
     fetch_clause_span: Option<crate::lexer::Span>,
     offset_keyword_span: Option<crate::lexer::Span>,
     for_update: Option<Box<Vec<crate::ast::AstForUpdate>>>,
-    semicolon_token: Option<crate::cst::TokenId>,
     window_clause: Option<Box<crate::ast::AstWindowClause>>,
 ) -> AstSelect {
     AstSelect {
@@ -4876,7 +4695,6 @@ pub fn build_select(
         window_clause,
         with_clause: None,
         into_target,
-        semicolon_token,
         paren_syntax_id: None,
         paren_span: None,
         // Threaded post-build by the MySQL TABLE-statement parser; the
@@ -4950,90 +4768,9 @@ impl Parser<'_> {
         try_parse_set_or_select_stmt(self)
     }
 
-    /// Parse a standalone VALUES query: VALUES (...), (...) [ORDER BY ...] [LIMIT ...] [OFFSET ...]
-    /// Then check for set operations (UNION/INTERSECT/EXCEPT).
-    pub(crate) fn try_parse_values_query_stmt(&mut self) -> crate::error::ParseResult<AstStmt> {
-        try_parse_values_query_stmt(self)
-    }
-
     pub(crate) fn try_parse_copy_into_stmt_with_parser(
         &mut self,
     ) -> crate::error::ParseResult<AstStmt> {
         try_parse_copy_into_stmt_with_parser(self)
     }
-}
-
-/// Parse a standalone VALUES query, potentially followed by set operations (UNION/INTERSECT/EXCEPT).
-///
-/// Grammar: VALUES (expr, ...) [, (expr, ...)] [ORDER BY ...] [LIMIT ...] [OFFSET ...]
-///          [UNION [ALL] (SELECT ... | VALUES ...)]
-fn try_parse_values_query_stmt(p: &mut Parser<'_>) -> crate::error::ParseResult<AstStmt> {
-    use crate::error::ParseError;
-
-    // Parse VALUES rows using existing parse_values()
-    let values = p.parse_values().ok_or_else(|| {
-        ParseError::new(
-            p.current_span(),
-            crate::error::ParseErrorKind::InvalidStatement {
-                message: "Expected VALUES clause with at least one row".to_string(),
-            },
-        )
-    })?;
-
-    // Parse optional ORDER BY
-    let order_by = if let Some(tok) = p.peek() {
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::Order)) {
-            p.parse_select_order_by()?
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    // Parse optional LIMIT / OFFSET / FETCH
-    let limit_offset = p.parse_select_limit_offset()?;
-
-    // Calculate span
-    let mut span_end = values.span.end;
-    if let Some(ref ob) = order_by {
-        span_end = ob.span.end;
-    }
-    if let Some(ref off) = limit_offset.offset_expr {
-        span_end = off.span().end;
-    }
-    if let Some(ref off_kw) = limit_offset.offset_keyword_span {
-        span_end = span_end.max(off_kw.end);
-    }
-    if let Some(ref lim) = limit_offset.limit_expr {
-        span_end = span_end.max(lim.span().end);
-    }
-    if let Some(ref fetch) = limit_offset.fetch_clause_span {
-        span_end = span_end.max(fetch.end);
-    }
-
-    let vq = crate::ast::AstValuesQuery {
-        node_id: p.id_gen.next(),
-        span: Span {
-            start: values.span.start,
-            end: span_end,
-        },
-        values,
-        order_by: order_by.map(Box::new),
-        limit: limit_offset.limit_expr.map(Box::new),
-        offset: limit_offset.offset_expr.map(Box::new),
-        limit_keyword_span: limit_offset.limit_keyword_span,
-        fetch_clause_span: limit_offset.fetch_clause_span,
-        fetch_with_ties_span: limit_offset.fetch_with_ties_span,
-        offset_keyword_span: limit_offset.offset_keyword_span,
-        limit_all_span: limit_offset.limit_all_span,
-        paren_syntax_id: None,
-        paren_span: None,
-        outer_tail: None,
-    };
-
-    let left_stmt = AstStmt::ValuesQuery(Box::new(vq));
-
-    // Set operations after the VALUES query, and the tail of the whole chain.
-    crate::parser::set_operations::try_parse_set_operations_after(p, left_stmt)
 }

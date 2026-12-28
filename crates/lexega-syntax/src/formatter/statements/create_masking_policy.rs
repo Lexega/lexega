@@ -8,7 +8,6 @@
 //! Body expressions are formatted via the AST expression formatter.
 
 use crate::ast::AstCreateMaskingPolicy;
-use crate::ast::AstOrWord;
 use crate::formatter::printer::Printer;
 use crate::formatter::FormatterError;
 
@@ -21,23 +20,7 @@ pub fn format_create_masking_policy(
             // CREATE keyword
             printer.push_keyword_token_id(syntax.create_keyword);
 
-            // OR REPLACE (individual keyword tokens)
-            if let Some(or_kw) = syntax.or_keyword {
-                printer.space();
-                printer.push_keyword_token_id(or_kw);
-                if let Some(replace_kw) = syntax.replace_keyword {
-                    printer.space();
-                    printer.push_keyword_token_id(replace_kw);
-                }
-            }
-            // OR ALTER, as written
-            if let Some(or_alter) = stmt
-                .or_clause
-                .filter(|clause| clause.word == AstOrWord::Alter)
-            {
-                printer.space();
-                printer.push_keywords_span(or_alter.span);
-            }
+            printer.push_or_clause(stmt.or_clause);
 
             // MASKING keyword
             printer.space();

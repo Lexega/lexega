@@ -6,7 +6,6 @@
 //! Uses CST token IDs for header keyword emission when available.
 //! Body expressions are formatted via the AST expression formatter.
 
-use crate::ast::AstOrWord;
 use crate::ast::{
     AstAlterRowAccessPolicy, AstAlterRowAccessPolicyActionKind, AstCreateRowAccessPolicy,
     AstDropAllRowAccessPolicies, AstDropRowAccessPolicy,
@@ -30,23 +29,7 @@ pub fn format_create_row_access_policy(
         // CREATE keyword
         printer.push_keyword_token_id(s.create_keyword);
 
-        // OR REPLACE (individual keyword tokens)
-        if let Some(or_kw) = s.or_keyword {
-            printer.space();
-            printer.push_keyword_token_id(or_kw);
-            if let Some(replace_kw) = s.replace_keyword {
-                printer.space();
-                printer.push_keyword_token_id(replace_kw);
-            }
-        }
-        // OR ALTER, as written
-        if let Some(or_alter) = stmt
-            .or_clause
-            .filter(|clause| clause.word == AstOrWord::Alter)
-        {
-            printer.space();
-            printer.push_keywords_span(or_alter.span);
-        }
+        printer.push_or_clause(stmt.or_clause);
 
         // ROW ACCESS POLICY keywords
         printer.space();
@@ -146,13 +129,7 @@ pub fn format_create_row_access_policy(
 
     // Fallback: span-based emission
     printer.push_keyword_span(stmt.create_span);
-    if let Some(or_clause) = stmt.or_clause {
-        printer.space();
-        match or_clause.word {
-            AstOrWord::Replace => printer.push_span(or_clause.span),
-            AstOrWord::Alter | AstOrWord::Refresh => printer.push_keywords_span(or_clause.span),
-        }
-    }
+    printer.push_or_clause(stmt.or_clause);
     printer.space();
     printer.push_span(stmt.row_span);
     printer.space();

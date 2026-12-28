@@ -17,7 +17,7 @@ use lexega_syntax::{
 fn parse_select(sql: &str) -> AstSelect {
     let stmt = parse_stmt_from_str(sql).expect("Failed to parse");
     match stmt {
-        AstStmt::Select(select) => select.as_ref().clone(),
+        AstStmt::Query(AstQuery::Select(select)) => select.as_ref().clone(),
         _ => panic!(
             "Expected SELECT statement, got {:?}",
             std::mem::discriminant(&stmt)
@@ -148,7 +148,7 @@ fn paren_group_with_outer_join_after_paren() {
 fn from_tables(sql: &str, dialect: &str) -> Option<Vec<(Vec<String>, bool)>> {
     let dialect = lexega_syntax::dialect::dialect_from_name(dialect).expect("a dialect");
     let script = lexega_syntax::parse_sql_with_dialect(sql, dialect.as_ref()).ok()?;
-    let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+    let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
         return None;
     };
     select
@@ -241,7 +241,7 @@ type FromItem = (Vec<String>, Option<String>, Vec<String>, bool, usize);
 fn first_from_item(sql: &str, dialect: &str) -> Option<FromItem> {
     let dialect = lexega_syntax::dialect::dialect_from_name(dialect).expect("a dialect");
     let script = lexega_syntax::parse_sql_with_dialect(sql, dialect.as_ref()).ok()?;
-    let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+    let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
         return None;
     };
     // A group that is one table is that table: an alias, column list or
@@ -347,7 +347,7 @@ fn select_read_whole(sql: &str, dialect: &str) -> AstSelect {
         dialect.name(),
         script.cut_statements
     );
-    let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+    let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
         panic!("[{}] {sql}: {:?}", dialect.name(), script.stmts);
     };
     select.as_ref().clone()

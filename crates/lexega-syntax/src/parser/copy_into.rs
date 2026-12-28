@@ -415,7 +415,7 @@ fn load_source_in_place(
 /// The span of the storage location a load's query reads where that query
 /// is a `SELECT` whose one source is a location written as a string.
 fn location_read_by(query: &crate::ast::AstStmt) -> Option<crate::lexer::Span> {
-    let crate::ast::AstStmt::Select(select) = query else {
+    let crate::ast::AstStmt::Query(crate::ast::AstQuery::Select(select)) = query else {
         return None;
     };
     let [item] = select.from.as_slice() else {
@@ -486,9 +486,8 @@ fn select_star_from(
         None,
         None,
         None,
-        None,
     );
-    crate::ast::AstStmt::Select(Box::new(query))
+    crate::ast::AstStmt::Query(crate::ast::AstQuery::Select(Box::new(query)))
 }
 
 /// The file format named by `FILE_FORMAT = (FORMAT_NAME = name)` written at
@@ -767,11 +766,12 @@ fn parse_unload_source(
             None,
             None,
             None,
-            None,
         );
         Ok(crate::ast::AstUnloadSource::Table {
             name_span,
-            query: Box::new(crate::ast::AstStmt::Select(Box::new(query))),
+            query: Box::new(crate::ast::AstStmt::Query(crate::ast::AstQuery::Select(
+                Box::new(query),
+            ))),
         })
     }
 }

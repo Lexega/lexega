@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 use lexega_core::{
-    ast::{AstExpr, AstSelectItem, AstStmt, ProjectionItemKind},
+    ast::{AstExpr, AstQuery, AstSelectItem, AstStmt, ProjectionItemKind},
     parse_sql,
 };
 
@@ -21,7 +21,7 @@ fn test_row_number_basic() {
     assert_eq!(script.stmts.len(), 1);
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => {
+        AstStmt::Query(AstQuery::Select(sel)) => {
             match &sel.projection.kind {
                 lexega_core::ast::AstProjectionKind::Columns(cols) => {
                     assert_eq!(cols.len(), 1);
@@ -48,7 +48,7 @@ fn test_partition_by_single_column() {
     assert_eq!(script.stmts.len(), 1);
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => {
+        AstStmt::Query(AstQuery::Select(sel)) => {
             match &sel.projection.kind {
                 lexega_core::ast::AstProjectionKind::Columns(cols) => {
                     assert_eq!(cols.len(), 1);
@@ -82,7 +82,7 @@ fn test_partition_by_multiple_columns() {
     assert_eq!(script.stmts.len(), 1);
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 assert_eq!(cols.len(), 1);
                 match &as_select_item(&cols[0]).expr {
@@ -106,7 +106,7 @@ fn test_sum_over_window() {
     assert_eq!(script.stmts.len(), 1);
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 assert_eq!(cols.len(), 1);
                 match &as_select_item(&cols[0]).expr {
@@ -154,7 +154,7 @@ fn test_lag_function() {
     assert_eq!(script.stmts.len(), 1);
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => {
+        AstStmt::Query(AstQuery::Select(sel)) => {
             match &sel.projection.kind {
                 lexega_core::ast::AstProjectionKind::Columns(cols) => {
                     assert_eq!(cols.len(), 1);
@@ -204,7 +204,7 @@ fn test_window_frame_rows() {
     assert_eq!(script.stmts.len(), 1);
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 assert_eq!(cols.len(), 1);
                 match &as_select_item(&cols[0]).expr {
@@ -234,7 +234,7 @@ FROM employees
     assert_eq!(script.stmts.len(), 1);
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => {
+        AstStmt::Query(AstQuery::Select(sel)) => {
             match &sel.projection.kind {
                 lexega_core::ast::AstProjectionKind::Columns(cols) => {
                     assert_eq!(cols.len(), 3);
@@ -262,7 +262,7 @@ fn test_window_with_empty_over() {
     assert_eq!(script.stmts.len(), 1);
 
     match &script.stmts[0] {
-        AstStmt::Select(sel) => match &sel.projection.kind {
+        AstStmt::Query(AstQuery::Select(sel)) => match &sel.projection.kind {
             lexega_core::ast::AstProjectionKind::Columns(cols) => {
                 assert_eq!(cols.len(), 1);
                 match &as_select_item(&cols[0]).expr {

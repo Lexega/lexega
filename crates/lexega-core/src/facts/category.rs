@@ -10,6 +10,7 @@
 //! grouping metadata: categories are the stable vocabulary anything that
 //! groups rules refers to.
 
+use super::script_context::ControlFlowKind;
 use super::statement::StatementKind;
 use serde::{Deserialize, Serialize};
 
@@ -133,6 +134,17 @@ impl std::fmt::Display for RuleCategory {
 /// kind cannot silently fall into a default category — the compiler forces the
 /// decision here.
 pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
+    recognized(kind).0
+}
+
+/// The control flow a statement of `kind` is, `None` for any other statement.
+pub fn control_flow_of_kind(kind: StatementKind) -> Option<ControlFlowKind> {
+    recognized(kind).1
+}
+
+/// What a statement of `kind` reasons about, and the control flow it is.
+fn recognized(kind: StatementKind) -> (RuleCategory, Option<ControlFlowKind>) {
+    use ControlFlowKind as F;
     use RuleCategory as C;
     use StatementKind as K;
     match kind {
@@ -147,7 +159,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::MultiInsert
         | K::MssqlReceive
         | K::BqAssert
-        | K::Assert => C::Query,
+        | K::Assert => (C::Query, None),
 
         // Data leaving the warehouse.
         K::BqExportData
@@ -161,7 +173,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::AlterDatashare
         | K::StageGet
         | K::MssqlBackup
-        | K::DbxInsertDirectory => C::DataEgress,
+        | K::DbxInsertDirectory => (C::DataEgress, None),
 
         // Bulk data entering / relocating.
         K::BulkInsert
@@ -184,7 +196,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::StagePut
         | K::MssqlRestore
         | K::DbxClone
-        | K::DbxSync => C::DataMovement,
+        | K::DbxSync => (C::DataMovement, None),
 
         // Who can do / connect as what.
         K::Grant
@@ -230,7 +242,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::AlterGroup
         | K::CreateNetworkRule
         | K::AlterNetworkRule
-        | K::DropNetworkRule => C::AccessControl,
+        | K::DropNetworkRule => (C::AccessControl, None),
 
         // Confidentiality of values and rows.
         K::CreateMaskingPolicy
@@ -252,7 +264,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::PgAlterPolicy
         | K::PgDropPolicy
         | K::DropAllRowAccessPolicies
-        | K::MssqlSecurityPolicy => C::DataProtection,
+        | K::MssqlSecurityPolicy => (C::DataProtection, None),
 
         // Secrets, credentials, keys, signing material.
         K::CreateStorageCredential
@@ -264,10 +276,12 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::MssqlKeyManagement
         | K::MssqlKeyBackup
         | K::MssqlServiceMasterKey
-        | K::MssqlAddSignature => C::CredentialsKeys,
+        | K::MssqlAddSignature => (C::CredentialsKeys, None),
 
         // Dynamic SQL.
-        K::ExecuteImmediate | K::ExecuteImmediateFrom | K::Exec | K::MssqlExec => C::DynamicSql,
+        K::ExecuteImmediate | K::ExecuteImmediateFrom | K::Exec | K::MssqlExec => {
+            (C::DynamicSql, None)
+        }
 
         // External-system connections, foreign data, replication.
         K::CreateSecurityIntegration
@@ -307,7 +321,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::PgDropSubscription
         | K::PgCreatePublication
         | K::PgAlterPublication
-        | K::PgDropPublication => C::Integration,
+        | K::PgDropPublication => (C::Integration, None),
 
         // Account / database / schema / warehouse / resource governance.
         K::AlterAccount
@@ -347,7 +361,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::AlterServerConfiguration
         | K::PgCreateTablespace
         | K::PgAlterTablespace
-        | K::PgDropTablespace => C::LifecycleGovernance,
+        | K::PgDropTablespace => (C::LifecycleGovernance, None),
 
         // Scheduled / automated objects.
         K::CreateTask
@@ -368,7 +382,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::CreateAlert
         | K::AlterAlert
         | K::DropAlert
-        | K::CreateFlow => C::Orchestration,
+        | K::CreateFlow => (C::Orchestration, None),
 
         // Maintenance / optimization.
         K::Refresh
@@ -392,14 +406,14 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::DbxClearCache
         | K::DbxConvertToDelta
         | K::DbxReorg
-        | K::DbxGenerate => C::Maintenance,
-        K::DbxCreateRecipient | K::DbxAlterRecipient | K::DbxAlterProvider => C::DataEgress,
-        K::DbxAddJar | K::DbxAddFile | K::DbxAddArchive => C::Operations,
-        K::DbxListJar | K::DbxListFile | K::DbxListArchive => C::Operations,
-        K::DbxCreatePolicy | K::DbxDropPolicy => C::DataProtection,
-        K::DbxFsckRepair => C::Maintenance,
-        K::DbxRepairPrivileges => C::AccessControl,
-        K::DbxLoadData => C::DataMovement,
+        | K::DbxGenerate => (C::Maintenance, None),
+        K::DbxCreateRecipient | K::DbxAlterRecipient | K::DbxAlterProvider => (C::DataEgress, None),
+        K::DbxAddJar | K::DbxAddFile | K::DbxAddArchive => (C::Operations, None),
+        K::DbxListJar | K::DbxListFile | K::DbxListArchive => (C::Operations, None),
+        K::DbxCreatePolicy | K::DbxDropPolicy => (C::DataProtection, None),
+        K::DbxFsckRepair => (C::Maintenance, None),
+        K::DbxRepairPrivileges => (C::AccessControl, None),
+        K::DbxLoadData => (C::DataMovement, None),
 
         // Session / transaction / scripting control-flow mechanics.
         K::Use
@@ -411,13 +425,6 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::Commit
         | K::Rollback
         | K::Savepoint
-        | K::If
-        | K::Case
-        | K::While
-        | K::For
-        | K::Loop
-        | K::Repeat
-        | K::TryCatch
         | K::Block
         | K::PipeChain
         | K::MssqlWaitfor
@@ -469,7 +476,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::Label
         | K::DropVariable
         | K::UnlockTables
-        | K::StageList => C::Operations,
+        | K::StageList => (C::Operations, None),
 
         // Classification, comments, audit, data-quality metadata.
         K::CreateTag
@@ -486,7 +493,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::MssqlAlterEventSession
         | K::MssqlCreateEventNotification
         | K::DbxSetTag
-        | K::DbxUnsetTag => C::GovernanceMetadata,
+        | K::DbxUnsetTag => (C::GovernanceMetadata, None),
 
         // Table / view / index / sequence / type design.
         K::CreateTable
@@ -533,7 +540,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::BqCreateVectorIndex
         | K::BqAlterVectorIndex
         | K::BqDropVectorIndex
-        | K::MssqlCreateRule => C::SchemaDesign,
+        | K::MssqlCreateRule => (C::SchemaDesign, None),
 
         // Stored logic.
         K::CreateProcedure
@@ -566,7 +573,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::BqCreateModel
         | K::BqAlterModel
         | K::BqDropModel
-        | K::Call => C::Code,
+        | K::Call => (C::Code, None),
 
         // Provider apps, marketplace, container surfaces, extensions.
         K::CreateComputePool
@@ -619,10 +626,18 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::PgCreateExtension
         | K::PgAlterExtension
         | K::PgDropExtension
-        | K::MssqlAssembly => C::Extensibility,
+        | K::MssqlAssembly => (C::Extensibility, None),
 
         // Recognition incomplete.
-        K::Opaque => C::Unclassified,
+        K::Opaque => (C::Unclassified, None),
+
+        K::If => (C::Operations, Some(F::If)),
+        K::Case => (C::Operations, Some(F::Case)),
+        K::While => (C::Operations, Some(F::While)),
+        K::For => (C::Operations, Some(F::For)),
+        K::Loop => (C::Operations, Some(F::Loop)),
+        K::Repeat => (C::Operations, Some(F::Repeat)),
+        K::TryCatch => (C::Operations, Some(F::TryCatch)),
     }
 }
 

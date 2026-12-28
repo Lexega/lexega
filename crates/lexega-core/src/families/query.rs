@@ -354,10 +354,10 @@ fn row_statement_kind(stmt: &ast::AstStmt) -> Option<facts::StatementKind> {
         ast::AstStmt::SetVariable { .. } => Some(facts::StatementKind::Set),
         ast::AstStmt::MssqlReceive(_) => Some(facts::StatementKind::MssqlReceive),
         ast::AstStmt::Return { expr: None, .. }
-        | ast::AstStmt::Select(_)
-        | ast::AstStmt::SetSelect(_)
-        | ast::AstStmt::ValuesQuery(_)
-        | ast::AstStmt::PipeQuery(_)
+        | ast::AstStmt::Query(ast::AstQuery::Select(_))
+        | ast::AstStmt::Query(ast::AstQuery::Set(_))
+        | ast::AstStmt::Query(ast::AstQuery::Values(_))
+        | ast::AstStmt::Query(ast::AstQuery::Pipe(_))
         | ast::AstStmt::OpaqueContent { .. }
         | ast::AstStmt::GoBatchSeparator { .. }
         | ast::AstStmt::SqlcmdCommand { .. }
@@ -746,17 +746,13 @@ pub(super) fn with_expressions<R>(
     ))
 }
 
-/// The facts of the query an unload reads, the table form's
-/// `SELECT * FROM <table>` among them, read as the query family reads a
-/// statement where the query starts; `None` where it does not lower.
-pub(super) fn unload_query_facts(
-    source: &ast::AstUnloadSource,
+/// The facts of `stmt`, the query a statement holds, read as the query
+/// family reads a statement where the query starts; `None` where it does not
+/// lower.
+pub(super) fn held_query_facts(
+    stmt: &ast::AstStmt,
     query: &QueryReading<'_>,
-) -> Option<facts::StatementFacts> {
-    let stmt = match source {
-        ast::AstUnloadSource::Subquery(stmt) => stmt,
-        ast::AstUnloadSource::Table { query, .. } => query,
-    };
+) -> Option<facts::query::QueryFacts> {
     let at = query.at(stmt.span().start);
     let (plan, catalog_ctx, bindings, _, policy_facts) = query.lower(stmt, &at, None).ok()?;
     let held_plans = policy_facts
@@ -772,7 +768,7 @@ pub(super) fn unload_query_facts(
         &catalog_ctx,
         false,
     );
-    Some(facts)
+    facts.query
 }
 
 /// The query facts of `stmt`, the statement at `position` of the

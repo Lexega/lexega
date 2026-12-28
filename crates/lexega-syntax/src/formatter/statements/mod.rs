@@ -101,6 +101,7 @@ pub use row_access_policy::{
     format_alter_row_access_policy, format_create_row_access_policy,
     format_drop_all_row_access_policies, format_drop_row_access_policy,
 };
+pub(crate) use scripting::format_nested_statement;
 pub use scripting::format_statement as format_scripting_statement;
 pub use select::{format_select, format_table_ref};
 pub use session_policy::{

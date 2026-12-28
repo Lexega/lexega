@@ -625,13 +625,7 @@ impl<'a> Parser<'a> {
         }
 
         // An action kept as written whose leading words say what it is.
-        let kind = if let AstAlterTableActionKind::Unknown {
-            text: crate::ast::UnreadText { span },
-        }
-        | AstAlterTableActionKind::GovernanceSpan {
-            text: crate::ast::UnreadText { span },
-        } = kind
-        {
+        let kind = if let Some(span) = kind.as_written() {
             // T-SQL's `[ADD] [CONSTRAINT name] DEFAULT <value> FOR <column>`.
             let from = self.words_end(first_idx, &["ADD"]).unwrap_or(first_idx);
             self.record_constraint_default_secrets(from, self.idx);
@@ -690,6 +684,7 @@ impl<'a> Parser<'a> {
                         | crate::ast::AstNamedTableAction::DropPartition
                         | crate::ast::AstNamedTableAction::DropPeriod
                         | crate::ast::AstNamedTableAction::DropSystemVersioning
+                        | crate::ast::AstNamedTableAction::AddPrivacyPolicy
                         | crate::ast::AstNamedTableAction::DropPrivacyPolicy
                         | crate::ast::AstNamedTableAction::IdentifierFields
                         | crate::ast::AstNamedTableAction::DropSnapshotName
@@ -741,6 +736,10 @@ impl<'a> Parser<'a> {
                         | crate::ast::AstNamedTableAction::AppendFrom => {
                             self.inherited_table_at(first_idx)
                         }
+                        crate::ast::AstNamedTableAction::AddPrivacyPolicy
+                        | crate::ast::AstNamedTableAction::DropPrivacyPolicy => {
+                            self.privacy_policy_at(first_idx)
+                        }
                         crate::ast::AstNamedTableAction::DropConstraint
                         | crate::ast::AstNamedTableAction::DropIndex
                         | crate::ast::AstNamedTableAction::DropForeignKey
@@ -748,7 +747,6 @@ impl<'a> Parser<'a> {
                         | crate::ast::AstNamedTableAction::DropPartition
                         | crate::ast::AstNamedTableAction::DropPeriod
                         | crate::ast::AstNamedTableAction::DropSystemVersioning
-                        | crate::ast::AstNamedTableAction::DropPrivacyPolicy
                         | crate::ast::AstNamedTableAction::IdentifierFields
                         | crate::ast::AstNamedTableAction::DropSnapshotName
                         | crate::ast::AstNamedTableAction::AddPrimaryKey
@@ -850,6 +848,11 @@ impl<'a> Parser<'a> {
                 return self.parse_add_data_metric_function(add_span);
             } else if let Some(action) = self.added_column_tag(add_tok.span) {
                 return Ok(action);
+            } else if let Some(past) = self.words_end(self.idx, &["STORAGE", "LIFECYCLE", "POLICY"])
+            {
+                if let Some(policy) = self.added_lifecycle_policy(add_span, past) {
+                    return Ok(policy);
+                }
             } else if self.bare_added_column_at(self.idx) {
                 return self.parse_added_columns(add_span, None);
             }
@@ -864,6 +867,32 @@ impl<'a> Parser<'a> {
                 },
             },
         })
+    }
+
+    /// Snowflake's "ADD STORAGE LIFECYCLE POLICY <policy_name> ON (
+    /// <col_name> [ , <col_name> ... ] )" from the current token on, its
+    /// words ending at `past`, consumed. `None`, consuming nothing, where it is
+    /// not written so.
+    fn added_lifecycle_policy(
+        &mut self,
+        add_span: Option<Span>,
+        past: usize,
+    ) -> Option<AstAlterTableActionKind> {
+        let (on, policy_name_span) = self.name_span_at(past, NamePosition::Object)?;
+        let open = self.words_end(on, &["ON"])?;
+        let close = self.parens_end(open)?;
+        let word = |at: usize| Some(self.tokens[at].span);
+        let policy = AstAlterTableActionKind::AddStorageLifecyclePolicy {
+            add_span,
+            storage_span: word(past - 3),
+            lifecycle_span: word(past - 2),
+            policy_span: word(past - 1),
+            policy_name_span,
+            on_span: word(on),
+            columns_span: self.tokens_span(open, close)?,
+        };
+        self.idx = close;
+        Some(policy)
     }
 
     /// `TAG <tag>('<value>') ON COLUMN <col>` at the current token, after the
@@ -911,17 +940,11 @@ impl<'a> Parser<'a> {
     /// column).
     fn bare_added_column_at(&self, i: usize) -> bool {
         let at = self.words_end(i, &["IF", "NOT", "EXISTS"]).unwrap_or(i);
-        // `ADD TRIGGER ON UPDATE`, `ADD SCHEDULE EVERY …`, `ADD FILES (…)`:
-        // a named action, no column.
-        let named = i.checked_sub(1).is_some_and(|add| {
-            matches!(
-                self.named_table_action_at(add),
-                Some(
-                    crate::ast::AstNamedTableAction::RefreshSchedule
-                        | crate::ast::AstNamedTableAction::AddFiles
-                )
-            )
-        });
+        // `ADD TRIGGER ON UPDATE`, `ADD PRIVACY POLICY p`: a named action, no
+        // column.
+        let named = i
+            .checked_sub(1)
+            .is_some_and(|add| self.named_table_action_at(add).is_some());
         !named
             && self.peek_at(at).is_some_and(|name| {
                 self.can_be_identifier_token(name)
@@ -1951,6 +1974,20 @@ impl<'a> Parser<'a> {
             .map(|(_, span)| span)
     }
 
+    /// The policy an `{ADD | DROP} PRIVACY POLICY` whose first token is at `i`
+    /// names.
+    fn privacy_policy_at(&self, i: usize) -> Option<Span> {
+        let past = self.any_words_end(
+            i,
+            &[
+                &["ADD", "PRIVACY", "POLICY"],
+                &["DROP", "PRIVACY", "POLICY"],
+            ],
+        )?;
+        self.name_span_at(past, NamePosition::Object)
+            .map(|(_, span)| span)
+    }
+
     /// Where the tokens from `from` to `to` place a column: the last
     /// `FIRST`, or `AFTER` and a name, outside parentheses.
     fn column_placement_in(&self, from: usize, to: usize) -> Option<AstColumnPlacement> {
@@ -2131,6 +2168,15 @@ impl<'a> Parser<'a> {
             N::DropPeriod => self.words_end(past, &["FOR", "SYSTEM_TIME"]),
             // "ALTER TABLE t DROP SYSTEM VERSIONING;".
             N::DropSystemVersioning => Some(past),
+            // "ADD PRIVACY POLICY <policy_name> [ ENTITY KEY ( <col_name>
+            // [ , ... ] ) ]".
+            N::AddPrivacyPolicy => {
+                let k = self.object_name_end(past)?;
+                match self.words_end(k, &["ENTITY", "KEY"]) {
+                    Some(columns) => self.parens_end(columns),
+                    None => Some(k),
+                }
+            }
             // "DROP PRIVACY POLICY <policy_name>".
             N::DropPrivacyPolicy => self.object_name_end(past),
             // "ALTER TABLE prod.db.sample DROP IDENTIFIER FIELDS id, data".
@@ -3391,6 +3437,7 @@ impl<'a> Parser<'a> {
             (&["DROP", "IF", "EXISTS", "PARTITION"], N::DropPartition),
             (&["DROP", "PERIOD"], N::DropPeriod),
             (&["DROP", "SYSTEM", "VERSIONING"], N::DropSystemVersioning),
+            (&["ADD", "PRIVACY", "POLICY"], N::AddPrivacyPolicy),
             (&["DROP", "PRIVACY", "POLICY"], N::DropPrivacyPolicy),
             (&["DROP", "IDENTIFIER", "FIELDS"], N::IdentifierFields),
             (&["SET", "IDENTIFIER", "FIELDS"], N::IdentifierFields),

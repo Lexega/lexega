@@ -5,9 +5,9 @@
 //! Verifies that the parser creates first-class AST nodes for dbt functions.
 
 use lexega_syntax::ast::{
-    AstExpr, AstNamePart, AstNamePiece, AstObjectRef, AstProjectionKind, AstSelectIntoTarget,
-    AstStmt, AstTableFunctionForm, AstTableNameKind, AstTableSource, AstTemplatedName, CteItem,
-    FromItemKind, ProjectionItemKind,
+    AstExpr, AstNamePart, AstNamePiece, AstObjectRef, AstProjectionKind, AstQuery,
+    AstSelectIntoTarget, AstStmt, AstTableFunctionForm, AstTableNameKind, AstTableSource,
+    AstTemplatedName, CteItem, FromItemKind, ProjectionItemKind,
 };
 use lexega_syntax::{parse_sql, parse_sql_with_dialect};
 
@@ -16,7 +16,7 @@ fn parse_expr(sql: &str) -> Option<AstExpr> {
     let result = parse_sql(sql).ok()?;
     let stmt = result.stmts.first()?;
 
-    if let AstStmt::Select(select) = stmt {
+    if let AstStmt::Query(AstQuery::Select(select)) = stmt {
         if let AstProjectionKind::Columns(items) = &select.projection.kind {
             if let Some(item) = items.first() {
                 if let ProjectionItemKind::SelectItem(select_item) = &item.kind {
@@ -186,7 +186,7 @@ fn pieces(sql: &str, name: &AstTemplatedName) -> Vec<String> {
 /// target, a created table.
 fn first_object(stmt: &AstStmt) -> &AstObjectRef {
     match stmt {
-        AstStmt::Select(select) => match &select.from[0].kind {
+        AstStmt::Query(AstQuery::Select(select)) => match &select.from[0].kind {
             FromItemKind::TableRef(table) => table.source.named().expect("a table"),
             other => panic!("not a table: {other:?}"),
         },
@@ -334,7 +334,7 @@ fn a_name_a_block_begins_ends_where_the_name_does() {
     ];
     for (sql, name, alias) in cases {
         let script = parse_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+        let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
             panic!("{sql}: {:?}", script.stmts);
         };
         let FromItemKind::TableRef(table) = &select.from[0].kind else {
@@ -367,7 +367,7 @@ fn a_stage_or_stream_name_a_template_writes_part_of_is_read() {
     // A stage's name, then its path.
     let sql = "SELECT $1 FROM @{{ target.schema }}.stg/f.csv s";
     let script = parse_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+    let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
         panic!("{sql}: {:?}", script.stmts);
     };
     let FromItemKind::TableRef(table) = &select.from[0].kind else {
@@ -383,7 +383,7 @@ fn a_stage_or_stream_name_a_template_writes_part_of_is_read() {
     let sql = "SELECT * FROM STREAM s1.{{ var('t') }}";
     let script = parse_sql_with_dialect(sql, &*lexega_syntax::dialect::databricks())
         .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+    let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
         panic!("{sql}: {:?}", script.stmts);
     };
     let FromItemKind::TableRef(table) = &select.from[0].kind else {
@@ -409,7 +409,7 @@ fn a_table_function_a_template_names_some_of_is_one_call() {
     ] {
         let script = parse_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         assert_eq!(script.stmts.len(), 1, "{sql}: {:?}", script.stmts);
-        let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+        let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
             panic!("{sql}: {:?}", script.stmts);
         };
         let FromItemKind::TableRef(table) = &select.from[0].kind else {
@@ -436,7 +436,7 @@ fn a_column_or_alias_a_template_writes_part_of_is_one_name() {
                '{{ s }}_lit', id {{ s }}_f, a.{{ c }} FROM t AS a";
     let script = parse_sql(sql).expect("parses");
     assert_eq!(script.stmts.len(), 1, "{:?}", script.stmts);
-    let AstStmt::Select(select) = &script.stmts[0] else {
+    let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
         panic!("not a SELECT");
     };
     let AstProjectionKind::Columns(items) = &select.projection.kind else {
@@ -493,7 +493,7 @@ fn a_column_or_alias_a_template_writes_part_of_is_one_name() {
     let sql = "SELECT a.id FROM t AS a_{{ s }} JOIN u {{ s }}_b ON a.id = 1";
     let script = parse_sql(sql).expect("parses");
     assert_eq!(script.stmts.len(), 1, "{:?}", script.stmts);
-    let AstStmt::Select(select) = &script.stmts[0] else {
+    let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
         panic!("not a SELECT");
     };
     let FromItemKind::TableRef(table) = &select.from[0].kind else {
@@ -516,7 +516,7 @@ fn a_derived_table_alias_a_cte_name_and_a_new_table_a_template_writes_part_of_ar
     let sql = "SELECT a.id FROM (SELECT 1 AS id) AS a_{{ s }} WHERE a_{{ s }}.id = 1";
     let script = parse_sql(sql).expect("parses");
     assert_eq!(script.stmts.len(), 1, "{:?}", script.stmts);
-    let AstStmt::Select(select) = &script.stmts[0] else {
+    let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
         panic!("not a SELECT");
     };
     let FromItemKind::TableRef(table) = &select.from[0].kind else {
@@ -543,7 +543,7 @@ fn a_derived_table_alias_a_cte_name_and_a_new_table_a_template_writes_part_of_ar
     let sql = "WITH c_{{ s }} AS (SELECT 1 AS id) SELECT id FROM c_{{ s }}";
     let script = parse_sql(sql).expect("parses");
     assert_eq!(script.stmts.len(), 1, "{:?}", script.stmts);
-    let AstStmt::Select(select) = &script.stmts[0] else {
+    let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
         panic!("not a SELECT");
     };
     let with = select.with_clause.as_ref().expect("WITH");
@@ -562,7 +562,7 @@ fn a_derived_table_alias_a_cte_name_and_a_new_table_a_template_writes_part_of_ar
     let sql = "SELECT id INTO #t_{{ s }} FROM zz.dbo.t";
     let script = parse_sql_with_dialect(sql, &*lexega_syntax::dialect::mssql()).expect("parses");
     assert_eq!(script.stmts.len(), 1, "{:?}", script.stmts);
-    let AstStmt::Select(select) = &script.stmts[0] else {
+    let AstStmt::Query(AstQuery::Select(select)) = &script.stmts[0] else {
         panic!("not a SELECT");
     };
     let Some(AstSelectIntoTarget::NewTable(into)) = select.into_target.as_deref() else {

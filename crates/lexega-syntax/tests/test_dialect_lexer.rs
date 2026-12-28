@@ -17,8 +17,8 @@ use lexega_syntax::dialect::{
 use lexega_syntax::lexer::tokenize_with_dialect;
 use lexega_syntax::{
     format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe_with_dialect, AstExpr,
-    AstSelect, AstStmt, Dialect, DialectRef, FormatterConfig, IdentifierKind, LiteralKind,
-    Operator, TokenKind, WordOperator,
+    AstQuery, AstSelect, AstStmt, Dialect, DialectRef, FormatterConfig, IdentifierKind,
+    LiteralKind, Operator, TokenKind, WordOperator,
 };
 
 // ============================================================================
@@ -903,7 +903,7 @@ fn select_of(sql: &str, dialect: &dyn Dialect) -> AstSelect {
     let script = parse_sql_with_dialect(sql, dialect)
         .unwrap_or_else(|e| panic!("{sql:?} should parse under {}: {e:?}", dialect.name()));
     match script.stmts.into_iter().next() {
-        Some(AstStmt::Select(select)) => *select,
+        Some(AstStmt::Query(AstQuery::Select(select))) => *select,
         other => panic!("expected a SELECT for {sql:?}, got {other:?}"),
     }
 }
@@ -1154,7 +1154,7 @@ fn word_operator(operator: WordOperator) -> TokenKind {
 fn whole_where(sql: &str, dialect: &dyn Dialect) -> AstExpr {
     let script = parse_sql_with_dialect(sql, dialect)
         .unwrap_or_else(|e| panic!("{sql:?} should parse under {}: {e:?}", dialect.name()));
-    let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+    let [AstStmt::Query(AstQuery::Select(select))] = script.stmts.as_slice() else {
         panic!(
             "{}: expected one SELECT for {sql:?}, got {:?}",
             dialect.name(),
@@ -1874,7 +1874,10 @@ fn statement_kinds(sql: &str, dialect: &DialectRef) -> Vec<String> {
         .stmts
         .iter()
         .map(|stmt| {
-            format!("{stmt:?}")
+            let tree = format!("{stmt:?}");
+            // A query is named by its own kind.
+            tree.strip_prefix("Query(")
+                .unwrap_or(&tree)
                 .chars()
                 .take_while(char::is_ascii_alphanumeric)
                 .collect()

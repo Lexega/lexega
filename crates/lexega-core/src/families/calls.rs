@@ -20,15 +20,27 @@ pub(super) fn statement_calls_at<'r>(
 ) -> Option<std::borrow::Cow<'r, StatementCalls>> {
     let span = stmt.span();
     match ddl.routine_calls.get(&(span.start, span.end)) {
-        Some(calls) => Some(std::borrow::Cow::Borrowed(calls)),
-        None => statement_calls(
-            stmt,
-            ddl.sql,
-            ddl.fold.synonyms(),
-            dynamic_sql,
-            ddl.fold.parameters_at(span),
-        )
-        .map(std::borrow::Cow::Owned),
+        Some(calls) => calls.own.as_ref().map(std::borrow::Cow::Borrowed),
+        None => CallReader::at(span, ddl.sql, ddl.fold, dynamic_sql)
+            .own_calls(stmt)
+            .map(std::borrow::Cow::Owned),
+    }
+}
+
+/// What the functions `stmt`'s expressions call run of their arguments as SQL,
+/// one call for each place a function runs one ([`statement_calls_at`]).
+pub(super) fn function_calls_at<'r>(
+    stmt: &ast::AstStmt,
+    ddl: &'r DdlReading<'_>,
+    dynamic_sql: &dyn facts::reasoning::DynamicSqlClassifier,
+) -> std::borrow::Cow<'r, [ir::dynamic_sql::DynamicSqlCallIr]> {
+    let span = stmt.span();
+    match ddl.routine_calls.get(&(span.start, span.end)) {
+        Some(calls) => std::borrow::Cow::Borrowed(&calls.functions),
+        None => {
+            let reader = CallReader::at(span, ddl.sql, ddl.fold, dynamic_sql);
+            std::borrow::Cow::Owned(reader.function_calls(stmt))
+        }
     }
 }
 
@@ -63,7 +75,16 @@ pub(super) fn each_procedure(
     }
 }
 
-/// The dynamic-SQL calls a statement makes ([`statement_calls`]).
+/// The calls a statement of a routine's body makes, its variables read as the
+/// body assigns them.
+pub(super) struct BodyCalls {
+    /// Those it is ([`CallReader::own_calls`]).
+    own: Option<StatementCalls>,
+    /// Those its expressions make ([`CallReader::function_calls`]).
+    functions: Vec<ir::dynamic_sql::DynamicSqlCallIr>,
+}
+
+/// The dynamic-SQL calls a statement makes ([`CallReader::own_calls`]).
 #[derive(Debug, Clone)]
 pub(super) enum StatementCalls {
     /// It runs SQL text: a call for each text, never none.
@@ -83,85 +104,116 @@ pub(super) struct CallByValue {
     calls: StatementCalls,
 }
 
-/// The dynamic-SQL calls `stmt` makes, its arguments read by `classifier`
-/// as the statement holding them reads its variables; `parameters` are those
-/// of the routine whose body holds `stmt`, `synonyms` those in force.
-/// `None` for a statement that neither runs SQL text nor calls a routine.
-fn statement_calls(
-    stmt: &ast::AstStmt,
-    sql: &str,
-    synonyms: &ir::dynamic_sql::ScriptSynonyms,
-    classifier: &dyn facts::reasoning::DynamicSqlClassifier,
-    parameters: &[IdentKey],
-) -> Option<StatementCalls> {
-    let not_known = |_| facts::reasoning::ProceduresNamed::not_known();
-    let runs = ir::dynamic_sql::sql_runs(stmt, sql, synonyms, not_known);
-    if !runs.is_empty() {
-        let calls = run_calls(&runs, classifier, sql, parameters);
-        return (!calls.is_empty()).then_some(StatementCalls::Runs(calls));
-    }
-    let site = procedure_call_site(stmt, sql, synonyms, parameters)?;
-    if let ast::AstStmt::MssqlExec(exec) = stmt {
-        if let ast::AstExecTarget::Variable { span } = exec.target {
-            let named = classifier.procedures_named(span, sql);
-            return Some(StatementCalls::ByValue(calls_by_value(
-                exec, site, named, classifier, sql, synonyms,
-            )));
+/// Reads the calls of one statement.
+struct CallReader<'a> {
+    sql: &'a str,
+    /// The synonyms in force.
+    synonyms: &'a ir::dynamic_sql::ScriptSynonyms,
+    /// Reads the arguments, as the statement reads its variables.
+    classifier: &'a dyn facts::reasoning::DynamicSqlClassifier,
+    /// Those of the routine whose body holds the statement.
+    parameters: &'a [IdentKey],
+}
+
+impl<'a> CallReader<'a> {
+    /// For the statement written at `span` of `sql`.
+    fn at(
+        span: crate::Span,
+        sql: &'a str,
+        fold: &'a dyn ScriptFold,
+        classifier: &'a dyn facts::reasoning::DynamicSqlClassifier,
+    ) -> Self {
+        Self {
+            sql,
+            synonyms: fold.synonyms(),
+            classifier,
+            parameters: fold.parameters_at(span),
         }
     }
-    Some(StatementCalls::Reaches(classifier.call_site_calls(&site)))
-}
 
-/// The call each of `runs` is ([`ir::dynamic_sql::sql_run_call`]).
-fn run_calls(
-    runs: &[ir::dynamic_sql::SqlRun<'_>],
-    classifier: &dyn facts::reasoning::DynamicSqlClassifier,
-    sql: &str,
-    parameters: &[IdentKey],
-) -> Vec<ir::dynamic_sql::DynamicSqlCallIr> {
-    runs.iter()
-        .filter_map(|run| ir::dynamic_sql::sql_run_call(run, classifier, sql, parameters))
-        .collect()
-}
+    /// The dynamic-SQL calls `stmt` is; `None` for a statement that neither
+    /// runs SQL text nor is an `EXEC` or a `CALL`.
+    fn own_calls(&self, stmt: &ast::AstStmt) -> Option<StatementCalls> {
+        let not_known = |_| facts::reasoning::ProceduresNamed::not_known();
+        let runs = ir::dynamic_sql::sql_runs(stmt, self.sql, self.synonyms, not_known);
+        if !runs.is_empty() {
+            let calls = self.runs(&runs);
+            return (!calls.is_empty()).then_some(StatementCalls::Runs(calls));
+        }
+        let made = ir::dynamic_sql::own_call(stmt, self.sql, self.synonyms)?;
+        if let Some(exec) = made.by_variable {
+            let named = self.classifier.procedures_named(made.call.name, self.sql);
+            return Some(StatementCalls::ByValue(self.by_value(exec, &made, named)));
+        }
+        let site = made.site(stmt.span(), None, self.parameters);
+        Some(StatementCalls::Reaches(
+            self.classifier.call_site_calls(&site),
+        ))
+    }
 
-/// What `exec`, an `EXEC` of a procedure a variable names, called at `site`,
-/// calls: each procedure of `named` as an `EXEC` of its name calls it, through
-/// a synonym of `synonyms` in force there, and one not known where the variable
-/// may name another.
-fn calls_by_value(
-    exec: &ast::AstMssqlExec,
-    site: facts::reasoning::CallSite<'_>,
-    named: facts::reasoning::ProceduresNamed,
-    classifier: &dyn facts::reasoning::DynamicSqlClassifier,
-    sql: &str,
-    synonyms: &ir::dynamic_sql::ScriptSynonyms,
-) -> Vec<CallByValue> {
-    let facts::reasoning::ProceduresNamed { names, others } = named;
-    let others = others || names.is_empty();
-    let known = names.into_iter().map(|name| {
-        let runs = ir::dynamic_sql::sql_runs_named(exec, name.clone(), sql, synonyms);
-        let runs = run_calls(&runs, classifier, sql, site.parameters);
-        let calls = match runs.is_empty() {
-            false => StatementCalls::Runs(runs),
-            true => {
-                let callee = synonyms.called(name.clone(), exec.span.start);
-                let site = facts::reasoning::CallSite {
-                    callee: Some(callee.as_slice()),
-                    ..site
-                };
-                StatementCalls::Reaches(classifier.call_site_calls(&site))
-            }
+    /// The calls of functions the run defines that `stmt`'s expressions make.
+    fn functions<'s>(&self, stmt: &'s ast::AstStmt) -> Vec<ir::dynamic_sql::StatementCall<'s>> {
+        let dialect = ir::normalize::dialect_in_force();
+        let calls =
+            ir::dynamic_sql::function_calls(stmt, self.sql, self.synonyms, dialect.as_ref());
+        let known = |made: &ir::dynamic_sql::StatementCall<'_>| {
+            self.classifier.routine_known(made.call.name)
         };
-        CallByValue {
-            procedure: Some(name),
-            calls,
-        }
-    });
-    let not_known = others.then(|| CallByValue {
-        procedure: None,
-        calls: StatementCalls::Reaches(Vec::new()),
-    });
-    known.chain(not_known).collect()
+        calls.into_iter().filter(known).collect()
+    }
+
+    /// What each of [`Self::functions`] runs of its arguments.
+    fn function_calls(&self, stmt: &ast::AstStmt) -> Vec<ir::dynamic_sql::DynamicSqlCallIr> {
+        let functions = self.functions(stmt);
+        let sites = functions
+            .iter()
+            .map(|made| made.site(stmt.span(), None, self.parameters));
+        sites
+            .flat_map(|site| self.classifier.call_site_calls(&site))
+            .collect()
+    }
+
+    /// The call each of `runs` is ([`ir::dynamic_sql::sql_run_call`]).
+    fn runs(&self, runs: &[ir::dynamic_sql::SqlRun<'_>]) -> Vec<ir::dynamic_sql::DynamicSqlCallIr> {
+        let call =
+            |run| ir::dynamic_sql::sql_run_call(run, self.classifier, self.sql, self.parameters);
+        runs.iter().filter_map(call).collect()
+    }
+
+    /// What `exec`, an `EXEC` of a procedure a variable names, the call `made`,
+    /// calls: each procedure of `named` as an `EXEC` of its name calls it,
+    /// through a synonym in force there, and one not known where the variable
+    /// may name another.
+    fn by_value(
+        &self,
+        exec: &ast::AstMssqlExec,
+        made: &ir::dynamic_sql::StatementCall<'_>,
+        named: facts::reasoning::ProceduresNamed,
+    ) -> Vec<CallByValue> {
+        let facts::reasoning::ProceduresNamed { names, others } = named;
+        let others = others || names.is_empty();
+        let known = names.into_iter().map(|name| {
+            let runs = ir::dynamic_sql::sql_runs_named(exec, name.clone(), self.sql, self.synonyms);
+            let runs = self.runs(&runs);
+            let calls = match runs.is_empty() {
+                false => StatementCalls::Runs(runs),
+                true => {
+                    let callee = self.synonyms.called(name.clone(), exec.span.start);
+                    let site = made.site(exec.span, Some(&callee), self.parameters);
+                    StatementCalls::Reaches(self.classifier.call_site_calls(&site))
+                }
+            };
+            CallByValue {
+                procedure: Some(name),
+                calls,
+            }
+        });
+        let not_known = others.then(|| CallByValue {
+            procedure: None,
+            calls: StatementCalls::Reaches(Vec::new()),
+        });
+        known.chain(not_known).collect()
+    }
 }
 
 /// [`DdlReading::routine_calls`]: each routine's body read once for all the
@@ -171,7 +223,7 @@ pub(super) fn routine_calls(
     sql: &str,
     fold: &dyn ScriptFold,
     script_reasoning: &dyn facts::reasoning::ScriptReasoning,
-) -> std::collections::HashMap<(u32, u32), StatementCalls> {
+) -> std::collections::HashMap<(u32, u32), BodyCalls> {
     use crate::error::ExpectInvariant;
     let statements = flat_stmts_for_rules(script);
     let mut by_routine: std::collections::BTreeMap<usize, Vec<&ast::AstStmt>> =
@@ -182,8 +234,10 @@ pub(super) fn routine_calls(
                 Some(ir::dynamic_sql::RunSource::Text(_)) => true,
                 Some(ir::dynamic_sql::RunSource::StagedFile) | None => false,
             };
-        let makes_calls =
-            runs_text || procedure_call_site(stmt, sql, fold.synonyms(), &[]).is_some();
+        let reader = CallReader::at(stmt.span(), sql, fold, script_reasoning.dynamic_sql());
+        let makes_calls = runs_text
+            || ir::dynamic_sql::own_call(stmt, sql, fold.synonyms()).is_some()
+            || !reader.functions(stmt).is_empty();
         if makes_calls {
             if let Some(place) = fold.routine_holding(stmt.span()) {
                 by_routine.entry(place).or_default().push(stmt);
@@ -198,66 +252,13 @@ pub(super) fn routine_calls(
         let classifier = script_reasoning.dynamic_sql_for_body(routine);
         for stmt in stmts {
             let span = stmt.span();
-            if let Some(calls) = statement_calls(
-                stmt,
-                sql,
-                fold.synonyms(),
-                classifier.as_ref(),
-                fold.parameters_at(span),
-            ) {
-                out.insert((span.start, span.end), calls);
-            }
+            let reader = CallReader::at(span, sql, fold, classifier.as_ref());
+            let calls = BodyCalls {
+                own: reader.own_calls(stmt),
+                functions: reader.function_calls(stmt),
+            };
+            out.insert((span.start, span.end), calls);
         }
     }
     out
-}
-
-/// The call `stmt` makes of a named routine, for the script's reasoning to
-/// say which of its arguments the callee runs as SQL; `None` for a statement
-/// that calls none, or that runs SQL text itself (`EXEC (…)`,
-/// `EXEC sp_executesql …`). `parameters` are those of the routine whose
-/// body holds `stmt`.
-fn procedure_call_site<'s>(
-    stmt: &'s ast::AstStmt,
-    source: &str,
-    synonyms: &ir::dynamic_sql::ScriptSynonyms,
-    parameters: &'s [IdentKey],
-) -> Option<facts::reasoning::CallSite<'s>> {
-    if let ast::AstStmt::MssqlExec(e) = stmt {
-        if ir::dynamic_sql::sql_run(stmt, source, synonyms).is_some() {
-            return None;
-        }
-        return Some(facts::reasoning::CallSite {
-            span: e.span,
-            callee_name_span: e.called_name_span(),
-            callee: None,
-            args_span: e.args_span,
-            args: e.args.as_deref().unwrap_or_default(),
-            node_id: e.node_id,
-            kind: facts::reasoning::CallSiteKind::MssqlExec,
-            parameters,
-        });
-    }
-    if let ast::AstStmt::Call {
-        span,
-        procedure_name_span,
-        args_span,
-        args,
-        node_id,
-        ..
-    } = stmt
-    {
-        // An argument list not read has no typed argument.
-        return Some(facts::reasoning::CallSite {
-            span: *span,
-            callee_name_span: Some(*procedure_name_span),
-            callee: None,
-            args_span: *args_span,
-            args: args.as_deref().unwrap_or_default(),
-            node_id: *node_id,
-            kind: facts::reasoning::CallSiteKind::Call,
-            parameters,
-        });
-    }
-    None
 }
